@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "type": "result",
+  "status": "available",
+  "can_install": true,
+  "message": "Hay una actualización. Instalada: 0.4.0 (aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa). Candidata: 0.4.0 (bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb).",
+  "origin": { "channel": "development", "url": "https://example.invalid/team/repo.git", "branch": "main" },
+  "installed": { "version": "0.4.0", "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+  "candidate": { "version": "0.4.0", "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+}

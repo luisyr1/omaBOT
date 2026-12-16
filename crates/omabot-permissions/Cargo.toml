@@ -1,0 +1,18 @@
+[package]
+name = "omabot-permissions"
+description = "Motor de permisos por bot de omaBOT: reglas allow/ask/deny sobre herramientas y alcances"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# Sin dependencias pesadas: lo usan el protocolo, el daemon y los motores.
+[features]
+schema = ["dep:schemars"]
+
+[dependencies]
+schemars = { version = "0.8.22", optional = true }
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

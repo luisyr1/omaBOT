@@ -1,0 +1,39 @@
+[package]
+name = "omabot-desktop"
+description = "App de escritorio de omaBOT (Tauri 2 + Svelte 5)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+[lib]
+name = "omabot_desktop_lib"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "omabot-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+omabot-proto.workspace = true
+omabot-transport.workspace = true
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tempfile.workspace = true
+tauri = { version = "2", features = [] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+glib = "0.18"
+gio = "0.18"
+libc.workspace = true
+toml = "0.8"

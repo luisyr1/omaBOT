@@ -1,0 +1,19 @@
+[package]
+name = "omabot-forge"
+description = "Abstracción de forja para omaBOT, con adaptadores para GitHub y Gitea"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+httpdate.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+wiremock.workspace = true

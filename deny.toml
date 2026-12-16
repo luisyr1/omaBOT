@@ -1,0 +1,63 @@
+# Política de dependencias Rust para `cargo deny check` (#5).
+#
+# omaBOT se publica con licencia Apache-2.0. Solo se admiten licencias
+# permisivas compatibles con ella. Cualquier excepción va por crate, con el
+# motivo y la condición para retirarla; nunca se amplía `allow` para colar una.
+# Las dependencias de npm las comprueba scripts/licencias-npm.mjs.
+
+[graph]
+# omaBOT solo se compila para Linux. Sin esto, cargo-deny evalúa también los
+# crates de Windows y macOS que arrastran Tauri y tokio.
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+all-features = true
+
+[licenses]
+confidence-threshold = 0.9
+allow = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+# BSD-2-Clause sigue en la lista de la issue aunque hoy no aparezca.
+unused-allowed-license = "allow"
+exceptions = [
+    # MPL-2.0 es copyleft débil por fichero: se puede enlazar desde código
+    # Apache-2.0 siempre que no modifiquemos esos ficheros (si se parchean, el
+    # cambio se publica bajo MPL-2.0). No se vendoriza ni se copia su código.
+    # option-ext entra por `dirs` (rutas XDG del daemon y la app).
+    { allow = ["MPL-2.0"], crate = "option-ext" },
+    # Los de Servo entran por Tauri (wry/kuchikiki) solo en apps/desktop.
+    { allow = ["MPL-2.0"], crate = "cssparser" },
+    { allow = ["MPL-2.0"], crate = "cssparser-macros" },
+    { allow = ["MPL-2.0"], crate = "dtoa-short" },
+    { allow = ["MPL-2.0"], crate = "selectors" },
+    # Apache-2.0 con la excepción de LLVM es Apache-2.0 con un permiso extra.
+    # Solo la usa target-lexicon (dependencia de compilación de Tauri).
+    { allow = ["Apache-2.0 WITH LLVM-exception"], crate = "target-lexicon" },
+    # Licencia permisiva de datos para el almacén de CA de Mozilla que usa
+    # rustls a través de reqwest. No impone condiciones al código que la usa.
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
+]
+
+[advisories]
+unmaintained = "all"
+yanked = "deny"
+# Toda excepción identifica el aviso, por qué no nos afecta o no tiene
+# arreglo hoy y cuándo revisarla. Sin caducidad automática: se repasa cada
+# vez que se actualiza Tauri.
+ignore = [
+    { id = "RUSTSEC-2024-0429", reason = "glib 0.18 (gtk-rs GTK3) solo entra por Tauri/wry en Linux; el arreglo está en glib 0.20, que Tauri 2 aún no usa. omaBOT no usa VariantStrIter. Retirar cuando Tauri pase a gtk-rs >= 0.20." },
+    { id = "RUSTSEC-2024-0370", reason = "proc-macro-error es una macro de compilación de glib-macros 0.18 (Tauri en Linux); no se ejecuta en tiempo de ejecución. Retirar con la misma subida de gtk-rs." },
+]
+
+[bans]
+# Tauri arrastra varias versiones de gtk-rs, phf o toml: aviso, no error.
+multiple-versions = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

@@ -1,0 +1,56 @@
+#!/bin/sh
+# Hook pre-commit de omaBOT (optativo: se instala con scripts/install-hooks.sh).
+#
+# Comprueba lo preparado en el índice, no el árbol de trabajo:
+# 1. Gitleaks sobre el contenido preparado, con las reglas de .gitleaks.toml de HEAD.
+# 2. cargo fmt --check sobre una copia del índice, solo si hay cambios .rs.
+# El resto de controles (build, Clippy, tests, npm) son de scripts/check.sh,
+# que lanza el hook pre-push. Saltarlo puntualmente: git commit --no-verify.
+set -eu
+
+error() { printf 'pre-commit: %s\n' "$*" >&2; exit 1; }
+
+raiz=$(git rev-parse --show-toplevel) || error 'No encuentro el repositorio de omaBOT.'
+cd "$raiz"
+# Herramientas del prefijo de scripts/setup-dev.sh, si existe.
+prefijo="${XDG_DATA_HOME:-$HOME/.local/share}/omabot-dev"
+PATH="$PATH:$prefijo/bin:$prefijo/cargo/bin"
+export PATH
+
+command -v gitleaks >/dev/null 2>&1 ||
+    error 'Falta Gitleaks. Instálalo con scripts/setup-dev.sh (versión fijada y verificada) y repite el commit.'
+if [ -e .gitleaksignore ] || [ -L .gitleaksignore ]; then
+    error 'No se admiten excepciones en .gitleaksignore. Usa las reglas revisadas de .gitleaks.toml.'
+fi
+
+temporal=$(mktemp -d "${TMPDIR:-/tmp}/omabot-pre-commit.XXXXXX")
+trap 'rm -rf "$temporal"' EXIT
+trap 'exit 1' HUP INT TERM
+config="$temporal/.gitleaks.toml"
+# Las reglas son las de HEAD: un commit no puede aprobar sus propias excepciones.
+if git cat-file -e HEAD:.gitleaks.toml 2>/dev/null; then
+    git show HEAD:.gitleaks.toml > "$config"
+else
+    printf '[extend]\nuseDefault = true\n' > "$config"
+fi
+touch "$temporal/.gitleaksignore"
+gitleaks git --staged --config "$config" --gitleaks-ignore-path "$temporal/.gitleaksignore" \
+    --ignore-gitleaks-allow --redact=100 --no-banner --log-level=warn --verbose . ||
+    error 'Gitleaks ha encontrado un posible secreto en lo preparado. Sácalo del índice (git restore --staged <fichero>) y repite el commit.'
+
+if git diff --cached --quiet --diff-filter=ACMR -- '*.rs'; then
+    exit 0
+else
+    estado=$?
+    [ "$estado" -eq 1 ] || error 'No pude consultar los cambios Rust preparados.'
+fi
+command -v cargo >/dev/null 2>&1 ||
+    error 'Falta Cargo. Instala la versión de Rust indicada en rust-toolchain.toml.'
+
+mkdir "$temporal/indice"
+git checkout-index --all --prefix="$temporal/indice/" ||
+    error 'No pude preparar una copia del índice para comprobar el formato.'
+(cd "$temporal/indice" && cargo fmt --all --check >"$temporal/fmt" 2>&1) || {
+    sed -n '1,40p' "$temporal/fmt" >&2
+    error 'Formato Rust incorrecto en lo preparado. Ejecuta cargo fmt --all, vuelve a preparar los ficheros (git add) y repite el commit.'
+}

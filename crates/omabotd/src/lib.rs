@@ -1,0 +1,76 @@
+//! omabotd: el daemon de omaBOT.
+//!
+//! Escucha en un socket Unix local con el protocolo de `omabot-proto`, guarda todo en
+//! `omabot-store` y ejecuta los turnos de los bots con `omabot-engines`.
+//!
+//! Uso como biblioteca (tests de integración, o embebido en otra app):
+//!
+//! ```no_run
+//! # async fn f() -> anyhow::Result<()> {
+//! let daemon = omabotd::Daemon::bind(omabotd::Config::from_env()?)?;
+//! daemon.serve(async { let _ = tokio::signal::ctrl_c().await; }).await
+//! # }
+//! ```
+
+mod assign;
+mod attachments;
+pub mod awake;
+mod brief;
+#[cfg(target_os = "linux")]
+mod check_target;
+mod checkpoints;
+pub mod config;
+pub mod crash;
+mod devgit;
+mod diffnotes;
+mod disk;
+mod doctor;
+mod engines;
+mod floor;
+pub mod gateway;
+mod hub;
+mod identity;
+mod injection;
+pub mod logging;
+mod loopguard;
+pub mod mcp;
+mod memory;
+mod peer_process;
+mod plugins;
+mod procs;
+pub mod profile_isolation;
+mod project;
+mod prompts;
+mod protected;
+mod redact;
+mod review_rules;
+mod rounds;
+mod routines;
+mod safegit;
+mod schema;
+mod secrets;
+mod server;
+mod silence;
+mod skills;
+pub mod startup_profile;
+mod templates;
+#[cfg(test)]
+mod test_scripts;
+mod tidy;
+mod timeline;
+mod tools;
+mod usage;
+pub mod worktrees;
+pub mod wtsetup;
+
+pub use awake::KeepAwakeConfig;
+pub use checkpoints::CheckpointPolicy;
+pub use config::{Config, DEFAULT_REPLAY_LIMIT, InterruptedTasks, NoticeTurns, SecretsBackend};
+pub use hub::DAEMON_VERSION;
+#[cfg(target_os = "linux")]
+pub use hub::engine_landlock_enabled;
+pub use plugins::ForgeFactory;
+#[doc(hidden)]
+pub use secrets::MemoryStore;
+pub use server::{Daemon, StartupReload};
+pub use tools::{ToolSession, ToolSessions};

@@ -1,0 +1,11 @@
+# Plantilla «Asistente personal».
+name = "Asistente personal"
+group = "office"
+blurb = "Organiza tu semana según tus citas y prioridades"
+capabilities = ["memory", "worker"]
+mascot = "flor"
+material = "solido"
+color = "#f5a9c8"
+eyes = "pastillas"
+gaze = "frente"
+accessory = "bow"

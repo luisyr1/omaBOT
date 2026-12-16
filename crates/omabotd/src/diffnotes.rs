@@ -1,0 +1,861 @@
+//! El diff del worktree de una tarea y las líneas que citan sus notas (#311).
+//!
+//! - [`task_diff`]: compara el contenido actual del worktree (lo confirmado, lo que no y los
+//!   ficheros nuevos no ignorados: un árbol temporal) con el
+//!   commit en el que la rama sale de su base (`merge-base`). La base es la rama apuntada por
+//!   `task_start` (`branch.<rama>.omabotbase`) o, sin ella, la rama por defecto de `origin`.
+//!   Con tope de tamaño: primero `--numstat` y luego el parche solo de lo que cabe; los
+//!   binarios se nombran sin trozos.
+//! - [`file_lines`]: las líneas de un fichero en un lado del diff (el nuevo, del disco del
+//!   worktree; el viejo, de la base), para guardar y citar el texto de una nota y para saber si
+//!   se ha quedado desfasada.
+//!
+//! Todo es síncrono (procesos `git`): el daemon lo llama con `spawn_blocking`.
+
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use omabot_proto::{
+    DiffFile, DiffFileStatus, DiffHunk, DiffSide, HunkLine, HunkLineKind, MAX_DIFF_LINE_CHARS,
+    MAX_DIFF_LINES, TaskDiff, TaskId,
+};
+
+use crate::safegit::git_for_inspection as git;
+use crate::worktrees::base_branch_of;
+
+/// Ficheros, como mucho, cuyo parche se pide por ruta cuando el diff entero no cabe.
+const MAX_PATHSPEC_FILES: usize = 500;
+/// Limita el tamaño total de los argumentos de rutas para no superar `ARG_MAX` al invocar Git.
+const MAX_PATHSPEC_BYTES: usize = 64 * 1024;
+/// Tamaño, como mucho, de un fichero del que se leen líneas (las notas de ficheros mayores no
+/// citan código).
+const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Ejecuta `git` y devuelve stdout tal cual (sin recortar: el último espacio de un diff
+/// cuenta).
+fn run_raw(mut c: Command) -> Result<Vec<u8>, String> {
+    raw_output(c.stdin(Stdio::null()).output())
+}
+
+fn run_diff(c: Command) -> Result<Vec<u8>, String> {
+    raw_output(omabot_engines::Execution::output_blocking(c, "git-diff"))
+}
+
+fn raw_output(out: std::io::Result<std::process::Output>) -> Result<Vec<u8>, String> {
+    let out = out.map_err(|e| format!("no se pudo ejecutar git: {e}"))?;
+    if out.status.success() {
+        Ok(out.stdout)
+    } else {
+        Err(format!(
+            "git falló: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+fn run_text(c: Command) -> Result<String, String> {
+    Ok(String::from_utf8_lossy(&run_raw(c)?).trim().to_owned())
+}
+
+/// `git` sin configuración del usuario que cambie la salida del diff.
+fn git_diff_cmd(dir: &Path, objects: &Path) -> Command {
+    let mut c = git(dir);
+    c.env("GIT_OBJECT_DIRECTORY", objects).args([
+        "-c",
+        "core.quotePath=false",
+        "-c",
+        "diff.noprefix=false",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "-c",
+        "diff.relative=false",
+    ]);
+    c
+}
+
+/// Contra qué se compara: `(rama base, commit del merge-base)`.
+pub fn resolve_base(dir: &Path) -> Result<(String, String), String> {
+    let mut c = git(dir);
+    c.args(["branch", "--show-current"]);
+    let branch = run_text(c).map_err(|_| format!("{} no es un worktree de git", dir.display()))?;
+    let mut candidates = Vec::new();
+    if let Some(base) = (!branch.is_empty())
+        .then(|| base_branch_of(dir, &branch))
+        .flatten()
+    {
+        candidates.push(base.clone());
+        if !base.starts_with("origin/") {
+            candidates.push(format!("origin/{base}"));
+        }
+    }
+    let mut c = git(dir);
+    c.args([
+        "symbolic-ref",
+        "--quiet",
+        "--short",
+        "refs/remotes/origin/HEAD",
+    ]);
+    if let Ok(def) = run_text(c)
+        && !def.is_empty()
+    {
+        candidates.push(def);
+    }
+    for cand in &candidates {
+        let mut c = git(dir);
+        c.args(["merge-base", "HEAD", cand]);
+        if let Ok(sha) = run_text(c)
+            && !sha.is_empty()
+        {
+            return Ok((cand.clone(), sha));
+        }
+    }
+    Err(if candidates.is_empty() {
+        "no se sabe la rama base de la tarea (ni branch.<rama>.omabotbase ni origin/HEAD)".into()
+    } else {
+        format!(
+            "la rama de la tarea no comparte historia con su base ({})",
+            candidates.join(", ")
+        )
+    })
+}
+
+/// Una entrada de `git diff --numstat -z`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NumStat {
+    path: String,
+    old_path: Option<String>,
+    additions: u32,
+    deletions: u32,
+    binary: bool,
+}
+
+fn parse_numstat(raw: &[u8]) -> Vec<NumStat> {
+    let mut out = Vec::new();
+    let mut fields = raw.split(|b| *b == 0).map(|f| String::from_utf8_lossy(f));
+    while let Some(head) = fields.next() {
+        if head.is_empty() {
+            continue;
+        }
+        let mut parts = head.splitn(3, '\t');
+        let (Some(add), Some(del), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let binary = add == "-" && del == "-";
+        let (path, old_path) = if path.is_empty() {
+            // Renombrado: `add\tdel\t\0viejo\0nuevo\0`.
+            let old = fields.next().map(|f| f.into_owned()).unwrap_or_default();
+            let new = fields.next().map(|f| f.into_owned()).unwrap_or_default();
+            (new, Some(old))
+        } else {
+            (path.to_owned(), None)
+        };
+        out.push(NumStat {
+            path,
+            old_path,
+            additions: add.parse().unwrap_or(0),
+            deletions: del.parse().unwrap_or(0),
+            binary,
+        });
+    }
+    out
+}
+
+/// Agrupa rutas en lotes acotados por cantidad y bytes de argumentos.
+fn pathspec_argument_bytes(file: &NumStat) -> usize {
+    file.path.len() + 1 + file.old_path.as_ref().map_or(0, |p| p.len() + 1)
+}
+
+fn pathspec_batches<'a>(files: &[&'a NumStat]) -> Vec<Vec<&'a NumStat>> {
+    let mut batches = Vec::new();
+    let mut batch = Vec::new();
+    let mut bytes = 0usize;
+    for file in files {
+        let file_bytes = pathspec_argument_bytes(file);
+        if file_bytes > MAX_PATHSPEC_BYTES {
+            continue;
+        }
+        if !batch.is_empty()
+            && (batch.len() >= MAX_PATHSPEC_FILES
+                || bytes.saturating_add(file_bytes) > MAX_PATHSPEC_BYTES)
+        {
+            batches.push(std::mem::take(&mut batch));
+            bytes = 0;
+        }
+        batch.push(*file);
+        bytes = bytes.saturating_add(file_bytes);
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
+}
+
+/// Lo que dice un parche de un fichero: estado, si es binario y sus trozos.
+#[derive(Debug, Default)]
+struct Section {
+    added: bool,
+    deleted: bool,
+    renamed: bool,
+    binary: bool,
+    hunks: Vec<DiffHunk>,
+}
+
+/// `@@ -a[,b] +c[,d] @@` → `(a, c)`.
+fn hunk_starts(header: &str) -> Option<(u32, u32)> {
+    let rest = header.strip_prefix("@@ -")?;
+    let (old, rest) = rest.split_once(' ')?;
+    let new = rest.strip_prefix('+')?.split(' ').next()?;
+    let start = |s: &str| s.split(',').next()?.parse::<u32>().ok();
+    Some((start(old)?, start(new)?))
+}
+
+fn clip_line(text: &str) -> String {
+    crate::redact::clip(text, MAX_DIFF_LINE_CHARS).0
+}
+
+/// Parte un parche en secciones (una por `diff --git`).
+fn parse_patch(patch: &str) -> Vec<Section> {
+    let mut out: Vec<Section> = Vec::new();
+    let (mut old, mut new) = (0u32, 0u32);
+    let mut in_hunk = false;
+    let mut lines = patch.split('\n').peekable();
+    while let Some(line) = lines.next() {
+        if line.starts_with("diff --git ") {
+            out.push(Section::default());
+            in_hunk = false;
+            continue;
+        }
+        let Some(sec) = out.last_mut() else {
+            continue;
+        };
+        if line.starts_with("@@ ") {
+            if let Some((o, n)) = hunk_starts(line) {
+                (old, new) = (o, n);
+                in_hunk = true;
+                sec.hunks.push(DiffHunk {
+                    header: clip_line(line),
+                    lines: Vec::new(),
+                });
+            }
+            continue;
+        }
+        if !in_hunk {
+            if line.starts_with("new file mode") {
+                sec.added = true;
+            } else if line.starts_with("deleted file mode") {
+                sec.deleted = true;
+            } else if line.starts_with("rename from ") || line.starts_with("copy from ") {
+                sec.renamed = true;
+            } else if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") {
+                sec.binary = true;
+            }
+            continue;
+        }
+        let Some(hunk) = sec.hunks.last_mut() else {
+            continue;
+        };
+        // El último `\n` del parche deja una línea vacía que no es del diff.
+        if line.is_empty() && lines.peek().is_none() {
+            break;
+        }
+        let (kind, text) = match line.as_bytes().first() {
+            Some(b'+') => (HunkLineKind::Add, &line[1..]),
+            Some(b'-') => (HunkLineKind::Del, &line[1..]),
+            Some(b' ') => (HunkLineKind::Context, &line[1..]),
+            // «\ No newline at end of file».
+            Some(b'\\') => continue,
+            None => (HunkLineKind::Context, ""),
+            Some(_) => {
+                in_hunk = false;
+                continue;
+            }
+        };
+        let (o, n) = match kind {
+            HunkLineKind::Add => (None, Some(new)),
+            HunkLineKind::Del => (Some(old), None),
+            HunkLineKind::Context => (Some(old), Some(new)),
+        };
+        if o.is_some() {
+            old += 1;
+        }
+        if n.is_some() {
+            new += 1;
+        }
+        hunk.lines.push(HunkLine {
+            kind,
+            old: o,
+            new: n,
+            text: clip_line(text),
+        });
+    }
+    out
+}
+
+/// No dejes que Git ascienda a un repositorio padre si se quitó el worktree.
+fn require_git_root(dir: &Path) -> Result<(), String> {
+    let root = crate::worktrees::toplevel(dir)?;
+    if root
+        .canonicalize()
+        .ok()
+        .zip(dir.canonicalize().ok())
+        .is_some_and(|(root, requested)| root == requested)
+    {
+        Ok(())
+    } else {
+        Err("la carpeta de la tarea ya no es la raíz de un worktree de git".into())
+    }
+}
+
+/// El diff del worktree `dir` de la tarea `task_id` contra su base (ver el módulo).
+pub fn task_diff(dir: &Path, task_id: TaskId) -> Result<TaskDiff, String> {
+    require_git_root(dir)?;
+    let (base_ref, base_sha) = resolve_base(dir)?;
+    let mut c = git(dir);
+    c.args(["rev-parse", "HEAD"]);
+    let head_sha = run_text(c)?;
+    let temp = tempfile::tempdir().map_err(|e| format!("no se pudo preparar el diff: {e}"))?;
+    let objects = temp.path().join("objects");
+    let mut c = git(dir);
+    c.args([
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "objects",
+    ]);
+    let original = run_raw(c)?;
+    let original = original.strip_suffix(b"\n").unwrap_or(&original);
+    if original.is_empty() || original.contains(&b'\n') {
+        return Err("ruta del almacén de objetos no válida".into());
+    }
+    let info = objects.join("info");
+    std::fs::create_dir_all(&info)
+        .and_then(|_| std::fs::write(info.join("alternates"), original))
+        .map_err(|e| format!("no se pudo preparar el almacén temporal del diff: {e}"))?;
+    let tree = crate::devgit::snapshot_tree(dir, &temp.path().join("index"), Some(&objects))?;
+    let mut c = git(dir);
+    c.args(["status", "--porcelain"]);
+    let uncommitted = run_text(c)?.lines().count() as u32;
+
+    let diff_args = |c: &mut Command| {
+        c.args([
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-M",
+            "-U3",
+        ])
+        .arg(&base_sha)
+        .arg(&tree);
+    };
+    let mut c = git_diff_cmd(dir, &objects);
+    diff_args(&mut c);
+    c.args(["--numstat", "-z"]);
+    let stats = parse_numstat(&run_diff(c)?);
+
+    // Qué ficheros caben (aproximado: añadidas y quitadas, sin contar el contexto).
+    let mut budget = MAX_DIFF_LINES;
+    let mut fits = Vec::with_capacity(stats.len());
+    for s in &stats {
+        let size = (s.additions + s.deletions) as usize;
+        let ok = !s.binary && size <= budget;
+        if ok {
+            budget -= size;
+        }
+        fits.push(ok);
+    }
+    let all_fit = fits.iter().zip(&stats).all(|(ok, s)| *ok || s.binary);
+    let selected: Vec<(usize, &NumStat)> = stats
+        .iter()
+        .enumerate()
+        .zip(&fits)
+        .filter(|((_, s), ok)| **ok || s.binary)
+        .map(|((i, s), _)| (i, s))
+        .take(if all_fit {
+            usize::MAX
+        } else {
+            MAX_PATHSPEC_FILES
+        })
+        .collect();
+    // Una ruta individual desproporcionada no debe bloquear los parches de los demás ficheros.
+    // Se omite su trozo; la asignación posterior conserva los índices de los que sí se pidieron.
+    let wanted: Vec<(usize, &NumStat)> = if all_fit {
+        selected
+    } else {
+        selected
+            .into_iter()
+            .filter(|(_, s)| pathspec_argument_bytes(s) <= MAX_PATHSPEC_BYTES)
+            .collect()
+    };
+
+    let mut sections = Vec::new();
+    if !wanted.is_empty() {
+        if all_fit {
+            let mut c = git_diff_cmd(dir, &objects);
+            diff_args(&mut c);
+            sections = parse_patch(&String::from_utf8_lossy(&run_diff(c)?));
+        } else {
+            let pathspecs: Vec<_> = wanted.iter().map(|(_, s)| *s).collect();
+            for batch in pathspec_batches(&pathspecs) {
+                let mut c = git_diff_cmd(dir, &objects);
+                diff_args(&mut c);
+                c.env("GIT_LITERAL_PATHSPECS", "1").arg("--");
+                for s in batch {
+                    c.arg(&s.path);
+                    if let Some(old) = &s.old_path {
+                        c.arg(old);
+                    }
+                }
+                sections.extend(parse_patch(&String::from_utf8_lossy(&run_diff(c)?)));
+            }
+        }
+    }
+    // Las secciones salen en el mismo orden que `--numstat`; si no cuadran, mejor sin trozos
+    // que con los de otro fichero.
+    let aligned = sections.len() == wanted.len();
+    let mut sections = sections.into_iter();
+    let mut truncated = false;
+    let mut wanted_mask = vec![false; stats.len()];
+    for (i, _) in &wanted {
+        wanted_mask[*i] = true;
+    }
+    let mut files = Vec::with_capacity(stats.len());
+    for (i, s) in stats.into_iter().enumerate() {
+        let in_patch = wanted_mask[i];
+        let sec = if in_patch && aligned {
+            sections.next()
+        } else {
+            None
+        };
+        let binary = s.binary || sec.as_ref().is_some_and(|x| x.binary);
+        let file_truncated = !binary && sec.is_none();
+        truncated |= file_truncated;
+        let status = match &sec {
+            Some(x) if x.added => DiffFileStatus::Added,
+            Some(x) if x.deleted => DiffFileStatus::Deleted,
+            _ if s.old_path.is_some() => DiffFileStatus::Renamed,
+            Some(x) if x.renamed => DiffFileStatus::Renamed,
+            _ => DiffFileStatus::Modified,
+        };
+        files.push(DiffFile {
+            path: s.path,
+            old_path: s.old_path,
+            status,
+            additions: s.additions,
+            deletions: s.deletions,
+            binary,
+            truncated: file_truncated,
+            hunks: if binary {
+                Vec::new()
+            } else {
+                sec.map(|x| x.hunks).unwrap_or_default()
+            },
+        });
+    }
+    Ok(TaskDiff {
+        task_id,
+        base_ref,
+        base_sha,
+        head_sha,
+        diff_id: tree,
+        uncommitted,
+        files,
+        truncated,
+    })
+}
+
+/// Rutas relativas presentes en el worktree, sin recorrer destinos de enlaces.
+pub fn worktree_files(dir: &Path) -> Result<(Vec<String>, bool), String> {
+    const MAX_FILES: usize = 3000;
+    require_git_root(dir)?;
+    let mut c = git(dir);
+    c.args([
+        "ls-files",
+        "-z",
+        "-t",
+        "--cached",
+        "--deleted",
+        "--others",
+        "--exclude-standard",
+    ]);
+    let raw = run_raw(c)?;
+    let mut paths = std::collections::BTreeMap::new();
+    for entry in raw.split(|b| *b == 0) {
+        if let [status, b' ', path @ ..] = entry
+            && let Ok(path) = std::str::from_utf8(path)
+        {
+            // Si también sale como borrado, no se muestra en el árbol actual.
+            let deleted = paths.entry(path).or_insert(false);
+            *deleted |= *status == b'R';
+        }
+    }
+    let mut paths = paths
+        .into_iter()
+        .filter(|(_, deleted)| !deleted)
+        .map(|(path, _)| path);
+    let list = paths.by_ref().take(MAX_FILES).map(str::to_owned).collect();
+    Ok((list, paths.next().is_some()))
+}
+
+/// Ruta relativa sin `..`, sin raíz y sin nada raro.
+fn relative(path: &str) -> Result<PathBuf, String> {
+    let p = Path::new(path);
+    if path.is_empty()
+        || !p
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(format!("ruta no válida: {path}"));
+    }
+    Ok(p.to_path_buf())
+}
+
+fn split_lines(bytes: &[u8]) -> Result<Vec<String>, String> {
+    if bytes.contains(&0) {
+        return Err("es un fichero binario".into());
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(text
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_owned())
+        .collect())
+}
+
+/// Líneas del fichero `path` en el lado `side` (el nuevo, del disco del worktree `dir`; el
+/// viejo, del commit `base_sha`). `Ok(None)` si en ese lado no existe.
+pub fn file_lines(
+    dir: &Path,
+    base_sha: &str,
+    path: &str,
+    side: DiffSide,
+) -> Result<Option<Vec<String>>, String> {
+    let rel = relative(path)?;
+    match side {
+        DiffSide::New => {
+            let root = dir
+                .canonicalize()
+                .map_err(|e| format!("{}: {e}", dir.display()))?;
+            let full = match root.join(&rel).canonicalize() {
+                Ok(f) => f,
+                Err(_) => return Ok(None),
+            };
+            // Un enlace simbólico no puede sacar la lectura del worktree.
+            if !full.starts_with(&root) || !full.is_file() {
+                return Ok(None);
+            }
+            let meta = std::fs::metadata(&full).map_err(|e| format!("{path}: {e}"))?;
+            if meta.len() > MAX_FILE_BYTES {
+                return Err(format!("{path} es demasiado grande para citarlo"));
+            }
+            let bytes = std::fs::read(&full).map_err(|e| format!("{path}: {e}"))?;
+            split_lines(&bytes).map(Some)
+        }
+        DiffSide::Old => {
+            let spec = format!("{base_sha}:{}", rel.to_string_lossy());
+            let mut c = git(dir);
+            c.args(["cat-file", "-s", &spec]);
+            let Ok(size) = run_text(c) else {
+                return Ok(None);
+            };
+            if size.parse::<u64>().unwrap_or(u64::MAX) > MAX_FILE_BYTES {
+                return Err(format!("{path} es demasiado grande para citarlo"));
+            }
+            let mut c = git(dir);
+            c.args(["cat-file", "blob", &spec]);
+            split_lines(&run_raw(c)?).map(Some)
+        }
+    }
+}
+
+/// El texto de la línea `line` (desde 1) de `lines`, si existe.
+pub fn line_of(lines: &[String], line: u32) -> Option<&str> {
+    let i = (line as usize).checked_sub(1)?;
+    lines.get(i).map(String::as_str)
+}
+
+/// Las líneas de `line - radius` a `line + radius`, con su número.
+pub fn context(lines: &[String], line: u32, radius: u32) -> Vec<(u32, String)> {
+    let from = line.saturating_sub(radius).max(1);
+    let to = line.saturating_add(radius);
+    (from..=to)
+        .filter_map(|n| line_of(lines, n).map(|t| (n, clip_line(t))))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worktrees::tests::{Repo, git_in};
+
+    /// Worktree de tarea (con su base apuntada) sobre un repositorio temporal.
+    fn worktree(repo: &Repo) -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let created = crate::worktrees::create(
+            root.path(),
+            repo.path(),
+            uuid::Uuid::now_v7(),
+            "Notas",
+            None,
+        )
+        .unwrap();
+        (root, created.path)
+    }
+
+    fn file<'a>(d: &'a TaskDiff, path: &str) -> &'a DiffFile {
+        d.files
+            .iter()
+            .find(|f| f.path == path)
+            .unwrap_or_else(|| panic!("sin {path}: {:?}", d.files))
+    }
+
+    #[test]
+    fn pathspec_batches_bound_git_argument_size() {
+        // Emula muchos pathspecs largos: todos juntos superarían el límite habitual de argv.
+        let stats: Vec<_> = (0..700)
+            .map(|i| NumStat {
+                path: format!("{i:04}-{}", "x".repeat(3900)),
+                old_path: None,
+                additions: 1,
+                deletions: 0,
+                binary: false,
+            })
+            .collect();
+        let refs: Vec<_> = stats.iter().collect();
+        let batches = pathspec_batches(&refs);
+        assert!(batches.len() > 1);
+        assert!(batches.iter().all(|batch| {
+            batch.len() <= MAX_PATHSPEC_FILES
+                && batch.iter().map(|s| s.path.len() + 1).sum::<usize>() <= MAX_PATHSPEC_BYTES
+        }));
+        assert_eq!(batches.iter().map(Vec::len).sum::<usize>(), stats.len());
+    }
+
+    #[test]
+    fn pathspec_batches_respect_file_count() {
+        let stats: Vec<_> = (0..=MAX_PATHSPEC_FILES)
+            .map(|i| NumStat {
+                path: format!("f{i}.txt"),
+                old_path: None,
+                additions: 1,
+                deletions: 0,
+                binary: false,
+            })
+            .collect();
+        let refs: Vec<_> = stats.iter().collect();
+        let batches = pathspec_batches(&refs);
+        assert_eq!(
+            batches.iter().map(Vec::len).collect::<Vec<_>>(),
+            [MAX_PATHSPEC_FILES, 1]
+        );
+    }
+
+    #[test]
+    fn pathspec_batches_count_both_rename_paths() {
+        let stats = [
+            NumStat {
+                path: "a".repeat(30 * 1024),
+                old_path: None,
+                additions: 1,
+                deletions: 0,
+                binary: false,
+            },
+            NumStat {
+                path: "b".repeat(20 * 1024),
+                old_path: Some("c".repeat(20 * 1024)),
+                additions: 1,
+                deletions: 0,
+                binary: false,
+            },
+        ];
+        let batches = pathspec_batches(&[&stats[0], &stats[1]]);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(pathspec_argument_bytes(batches[1][0]), 40 * 1024 + 2);
+    }
+
+    #[test]
+    fn pathspec_batches_skip_an_individually_oversized_path() {
+        let stats = [
+            NumStat {
+                path: "x".repeat(MAX_PATHSPEC_BYTES),
+                old_path: None,
+                additions: 1,
+                deletions: 0,
+                binary: false,
+            },
+            NumStat {
+                path: "ok.txt".into(),
+                old_path: None,
+                additions: 1,
+                deletions: 0,
+                binary: false,
+            },
+        ];
+        let batches = pathspec_batches(&[&stats[0], &stats[1]]);
+        assert_eq!(
+            batches.iter().flatten().copied().collect::<Vec<_>>(),
+            [&stats[1]]
+        );
+    }
+
+    #[test]
+    fn diff_has_committed_uncommitted_untracked_and_binary_files() {
+        let repo = Repo::new();
+        std::fs::write(repo.path().join("app/lib.rs"), "uno\ndos\ntres\n").unwrap();
+        std::fs::write(repo.path().join("viejo.txt"), "se va\n").unwrap();
+        git_in(repo.path(), &["add", "."]);
+        git_in(repo.path(), &["commit", "-qm", "base"]);
+        let (_root, wt) = worktree(&repo);
+        let base = git_in(&wt, &["rev-parse", "HEAD"]);
+
+        // Confirmado: cambia una línea y borra un fichero.
+        std::fs::write(wt.join("app/lib.rs"), "uno\nDOS\ntres\n").unwrap();
+        git_in(&wt, &["rm", "-q", "viejo.txt"]);
+        git_in(&wt, &["commit", "-qam", "cambio"]);
+        // Sin confirmar: otro cambio, un fichero nuevo sin añadir y un binario.
+        std::fs::write(wt.join("app/main.rs"), "fn main() {\n    hola();\n}\n").unwrap();
+        std::fs::write(wt.join("nuevo.md"), "# Nuevo\n").unwrap();
+        std::fs::write(wt.join("logo.bin"), [0u8, 1, 2, 0, 255]).unwrap();
+        // Lo ignorado no cuenta.
+        std::fs::create_dir_all(wt.join("target/debug")).unwrap();
+        std::fs::write(wt.join("target/debug/otra.bin"), "x").unwrap();
+
+        let d = task_diff(&wt, uuid::Uuid::nil()).unwrap();
+        assert_eq!(d.base_ref, "main");
+        assert_eq!(d.base_sha, base);
+        assert_eq!(d.head_sha, git_in(&wt, &["rev-parse", "HEAD"]));
+        assert_eq!(d.uncommitted, 3);
+        assert!(!d.truncated);
+        let paths: Vec<&str> = d.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "app/lib.rs",
+                "app/main.rs",
+                "logo.bin",
+                "nuevo.md",
+                "viejo.txt"
+            ]
+        );
+
+        let lib = file(&d, "app/lib.rs");
+        assert_eq!(lib.status, DiffFileStatus::Modified);
+        assert_eq!((lib.additions, lib.deletions), (1, 1));
+        let lines = &lib.hunks[0].lines;
+        assert_eq!(lines[0].kind, HunkLineKind::Context);
+        assert_eq!((lines[0].old, lines[0].new), (Some(1), Some(1)));
+        let del = lines.iter().find(|l| l.kind == HunkLineKind::Del).unwrap();
+        assert_eq!(
+            (del.old, del.new, del.text.as_str()),
+            (Some(2), None, "dos")
+        );
+        let add = lines.iter().find(|l| l.kind == HunkLineKind::Add).unwrap();
+        assert_eq!(
+            (add.old, add.new, add.text.as_str()),
+            (None, Some(2), "DOS")
+        );
+
+        let main = file(&d, "app/main.rs");
+        assert!(main.hunks[0].lines.iter().any(|l| l.text == "    hola();"));
+        assert_eq!(file(&d, "nuevo.md").status, DiffFileStatus::Added);
+        assert_eq!(file(&d, "viejo.txt").status, DiffFileStatus::Deleted);
+        let bin = file(&d, "logo.bin");
+        assert!(bin.binary && bin.hunks.is_empty() && !bin.truncated);
+
+        // El contenido manda: otro cambio cambia la identidad del diff.
+        std::fs::write(wt.join("nuevo.md"), "# Otro\n").unwrap();
+        let d2 = task_diff(&wt, uuid::Uuid::nil()).unwrap();
+        assert_ne!(d.diff_id, d2.diff_id);
+        assert_eq!(d.head_sha, d2.head_sha);
+    }
+
+    #[test]
+    fn big_diffs_are_capped_and_renames_detected() {
+        let repo = Repo::new();
+        let body: String = (1..=40).map(|i| format!("línea {i}\n")).collect();
+        std::fs::write(repo.path().join("antes.txt"), &body).unwrap();
+        git_in(repo.path(), &["add", "."]);
+        git_in(repo.path(), &["commit", "-qm", "base"]);
+        let (_root, wt) = worktree(&repo);
+        git_in(&wt, &["mv", "antes.txt", "despues.txt"]);
+        let huge: String = (0..MAX_DIFF_LINES + 10).map(|i| format!("{i}\n")).collect();
+        std::fs::write(wt.join("enorme.txt"), huge).unwrap();
+        std::fs::write(wt.join("zeta.txt"), "pequeño\n").unwrap();
+        let d = task_diff(&wt, uuid::Uuid::nil()).unwrap();
+        assert!(d.truncated);
+        let big = file(&d, "enorme.txt");
+        assert!(big.truncated && big.hunks.is_empty());
+        assert_eq!(big.additions as usize, MAX_DIFF_LINES + 10);
+        // Lo que cabe sigue con sus trozos.
+        let small = file(&d, "zeta.txt");
+        assert!(!small.truncated && small.hunks.len() == 1, "{small:?}");
+        let moved = file(&d, "despues.txt");
+        assert_eq!(moved.status, DiffFileStatus::Renamed);
+        assert_eq!(moved.old_path.as_deref(), Some("antes.txt"));
+    }
+
+    #[test]
+    fn file_lines_by_side_and_no_escape() {
+        let repo = Repo::new();
+        let (_root, wt) = worktree(&repo);
+        let (_, base) = resolve_base(&wt).unwrap();
+        std::fs::write(wt.join("app/main.rs"), "fn main() {\n    adiós();\n}\n").unwrap();
+        let new = file_lines(&wt, &base, "app/main.rs", DiffSide::New)
+            .unwrap()
+            .unwrap();
+        assert_eq!(line_of(&new, 2), Some("    adiós();"));
+        assert_eq!(line_of(&new, 0), None);
+        assert_eq!(line_of(&new, 4), None);
+        let old = file_lines(&wt, &base, "app/main.rs", DiffSide::Old)
+            .unwrap()
+            .unwrap();
+        assert_eq!(old, vec!["fn main() {}"]);
+        assert_eq!(
+            context(&new, 1, 2),
+            vec![
+                (1, "fn main() {".to_owned()),
+                (2, "    adiós();".to_owned()),
+                (3, "}".to_owned())
+            ]
+        );
+        assert!(
+            file_lines(&wt, &base, "no-existe.rs", DiffSide::New)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            file_lines(&wt, &base, "no-existe.rs", DiffSide::Old)
+                .unwrap()
+                .is_none()
+        );
+        for bad in ["../fuera", "/etc/passwd", ""] {
+            assert!(file_lines(&wt, &base, bad, DiffSide::New).is_err(), "{bad}");
+        }
+        // Un enlace que sale del worktree no se lee.
+        std::os::unix::fs::symlink("/etc/hostname", wt.join("enlace")).unwrap();
+        assert!(
+            file_lines(&wt, &base, "enlace", DiffSide::New)
+                .unwrap()
+                .is_none()
+        );
+        std::fs::write(wt.join("b.bin"), [1u8, 0, 2]).unwrap();
+        assert!(file_lines(&wt, &base, "b.bin", DiffSide::New).is_err());
+    }
+
+    #[test]
+    fn numstat_and_hunk_headers() {
+        let raw = b"1\t2\ta.rs\0-\t-\tlogo.png\x000\t0\t\0viejo.rs\0nuevo.rs\0";
+        let s = parse_numstat(raw);
+        assert_eq!(s.len(), 3);
+        assert_eq!((s[0].additions, s[0].deletions), (1, 2));
+        assert!(s[1].binary);
+        assert_eq!(s[2].path, "nuevo.rs");
+        assert_eq!(s[2].old_path.as_deref(), Some("viejo.rs"));
+        assert_eq!(hunk_starts("@@ -1,3 +1,4 @@ fn main"), Some((1, 1)));
+        assert_eq!(hunk_starts("@@ -0,0 +1 @@"), Some((0, 1)));
+        assert_eq!(hunk_starts("@@ roto"), None);
+    }
+}

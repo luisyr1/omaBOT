@@ -1,0 +1,13 @@
+# Plantilla «Asistente de agenda y correo». El id `organizer` se conserva por los bots que ya
+# salieron de ella.
+name = "Asistente de agenda y correo"
+short = "Agenda y correo"
+group = "office"
+blurb = "Ordena citas, plazos y bandeja de entrada"
+capabilities = ["memory", "worker"]
+mascot = "cuadrado"
+material = "solido"
+color = "#e0af68"
+eyes = "pastillas"
+gaze = "frente"
+accessory = "headset"

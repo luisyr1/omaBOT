@@ -1,0 +1,11 @@
+# Plantilla «Redactor».
+name = "Redactor"
+group = "office"
+blurb = "Corrige tu anuncio sin cambiar tu tono"
+capabilities = ["memory", "worker"]
+mascot = "hoja"
+material = "solido"
+color = "#bb9af7"
+eyes = "pastillas"
+gaze = "lado"
+accessory = "glasses"

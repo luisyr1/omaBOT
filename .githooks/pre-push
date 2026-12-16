@@ -1,0 +1,34 @@
+#!/bin/sh
+# Hook pre-push de omaBOT (optativo: se instala con scripts/install-hooks.sh).
+#
+# Lanza el control único del repositorio en modo rápido, scripts/check.sh
+# --rapido: Rust entero y npm solo si apps/desktop cambió. No repite nada por
+# su cuenta. Se lo salta:
+# - en las ramas bot/*, que omabotd ya comprueba con scripts/check.sh al final
+#   de cada turno antes de empujar;
+# - cuando solo se borran ramas;
+# - con OMABOT_HOOK_PRE_PUSH=0 o git push --no-verify, bajo tu responsabilidad.
+set -eu
+
+[ "${OMABOT_HOOK_PRE_PUSH:-1}" = 0 ] && exit 0
+
+cero=0000000000000000000000000000000000000000
+comprobar=0
+while read -r local_ref local_sha _ _; do
+    [ "$local_sha" = "$cero" ] && continue
+    case "$local_ref" in
+        refs/heads/bot/*) continue ;;
+    esac
+    comprobar=1
+done
+
+[ "$comprobar" -eq 1 ] || exit 0
+
+raiz=$(git rev-parse --show-toplevel) || exit 1
+[ -x "$raiz/scripts/check.sh" ] || {
+    printf '%s\n' 'pre-push: esta rama no tiene scripts/check.sh; no hay control que lanzar.' >&2
+    exit 0
+}
+printf '%s\n' 'pre-push: scripts/check.sh --rapido (OMABOT_HOOK_PRE_PUSH=0 para saltarlo)…' >&2
+"$raiz/scripts/check.sh" --rapido </dev/null ||
+    { printf '%s\n' 'pre-push: los controles han fallado; no se empuja.' >&2; exit 1; }

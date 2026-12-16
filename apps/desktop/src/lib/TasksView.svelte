@@ -1,0 +1,980 @@
+<!--
+  Tareas: el tablero del equipo por estado (con issue, PR, bot y rama, y enlaces a la forja si
+  hay un complemento con URL base) y, al lado, la actividad de la tarea o del bot elegido. Si la
+  tarea tiene worktree, el lateral muestra ficheros, cambios, notas por línea y terminal.
+  La pestaña «PR» informa. La aprobación se hace en «PR listo» de Te necesita.
+  Se pone al día en vivo con `task_created`, `task_updated`, `timeline_entry` y `merge_changed`;
+  si la tarea elegida termina, «Terminadas» se abre para que su tarjeta siga a la vista.
+-->
+<script lang="ts">
+  import { onDestroy, onMount, tick, untrack } from 'svelte';
+  import CheckpointsPanel from './CheckpointsPanel.svelte';
+  import DiffPanel from './DiffPanel.svelte';
+  import GoalPanel from './GoalPanel.svelte';
+  import TerminalPanel from './TerminalPanel.svelte';
+  import WorktreeFiles from './WorktreeFiles.svelte';
+  import MergePanel from './MergePanel.svelte';
+  import Mascot from './Mascot.svelte';
+  import TaskCi from './TaskCi.svelte';
+  import { api } from './api';
+  import { lookFor, nameOf } from './look';
+  import { STATE_COLORS, STATE_SHORT } from './mascot';
+  import { store } from './store.svelte';
+  import { CLOSED_PAGE, COLUMNS, DISPATCH_LABELS, closedTaskPage, taskBoardColumn, taskColumn, taskLinks, taskStatus, when } from './tasks';
+  import type { Task } from './types';
+
+  interface Props {
+    taskId: string | null;
+    botId: string | null;
+    /** Pestaña con la que se abre (la bandeja abre «PR» en los PR listos). */
+    openTab?: 'merge' | null;
+    /** Lleva el foco al «Resultado» de `taskId` cuando se pinte («Ver el informe en Tareas»). */
+    focusResult?: boolean;
+  }
+  let { taskId, botId, openTab = null, focusResult = false }: Props = $props();
+
+  onMount(() => {
+    if (!store.plugins.length) void store.loadPlugins();
+    // «Ver cambios» de «PR listo»: el botón pulsado ya no está; el foco va a la pestaña del PR.
+    if (openTab === 'merge') void tick().then(() => {
+      if (document.activeElement === document.body) {
+        document.querySelector<HTMLElement>('.tasks aside [role="tab"][aria-selected="true"]')?.focus();
+      }
+    });
+  });
+  let showClosed = $state(false);
+  let closedLimit = $state(CLOSED_PAGE);
+  const closed = $derived(closedTaskPage(store.tasks, closedLimit, taskId));
+
+  // La tarea que se sigue no desaparece al terminar: se abren «Terminadas» y se lleva a la vista.
+  let followed = '';
+  $effect(() => {
+    const task = store.taskById(taskId);
+    const key = task && taskBoardColumn(task.state) === 'done' ? task.id : '';
+    if (key && key !== followed) {
+      showClosed = true;
+      // Se lleva a la vista la propia tarjeta, aunque tenga otras terminadas por delante: mueve
+      // la sección (si tiene alto máximo) y el tablero. Sin desplazamiento lateral, porque el
+      // tablero apila columnas antes de desbordar a lo ancho.
+      void tick().then(() => document.getElementById(`task-title-${key}`)?.closest('article')
+        ?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' }));
+    }
+    followed = key;
+  });
+  const unknown = $derived(store.tasks.filter((task) => taskBoardColumn(task.state) === 'other'));
+
+  let resumable = $state<Record<string, boolean>>({});
+  $effect(() => {
+    const candidates = (showClosed ? closed.items : [])
+      .filter((t) => t.state === 'failed' && t.pr_number && t.worktree_path);
+    resumable = {};
+    if (!store.connected) return;
+    let active = true;
+    for (const t of candidates) {
+      void api.checkTaskResume(t.id).then(() => {
+        if (active) resumable[t.id] = true;
+      }).catch(() => { /* Sin confirmar que el PR siga abierto, no se ofrece retomar. */ });
+    }
+    return () => { active = false; };
+  });
+
+  const selectedTask = $derived(store.taskById(taskId));
+  const selectedBot = $derived(store.botById(botId));
+  const frontBot = $derived(store.bots.find((bot) => bot.is_front));
+
+  /** Estado de la tarjeta teniendo en cuenta el último informe del bot (tareas sin PR). */
+  function statusOf(t: Task) {
+    const work = store.workDispatchOf(t.id);
+    return taskStatus(t.state, work && { state: work.state, pr: !!t.pr_number, seen: store.seenResults.includes(work.id) });
+  }
+  /** Columna de la tarjeta: las entregadas sin PR salen de «En curso» (solo presentación). */
+  const columnOf = (t: Task) => taskColumn(t, store.workDispatchOf(t.id));
+  type TaskAnnouncement = { id: number; text: string };
+  let announcements = $state<TaskAnnouncement[]>([]);
+  // Tarjeta con el foco y cuál de sus controles: si la tarjeta cambia de columna se vuelve a
+  // pintar, y el foco vuelve a ese mismo control, no a otro que la persona no eligió.
+  let focusedTaskId = '';
+  let focusedControl = 0;
+  const CARD_CONTROLS = 'button:not([disabled]), a[href]';
+  const cardOf = (el: Element | null) => el?.closest('article.card')?.querySelector('.title')?.id ?? '';
+  function cardFocusIn(id: string, e: FocusEvent) {
+    focusedTaskId = id;
+    const card = e.currentTarget as HTMLElement;
+    focusedControl = Math.max(0, [...card.querySelectorAll(CARD_CONTROLS)].indexOf(e.target as Element));
+  }
+  function cardFocusOut(id: string) {
+    window.setTimeout(() => {
+      // Fuera de la tarjeta (o sin dueño, ya restaurado si hacía falta), se olvida.
+      if (focusedTaskId === id && cardOf(document.activeElement) !== `task-title-${id}`) focusedTaskId = '';
+    });
+  }
+  let announcementId = 0;
+  let pendingAnnouncementTaskIds = new Set<string>();
+  let announcementTimer: ReturnType<typeof setTimeout> | null = null;
+  let previousTaskStates = new Map<string, { signature: string; column: string }>();
+  let hasTaskSnapshot = false;
+  $effect(() => {
+    const current = store.tasks.map((task) => {
+      const status = statusOf(task);
+      const work = store.workDispatchOf(task.id);
+      return {
+        task,
+        column: columnOf(task),
+        signature: `${task.state}:${work?.state ?? ''}:${status.label}:${status.guidance}`,
+        status,
+      };
+    });
+    const nextStates = new Map(current.map(({ task, signature, column }) => [task.id, { signature, column }]));
+    const movedFocusedTask = hasTaskSnapshot && current.find(({ task, column }) =>
+      task.id === focusedTaskId && previousTaskStates.get(task.id)?.column !== column);
+
+    if (hasTaskSnapshot) {
+      const changed = current.filter(({ task, signature }) => {
+        const previous = previousTaskStates.get(task.id);
+        return previous && previous.signature !== signature;
+      });
+      if (changed.length) {
+        for (const { task } of changed) pendingAnnouncementTaskIds.add(task.id);
+        if (announcementTimer === null) {
+          announcementTimer = setTimeout(() => {
+            announcementTimer = null;
+            const pending = pendingAnnouncementTaskIds;
+            pendingAnnouncementTaskIds = new Set();
+            const latest = store.tasks
+              .filter((task) => pending.has(task.id))
+              .map((task) => ({ task, status: statusOf(task) }));
+            if (latest.length) {
+              announcements = [...announcements, ...latest.map(({ task, status }) => ({
+                id: ++announcementId,
+                text: `${task.title}. ${status.label}. ${status.guidance}`,
+              }))].slice(-12);
+            }
+          });
+        }
+      }
+    }
+    previousTaskStates = nextStates;
+    hasTaskSnapshot = true;
+
+    if (movedFocusedTask) {
+      const id = movedFocusedTask.task.id;
+      void tick().then(() => {
+        if (focusedTaskId === id && document.activeElement === document.body) {
+          // El mismo control que tenía el foco en la tarjeta (el título si ya no está).
+          const title = document.getElementById(`task-title-${id}`);
+          const controls = [...(title?.closest('article')?.querySelectorAll<HTMLElement>(CARD_CONTROLS) ?? [])];
+          (controls[focusedControl] ?? title)?.focus();
+        }
+      });
+    }
+  });
+  onDestroy(() => {
+    if (announcementTimer !== null) clearTimeout(announcementTimer);
+  });
+  // Entregadas con el informe sin abrir: es lo que dice la cabecera de su sección.
+  const unseenDelivered = $derived(new Set(store.taskCounts.results));
+  // Si la tarea seguida cambia de columna (p. ej. al entregar), su tarjeta vuelve a la vista.
+  let followedColumn = '';
+  $effect(() => {
+    const task = store.taskById(taskId);
+    const key = task ? `${task.id}:${columnOf(task)}` : '';
+    if (key && key !== followedColumn && followedColumn.startsWith(`${task?.id}:`)) {
+      void tick().then(() => document.getElementById(`task-title-${task?.id}`)?.closest('article')
+        ?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' }));
+    }
+    followedColumn = key;
+  });
+  // Los intentos de la tarea elegida traen el informe aunque se abra Tareas después de que llegue.
+  let resultRead = $state<Promise<boolean> | null>(null);
+  $effect(() => {
+    resultRead = taskId && store.connected ? store.loadTaskDispatches(taskId) : null;
+  });
+  const result = $derived(selectedTask ? store.workDispatchOf(selectedTask.id) : undefined);
+  const resultReady = $derived(!!result && result.state !== 'running');
+  // Ver el «Resultado» es lo que quedaba por hacer: deja de contar en el globo y en el pie.
+  $effect(() => {
+    if (result?.state === 'done') store.markResultSeen(result.id);
+  });
+  // «Ver el informe en Tareas» y «Volver a intentar»: el foco va al «Resultado» de esa tarea en
+  // cuanto se pinta, una sola vez. Mientras se lee tras reintentar, espera en el aviso «Leyendo el
+  // informe…» para no quedarse sin dueño. La petición se olvida si la persona elige otra tarea o
+  // pulsa una tecla o el ratón (el foco es suyo), y no se cumple si el foco ya está en otro sitio.
+  let resultFocusFor = $state<string | null>(null);
+  let resultSection = $state<HTMLElement>();
+  let readingSection = $state<HTMLElement>();
+  let errorSection = $state<HTMLElement>();
+  $effect(() => {
+    if (focusResult && taskId) resultFocusFor = taskId;
+  });
+  // Si el informe llega (p. ej. en una actualización) cuando el aviso de error tenía el foco, el
+  // aviso desaparece con él: antes de pintar, se pide el foco para el «Resultado» de la misma tarea.
+  // Solo si el aviso es de la tarea elegida: al abrir otra tarea, el aviso aún en pantalla es de la
+  // anterior y su foco no se transfiere a un informe ajeno.
+  $effect.pre(() => {
+    if (!resultReady) return;
+    untrack(() => {
+      const id = selectedTask?.id;
+      const section = errorSection;
+      if (!id || !section?.isConnected || section.dataset.taskId !== id) return;
+      if (section.contains(document.activeElement)) resultFocusFor = id;
+    });
+  });
+  $effect(() => {
+    if (resultFocusFor && resultFocusFor !== taskId) resultFocusFor = null;
+  });
+  function forgetResultFocus() {
+    if (resultFocusFor) resultFocusFor = null;
+  }
+  function retryResult(id: string) {
+    resultFocusFor = id;
+    resultRead = store.loadTaskDispatches(id);
+  }
+  function applyResultFocus() {
+    // Una sección que acaba de desmontarse (el error, al reintentar) puede seguir referenciada.
+    const section = [resultSection, errorSection, readingSection].find((el) => el?.isConnected);
+    if (!section || !resultFocusFor || resultFocusFor !== taskId) return;
+    const final = section !== readingSection;
+    if (final) resultFocusFor = null;
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== readingSection) return;
+    section.focus({ preventScroll: true });
+    section.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }
+  $effect(() => {
+    if (!resultFocusFor || !(resultSection || errorSection || readingSection)) return;
+    // Tras pintar: al cambiar de aviso a informe, el anterior ya no está en el documento.
+    void tick().then(applyResultFocus);
+  });
+  // Columna de la tarea elegida: el efecto siguiente se repite solo si cambia de verdad, no en cada evento.
+  const selectedColumn = $derived(taskId ? taskBoardColumn(store.taskById(taskId)?.state ?? '') : '');
+  // Al elegir una tarea, o al cambiar de columna, su tarjeta se lleva a la vista: en estrecho el tablero tiene poco alto.
+  $effect(() => {
+    const id = taskId;
+    void selectedColumn;
+    if (id) void tick().then(() => document.getElementById(`task-title-${id}`)?.closest('article')
+      ?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' }));
+  });
+  const target = $derived(
+    taskId ? ({ kind: 'task', id: taskId } as const) : botId ? ({ kind: 'bot', id: botId } as const) : null,
+  );
+
+  type Tab = 'activity' | 'files' | 'diff' | 'checkpoints' | 'terminal' | 'merge';
+  let tab = $state<Tab>('activity');
+  $effect(() => {
+    if (openTab && taskId) tab = openTab;
+  });
+  const panel = $derived(
+    (tab === 'files' || tab === 'diff' || tab === 'checkpoints') && !selectedTask?.worktree_path ? 'activity' :
+    tab === 'merge' && !selectedTask?.pr_number ? 'activity' :
+    tab === 'terminal' && !(selectedTask?.worktree_path || selectedBot) ? 'activity' : tab,
+  );
+  const titles: Record<Tab, string> = {
+    activity: 'Actividad de la tarea', files: 'Ficheros de la tarea', diff: 'Diff de la tarea', checkpoints: 'Puntos de control de la tarea',
+    terminal: 'Terminal de la tarea', merge: 'PR de la tarea',
+  };
+
+  /** Abre la tarjeta «PR listo» de la tarea. */
+  function openMerge(id: string, e: Event) {
+    e.stopPropagation();
+    const item = store.attention.find((a) => a.kind === 'pr_ready' && a.task_id === id);
+    store.view = { kind: 'inbox', key: item?.key };
+  }
+
+  function open(url: string | undefined, e: Event) {
+    e.preventDefault();
+    if (url) api.openUrl(url).catch((err) => (store.notice = `No se pudo abrir el enlace: ${err}`));
+  }
+
+  function pickBot(id: string | undefined, e?: Event) {
+    e?.stopPropagation();
+    if (id) store.openTasks({ botId: id });
+  }
+</script>
+
+<svelte:document onkeydowncapture={forgetResultFocus} onpointerdowncapture={forgetResultFocus} />
+
+<main class="tasks" class:wide={panel !== 'activity'}>
+  <div class="board-wrap">
+    <div class="task-announcements" aria-live="polite" aria-relevant="additions" aria-atomic="false">
+      {#each announcements as announcement (announcement.id)}
+        <p>{announcement.text}</p>
+      {/each}
+    </div>
+    <header>
+      <div>
+        <h1>Tareas</h1>
+        <p class="lede">Lo que tiene entre manos el equipo. Pulsa una tarea o un bot para ver su actividad.</p>
+      </div>
+      <button class="btn" onclick={() => store.loadTasks()} disabled={!store.connected || store.taskLoadState === 'loading'}>
+        {store.taskLoadState === 'loading' ? 'Actualizando…' : 'Recargar'}
+      </button>
+    </header>
+
+    <div class="team" aria-label="Actividad por bot">
+      {#each store.bots as b (b.id)}
+        {@const st = store.stateOf(b.id)}
+        <button class="chip" aria-pressed={botId === b.id} onclick={() => pickBot(b.id)} title="Actividad de {nameOf(b)}">
+          <Mascot {...lookFor(b)} state={store.connected ? st : 'sleeping'} size={30} pad={0} still />
+          <span>{nameOf(b)}</span>
+          <span class="st" style:color={STATE_COLORS[st]}>{STATE_SHORT[st]}</span>
+        </button>
+      {/each}
+    </div>
+
+    {#snippet cards(items: Task[])}
+          {#each items as t (t.id)}
+            {@const links = taskLinks(store.plugins, t)}
+            {@const bot = store.botById(t.assigned_bot_id)}
+            {@const status = statusOf(t)}
+            <article class="card" class:current={taskId === t.id} aria-labelledby={`task-title-${t.id}`}
+              onfocusin={(e) => cardFocusIn(t.id, e)} onfocusout={() => cardFocusOut(t.id)}>
+              <span class="task-status">
+                <span class="state" style:color={status.color}>{status.label}</span>
+                <span class="guidance">{status.guidance}</span>
+              </span>
+              <button type="button" class="title" id={`task-title-${t.id}`} aria-pressed={taskId === t.id}
+                onclick={() => store.openTasks({ taskId: t.id })}>{t.title}</button>
+              <div class="refs">
+                {#if t.issue_number}
+                  {#if links.issue}
+                    <a href={links.issue} aria-label="Issue #{t.issue_number}" onclick={(e) => open(links.issue, e)}>#{t.issue_number}</a>
+                  {:else}<span>#{t.issue_number}</span>{/if}
+                {/if}
+                {#if t.pr_number}
+                  {#if links.pr}
+                    <a href={links.pr} onclick={(e) => open(links.pr, e)}>PR #{t.pr_number}</a>
+                  {:else}<span>PR #{t.pr_number}</span>{/if}
+                {/if}
+                {#if t.repo}<span class="repo">{t.repo}</span>{/if}
+              </div>
+              <TaskCi task={t} />
+              {#if t.branch}<span class="branch" title={t.branch}>{t.branch}</span>{/if}
+              {#if t.waiting_for_check}
+                <span class="check-wait" role="status">Esperando turno de compilación</span>
+              {/if}
+              {#if t.note}
+                <!-- Nota de progreso (#363): la deja el bot sin despertar a nadie. -->
+                <span class="note" title="Nota de progreso · {when(t.note.at_ms)}">✎ {t.note.text}</span>
+              {/if}
+              {#if t.state === 'awaiting_merge' && t.pr_number}
+                <button class="ready" onclick={(e) => openMerge(t.id, e)}>Ver «PR listo» en Te necesita</button>
+              {/if}
+              {#if t.state === 'stopped' || (t.state === 'failed' && resumable[t.id])}
+                <!-- Parada por la persona (#358): el worktree sigue como estaba. -->
+                <button
+                  class="ready"
+                  title={t.state === 'failed'
+                    ? 'Conserva el PR y el worktree, reinicia los intentos y avisa al bot'
+                    : 'Vuelve a «en curso» y su bot sigue donde lo dejó'}
+                  disabled={!store.connected}
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    void store.resumeTask(t);
+                  }}>Retomar</button
+                >
+              {/if}
+              <div class="foot">
+                {#if bot}
+                  <button class="who" onclick={(e) => pickBot(bot.id, e)} title="Actividad de {nameOf(bot)}">
+                    <Mascot {...lookFor(bot)} state="idle" size={22} pad={0} still />
+                    {nameOf(bot)}
+                  </button>
+                {:else}
+                  <span class="nobody">sin bot</span>
+                {/if}
+                <time>{when(t.updated_at_ms)}</time>
+              </div>
+            </article>
+          {:else}
+            {#if store.tasks.length}<p class="none">Sin tareas</p>{/if}
+          {/each}
+    {/snippet}
+    {#if !store.connected && !store.tasks.length}
+      <p class="board-message" role="status">Conéctate con el daemon para cargar las tareas del equipo.</p>
+    {:else if (store.taskLoadState === 'loading' || (store.taskLoadState === 'idle' && store.connected)) && !store.tasks.length}
+      <p class="board-message" role="status">Cargando las tareas del equipo…</p>
+    {:else if store.taskLoadState === 'error' && !store.tasks.length}
+      <div class="board-message" role="alert">
+        <p>No se pudieron cargar las tareas. Comprueba la conexión e inténtalo de nuevo.</p>
+        <button class="btn" type="button" disabled={!store.connected} onclick={() => store.loadTasks()}>Volver a intentarlo</button>
+      </div>
+    {:else}
+      {#if store.taskLoadState === 'error'}
+        <div class="board-message" role="alert">
+          No se pudo actualizar la lista. Se conservan las tareas que ya estaban cargadas.
+          <button class="btn" type="button" disabled={!store.connected} onclick={() => store.loadTasks()}>Volver a intentarlo</button>
+        </div>
+      {/if}
+      {#if store.taskLoadState === 'ready' && !store.tasks.length}
+        <section class="board-message empty-state" aria-labelledby="tasks-empty-title">
+          <h2 id="tasks-empty-title">Todavía no hay tareas</h2>
+          <p>Encarga un trabajo desde el chat. Cuando un bot lo tome, podrás seguir aquí su avance y resultado.</p>
+          {#if frontBot}
+            <button class="btn" type="button" onclick={() => store.openBot(frontBot)}>Ir al chat de {nameOf(frontBot)}</button>
+          {/if}
+        </section>
+      {/if}
+    <div class="board">
+      {#each COLUMNS as col (col.id)}
+        {#if col.closed}
+          <details class="col closed" bind:open={showClosed}>
+            <summary>{col.title} <span class="count">{closed.total}</span></summary>
+            {#if showClosed}
+              {@render cards(closed.items)}
+              {#if closed.items.length < closed.total}
+                <button class="btn" type="button" onclick={() => (closedLimit += CLOSED_PAGE)}>
+                  Mostrar más · {closed.total - closed.items.length} restantes
+                </button>
+              {/if}
+            {/if}
+          </details>
+        {:else}
+          {@const items = store.tasks.filter((task) => columnOf(task) === col.id)}
+          {#if col.id !== 'delivered' || items.length}
+            {@const unseen = col.id === 'delivered' ? items.filter((t) => unseenDelivered.has(t.id)).length : 0}
+            <section class="col" aria-labelledby={`tasks-${col.id}`}>
+              <h2 id={`tasks-${col.id}`}>{col.title} <span class="count">{items.length}</span>{#if col.id === 'delivered'}{' · '}<span class="review" class:pending={unseen > 0}
+                  >{unseen ? `${unseen} por revisar` : 'Todo visto'}</span>{/if}</h2>
+              {@render cards(items)}
+            </section>
+          {/if}
+        {/if}
+      {/each}
+      {#if unknown.length}
+        <section class="col closed" aria-labelledby="tasks-unknown">
+          <h2 id="tasks-unknown">Otros estados <span class="count">{unknown.length}</span></h2>
+          {@render cards(unknown)}
+        </section>
+      {/if}
+    </div>
+    {/if}
+  </div>
+
+  <!-- Al cambiar de tarea, ni el panel ni el informe deben heredar el desplazamiento anterior. -->
+  {#key taskId}
+  <aside aria-label="Panel de tareas y bots">
+    {#if target}
+      <div class="ahead">
+        {#if selectedTask}
+          <span class="kicker"
+            >{titles[panel]}</span
+          >
+          <span class="atitle">{selectedTask.title}</span>
+          <span class="asub">
+            <span style:color={statusOf(selectedTask).color}>{statusOf(selectedTask).label}</span>
+            {#if selectedTask.assigned_bot_id}
+              · <button class="link" onclick={() => pickBot(selectedTask.assigned_bot_id)}
+                >{nameOf(store.botById(selectedTask.assigned_bot_id))}</button
+              >
+            {/if}
+          </span>
+          {#if selectedTask.state === 'merged' && selectedTask.assigned_bot_id}
+            <button
+              class="btn"
+              disabled={!store.connected || !!store.learningSkill}
+              onclick={() => store.learnSkill({ kind: 'task', task_id: selectedTask.id })}
+            >{store.learningSkill === selectedTask.id ? 'Redactando…' : 'Guardar como skill'}</button>
+          {/if}
+          {#if store.notice}<p role="status">{store.notice}</p>{/if}
+        {:else if selectedBot}
+          <span class="kicker">{panel === 'terminal' ? 'Terminal del bot' : 'Actividad del bot'}</span>
+          <span class="atitle">{nameOf(selectedBot)}</span>
+          <span class="asub">
+            <button class="link" onclick={() => store.openBot(selectedBot)}>Abrir su chat</button>
+          </span>
+        {:else}
+          <span class="kicker">Actividad</span>
+        {/if}
+      </div>
+      {#if selectedTask && result && resultReady}
+        <!-- El informe del último intento: lo que la persona viene a buscar al terminar. -->
+        <section class="result" aria-labelledby="task-result-title" tabindex="-1" bind:this={resultSection}>
+          <h2 id="task-result-title">Resultado</h2>
+          <p class="rmeta">
+            {nameOf(store.botById(result.bot_id))} · {DISPATCH_LABELS[result.state]}{result.attempt > 1 ? ` · intento ${result.attempt}` : ''}{result.ended_at_ms ? ` · ${when(result.ended_at_ms)}` : ''}
+          </p>
+          {#if result.summary}
+            <p class="rtext">{result.summary}</p>
+          {:else}
+            <p class="rtext">El bot no dejó un informe escrito; consulta su actividad.</p>
+          {/if}
+          {#if result.next}<p class="rtext">Siguiente paso que propone: {result.next}</p>{/if}
+          {#if frontBot}
+            <button class="link" type="button" onclick={() => store.openBot(frontBot)}>Abrir el chat de {nameOf(frontBot)}</button>
+          {/if}
+        </section>
+      {:else if selectedTask && resultRead}
+        {#await resultRead}
+          <section class="result" role="status" tabindex="-1" bind:this={readingSection}>
+            <h2>Resultado</h2>
+            <p class="rmeta">Leyendo el informe…</p>
+          </section>
+        {:then loaded}
+          {#if !loaded}
+            <section class="result" aria-labelledby="task-result-title" tabindex="-1" bind:this={errorSection}
+              data-task-id={selectedTask.id}>
+              <h2 id="task-result-title">Resultado</h2>
+              <p class="rtext" role="alert">No se pudo leer el informe. Puedes volver a consultarlo sin repetir el encargo.</p>
+              <button class="btn" type="button" onclick={() => retryResult(selectedTask.id)}>
+                Volver a intentar
+              </button>
+            </section>
+          {/if}
+        {/await}
+      {/if}
+      {#if selectedTask?.worktree_path || selectedTask?.pr_number || selectedBot}
+        <div class="tabs" role="tablist">
+          <button role="tab" aria-selected={panel === 'activity'} onclick={() => (tab = 'activity')}>Actividad</button>
+          {#if selectedTask?.worktree_path}
+            <button role="tab" aria-selected={panel === 'files'} onclick={() => (tab = 'files')}>Ficheros</button>
+            <button role="tab" aria-selected={panel === 'diff'} onclick={() => (tab = 'diff')}>Cambios</button>
+            <button role="tab" aria-selected={panel === 'checkpoints'} onclick={() => (tab = 'checkpoints')}>Puntos de control</button>
+          {/if}
+          {#if selectedTask?.worktree_path || selectedBot}
+            <button role="tab" aria-selected={panel === 'terminal'} onclick={() => (tab = 'terminal')}>Terminal</button>
+          {/if}
+          {#if selectedTask?.pr_number}
+            <button role="tab" aria-selected={panel === 'merge'} onclick={() => (tab = 'merge')}
+              >{selectedTask.state === 'awaiting_merge' ? 'PR listo' : 'PR'}</button
+            >
+          {/if}
+        </div>
+      {/if}
+      {#if panel === 'merge' && selectedTask}
+        {#key selectedTask.id}
+          <MergePanel taskId={selectedTask.id} onShowDiff={() => (tab = 'diff')} />
+        {/key}
+      {:else if panel === 'diff' && selectedTask}
+        {#key selectedTask.id}
+          <DiffPanel taskId={selectedTask.id} />
+        {/key}
+      {:else if panel === 'checkpoints' && selectedTask}
+        {#key selectedTask.id}
+          <CheckpointsPanel taskId={selectedTask.id} />
+        {/key}
+      {:else if panel === 'files' && selectedTask}
+        {#key selectedTask.id}
+          <WorktreeFiles taskId={selectedTask.id} />
+        {/key}
+      {:else if panel === 'terminal'}
+        {#key `${target.kind}:${target.id}`}
+          <TerminalPanel {target} botId={selectedTask?.assigned_bot_id ?? selectedBot?.id} />
+        {/key}
+      {:else}
+        {#if selectedTask}
+          {#key selectedTask.id}
+            <GoalPanel task={selectedTask} />
+          {/key}
+        {/if}
+        {#key `${target.kind}:${target.id}`}
+          {#await import('./ActivityPanel.svelte') then { default: ActivityPanel }}
+            <ActivityPanel {target} />
+          {:catch}
+            <p role="alert">No se pudo cargar la línea de tiempo.</p>
+          {/await}
+        {/key}
+      {/if}
+    {:else}
+      <p class="hint">Elige una tarea o un bot para ver su línea de tiempo: mensajes, herramientas con sus argumentos y resultados (con los secretos tapados), errores y cambios de estado.</p>
+    {/if}
+  </aside>
+  {/key}
+</main>
+
+<style>
+  .tasks {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .tasks:has(aside) { grid-template-columns: minmax(0, 1fr) minmax(300px, 400px); }
+  .tasks.wide {
+    grid-template-columns: minmax(0, 1fr) minmax(420px, 55%);
+  }
+  .tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .tabs button {
+    border: 2px solid var(--line);
+    background: var(--bg-dark);
+    border-radius: 999px;
+    padding: 3px 12px;
+    font-size: 13px;
+    font-weight: 800;
+    cursor: pointer;
+  }
+  .tabs button[aria-selected='true'] {
+    border-color: var(--blue);
+    color: var(--text-strong);
+  }
+  .ready {
+    align-self: flex-start;
+    border: 2px solid var(--yellow);
+    background: transparent;
+    color: var(--yellow);
+    border-radius: 999px;
+    padding: 2px 10px;
+    font-size: 12.5px;
+    font-weight: 800;
+    cursor: pointer;
+  }
+  .ready:hover {
+    background: var(--surface);
+  }
+  .board-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    padding: 26px 24px 20px;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    /* Las columnas se apilan según el sitio del tablero, no el de la ventana: con el panel
+       lateral abierto, cinco columnas no caben aunque la ventana sea ancha. */
+    container: board-wrap / inline-size;
+  }
+  header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+  }
+  h1 {
+    margin: 0;
+    font-size: 26px;
+    font-weight: 900;
+    color: var(--text-strong);
+  }
+  .lede {
+    margin: 4px 0 0;
+    color: var(--muted);
+    font-size: 15px;
+  }
+  .team {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: 2px solid var(--line);
+    background: var(--bg-dark);
+    border-radius: 999px;
+    padding: 2px 12px 2px 4px;
+    font-weight: 800;
+    font-size: 13.5px;
+    cursor: pointer;
+  }
+  .chip:hover,
+  .chip[aria-pressed='true'] {
+    border-color: var(--blue);
+  }
+  .chip .st {
+    font-size: 12px;
+  }
+  .board {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(180px, 1fr));
+    grid-template-rows: minmax(0, 1fr) auto;
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+  }
+  .board:has(#tasks-delivered) {
+    grid-template-columns: repeat(6, minmax(160px, 1fr));
+    gap: 12px;
+    min-height: 0;
+    flex: 1;
+    overflow: auto;
+  }
+  .col {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-height: 0;
+    overflow-y: auto;
+    background: var(--bg-dark);
+    border-radius: 16px;
+    padding: 12px 10px;
+  }
+  .col.closed {
+    grid-column: 1 / -1;
+    max-height: 35vh;
+  }
+  .closed article { margin-top: 8px; }
+  h2, summary {
+    margin: 0 2px 2px;
+    font-size: 12px;
+    font-weight: 800;
+    color: var(--muted);
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  .count {
+    color: var(--soft);
+    margin-left: 4px;
+  }
+  .review {
+    color: var(--green);
+    letter-spacing: 0.02em;
+    text-transform: none;
+    font-weight: 700;
+  }
+  .review.pending { color: var(--yellow); }
+  .card {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    background: var(--surface-2);
+    border: 2px solid var(--line);
+    border-radius: 14px;
+    padding: 10px 12px;
+  }
+  .card:hover {
+    border-color: var(--control-line);
+  }
+  .card.current {
+    border-color: var(--blue);
+    background: var(--surface);
+  }
+  .state {
+    font-size: 12px;
+    font-weight: 800;
+  }
+  .task-status {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .task-announcements {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+  .guidance {
+    color: var(--muted);
+    font-size: 12.5px;
+    line-height: 1.35;
+  }
+  .board-message {
+    margin: 0;
+    padding: 14px 16px;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    background: var(--surface);
+    color: var(--text);
+  }
+  .board-message .btn { margin-top: 8px; }
+  .empty-state h2 { color: var(--text-strong); letter-spacing: normal; }
+  .empty-state p { margin: 6px 0 0; color: var(--muted); }
+  .title {
+    background: transparent;
+    border: 0;
+    padding: 0;
+    text-align: start;
+    cursor: pointer;
+    font-weight: 800;
+    color: var(--text-strong);
+    line-height: 1.3;
+    overflow-wrap: anywhere;
+  }
+  .board :is(button, a, summary):focus-visible {
+    outline: 2px solid var(--text-strong);
+    outline-offset: 2px;
+  }
+  .board .refs { overflow-wrap: anywhere; }
+  @media (max-width: 1050px) {
+    .tasks:has(aside), .tasks.wide { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 3fr) minmax(0, 2fr); }
+    /* En estrecho baja la página, no el tablero: la tarjeta elegida se lleva a la vista con 16 px
+       libres hasta el borde, sin quedar pegada al panel de actividad. */
+    .board-wrap { padding: 16px 12px; overflow-y: auto; scroll-padding-block: 16px; }
+    /* Con una tarea o un bot elegido, el tablero solo tiene medio alto: sin la entradilla cabe
+       el estado y el título de la tarjeta seguida encima de su actividad. */
+    .tasks:has(.ahead) .lede { display: none; }
+  }
+  @media (max-width: 1050px) and (max-height: 700px) {
+    .tasks:has(aside .ahead) .board-wrap { gap: 8px; padding-block: 8px; }
+    .tasks:has(aside .ahead) .team { flex-wrap: nowrap; overflow-x: auto; }
+  }
+  /* Menos sitio que cinco columnas de 180 px y sus huecos. */
+  @container board-wrap (max-width: 947px) {
+    /* Filas a la altura de su contenido: con `min-height: 0` en `.col` se encogían al alto
+       del tablero y las tarjetas se montaban sobre la columna siguiente. */
+    .board { grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); grid-template-rows: none; grid-auto-rows: max-content; align-content: start; overflow: auto; }
+    .board:has(#tasks-delivered) { grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); grid-template-rows: none; grid-auto-rows: max-content; align-content: start; overflow: auto; }
+    .board:has(#tasks-delivered) .col:has(.card.current) { grid-column: 1; grid-row: 1; }
+    .col { overflow: visible; }
+    .col.closed { max-height: none; }
+  }
+  /* Solo en viewport estrecho: el tablero no se desplaza por dentro y baja con la página, que
+     desplaza `.board-wrap`. En escritorio, con el panel de actividad, el tablero conserva su scroll. */
+  @media (max-width: 1050px) {
+    .board, .board:has(#tasks-delivered) { flex: none; overflow: visible; }
+  }
+  .refs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 10px;
+    font-size: 13px;
+    color: var(--soft);
+  }
+  .refs a {
+    color: var(--blue);
+    font-weight: 800;
+    text-decoration: none;
+  }
+  .refs a:hover {
+    text-decoration: underline;
+  }
+  .repo {
+    color: var(--muted);
+  }
+  .branch {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .foot {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .who {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: 0;
+    background: transparent;
+    padding: 0;
+    font-size: 13px;
+    font-weight: 800;
+    cursor: pointer;
+  }
+  .who:hover {
+    color: var(--text-strong);
+  }
+  .nobody {
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+  time {
+    margin-left: auto;
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+  .none {
+    margin: 0 4px;
+    color: var(--muted);
+  }
+  aside {
+    background: var(--bg-dark);
+    padding: 18px 16px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-height: 0;
+    overflow: hidden;
+  }
+  aside:has(> .result) {
+    overflow-y: auto;
+  }
+  /* El informe puede ocupar todo el alto. Deja espacio para el contenido de la pestaña. */
+  .tasks.wide .result ~ :global(:last-child) {
+    min-height: 15rem;
+  }
+  .ahead {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .kicker {
+    font-size: 12px;
+    font-weight: 800;
+    color: var(--muted);
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  .atitle {
+    font-size: 19px;
+    font-weight: 900;
+    color: var(--text-strong);
+    overflow-wrap: anywhere;
+  }
+  .asub {
+    font-size: 13.5px;
+    font-weight: 800;
+    color: var(--soft);
+  }
+  .link {
+    border: 0;
+    background: transparent;
+    padding: 0;
+    color: var(--blue);
+    font-weight: 800;
+    cursor: pointer;
+  }
+  .result {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    padding: 10px 12px;
+    border: 2px solid var(--line);
+    border-radius: 14px;
+    background: var(--surface);
+  }
+  .result:focus-visible {
+    outline: 2px solid var(--text-strong);
+    outline-offset: 2px;
+  }
+  .rmeta {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 800;
+    color: var(--soft);
+  }
+  .rtext {
+    margin: 0;
+    color: var(--text-strong);
+    line-height: 1.4;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-height: 30vh;
+    overflow: auto;
+  }
+  .hint {
+    margin: 0;
+    color: var(--muted);
+    line-height: 1.5;
+  }
+  .check-wait {
+    color: var(--soft);
+    font-size: 12px;
+  }
+  .note {
+    font-size: 12px;
+    color: var(--soft);
+    font-style: italic;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+</style>

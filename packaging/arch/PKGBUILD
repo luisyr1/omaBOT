@@ -1,0 +1,51 @@
+pkgname=omabot-git
+pkgver=r2069.1c6cc433
+pkgrel=1
+pkgdesc='Equipo de bots con CLI, daemon y aplicación de escritorio'
+arch=('x86_64')
+url='https://github.com/luisyr1/omaBOT'
+license=('Apache-2.0')
+depends=('git' 'glibc' 'libgcc' 'glib2' 'gtk3' 'webkit2gtk-4.1' 'libsoup3' 'dbus')
+makedepends=('rustup' 'nodejs' 'npm')
+optdepends=('claude-code: motor Claude Code'
+            'openai-codex: motor Codex'
+            'ollama: modelos locales'
+            'org.freedesktop.secrets: guardar credenciales en el llavero')
+provides=('omabot')
+conflicts=('omabot')
+source=("omabot::git+$url.git#branch=main")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$srcdir/omabot"
+  printf 'r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=8 HEAD)"
+}
+
+build() {
+  cd "$srcdir/omabot"
+  npm --prefix apps/desktop ci --no-audit --no-fund
+  npm --prefix apps/desktop run build
+  cargo build --locked --release --target-dir target \
+    -p omabot-cli -p omabotd -p omabot-desktop --features omabot-desktop/custom-protocol
+}
+
+package() {
+  cd "$srcdir/omabot"
+  local usr="$pkgdir/usr" icons=apps/desktop/src-tauri/icons size
+  install -Dm755 -t "$usr/bin" target/release/{omabot,omabotd,omabot-desktop}
+  install -Dm644 -t "$usr/share/licenses/$pkgname" LICENSE NOTICE
+  install -Dm644 -t "$usr/share/applications" packaging/desktop/omabot.desktop
+
+  local unit="$usr/lib/systemd/user/omabotd.service"
+  install -Dm644 packaging/systemd/omabotd.service "$unit"
+  sed -i 's|^ExecStart=%h/[.]local/bin/omabotd$|ExecStart=/usr/bin/omabotd|' "$unit"
+  grep -Fxq 'ExecStart=/usr/bin/omabotd' "$unit" || return 1
+
+  local theme="$usr/share/icons/hicolor"
+  for size in 32x32 64x64 128x128; do
+    install -Dm644 "$icons/$size.png" "$theme/$size/apps/omabot.png"
+  done
+  install -Dm644 "$icons/128x128@2x.png" "$theme/256x256/apps/omabot.png"
+  install -Dm644 "$icons/icon.png" "$theme/512x512/apps/omabot.png"
+  install -Dm644 "$icons/icon.svg" "$theme/scalable/apps/omabot.svg"
+}

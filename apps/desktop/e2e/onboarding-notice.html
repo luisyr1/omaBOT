@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="es">
+  <meta charset="utf-8" />
+  <title>Avisos al salir de la bienvenida</title>
+  <div id="app"></div>
+  <script type="module">
+    import './first-hour-gallery.ts';
+    import { api } from '../src/lib/api';
+    import { store } from '../src/lib/store.svelte';
+    import { tick } from 'svelte';
+
+    async function run() {
+      const query = new URLSearchParams(location.search);
+      const label = query.get('screen') === 'welcome-engine' ? 'Saltar' : 'Abrir el chat';
+      const button = () => [...document.querySelectorAll('button')].find(b => b.textContent.trim() === label);
+      while (!button() || !store.engines || store.enginesLoading) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      api.updateBot = async (id, spec) => ({ ...store.front, ...spec, id });
+      api.listEngines = async () => { throw new Error('MARCADOR_FICTICIO'); };
+      await store.loadEngines(true);
+      await tick();
+      if (!document.querySelector('main[aria-labelledby="guide-title"] [role="alert"]')?.textContent.includes('No se pudo leer')) return;
+      if (query.has('later')) {
+        store.notice = 'Aviso posterior';
+        await tick();
+      }
+      button().click();
+    }
+    void run();
+  </script>
+</html>

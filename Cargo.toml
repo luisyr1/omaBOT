@@ -1,0 +1,56 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/desktop/src-tauri"]
+
+[workspace.package]
+edition = "2024"
+version = "0.0.1"
+license = "Apache-2.0"
+rust-version = "1.90"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v7", "serde"] }
+rusqlite = { version = "0.43", features = ["bundled", "functions"] }
+dirs = "7"
+async-trait = "0.1"
+httpdate = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tempfile = "3"
+# Señales a grupos de procesos (cancelar turnos de los motores CLI).
+libc = "0.2"
+# Ya venían en el árbol (reqwest y keyring): adjuntos en base64 y su SHA-256.
+base64 = "0.22"
+sha2 = "0.10"
+wiremock = "0.6"
+# Ya venía en el árbol (tracing-subscriber): redacción de secretos.
+regex = "1"
+# Llavero del sistema (Secret Service en Linux) para claves de API y tokens.
+# Rutinas (#146): expresiones cron (MIT) y zonas horarias IANA con la base del sistema
+# (MIT/Unlicense; jiff ya venía en el árbol).
+croner = { version = "5", default-features = false, features = ["std", "jiff"] }
+jiff = "1"
+
+# Crates internos
+omabot-proto = { path = "crates/omabot-proto" }
+omabot-permissions = { path = "crates/omabot-permissions" }
+omabot-store = { path = "crates/omabot-store" }
+omabot-engines = { path = "crates/omabot-engines" }
+omabot-forge = { path = "crates/omabot-forge" }
+omabot-transport = { path = "crates/omabot-transport" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# En dev, las dependencias van optimizadas: el bucle de eventos de tao/wry/GTK en modo debug
+# se come una CPU entera con las animaciones de las mascotas. El código propio sigue sin optimizar.
+[profile.dev.package."*"]
+opt-level = 2

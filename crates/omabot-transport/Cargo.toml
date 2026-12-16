@@ -1,0 +1,20 @@
+[package]
+name = "omabot-transport"
+description = "Transporte local asíncrono de omaBOT: escucha, conexión e identidad del par"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# Aparte de omabot-proto para que la CLI no arrastre tokio (ADR 0003). La conexión síncrona
+# está en `omabot_proto::transport`.
+[dependencies]
+tokio.workspace = true
+# Ya venía en el árbol (omabotd): sondea un socket sin esperar.
+rustix = { version = "1.1", features = ["net"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

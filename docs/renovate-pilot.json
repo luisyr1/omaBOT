@@ -1,0 +1,56 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "enabledManagers": ["cargo", "npm", "github-actions"],
+  "includePaths": [
+    "Cargo.toml",
+    "Cargo.lock",
+    "crates/*/Cargo.toml",
+    "apps/desktop/src-tauri/Cargo.toml",
+    "apps/desktop/package.json",
+    "apps/desktop/package-lock.json",
+    ".gitea/workflows/**"
+  ],
+  "timezone": "Etc/UTC",
+  "schedule": ["* 6-7 * * 1"],
+  "prConcurrentLimit": 3,
+  "labels": ["tipo:chore", "área:ci"],
+  "automerge": false,
+  "platformAutomerge": false,
+  "dependencyDashboard": {"enabled": false},
+  "ignoreScripts": true,
+  "pinDigests": false,
+  "lockFileMaintenance": {"enabled": false},
+  "packageRules": [
+    {
+      "description": "El piloto solo propone parches",
+      "matchUpdateTypes": ["major", "minor", "pin", "pinDigest", "digest", "rollback", "replacement", "bump", "lockFileMaintenance"],
+      "enabled": false
+    },
+    {
+      "matchManagers": ["cargo"],
+      "minimumReleaseAge": "7 days",
+      "matchUpdateTypes": ["patch"],
+      "groupName": "Parches de Cargo",
+      "groupSlug": "parches-cargo"
+    },
+    {
+      "matchManagers": ["npm"],
+      "minimumReleaseAge": "7 days",
+      "matchUpdateTypes": ["patch"],
+      "groupName": "Parches de npm",
+      "groupSlug": "parches-npm"
+    },
+    {
+      "matchManagers": ["github-actions"],
+      "matchDepTypes": ["action", "workflow"],
+      "matchUpdateTypes": ["patch"],
+      "groupName": "Parches de acciones",
+      "groupSlug": "parches-acciones"
+    },
+    {
+      "matchManagers": ["github-actions"],
+      "matchDepTypes": ["docker", "container", "service", "github-runner", "uses-with"],
+      "enabled": false
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+# Plantilla «Planificador».
+name = "Planificador"
+group = "dev"
+blurb = "Convierte ideas en planes con pasos pequeños"
+capabilities = []
+mascot = "baldosa"
+material = "solido"
+color = "#e0af68"
+eyes = "puntos"
+gaze = "lado"
+accessory = "bow"

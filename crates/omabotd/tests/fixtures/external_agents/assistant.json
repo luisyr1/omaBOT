@@ -1,0 +1,13 @@
+{
+  "object": "assistant",
+  "id": "identificador-ficticio",
+  "name": "Cronista de archipiélagos",
+  "instructions": "Resume las estaciones de observación imaginarias.",
+  "model": "modelo-ficticio",
+  "tools": [
+    { "type": "file_search" },
+    { "type": "code_interpreter" },
+    { "type": "function", "function": { "name": "medir_islotes" } }
+  ],
+  "tool_resources": { "file_search": { "vector_store_ids": ["no-trasladar-el-recurso"] } }
+}

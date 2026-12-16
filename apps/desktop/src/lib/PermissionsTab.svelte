@@ -1,0 +1,495 @@
+<!--
+  Pestaña «Permisos» del editor de agentes (#69): las reglas de permisos del bot, en orden,
+  con su efecto (Permitir, Auto-revisar, Preguntar o Denegar) y su texto `Herramienta(alcance)`. Se
+  añaden, editan, quitan y ordenan aquí y «Guardar reglas» manda la lista entera
+  (`set_permission_rules`), que queda como versión de su configuración. Se recarga con cada
+  `permission_rules_changed` si no hay cambios sin guardar. Una regla puede llevar detrás los
+  orígenes de turno en los que vale (#342): `Bash(git push:*) @persona`.
+
+  Vive dentro del <form> del editor: ningún botón es de envío y Enter en los campos no
+  envía el formulario.
+-->
+<script lang="ts">
+  import { untrack } from 'svelte';
+  import { api } from './api';
+  import { store } from './store.svelte';
+  import { judgeHelp, judgeLabel, parsePermissionRule as parse, ruleText } from './permissionrules';
+  import type { ApprovalReviewStatus, PermissionEffect, PermissionMode, PermissionModeStatus, PermissionRule } from './types';
+
+  let { botId, botName, developer }: { botId: string; botName: string; developer: boolean } = $props();
+
+  interface Row {
+    key: number;
+    effect: PermissionEffect;
+    text: string;
+    note?: string;
+  }
+
+  const EFFECTS: { value: PermissionEffect; label: string }[] = [
+    { value: 'allow', label: 'Permitir' },
+    { value: 'review', label: 'Auto-revisar' },
+    { value: 'ask', label: 'Preguntar' },
+    { value: 'deny', label: 'Denegar' },
+  ];
+
+  /** Lo guardado en el daemon (null hasta la primera lectura). */
+  let saved = $state<PermissionRule[] | null>(null);
+  let rows = $state<Row[]>([]);
+  let claudeAllowed = $state<string[]>([]);
+  let error = $state<string | null>(null);
+  let done = $state<string | null>(null);
+  let busy = $state(false);
+  let review = $state<ApprovalReviewStatus | null>(null);
+  let reviewError = $state<string | null>(null);
+  let reviewBusy = $state(false);
+  let mode = $state<PermissionModeStatus | null>(null);
+  let modeError = $state<string | null>(null);
+  let modeBusy = $state(false);
+
+  let draftEffect = $state<PermissionEffect>('allow');
+  let draftText = $state('');
+  let nextKey = 0;
+
+  const key = (list: { effect: PermissionEffect; text: string }[]) =>
+    JSON.stringify(list.map((r) => [r.effect, r.text.trim()]));
+  const dirty = $derived(
+    saved !== null && key(rows) !== key(saved.map((r) => ({ effect: r.effect, text: ruleText(r) }))),
+  );
+  const draftError = $derived(draftText.trim() ? parse(draftText) : null);
+
+  function show(rules: PermissionRule[], allowed?: string[]) {
+    saved = rules;
+    rows = rules.map((r) => ({ key: nextKey++, effect: r.effect, text: ruleText(r), note: r.note }));
+    claudeAllowed = allowed ?? [];
+  }
+
+  // Carga al abrir y con cada cambio de fuera (otra ventana, «Siempre», una vuelta atrás…),
+  // salvo que haya cambios sin guardar aquí.
+  $effect(() => {
+    void botId;
+    void store.permissionRulesVersion[botId];
+    untrack(() => {
+      if (!dirty) void load();
+    });
+  });
+
+  $effect(() => {
+    const id = botId;
+    let alive = true;
+    review = null;
+    reviewError = null;
+    reviewBusy = false;
+    api.approvalReview(id)
+      .then((status) => { if (alive) review = status; })
+      .catch((err) => { if (alive) reviewError = `No se pudo leer el estado del juez de permisos: ${err}`; });
+    return () => { alive = false; };
+  });
+
+  $effect(() => {
+    const id = botId;
+    mode = null;
+    modeError = null;
+    modeBusy = false;
+    let alive = true;
+    const loadMode = () => {
+      if (untrack(() => modeBusy)) return;
+      api.permissionMode(id)
+        .then((status) => { if (alive && !modeBusy) { mode = status; modeError = null; } })
+        .catch((err) => { if (alive && !modeBusy) modeError = `No se pudo leer el modo: ${err}`; });
+    };
+    loadMode();
+    window.addEventListener('focus', loadMode);
+    return () => { alive = false; window.removeEventListener('focus', loadMode); };
+  });
+
+  async function changeMode(global: boolean, value: string) {
+    if (modeBusy || !mode) return;
+    if (value !== 'inherit' && value !== 'ask' && value !== 'auto') return;
+    const next: PermissionMode | undefined = value === 'inherit' ? undefined : value;
+    const id = botId;
+    modeBusy = true;
+    modeError = null;
+    try {
+      const updated = await api.setPermissionMode(global ? undefined : id, next);
+      const status = global ? await api.permissionMode(id) : updated;
+      if (id === botId) mode = status;
+    } catch (err) {
+      if (id === botId) {
+        mode = { ...mode };
+        modeError = `No se pudo cambiar el modo: ${err}`;
+      }
+    } finally {
+      if (id === botId) modeBusy = false;
+    }
+  }
+
+  async function toggleReview() {
+    if (!review || reviewBusy) return;
+    const id = botId;
+    reviewBusy = true;
+    reviewError = null;
+    try {
+      const status = await api.setApprovalReview(id, !review.enabled);
+      if (id === botId) review = status;
+    } catch (err) {
+      if (id === botId) reviewError = `No se pudo cambiar el estado del juez de permisos: ${err}`;
+    } finally {
+      if (id === botId) reviewBusy = false;
+    }
+  }
+
+  async function load() {
+    try {
+      const res = await api.listPermissionRules(botId);
+      if (!dirty) show(res.rules, res.claude_allowed_tools);
+      error = null;
+    } catch (err) {
+      error = `No se pudieron leer sus permisos: ${err}`;
+    }
+  }
+
+  function add() {
+    if (busy || typeof parse(draftText) === 'string') return;
+    rows.push({ key: nextKey++, effect: draftEffect, text: draftText.trim() });
+    draftText = '';
+    done = null;
+  }
+
+  function move(i: number, by: number) {
+    const j = i + by;
+    if (j < 0 || j >= rows.length) return;
+    [rows[i], rows[j]] = [rows[j], rows[i]];
+  }
+
+  function remove(i: number) {
+    rows.splice(i, 1);
+  }
+
+  function discard() {
+    if (saved) show(saved, claudeAllowed);
+    error = null;
+  }
+
+  async function save() {
+    if (busy || !dirty) return;
+    const rules: PermissionRule[] = [];
+    for (const [i, r] of rows.entries()) {
+      const p = parse(r.text);
+      if (typeof p === 'string') {
+        error = `La regla ${i + 1} ${p}.`;
+        return;
+      }
+      rules.push({
+        tool: p.tool,
+        scope: p.scope || undefined,
+        effect: r.effect,
+        note: r.note || undefined,
+        origins: p.origins.length ? p.origins : undefined,
+      });
+    }
+    busy = true;
+    error = null;
+    done = null;
+    try {
+      const res = await api.setPermissionRules(botId, rules);
+      show(res.rules, res.claude_allowed_tools);
+      done = 'Guardadas: quedan como versión nueva de su configuración.';
+    } catch (err) {
+      error = String(err);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function applyDeveloperRules() {
+    if (!developer || !saved || busy || dirty || draftText.trim() || !store.connected) return;
+    const id = botId;
+    busy = true;
+    done = null;
+    error = null;
+    try {
+      const res = await api.applyDeveloperPermissionRules(id);
+      if (id !== botId) return;
+      show(res.rules, res.claude_allowed_tools);
+      done = 'Reglas de programador aplicadas. Se conservan las que ya tenías.';
+    } catch (err) {
+      if (id === botId) error = `No se pudieron aplicar las reglas de programador: ${err}`;
+    } finally {
+      busy = false;
+    }
+  }
+
+  const noEnter = (ev: KeyboardEvent) => ev.key === 'Enter' && ev.preventDefault();
+</script>
+
+<section class="card">
+  <span class="label">Qué puede hacer {botName} sin preguntarte</span>
+  <p class="hint">
+    Cada regla dice qué hacer con una herramienta: <code>Herramienta(alcance)</code>, o solo
+    <code>Herramienta</code> para cualquier alcance. Si varias encajan, gana Denegar, después Preguntar, Auto-revisar y Permitir. Sin regla se aplica el modo de permisos. Lo prohibido (fusionar, forzar un push, secretos…) nunca se permite, diga lo que diga una regla.
+    Escribir en las rutas protegidas (sus instrucciones, <code>AGENTS.md</code>, <code>.omabot/</code>, los flujos
+    de CI, los hooks de git, <code>~/.ssh</code>…) se te pregunta siempre, una vez cada vez.
+  </p>
+  <p class="hint">
+    Ejemplos: <code>Bash(git status*)</code>, <code>Edit(src/**)</code>, <code>WebFetch(domain:docs.rs)</code>,
+    <code>pr_create</code>. Con <code>@persona</code> detrás, solo vale cuando lo pides tú en el chat (también
+    <code>@bot</code>, <code>@rutina</code>, <code>@ronda</code>, <code>@forja</code>, <code>@api</code>, <code>@reanudacion</code>,
+    <code>@sistema</code>): <code>Bash(git push:*) @persona</code>.
+  </p>
+  {#if claudeAllowed.length}
+    <p class="hint">
+      Claude Code las tiene permitidas de antemano:
+      {#each claudeAllowed as t, i (i)}<code>{t}</code>{i < claudeAllowed.length - 1 ? ', ' : ''}{/each}.
+    </p>
+  {/if}
+</section>
+
+<section class="card">
+  <span class="label">Modo de permisos de {botName}</span>
+  <p class="hint">Automático es el valor por defecto. En turnos tuyos sin contaminación, aprueba lecturas verificadas y ediciones dentro del espacio del bot. Si no puede verificar una acción, pregunta.</p>
+  {#if mode}
+    {#key mode}
+      <label class="hint">
+        Este bot
+        <select value={mode.override_mode ?? 'inherit'} disabled={modeBusy} onchange={(e) => changeMode(false, e.currentTarget.value)}>
+          <option value="inherit">Heredar ({mode.global === 'auto' ? 'Automático' : 'Preguntar'})</option>
+          <option value="ask">Preguntar</option>
+          <option value="auto">Automático</option>
+        </select>
+      </label>
+      <label class="hint">
+        Valor global (bots sin excepción)
+        <select value={mode.global} disabled={modeBusy} onchange={(e) => changeMode(true, e.currentTarget.value)}>
+          <option value="ask">Preguntar</option>
+          <option value="auto">Automático</option>
+        </select>
+      </label>
+    {/key}
+  {:else if !modeError}
+    <p class="hint">Leyendo el modo de permisos…</p>
+  {/if}
+  {#if modeError}<p class="hint" role="alert">{modeError}</p>{/if}
+</section>
+
+<section class="card">
+  <span class="label">{judgeLabel} de {botName}</span>
+  <p class="hint">
+    {judgeHelp} Los motivos quedan en la actividad del bot o de su tarea.
+  </p>
+  {#if review}
+    <p class="hint">
+      {review.enabled ? 'Activado' : 'Desactivado'}.
+      Presupuesto compartido al consultar: {review.used_today} de {review.daily_limit} juicios usados hoy (UTC).
+    </p>
+    <button class="btn" type="button" disabled={reviewBusy} onclick={toggleReview}>
+      {review.enabled ? 'Desactivar juez de permisos' : 'Activar juez de permisos'}
+    </button>
+  {:else if !reviewError}
+    <p class="hint">Leyendo el estado del juez de permisos…</p>
+  {/if}
+  {#if reviewError}<p class="hint" role="alert">{reviewError}</p>{/if}
+</section>
+
+<section class="card">
+  {#if !saved}
+    <p class="hint">{error ? '' : 'Leyendo sus permisos…'}</p>
+  {:else}
+    {#if developer}
+      <p class="hint">Añade los permisos de serie que falten. El conjunto se limita al worktree verificado de la tarea.</p>
+      <button type="button" class="btn"
+        disabled={dirty || busy || !!draftText.trim() || !store.connected}
+        onclick={applyDeveloperRules}>Aplicar reglas de programador</button>
+    {/if}
+    {#if !rows.length}
+      <p class="hint empty">Sin reglas: se aplica el modo de permisos efectivo.</p>
+    {:else}
+      <ol class="rules">
+        {#each rows as r, i (r.key)}
+          {@const bad = parse(r.text)}
+          <li>
+            <div class="row">
+              <span class="n">{i + 1}</span>
+              <select class="select effect {r.effect}" bind:value={r.effect} disabled={busy} aria-label="Efecto de la regla {i + 1}">
+                {#each EFFECTS as e (e.value)}<option value={e.value}>{e.label}</option>{/each}
+              </select>
+              <input
+                class="input mono"
+                class:invalid={typeof bad === 'string'}
+                bind:value={r.text}
+                disabled={busy}
+                aria-label="Regla {i + 1}"
+                spellcheck="false"
+                onkeydown={noEnter}
+              />
+              <button type="button" class="icon" title="Subir" aria-label="Subir la regla {i + 1}" disabled={busy || i === 0} onclick={() => move(i, -1)}>↑</button>
+              <button
+                type="button"
+                class="icon"
+                title="Bajar"
+                aria-label="Bajar la regla {i + 1}"
+                disabled={busy || i === rows.length - 1}
+                onclick={() => move(i, 1)}>↓</button
+              >
+              <button type="button" class="icon danger" title="Quitar" aria-label="Quitar la regla {i + 1}" disabled={busy} onclick={() => remove(i)}>×</button>
+            </div>
+            {#if typeof bad === 'string'}
+              <small class="bad-text">Esta regla {bad}.</small>
+            {/if}
+            {#if typeof bad !== 'string' && bad.scope.startsWith('worktree:')}
+              <small class="hint">Solo en el worktree de la tarea.</small>
+            {/if}
+            {#if r.note}
+              <small class="note">{r.note}</small>
+            {/if}
+          </li>
+        {/each}
+      </ol>
+    {/if}
+
+    <div class="row add">
+      <select class="select effect {draftEffect}" bind:value={draftEffect} disabled={busy} aria-label="Efecto de la regla nueva">
+        {#each EFFECTS as e (e.value)}<option value={e.value}>{e.label}</option>{/each}
+      </select>
+      <input
+        class="input mono"
+        class:invalid={typeof draftError === 'string'}
+        bind:value={draftText}
+        disabled={busy}
+        placeholder="Bash(git status*)"
+        aria-label="Regla nueva"
+        spellcheck="false"
+        onkeydown={(ev) => {
+          if (ev.key === 'Enter') {
+            ev.preventDefault();
+            add();
+          }
+        }}
+      />
+      <button type="button" class="btn" disabled={busy || !draftText.trim() || typeof draftError === 'string'} onclick={add}
+        >Añadir regla</button
+      >
+    </div>
+    {#if typeof draftError === 'string'}
+      <small class="bad-text">La regla nueva {draftError}.</small>
+    {/if}
+
+    {#if error}
+      <p class="result bad" role="alert">{error}</p>
+    {:else if done}
+      <p class="result ok" role="status">{done}</p>
+    {/if}
+
+    <div class="row foot">
+      {#if dirty}<span class="hint">Cambios sin guardar.</span>{/if}
+      <span class="spacer"></span>
+      <button type="button" class="btn" disabled={!dirty || busy} onclick={discard}>Descartar</button>
+      <button type="button" class="btn primary" disabled={!dirty || busy || !store.connected} onclick={save}
+        >{busy ? 'Guardando…' : 'Guardar reglas'}</button
+      >
+    </div>
+  {/if}
+  {#if error && !saved}
+    <p class="result bad" role="alert">{error}</p>
+  {/if}
+</section>
+
+<style>
+  .card p {
+    margin: 6px 0 0;
+  }
+  code {
+    font-family: var(--mono);
+    font-size: 12.5px;
+  }
+  .rules {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .row .input {
+    flex: 1;
+    min-width: 0;
+    padding: 8px 12px;
+  }
+  .effect {
+    flex: none;
+    width: 140px;
+    padding: 8px 34px 8px 12px;
+    font-weight: 800;
+    font-size: 14px;
+  }
+  .effect.allow {
+    color: var(--green);
+  }
+  .effect.ask {
+    color: var(--yellow);
+  }
+  .effect.deny {
+    color: var(--red);
+  }
+  .n {
+    flex: none;
+    width: 18px;
+    text-align: right;
+    font-size: 12px;
+    font-weight: 800;
+    color: var(--muted);
+  }
+  .invalid {
+    border-color: var(--red);
+  }
+  .icon {
+    flex: none;
+    width: 32px;
+    height: 32px;
+    border: 2px solid var(--line);
+    background: var(--surface);
+    color: var(--text);
+    border-radius: 10px;
+    font-weight: 800;
+    cursor: pointer;
+  }
+  .icon:hover:not(:disabled) {
+    border-color: var(--control-line);
+  }
+  .icon:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+  .icon.danger {
+    color: var(--red);
+  }
+  .note,
+  .bad-text {
+    display: block;
+    margin: 4px 0 0 26px;
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+  .note {
+    color: var(--muted);
+  }
+  .bad-text {
+    color: var(--red);
+  }
+  .add {
+    margin-top: 14px;
+  }
+  .empty {
+    margin: 4px 0 0;
+  }
+  .foot {
+    margin-top: 14px;
+  }
+  .spacer {
+    flex: 1;
+  }
+</style>

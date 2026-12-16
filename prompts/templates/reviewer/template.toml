@@ -1,0 +1,12 @@
+# Plantilla «Revisor». Es la única que sugiere la capacidad `review` (sin complemento de forja:
+# la persona le da uno con su propia cuenta, distinta de la de los programadores).
+name = "Revisor"
+group = "dev"
+blurb = "Revisa los PR de otros bots y busca errores reales"
+capabilities = ["review"]
+mascot = "escudo"
+material = "solido"
+color = "#9ece6a"
+eyes = "rendija"
+gaze = "frente"
+accessory = "glasses"

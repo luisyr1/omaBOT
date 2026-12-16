@@ -1,0 +1,11 @@
+# Plantilla «Tutor».
+name = "Tutor"
+group = "personal"
+blurb = "Te explica un tema paso a paso y te pone a prueba"
+capabilities = ["memory", "worker"]
+mascot = "estrella"
+material = "solido"
+color = "#7dcfff"
+eyes = "pastillas"
+gaze = "frente"
+accessory = "glasses"

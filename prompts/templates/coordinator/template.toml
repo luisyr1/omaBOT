@@ -1,0 +1,12 @@
+# Plantilla «Coordinador». Alma e instrucciones: SOUL.md y AGENTS.md de esta carpeta.
+# Son también los textos con los que el daemon siembra a Coordi (ver docs/nucleo.md).
+name = "Coordinador"
+group = "team"
+blurb = "Reparte el trabajo del equipo y te da una respuesta única"
+capabilities = ["coordination"]
+mascot = "nube"
+material = "solido"
+color = "#7aa2f7"
+eyes = "pastillas"
+gaze = "frente"
+accessory = "headset"

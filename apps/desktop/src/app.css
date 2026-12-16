@@ -1,0 +1,408 @@
+@font-face {
+  font-family: 'Inter Variable';
+  src: url('@fontsource-variable/inter/files/inter-latin-wght-normal.woff2') format('woff2');
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Space Grotesk Variable';
+  src: url('@fontsource-variable/space-grotesk/files/space-grotesk-latin-wght-normal.woff2') format('woff2');
+  font-style: normal;
+  font-weight: 300 700;
+  font-display: swap;
+}
+
+/* Noche es la piel base. Los otros bloques solo sobrescriben variables. */
+:root {
+  --bg: #13141c;
+  --bg-dark: #171822;
+  --surface: #1f2233;
+  --surface-2: var(--surface);
+  --line: #2f3549;
+  --control-line: #7181ad;
+  --text: #c0caf5;
+  --text-strong: #e6e9ff;
+  --muted: #9aa5ce;
+  --soft: #a9b1d6;
+  --blue: #7aa2f7;
+  --cyan: #7dcfff;
+  --green: #9ece6a;
+  --yellow: #e0af68;
+  --red: #f7768e;
+  --purple: #bb9af7;
+  --orange: #ff9e64;
+  --teal: #73daca;
+  --user: #3d59a1;
+  --on-user: #f0f3ff;
+  --on-accent: #16161e;
+  --selection: #364a82;
+  --error-bg: #3b2730;
+  --error-line: #5a2f3c;
+  --error-text: #ffc6d0;
+  --paper: #ffffff;
+  --ink: #000000;
+  --spark: #ffd36e;
+  --shadow-light: #0000004d;
+  --shadow: #00000059;
+  --shadow-deep: #00000080;
+  --overlay: #0a0b1299;
+  --overlay-deep: #0a0b12e0;
+  --bg-overlay: color-mix(in srgb, var(--bg) 82%, transparent);
+  --neutral-wash: color-mix(in srgb, var(--muted) 8%, transparent);
+  --neutral-tint: color-mix(in srgb, var(--muted) 20%, transparent);
+  --success-wash: color-mix(in srgb, var(--green) 10%, transparent);
+  --warning-wash: color-mix(in srgb, var(--yellow) 12%, transparent);
+  --warning-tint: color-mix(in srgb, var(--yellow) 25%, transparent);
+  --error-wash: color-mix(in srgb, var(--red) 10%, transparent);
+  --quote-line: color-mix(in srgb, var(--on-user) 55%, transparent);
+  --sans: Nunito, system-ui, sans-serif;
+  --heading: var(--sans);
+  --mono: 'JetBrains Mono', ui-monospace, monospace;
+  --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+  color-scheme: dark;
+}
+
+:root[data-skin='grafito'] {
+  --bg: #0b0b0d;
+  --bg-dark: #111113;
+  --surface: #1a1a1d;
+  --line: #323235;
+  --control-line: #73737d;
+  --text: #e4e4e7;
+  --text-strong: #fafafa;
+  --muted: #a1a1aa;
+  --soft: #b7b7bf;
+  --blue: #e4e4e7;
+  --cyan: var(--blue);
+  --user: #3f3f46;
+  --on-user: #fafafa;
+  --on-accent: #111113;
+  --selection: #41414a;
+  --sans: 'Inter Variable', system-ui, sans-serif;
+}
+
+:root[data-skin='calido'] {
+  --bg: #181714;
+  --bg-dark: #1d1c18;
+  --surface: #24221e;
+  --line: #40382f;
+  --control-line: #887452;
+  --text: #e7e2d6;
+  --text-strong: #f3efe6;
+  --muted: #aaa498;
+  --soft: #c4baaa;
+  --blue: #e3a545;
+  --cyan: #f2c77f;
+  --user: #594325;
+  --on-user: #f3efe6;
+  --on-accent: #1d1c18;
+  --selection: #604522;
+  --sans: 'Inter Variable', system-ui, sans-serif;
+  --heading: 'Space Grotesk Variable', var(--sans);
+}
+
+:root[data-omarchy-scheme='light'] {
+  color-scheme: light;
+  --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+}
+
+h1, h2, h3, h4, h5, h6 {
+  font-family: var(--heading);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  height: 100%;
+  /* Cada panel tiene su propio scroll: el documento no se desplaza nunca, ni con la rueda
+     ni con un scrollIntoView, que si no deja un hueco en blanco bajo la app. */
+  overflow: hidden;
+  overscroll-behavior: none;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  font-weight: 600;
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+input,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+::selection {
+  background: var(--selection);
+  color: var(--text-strong);
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--line);
+  border-radius: 10px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: 2px;
+}
+
+/* Ventana oculta: nada se mueve (lo activa store.svelte.ts). */
+.paused *,
+.paused *::before,
+.paused *::after {
+  animation-play-state: paused !important;
+  transition: none !important;
+}
+
+/* ───────────── Pantallas de ajustes y panel de agente ───────────── */
+
+.page {
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  background: var(--bg);
+}
+.page-inner {
+  max-width: 1100px;
+  margin: 0 auto;
+  padding: 30px 32px 48px;
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+.page h1 {
+  margin: 0;
+  font-size: 26px;
+  font-weight: 900;
+  color: var(--text-strong);
+}
+.page .lede {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 15px;
+  max-width: 720px;
+  line-height: 1.5;
+}
+.card {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  padding: 18px 20px;
+}
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.field > span,
+.label {
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--soft);
+}
+.field small,
+.hint {
+  font-size: 12.5px;
+  color: var(--muted);
+  font-weight: 600;
+}
+.input,
+.select,
+.textarea {
+  width: 100%;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 2px solid var(--control-line);
+  background: var(--bg-dark);
+  color: var(--text);
+  font-size: 15px;
+  outline: none;
+}
+.select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 38px;
+  background-image: var(--select-arrow);
+  background-repeat: no-repeat;
+  background-position: right 14px center;
+  cursor: pointer;
+}
+.select option {
+  background: var(--bg-dark);
+  color: var(--text);
+}
+.input:focus,
+.select:focus,
+.textarea:focus {
+  border-color: var(--cyan);
+}
+.input::placeholder,
+.textarea::placeholder {
+  color: var(--muted);
+}
+.textarea {
+  resize: vertical;
+  min-height: 96px;
+  line-height: 1.45;
+}
+.mono {
+  font-family: var(--mono);
+  font-size: 13px;
+}
+.btn {
+  border: 2px solid var(--line);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: 12px;
+  padding: 9px 16px;
+  font-weight: 800;
+  font-size: 14px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+.btn:hover:not(:disabled) {
+  border-color: var(--control-line);
+}
+.btn.primary {
+  background: var(--blue);
+  border-color: var(--blue);
+  color: var(--on-accent);
+}
+.btn.primary:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+.btn.danger {
+  color: var(--red);
+}
+.btn.danger.armed {
+  background: var(--red);
+  border-color: var(--red);
+  color: var(--on-accent);
+}
+.btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 800;
+  background: var(--surface);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.pill::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.pill.ok {
+  color: var(--green);
+}
+.pill.warn {
+  color: var(--yellow);
+}
+.pill.bad {
+  color: var(--red);
+}
+.pill.off {
+  color: var(--muted);
+}
+.result {
+  font-size: 13.5px;
+  font-weight: 700;
+}
+.result.ok {
+  color: var(--green);
+}
+.result.bad {
+  color: var(--red);
+}
+.chipset {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.chipset button {
+  border: 2px solid var(--line);
+  background: var(--bg-dark);
+  color: var(--text);
+  border-radius: 12px;
+  padding: 7px 14px;
+  font-weight: 800;
+  font-size: 14px;
+  cursor: pointer;
+}
+.chipset button:hover {
+  border-color: var(--control-line);
+}
+.chipset button[aria-pressed='true'] {
+  border-color: var(--blue);
+  background: var(--surface);
+  color: var(--text-strong);
+}
+
+/* Enlaces del Markdown de los mensajes (#529): se abren en el navegador del sistema. */
+a.md-link {
+  color: var(--blue);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--blue) 45%, transparent);
+  text-underline-offset: 2px;
+  overflow-wrap: anywhere;
+}
+a.md-link:hover {
+  text-decoration-color: var(--blue);
+}
+
+/* Bloques del chat. Los colores de tokens se acercan al texto del tema. */
+.md-code-tools {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 0.6em;
+  margin-bottom: 0.25em;
+  color: var(--text);
+}
+.md-copy {
+  font: inherit;
+  color: var(--text-strong);
+  background: var(--bg-dark);
+  border: 1px solid var(--control-line);
+  border-radius: 6px;
+  padding: 0.2em 0.55em;
+  cursor: pointer;
+}
+.md-copy:focus-visible { outline: 2px solid var(--text-strong); outline-offset: 2px; }
+.md-code-keyword { color: color-mix(in srgb, var(--text-strong) 45%, var(--purple)); font-weight: 600; }
+.md-code-string { color: color-mix(in srgb, var(--text-strong) 45%, var(--green)); }
+.md-code-comment { color: color-mix(in srgb, var(--text) 55%, var(--muted)); }
+.md-code-name { color: color-mix(in srgb, var(--text-strong) 45%, var(--blue)); }
+.md-code-number { color: color-mix(in srgb, var(--text-strong) 45%, var(--orange)); }
+.md-diff-meta { color: var(--soft); }
+.md-diff-added { background: var(--success-wash); }
+.md-diff-removed { background: var(--error-wash); }

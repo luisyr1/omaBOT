@@ -1,0 +1,28 @@
+# Build
+/target
+**/*.rs.bk
+
+# Secretos: NUNCA al repo
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+secrets/
+**/tokens.json
+**/credentials*.json
+
+# Local
+/.auditoria-publicacion.local
+.claude/settings.local.json
+__pycache__/
+*.pyc
+/data/
+*.sqlite
+*.sqlite-*
+*.db
+.DS_Store
+
+# App de escritorio (Tauri)
+/apps/desktop/src-tauri/gen/

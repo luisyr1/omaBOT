@@ -1,0 +1,11 @@
+# Plantilla «Programador». Es la única que sugiere la capacidad `dev`.
+name = "Programador"
+group = "dev"
+blurb = "Prepara un cambio de código y lo prueba"
+capabilities = ["dev"]
+mascot = "hexagono"
+material = "mixto"
+color = "#bb9af7"
+eyes = "pastillas"
+gaze = "lado"
+accessory = "beanie"

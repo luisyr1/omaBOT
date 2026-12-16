@@ -1,0 +1,18 @@
+[package]
+name = "omabot-config"
+description = "Configuración local compartida por el daemon y la CLI de omaBOT"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dirs.workspace = true
+omabot-proto.workspace = true
+toml = "1.2.3"
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

@@ -1,0 +1,11 @@
+# Plantilla «Investigador».
+name = "Investigador"
+group = "office"
+blurb = "Contrasta dos opciones y cita las fuentes"
+capabilities = ["memory", "worker"]
+mascot = "circulo"
+material = "trazo"
+color = "#7dcfff"
+eyes = "uno"
+gaze = "lado"
+accessory = "glasses"

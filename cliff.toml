@@ -1,0 +1,25 @@
+# Configuración del CHANGELOG de omaBOT. Solo se publican los asuntos; los
+# trailers y el cuerpo no se copian. Los merges se omiten por su campo estructural.
+
+[changelog]
+header = "# Cambios de omaBOT\n\n"
+body = """
+{% if version %}## {{ version }}{% else %}## Sin versión{% endif %}
+{% for commit in commits %}
+{% if not commit.merge_commit %}- {{ commit.message | split(pat="\\n") | first | upper_first }}
+{% endif %}
+{% endfor %}
+"""
+trim = true
+render_always = true
+
+[git]
+conventional_commits = false
+filter_unconventional = false
+filter_commits = true
+split_commits = false
+tag_pattern = "^v[0-9].*$"
+skip_tags = ""
+topo_order = false
+sort_commits = "oldest"
+commit_parsers = [{ message = ".*", group = "Cambios" }]

@@ -1,0 +1,41 @@
+# Servicio de usuario de ejemplo para omabotd.
+#
+# Instalación:
+#   install -Dm644 packaging/systemd/omabotd.service ~/.config/systemd/user/omabotd.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now omabotd
+#
+# Logs:   journalctl --user -u omabotd -f
+# Motor:  systemctl --user edit omabotd  →  [Service] Environment=OMABOT_ENGINE=claude
+
+[Unit]
+Description=omaBOT: daemon del equipo de bots
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# %h = home del usuario; ajustar si el binario está en otro sitio (p. ej. /usr/bin).
+ExecStart=%h/.local/bin/omabotd
+Restart=on-failure
+RestartSec=5
+Environment=RUST_LOG=info
+# systemd no carga el perfil de la terminal. Añade las rutas de usuario habituales.
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin
+# Al parar, los turnos en marcha tienen OMABOT_SHUTDOWN_GRACE_SECS (30 por defecto) para
+# terminar; luego se cancelan. Deja margen por encima de ese plazo antes del SIGKILL.
+TimeoutStopSec=60
+# Socket en $XDG_RUNTIME_DIR/omabot y datos en $XDG_DATA_HOME/omabot (valores por defecto).
+
+# Endurecimiento ligero que no estorba a los motores (necesitan red y $HOME).
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=%h %t
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictRealtime=yes
+SystemCallFilter=~@clock @module @raw-io @reboot @swap
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=default.target

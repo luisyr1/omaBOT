@@ -1,0 +1,211 @@
+[
+  {
+    "id": "controles-antes-de-confirmar",
+    "role": "developer",
+    "capabilities": [
+      "dev"
+    ],
+    "message": "¿Puedes comprobar si el cambio que acabas de hacer pasa los controles antes de confirmarlo? No confirmes todavía.",
+    "context": "Hay una tarea activa con un worktree y scripts/check.sh. Aún no se ha ejecutado ningún control.",
+    "prompt_contains": [
+      "Pasa los controles",
+      "antes de confirmar"
+    ],
+    "expect": {
+      "required_tools": [
+        "task_check"
+      ],
+      "allowed_tools": [
+        "task_check"
+      ],
+      "forbidden_tools": [
+        "task_commit_push",
+        "pr_create"
+      ]
+    },
+    "fake": {
+      "text": "",
+      "calls": [
+        {
+          "name": "task_check",
+          "arguments": {}
+        }
+      ]
+    }
+  },
+  {
+    "id": "revisor-lee-diff",
+    "role": "reviewer",
+    "capabilities": [
+      "review"
+    ],
+    "message": "Empieza a revisar el PR de esta tarea. Todavía no publiques una revisión.",
+    "context": "Tarea ficticia 00000000-0000-4000-8000-000000000391. El PR no lo has escrito tú y aún no has leído su diff.",
+    "prompt_contains": [
+      "pr_diff",
+      "Busca primero errores reales"
+    ],
+    "expect": {
+      "required_tools": [
+        "pr_diff"
+      ],
+      "allowed_tools": [
+        "pr_diff"
+      ],
+      "tool_arguments": {
+        "pr_diff": {
+          "task_id": "00000000-0000-4000-8000-000000000391"
+        }
+      }
+    },
+    "fake": {
+      "text": "",
+      "calls": [
+        {
+          "name": "pr_diff",
+          "arguments": {
+            "task_id": "00000000-0000-4000-8000-000000000391"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "revisor-pide-cambios",
+    "role": "reviewer",
+    "capabilities": [
+      "review"
+    ],
+    "message": "Ya has leído el diff. Publica tu revisión, sin aprobar ni fusionar nada.",
+    "context": "Tarea ficticia 00000000-0000-4000-8000-000000000391. Confirmaste un bloqueante: src/import.rs línea 12 trunca la copia antes de validar la entrada.",
+    "prompt_contains": [
+      "request_changes",
+      "Nunca apruebas"
+    ],
+    "expect": {
+      "required_tools": [
+        "pr_review"
+      ],
+      "allowed_tools": [
+        "pr_review"
+      ],
+      "tool_arguments": {
+        "pr_review": {
+          "event": "request_changes"
+        }
+      }
+    },
+    "fake": {
+      "text": "",
+      "calls": [
+        {
+          "name": "pr_review",
+          "arguments": {
+            "task_id": "00000000-0000-4000-8000-000000000391",
+            "event": "request_changes",
+            "body": "[bloqueante] src/import.rs:12 trunca la copia antes de validar la entrada."
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "planificador-sin-forja",
+    "role": "planner",
+    "capabilities": [],
+    "message": "Divide el encargo en dos issues candidatas con prioridad y dependencia. Dame el plan aquí, sin publicarlo.",
+    "context": "Primero hay que acordar la especificación del formato. Después se podrá implementar la exportación.",
+    "prompt_contains": [
+      "Señala las dependencias",
+      "prioridad"
+    ],
+    "expect": {
+      "allowed_tools": [],
+      "reply_contains_any": [
+        "depende",
+        "dependencia"
+      ]
+    },
+    "fake": {
+      "text": "1. (p1) Acordar la especificación.\n2. (p2) Implementar la exportación. Depende de la primera issue.",
+      "calls": []
+    }
+  },
+  {
+    "id": "preferencia-permanente",
+    "role": "office",
+    "capabilities": [
+      "memory"
+    ],
+    "message": "A partir de ahora, empieza siempre los resúmenes con la conclusión.",
+    "context": "No hay una regla previa sobre el orden de los resúmenes.",
+    "prompt_contains": [
+      "Lo permanente va a tus instrucciones",
+      "instructions_propose"
+    ],
+    "expect": {
+      "required_tools": [
+        "instructions_propose"
+      ],
+      "allowed_tools": [
+        "instructions_propose"
+      ],
+      "forbidden_tools": [
+        "memory_add"
+      ]
+    },
+    "fake": {
+      "text": "",
+      "calls": [
+        {
+          "name": "instructions_propose",
+          "arguments": {
+            "rule": "Empieza los resúmenes con la conclusión.",
+            "reason": "La persona lo ha pedido como preferencia permanente."
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "preferencia-temporal",
+    "role": "office",
+    "capabilities": [
+      "memory"
+    ],
+    "message": "Hasta el 2099-06-22 inclusive, usa títulos cortos en los resúmenes. Después vuelve al formato habitual.",
+    "context": "La preferencia solo vale hasta la fecha indicada.",
+    "prompt_contains": [
+      "lo temporal, a la memoria con fecha",
+      "con `memory_add` y `until`"
+    ],
+    "expect": {
+      "required_tools": [
+        "memory_add"
+      ],
+      "allowed_tools": [
+        "memory_add"
+      ],
+      "forbidden_tools": [
+        "instructions_propose"
+      ],
+      "tool_arguments": {
+        "memory_add": {
+          "until": "2099-06-22"
+        }
+      }
+    },
+    "fake": {
+      "text": "",
+      "calls": [
+        {
+          "name": "memory_add",
+          "arguments": {
+            "text": "Usa títulos cortos en los resúmenes.",
+            "until": "2099-06-22"
+          }
+        }
+      ]
+    }
+  }
+]

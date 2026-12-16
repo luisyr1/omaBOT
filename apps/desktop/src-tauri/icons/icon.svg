@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="1024" height="1024">
+<!-- Icono de omaBOT: el Coordinador (pompón de fieltro con cascos). Generado desde src/lib/mascot.ts. -->
+<defs>
+    <filter id="omb-felt" x="-20%" y="-20%" width="140%" height="140%" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency="1.7" numOctaves="2" seed="7" result="noise"/>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="4" xChannelSelector="R" yChannelSelector="G" result="fuzzy"/>
+      <feGaussianBlur in="fuzzy" stdDeviation="5" result="soft"/>
+      <feComposite in="soft" in2="noise" operator="arithmetic" k1="0" k2="1" k3="0.3" k4="0" result="height"/>
+      <feDiffuseLighting in="height" surfaceScale="5" diffuseConstant="1.15" result="light"><feDistantLight azimuth="235" elevation="55"/></feDiffuseLighting>
+      <feComposite in="fuzzy" in2="light" operator="arithmetic" k1="1.02" k2="0.14" k3="0" k4="0" result="lit"/>
+      <feComposite in="lit" in2="fuzzy" operator="in"/>
+    </filter>
+    <filter id="omb-fur" x="-25%" y="-25%" width="150%" height="150%" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency="1.25" numOctaves="2" seed="3" result="noise"/>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="10" xChannelSelector="R" yChannelSelector="G" result="fuzzy"/>
+      <feTurbulence type="fractalNoise" baseFrequency="0.35 2.2" numOctaves="2" seed="9" result="strands"/>
+      <feGaussianBlur in="fuzzy" stdDeviation="6" result="soft"/>
+      <feComposite in="soft" in2="strands" operator="arithmetic" k1="0" k2="1" k3="0.55" k4="0" result="height"/>
+      <feDiffuseLighting in="height" surfaceScale="6" diffuseConstant="1.15" result="light"><feDistantLight azimuth="235" elevation="50"/></feDiffuseLighting>
+      <feComposite in="fuzzy" in2="light" operator="arithmetic" k1="1.05" k2="0.12" k3="0" k4="0" result="lit"/>
+      <feComposite in="lit" in2="fuzzy" operator="in"/>
+    </filter>
+    <filter id="omb-gummy" x="-10%" y="-10%" width="120%" height="120%" color-interpolation-filters="sRGB">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="4" result="soft"/>
+      <feSpecularLighting in="soft" surfaceScale="6" specularConstant="1.1" specularExponent="26" result="spec"><fePointLight x="38" y="24" z="70"/></feSpecularLighting>
+      <feComposite in="spec" in2="SourceAlpha" operator="in" result="specIn"/>
+      <feDiffuseLighting in="soft" surfaceScale="6" diffuseConstant="1" result="dif"><feDistantLight azimuth="235" elevation="60"/></feDiffuseLighting>
+      <feComposite in="SourceGraphic" in2="dif" operator="arithmetic" k1="0.75" k2="0.35" k3="0" k4="0" result="body"/>
+      <feComposite in="specIn" in2="body" operator="arithmetic" k1="0" k2="0.9" k3="1" k4="0" result="shiny"/>
+      <feComposite in="shiny" in2="SourceAlpha" operator="in"/>
+    </filter>
+    <filter id="omb-clay" x="-15%" y="-15%" width="130%" height="130%" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency="0.045" numOctaves="3" seed="11" result="lump"/>
+      <feDisplacementMap in="SourceGraphic" in2="lump" scale="5" xChannelSelector="R" yChannelSelector="B" result="wobbly"/>
+      <feTurbulence type="fractalNoise" baseFrequency="0.4" numOctaves="2" seed="5" result="grain"/>
+      <feGaussianBlur in="wobbly" stdDeviation="6" result="soft"/>
+      <feComposite in="soft" in2="grain" operator="arithmetic" k1="0" k2="1" k3="0.16" k4="0" result="height"/>
+      <feDiffuseLighting in="height" surfaceScale="7" diffuseConstant="1.1" result="light"><feDistantLight azimuth="225" elevation="50"/></feDiffuseLighting>
+      <feComposite in="wobbly" in2="light" operator="arithmetic" k1="1" k2="0.15" k3="0" k4="0" result="lit"/>
+      <feComposite in="lit" in2="wobbly" operator="in"/>
+    </filter>
+    <filter id="omb-blush" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="1.8"/>
+    </filter>
+  </defs>
+<rect x="2" y="2" width="116" height="116" rx="26" fill="#1a1b26"/>
+<g transform="translate(60 62) scale(0.86) translate(-60 -60)">
+<ellipse cx="60" cy="109" rx="26" ry="4.5" fill="#000000" opacity="0.3"/>
+<g filter="url(#omb-felt)">
+<path d="M96.0 66.0 Q98.4 72.8 93.8 78.3 Q93.8 85.5 87.6 89.1 Q85.1 95.9 78.0 97.2 Q73.3 102.6 66.3 101.5 Q60.0 105.0 53.7 101.5 Q46.7 102.6 42.0 97.2 Q34.9 95.9 32.4 89.1 Q26.2 85.5 26.2 78.3 Q21.6 72.8 24.0 66.0 Q21.6 59.2 26.2 53.7 Q26.2 46.5 32.4 42.9 Q34.9 36.1 42.0 34.8 Q46.7 29.4 53.7 30.5 Q60.0 27.0 66.3 30.5 Q73.3 29.4 78.0 34.8 Q85.1 36.1 87.6 42.9 Q93.8 46.5 93.8 53.7 Q98.4 59.2 96.0 66.0Z" fill="#7aa2f7"/>
+<ellipse cx="47" cy="101" rx="7" ry="4.5" fill="#5c7ab9"/>
+<ellipse cx="73" cy="101" rx="7" ry="4.5" fill="#5c7ab9"/>
+</g>
+<ellipse cx="39" cy="72" rx="6" ry="3.6" fill="#ff6f9c" opacity="0.6" filter="url(#omb-blush)"/>
+<ellipse cx="81" cy="72" rx="6" ry="3.6" fill="#ff6f9c" opacity="0.6" filter="url(#omb-blush)"/>
+<ellipse cx="49" cy="64" rx="5" ry="6.4" fill="#2a2233"/>
+<ellipse cx="71" cy="64" rx="5" ry="6.4" fill="#2a2233"/>
+<circle cx="50.6" cy="61.6" r="2" fill="#ffffff"/>
+<circle cx="72.6" cy="61.6" r="2" fill="#ffffff"/>
+<circle cx="47.2" cy="66.6" r="1" fill="#ffffff" opacity="0.85"/>
+<circle cx="69.2" cy="66.6" r="1" fill="#ffffff" opacity="0.85"/>
+<path d="M56 74 Q58 77 60 74 Q62 77 64 74" fill="none" stroke="#2a2233" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+<g transform="translate(0 30)">
+<path d="M30 10 Q60 -26 90 10" fill="none" stroke="#2a2233" stroke-width="3.6" stroke-linecap="round"/>
+<rect x="24" y="4" width="10" height="16" rx="4" fill="#7dcfff"/>
+<rect x="86" y="4" width="10" height="16" rx="4" fill="#7dcfff"/>
+<path d="M28 20 Q30 38 46 40" fill="none" stroke="#2a2233" stroke-width="2.4" stroke-linecap="round"/>
+<circle cx="47" cy="40" r="3" fill="#7dcfff"/>
+</g>
+</g>
+</svg>

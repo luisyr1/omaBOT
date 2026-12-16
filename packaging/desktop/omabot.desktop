@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=omaBOT
+Comment=Tu equipo de bots
+Exec=omabot-desktop %u
+Icon=omabot
+Terminal=false
+Categories=Utility;
+StartupWMClass=omabot
+MimeType=x-scheme-handler/omabot;

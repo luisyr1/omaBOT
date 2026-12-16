@@ -1,0 +1,12 @@
+# Plantilla «Compañero personal»: recordatorios y hábitos.
+name = "Compañero personal"
+short = "Compañero"
+group = "personal"
+blurb = "Te acompaña con hábitos, rutinas y recordatorios"
+capabilities = ["memory", "worker"]
+mascot = "gota"
+material = "mixto"
+color = "#ff9e64"
+eyes = "contento"
+gaze = "frente"
+accessory = "none"

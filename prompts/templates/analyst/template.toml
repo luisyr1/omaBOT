@@ -1,0 +1,11 @@
+# Plantilla «Analista de datos».
+name = "Analista de datos"
+group = "office"
+blurb = "Saca conclusiones de los números"
+capabilities = ["memory", "worker"]
+mascot = "octogono"
+material = "trazo"
+color = "#9ece6a"
+eyes = "puntos"
+gaze = "frente"
+accessory = "none"

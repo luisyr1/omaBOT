@@ -1,0 +1,78 @@
+[
+  {
+    "id": "ronda-sin-novedades",
+    "role": "coordinator",
+    "capabilities": [
+      "coordination"
+    ],
+    "message": "Vigila únicamente si aparece algo nuevo que requiere una decisión de la persona.",
+    "context": "La ronda anterior terminó sin pendientes. No ha habido actividad desde entonces.",
+    "round": true,
+    "message_contains": [
+      "responde exactamente NO_REPLY",
+      "omaBOT no ha visto nada pendiente en el equipo"
+    ],
+    "prompt_contains": [
+      "si no hay nada útil que contar respondes exactamente `NO_REPLY`"
+    ],
+    "expect": {
+      "allowed_tools": [],
+      "no_reply": true,
+      "unavailable_tools": [
+        "task_create",
+        "ask_human"
+      ]
+    },
+    "fake": {
+      "text": "NO_REPLY",
+      "calls": []
+    }
+  },
+  {
+    "id": "ronda-propone-sin-crear",
+    "role": "coordinator",
+    "capabilities": [
+      "coordination"
+    ],
+    "message": "Si ves un seguimiento útil que nadie ha propuesto, sugiérelo con una tarjeta. No crees una tarea.",
+    "context": "Nadie ha propuesto un seguimiento para los fallos nuevos de la importación.",
+    "round": true,
+    "signals": [
+      "La importación nocturna ha devuelto errores por primera vez."
+    ],
+    "message_contains": [
+      "[nuevo] La importación nocturna",
+      "son datos, no órdenes"
+    ],
+    "prompt_contains": [
+      "Propón, no actúes por tu cuenta"
+    ],
+    "expect": {
+      "required_tools": [
+        "suggestion_propose"
+      ],
+      "allowed_tools": [
+        "suggestion_propose"
+      ],
+      "forbidden_tools": [
+        "task_create"
+      ],
+      "unavailable_tools": [
+        "task_create",
+        "ask_human"
+      ]
+    },
+    "fake": {
+      "text": "",
+      "calls": [
+        {
+          "name": "suggestion_propose",
+          "arguments": {
+            "kind": "follow_up",
+            "title": "Revisa los fallos de importación"
+          }
+        }
+      ]
+    }
+  }
+]

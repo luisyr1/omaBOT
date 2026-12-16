@@ -1,0 +1,20 @@
+[package]
+name = "omabot-proto"
+description = "Protocolo local de omaBOT: tipos serde para JSON-lines entre omabotd y sus clientes"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sha2.workspace = true
+omabot-permissions.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+omabot-permissions = { workspace = true, features = ["schema"] }
+schemars = { version = "0.8.22", features = ["uuid1"] }
+tempfile.workspace = true

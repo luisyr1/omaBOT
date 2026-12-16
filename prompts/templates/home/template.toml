@@ -1,0 +1,12 @@
+# Plantilla «Organizador del hogar».
+name = "Organizador del hogar"
+short = "Hogar"
+group = "personal"
+blurb = "Menús, compras, tareas de casa y papeleo"
+capabilities = ["memory", "worker"]
+mascot = "arco"
+material = "mixto"
+color = "#e0af68"
+eyes = "puntos"
+gaze = "frente"
+accessory = "beanie"

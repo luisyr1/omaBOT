@@ -1,0 +1,48 @@
+#compdef omabot
+# Carga: añade el directorio que contiene este fichero a fpath y ejecuta compinit.
+_omabot() {
+  local -a root_commands subcommands
+  local subcommand_position=3
+  root_commands=(status actualizar modelos config doctor bugreport bots bot permisos run team plantillas say enviar cola queue watch buscar search tasks objetivo goal dispatches audit paginas recibos puntos notas merge worktrees disco disk procesos processes bandeja inbox questions answer cancel nueva new-chat parar stop retomar resume aparte btw reanudar front proposals accept reject history revert logs service uninstall rutinas ronda sugerencias borradores memoria memory skills boveda bóveda secretos api webhooks pasarela pasarelas parte terminal rapido rápido abrir open uso usage inyeccion inyección respaldo help --help --version)
+  if (( CURRENT == 2 )); then
+    _describe 'comando omabot' root_commands
+    return
+  fi
+  case $words[2] in
+    config) subcommands=(path show) ;;
+    bots) subcommands=(create) ;;
+    bot) subcommands=(borrar) ;;
+    team) subcommands=(apply) ;;
+    cola|queue) subcommands=(editar ya quitar vaciar) ;;
+    objetivo|goal) subcommands=(iniciar); subcommand_position=4 ;;
+    worktrees) subcommands=(prune) ;;
+    disco|disk) subcommands=(liberar umbral) ;;
+    procesos|processes) subcommands=(parar) ;;
+    bandeja|inbox) subcommands=(leido posponer) ;;
+    paginas) subcommands=(listar leer) ;;
+    recibos) subcommands=(verificar exportar) ;;
+    puntos) subcommands=(deshacer último); subcommand_position=4 ;;
+    notas) subcommands=(diff nueva borrar enviar); subcommand_position=4 ;;
+    service) subcommands=(install enable status uninstall) ;;
+    rutinas) subcommands=(crear activar desactivar borrar ejecutar historial propuestas aceptar rechazar) ;;
+    ronda) subcommands=(config) ;;
+    sugerencias) subcommands=(ver aceptar descartar) ;;
+    borradores) subcommands=(enviar descartar) ;;
+    memoria|memory) subcommands=(ordenar deshacer fijar) ;;
+    skills) subcommands=(ensenar ver nueva importar borrar activar desactivar) ;;
+    boveda|bóveda) subcommands=(listar guardar borrar conceder revocar) ;;
+    secretos) subcommands=(pendientes dar forja motor revocar) ;;
+    api) subcommands=(estado activar desactivar token) ;;
+    webhooks) subcommands=(estado complementos activar desactivar) ;;
+    pasarela|pasarelas) subcommands=(telegram slack discord estado configurar emparejar desemparejar parte quitar) ;;
+    parte) subcommands=(config) ;;
+    uso|usage) subcommands=(limite) ;;
+    *) subcommands=() ;;
+  esac
+  if (( CURRENT == ${subcommand_position:-3} )) && (( ${#subcommands} )); then
+    _describe 'subcomando omabot' subcommands
+  else
+    _arguments '*:argumento: '
+  fi
+}
+_omabot "$@"

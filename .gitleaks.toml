@@ -1,0 +1,7 @@
+title = "Reglas de detección de secretos de omaBOT"
+
+[extend]
+useDefault = true
+
+# No hay excepciones iniciales. Documentar el falso positivo concreto y
+# acotar por regla, ruta y patrón antes de aprobar cada futura excepción.
