@@ -43,6 +43,23 @@ fn main() -> std::process::ExitCode {
         );
         return std::process::ExitCode::FAILURE;
     }
+    // Lo usa el instalador antes de soltar los cerrojos de un perfil que aún no existe.
+    #[cfg(target_os = "linux")]
+    if let [command, path, option, id] = args.as_slice()
+        && command == "installation-profile"
+        && option == "--reservar"
+    {
+        let reserved = uuid::Uuid::parse_str(id)
+            .map_err(anyhow::Error::from)
+            .and_then(|id| omabotd::reserve_installation_profile(std::path::Path::new(path), id));
+        return match reserved {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("No se pudo reservar el perfil nuevo: {error:#}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     if args.first().map(String::as_str) == Some("mcp") {
         omabotd::logging::init_stderr();
         return omabotd::mcp::main(&args[1..]);

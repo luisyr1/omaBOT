@@ -1051,7 +1051,7 @@
               capabilities.includes(CAP_DEV),
               () => toggleCap(CAP_DEV),
               'Programar tareas',
-              'Confirma, empuja y abre el PR de la tarea que le asignen, siempre en su worktree. Nunca fusiona.',
+              'Confirma, empuja y abre el PR de la tarea que le asignen, siempre en su carpeta de trabajo. Nunca fusiona.',
             )}
             {@render toggle(
               capabilities.includes(CAP_WORKER) || capabilities.includes(CAP_DEV),
@@ -1066,7 +1066,7 @@
               capabilities.includes(CAP_REVIEW),
               () => toggleCap(CAP_REVIEW),
               'Revisar PR',
-              'Lee el diff y la CI del PR de otro agente y publica su revisión con su complemento: comenta o pide cambios. Nunca aprueba ni fusiona.',
+              'Lee los cambios y las comprobaciones del PR de otro agente y publica su revisión con su complemento: comenta o pide cambios. Nunca aprueba ni fusiona.',
             )}
             {@render toggle(
               capabilities.includes(CAP_ATTACH_FILE) || capabilities.includes(CAP_COORDINATION),
@@ -1123,7 +1123,7 @@
               capabilities.includes(CAP_BROWSER),
               () => toggleCap(CAP_BROWSER),
               'Navegador aislado',
-              'Usa un perfil propio en Chromium, limitado a los dominios que permita el daemon. Los formularios se aprueban uno a uno.',
+              'Usa un perfil propio en Chromium, limitado a los dominios que permita el servicio de omaBOT. Los formularios se aprueban uno a uno.',
             )}
             {#each usablePlugins as p (p.id)}
               {@render toggle(

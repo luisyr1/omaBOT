@@ -13,7 +13,7 @@
 
 use std::fs::{File, TryLockError};
 use std::future::Future;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -65,6 +65,54 @@ fn claim_installation_profile(dir: &Path, id: uuid::Uuid) -> anyhow::Result<bool
 
 #[cfg(target_os = "linux")]
 const INSTALLATION_CHECK: &str = ".omabot-install-check";
+#[cfg(target_os = "linux")]
+const RESERVED_PROFILE: &str = "el perfil está reservado para la instalación acreditada";
+
+/// Publica un perfil nuevo que solo puede abrir el servicio con esa identidad.
+///
+/// La carpeta aparece de una vez, ya con la marca y el recibo, así que el instalador puede
+/// soltar sus cerrojos antes de que arranque el servicio. Falla si la ruta ya existe.
+#[cfg(target_os = "linux")]
+pub fn reserve_installation_profile(dir: &Path, id: uuid::Uuid) -> anyhow::Result<()> {
+    use omabot_proto::ownership::{MARKER_FILE, create_for_installation};
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let parent = dir
+        .parent()
+        .context("el perfil de instalación no tiene carpeta contenedora")?;
+    std::fs::create_dir_all(parent).context("no se pudo crear la carpeta contenedora")?;
+    // La marca guarda el inodo, que no cambia al renombrar la carpeta.
+    let staging = parent.join(format!(".omabot-reserve-{}", uuid::Uuid::now_v7()));
+    anyhow::ensure!(
+        create_for_installation(&staging, id)?,
+        "la carpeta contenedora del perfil no es privada"
+    );
+    let receipt = staging.join(INSTALLATION_CHECK);
+    let publish = || -> anyhow::Result<()> {
+        let mut file = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&receipt)?;
+        writeln!(file, "{}", id.simple())?;
+        file.sync_all()?;
+        File::open(&staging)?.sync_all()?;
+        renameat_with(CWD, &staging, CWD, dir, RenameFlags::NOREPLACE)
+            .context("no se pudo publicar el perfil reservado")?;
+        Ok(())
+    };
+    if let Err(error) = publish() {
+        // Aún no se publicó: solo contiene lo que se acaba de escribir.
+        let _ = std::fs::remove_file(&receipt);
+        let _ = std::fs::remove_file(staging.join(MARKER_FILE));
+        let _ = std::fs::remove_dir(&staging);
+        return Err(error);
+    }
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
 
 pub(crate) struct ProfileLock(#[cfg(target_os = "linux")] File);
 
@@ -134,7 +182,7 @@ fn check_installation_snapshot(
                 && meta.uid() == uid
                 && meta.nlink() == 1
                 && meta.mode() & 0o777 == 0o600,
-            "el perfil está reservado para la instalación acreditada"
+            "{RESERVED_PROFILE}"
         );
     }
     let mut expected = String::new();
@@ -289,6 +337,18 @@ impl Daemon {
         let tools_socket_path = config.tools_socket_path();
         // El mismo uid que tendrán los sockets que se creen.
         let uid = rustix::process::geteuid().as_raw();
+        // Sin tomar ningún cerrojo: uno momentáneo bastaría para que fallara el arranque del
+        // servicio al que se reserva el perfil. Se vuelve a comprobar con el cerrojo tomado.
+        #[cfg(target_os = "linux")]
+        anyhow::ensure!(
+            installation.is_some()
+                || config
+                    .data_dir
+                    .join(INSTALLATION_CHECK)
+                    .symlink_metadata()
+                    .is_err(),
+            "{RESERVED_PROFILE}"
+        );
         let dir = socket_path
             .parent()
             .context("la ruta del socket no está en ninguna carpeta; cambia OMABOT_SOCKET")?;
@@ -306,17 +366,15 @@ impl Daemon {
         let created = if let Some(id) = installation {
             claim_installation_profile(&config.data_dir, id)?
         } else {
-            if let Err(error) = omabot_proto::ownership::create_for_new_directory(&config.data_dir)
-            {
-                tracing::warn!(
-                    "no se pudo escribir la marca de propiedad de la carpeta de datos: {error}"
-                );
+            match omabot_proto::ownership::create_for_new_directory(&config.data_dir) {
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        "no se pudo escribir la marca de propiedad de la carpeta de datos: {error}"
+                    );
+                }
             }
-            with_data_directory_context(
-                std::fs::create_dir_all(&config.data_dir),
-                "crear la carpeta de datos",
-                "comprueba los permisos de la carpeta contenedora o elige otra ubicación para los datos",
-            )?;
+            create_private_data_dir(&config.data_dir)?;
             false
         };
         #[cfg(not(target_os = "linux"))]
@@ -733,6 +791,16 @@ fn data_directory_error(failure: &str, action: &str) -> String {
     format!("No se pudo {failure}; {action}.")
 }
 
+fn create_private_data_dir(dir: &Path) -> anyhow::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    with_data_directory_context(
+        builder.create(dir),
+        "crear la carpeta de datos",
+        "comprueba los permisos de la carpeta contenedora o elige otra ubicación para los datos",
+    )
+}
+
 fn with_data_directory_context<T, E>(
     result: Result<T, E>,
     failure: &str,
@@ -1031,6 +1099,18 @@ async fn handle_conn(
         // Quitar algo de la bandeja también es cosa de la persona (#537).
         if let Request::DismissAttention { key } = &msg.req {
             let reply = hub.dismiss_attention_from(conn.conn_id, key);
+            let line = to_line(&ServerMessage::Reply { id: msg.id, reply });
+            let _ = out_tx.send(line).await;
+            continue;
+        }
+        if matches!(&msg.req, Request::ClearAttention) {
+            let reply = hub.clear_attention_from(conn.conn_id);
+            let line = to_line(&ServerMessage::Reply { id: msg.id, reply });
+            let _ = out_tx.send(line).await;
+            continue;
+        }
+        if let Request::RestoreAttention { keys } = &msg.req {
+            let reply = hub.restore_attention_from(conn.conn_id, keys);
             let line = to_line(&ServerMessage::Reply { id: msg.id, reply });
             let _ = out_tx.send(line).await;
             continue;
@@ -1420,6 +1500,52 @@ mod tests {
         assert!(!config.data_dir.exists());
     }
 
+    #[tokio::test]
+    async fn newly_created_data_directory_has_private_permissions() {
+        let dir = tempfile::Builder::new()
+            .prefix("ob-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let mut config = Config::from_env().unwrap();
+        config.socket_path = dir.path().join("omabotd.sock");
+        config.data_dir = dir.path().join("data");
+
+        let daemon = Daemon::bind(config.clone()).unwrap();
+        drop(daemon);
+
+        assert_eq!(
+            config.data_dir.metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(
+            config
+                .data_dir
+                .join(omabot_proto::ownership::MARKER_FILE)
+                .is_file()
+        );
+    }
+
+    #[tokio::test]
+    async fn existing_data_directory_permissions_are_preserved() {
+        let dir = tempfile::Builder::new()
+            .prefix("ob-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let mut config = Config::from_env().unwrap();
+        config.socket_path = dir.path().join("omabotd.sock");
+        config.data_dir = dir.path().join("data");
+        std::fs::create_dir(&config.data_dir).unwrap();
+        std::fs::set_permissions(&config.data_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+
+        let daemon = Daemon::bind(config.clone()).unwrap();
+        drop(daemon);
+
+        assert_eq!(
+            config.data_dir.metadata().unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+    }
+
     /// Lo que hace `omabot uninstall --purge`, con un daemon que usa otro socket.
     #[test]
     fn a_reserved_data_directory_stops_the_start_before_opening_the_database() {
@@ -1463,6 +1589,53 @@ mod tests {
         assert!(claim_installation_profile(&data, id).unwrap());
         assert!(!claim_installation_profile(&data, id).unwrap());
         assert!(claim_installation_profile(&data, uuid::Uuid::now_v7()).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_reserved_new_profile_only_opens_for_its_installation() {
+        let dir = tempfile::Builder::new()
+            .prefix("ob-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let mut config = Config::from_env().unwrap();
+        config.socket_path = dir.path().join("run/omabotd.sock");
+        config.data_dir = dir.path().join("share/data");
+        let id = uuid::Uuid::now_v7();
+        reserve_installation_profile(&config.data_dir, id).unwrap();
+        let receipt = config.data_dir.join(INSTALLATION_CHECK);
+        assert_eq!(config.data_dir.metadata().unwrap().mode() & 0o777, 0o700);
+        assert_eq!(receipt.metadata().unwrap().mode() & 0o777, 0o600);
+
+        // Ninguna otra instancia lo abre, ni toma un cerrojo que estorbe al servicio.
+        let mut other = config.clone();
+        other.socket_path = dir.path().join("other/omabotd.sock");
+        let error = Daemon::bind(other.clone()).err().unwrap();
+        assert!(error.to_string().contains("reservado"), "{error:#}");
+        assert!(!other.socket_path.parent().unwrap().exists());
+        let error = Daemon::bind_with_installation(other, Some(uuid::Uuid::now_v7()))
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("no pertenece"), "{error:#}");
+        assert!(!config.data_dir.join(omabot_store::DB_FILE).exists());
+        assert!(receipt.is_file());
+
+        let daemon = Daemon::bind_with_installation(config.clone(), Some(id)).unwrap();
+        assert!(!receipt.exists());
+        assert!(config.data_dir.join(omabot_store::DB_FILE).is_file());
+        drop(daemon);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reserving_a_profile_never_replaces_an_existing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+
+        assert!(reserve_installation_profile(&data, uuid::Uuid::now_v7()).is_err());
+        assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[cfg(target_os = "linux")]
@@ -1577,27 +1750,24 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn marked_directory_mode_matches_store_creation() {
+    fn marked_directory_is_private_and_parent_is_untouched() {
         use std::os::unix::fs::MetadataExt;
 
         let dir = tempfile::tempdir().unwrap();
         let marked = dir.path().join("marked-parent/data");
-        let reference = dir.path().join("reference-parent/data");
-
         std::fs::create_dir_all(marked.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(reference.parent().unwrap()).unwrap();
-        assert!(omabot_proto::ownership::create_for_new_directory(&marked).unwrap());
-        omabot_store::Store::open(&marked).unwrap();
-        omabot_store::Store::open(&reference).unwrap();
+        let parent_mode = std::fs::metadata(marked.parent().unwrap()).unwrap().mode() & 0o777;
 
-        for path in [marked.parent().unwrap(), marked.as_path()] {
-            let relative = path.strip_prefix(dir.path().join("marked-parent")).unwrap();
-            let reference_path = dir.path().join("reference-parent").join(relative);
-            assert_eq!(
-                std::fs::metadata(path).unwrap().mode() & 0o777,
-                std::fs::metadata(reference_path).unwrap().mode() & 0o777
-            );
-        }
+        assert!(omabot_proto::ownership::create_for_new_directory(&marked).unwrap());
+        assert_eq!(std::fs::metadata(&marked).unwrap().mode() & 0o777, 0o700);
+
+        omabot_store::Store::open(&marked).unwrap();
+
+        assert_eq!(std::fs::metadata(&marked).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(
+            std::fs::metadata(marked.parent().unwrap()).unwrap().mode() & 0o777,
+            parent_mode
+        );
     }
 
     #[cfg(target_os = "linux")]

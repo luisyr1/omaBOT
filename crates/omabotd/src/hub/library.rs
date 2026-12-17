@@ -3,7 +3,6 @@
 use std::collections::HashSet;
 use std::fs::{File, Metadata};
 use std::io::{Read, Seek, SeekFrom};
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -14,7 +13,7 @@ use omabot_proto::{
     MAX_DOWNLOAD_CHUNK, MessageId, Reply,
 };
 use rustix::fd::OwnedFd;
-use rustix::fs::{CWD, Dir, FileType, Mode, OFlags, ResolveFlags, fstat, openat2};
+use rustix::fs::{Dir, FileType, Mode, OFlags, fstat};
 
 use super::{Failure, Hub, bad, not_found};
 
@@ -93,7 +92,7 @@ impl Root {
                 if self.check(&path).is_err() {
                     continue;
                 }
-                let Ok(fd) = below(&root, &path, OFlags::PATH) else {
+                let Ok(fd) = below(&root, &path, crate::anchored::PATH) else {
                     continue;
                 };
                 let Ok(stat) = fstat(&fd) else { continue };
@@ -180,39 +179,26 @@ fn below(root: &OwnedFd, path: &str, flags: OFlags) -> rustix::io::Result<OwnedF
 }
 
 pub(crate) fn open_root(path: &Path) -> Result<OwnedFd, Failure> {
-    openat2(
-        CWD,
-        path,
-        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-        ResolveFlags::NO_SYMLINKS,
-    )
-    .map_err(path_error)
+    crate::anchored::open_dir_no_symlinks(path).map_err(path_error)
 }
 
+/// Sin salir de `root`, sin enlaces y sin cruzar montajes (ver [`crate::anchored`]).
 pub(crate) fn resolve_below(
     root: &OwnedFd,
     path: &Path,
     flags: OFlags,
 ) -> rustix::io::Result<OwnedFd> {
-    openat2(
-        root,
-        path,
-        flags | OFlags::CLOEXEC,
-        Mode::empty(),
-        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
-    )
+    crate::anchored::open_below(root, path, flags, Mode::empty())
 }
 
 pub(crate) fn open_regular_below(root: &OwnedFd, path: &Path) -> Result<File, Failure> {
-    let fd = resolve_below(root, path, OFlags::PATH).map_err(path_error)?;
+    let fd = resolve_below(root, path, crate::anchored::PATH).map_err(path_error)?;
     let stat = fstat(&fd).map_err(path_error)?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile || stat.st_nlink != 1 {
         return Err(forbidden_path());
     }
-    // O_PATH no activa dispositivos ni bloquea en tuberías. Se lee el mismo
-    // inodo que se comprobó, aunque el nombre se sustituya después.
-    File::open(format!("/proc/self/fd/{}", fd.as_raw_fd())).map_err(|_| forbidden_path())
+    // Se lee el mismo inodo que se comprobó, aunque el nombre se sustituya después.
+    crate::anchored::reopen_for_read(&fd).map_err(|_| forbidden_path())
 }
 
 fn revision(meta: &Metadata) -> String {

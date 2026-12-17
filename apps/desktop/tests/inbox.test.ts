@@ -354,7 +354,13 @@ test('una tarea fallida dice quién, por qué, qué queda y cómo seguir sin cre
   assert.ok(long.endsWith('…»') && long.length < 360, long);
   // Sin principal no hay botón: se dice a quién pedírselo sin prometer el mensaje preparado.
   const alone = failedTaskGuide('Redactor', R, task, undefined, failed, 'ok');
-  assert.ok(alone.next.includes('el bot principal') && !alone.next.includes('Pedírselo'), alone.next);
+  assert.equal(alone.next, 'Para seguir, pídele al bot principal que la reintente (la misma tarea, sin crear otra) o que se la encargue a otro bot.');
+  assert.ok(!alone.next.includes('Pedírselo'), alone.next);
+  // Con principal con nombre, la frase usa el nombre y no la reserva.
+  assert.equal(guide.next.includes('pídele a Coordi que la reintente'), true, guide.next);
+  assert.equal(guide.next.includes('el bot principal'), false, guide.next);
+  // Ninguna variante deja «a el» ni «a la» seguido de «bot principal».
+  assert.equal(/\ba el bot principal\b/.test(alone.next), false, alone.next);
 });
 
 test('preparar el mensaje para el principal no pisa ni mezcla trabajo a medias (#760)', () => {

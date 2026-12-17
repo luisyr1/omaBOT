@@ -45,7 +45,7 @@
 </script>
 
 {#if task.pr_number}
-  <span role="status">CI · {status.label}</span>
+  <span role="status">Comprobaciones · {status.label}</span>
   {#if status.canRetry}
     <button type="button" class="btn" aria-label={`Reintentar consulta de controles del PR #${task.pr_number}`}
       onclick={() => retry++}>Reintentar</button>

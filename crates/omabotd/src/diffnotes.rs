@@ -42,7 +42,13 @@ fn run_diff(c: Command) -> Result<Vec<u8>, String> {
 }
 
 fn raw_output(out: std::io::Result<std::process::Output>) -> Result<Vec<u8>, String> {
-    let out = out.map_err(|e| format!("no se pudo ejecutar git: {e}"))?;
+    let out = out.map_err(|e| {
+        if e.raw_os_error() == Some(libc::E2BIG) {
+            "no se pudo ejecutar git: los argumentos y el entorno superan el límite del sistema; reduce las rutas o el tamaño del entorno".to_owned()
+        } else {
+            format!("no se pudo ejecutar git: {e}")
+        }
+    })?;
     if out.status.success() {
         Ok(out.stdout)
     } else {
@@ -610,6 +616,15 @@ mod tests {
             .iter()
             .find(|f| f.path == path)
             .unwrap_or_else(|| panic!("sin {path}: {:?}", d.files))
+    }
+
+    #[test]
+    fn reports_argument_limit_when_git_cannot_be_spawned() {
+        // En Linux, un valor de entorno individual mayor que MAX_ARG_STRLEN reproduce E2BIG.
+        let mut command = Command::new("true");
+        command.env("OMABOT_TEST_LARGE_ENV", "x".repeat(200 * 1024));
+        let error = raw_output(command.output()).unwrap_err();
+        assert!(error.contains("argumentos y el entorno superan el límite del sistema"));
     }
 
     #[test]

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Command;
@@ -20,8 +20,21 @@ const ID: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const DATA: &str = "bots=a,b\nconversaciones=1,2,3\nencargo=pendiente\n";
 
 fn executable(path: &Path, body: &str) {
-    fs::write(path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin
+        .write_all(format!("#!/bin/sh\nset -eu\n{body}\n").as_bytes())
+        .unwrap();
+    drop(stdin);
+    assert!(
+        child.wait().unwrap().success(),
+        "no se pudo escribir el guion"
+    );
 }
 
 fn fixture(case: &str) -> tempfile::TempDir {

@@ -50,11 +50,11 @@ const shown = (r: MergeReadiness, id: string) => {
 
 test('CI: cada estado con su tono, y sin inventar trabajos', () => {
   const cases: [MergeCi, string, string][] = [
-    ['success', 'ok', 'CI en verde'],
-    ['pending', 'warn', 'CI en curso'],
-    ['failure', 'bad', 'CI en rojo'],
-    ['no_checks', 'warn', 'Sin checks'],
-    ['unknown', 'none', 'CI'],
+    ['success', 'ok', 'Comprobaciones en verde'],
+    ['pending', 'warn', 'Comprobaciones en curso'],
+    ['failure', 'bad', 'Comprobaciones en rojo'],
+    ['no_checks', 'warn', 'Sin comprobaciones'],
+    ['unknown', 'none', 'Comprobaciones'],
   ];
   for (const [ci, tone, title] of cases) {
     const b = box(ready({ ci }), 'ci')!;
@@ -214,17 +214,17 @@ test('cada tono tiene un icono de forma distinta y un texto para lector', () => 
 });
 
 test('chapas de la fila compacta', () => {
-  assert.deepEqual(compactChips(ready()).map((c) => c.text), ['CI ✓', 'Revisión: sin datos', 'Sin conflictos ✓', 'Limitaciones: sin datos']);
+  assert.deepEqual(compactChips(ready()).map((c) => c.text), ['Comprobaciones ✓', 'Revisión: sin datos', 'Sin conflictos ✓', 'Limitaciones: sin datos']);
   assert.deepEqual(
     compactChips(ready({ ci: 'pending', changes_requested: true, limitations: 2 })).map((c) => [c.text, c.tone]),
     [
-      ['CI en curso', 'warn'],
+      ['Comprobaciones en curso', 'warn'],
       ['Cambios pedidos', 'bad'],
       ['Sin conflictos ✓', 'ok'],
       ['2 limitaciones', 'warn'],
     ],
   );
-  assert.equal(compactChips(null)[0].text, 'CI: sin datos');
+  assert.equal(compactChips(null)[0].text, 'Comprobaciones: sin datos');
   const chips = compactChips(ready({ review_count: 0, limitations: 0 }));
   assert.deepEqual([chips[1].text, chips[3].text], ['Sin revisión', 'Sin limitaciones ✓']);
 });

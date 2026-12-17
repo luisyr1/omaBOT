@@ -16,7 +16,7 @@ export function keyringSaveError(status: string | undefined) {
         'Tras la instalación, cierra la sesión gráfica, vuelve a entrar e inténtalo de nuevo.',
       ].join('\n');
     case 'no_dbus':
-      return 'El daemon no puede conectar con D-Bus de usuario. Cierra la sesión gráfica y vuelve a entrar con el mismo usuario. Comprueba el bus con busctl --user list.';
+      return 'El servicio de omaBOT no puede conectar con D-Bus de usuario. Cierra la sesión gráfica y vuelve a entrar con el mismo usuario. Comprueba el bus con busctl --user list.';
     case 'locked':
       return 'El llavero está bloqueado. Abre el gestor del llavero (Seahorse si usas GNOME Keyring). Desbloquea la colección de omaBOT o, para una clave nueva, la predeterminada. Vuelve a intentarlo.';
     case 'no_collection':
@@ -26,7 +26,7 @@ export function keyringSaveError(status: string | undefined) {
     case 'timeout':
       return 'El llavero no respondió a tiempo. Cierra cualquier diálogo pendiente del llavero. Comprueba en el gestor del llavero si está bloqueado y desbloquéalo si hace falta. Vuelve a intentarlo.';
     case 'temporary_backend':
-      return 'El daemon usa el almacén temporal en memoria. Usa el llavero del sistema fuera del modo de pruebas.';
+      return 'El servicio de omaBOT usa el almacén temporal en memoria. Usa el llavero del sistema fuera del modo de pruebas.';
     case 'other':
       return 'No se pudo acceder al llavero. Comprueba el proveedor desde la sesión gráfica con busctl --user status org.freedesktop.secrets.';
     default:

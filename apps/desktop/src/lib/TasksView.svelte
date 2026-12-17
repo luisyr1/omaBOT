@@ -269,7 +269,7 @@
     tab === 'terminal' && !(selectedTask?.worktree_path || selectedBot) ? 'activity' : tab,
   );
   const titles: Record<Tab, string> = {
-    activity: 'Actividad de la tarea', files: 'Ficheros de la tarea', diff: 'Diff de la tarea', checkpoints: 'Puntos de control de la tarea',
+    activity: 'Actividad de la tarea', files: 'Ficheros de la tarea', diff: 'Cambios de la tarea', checkpoints: 'Puntos de control de la tarea',
     terminal: 'Terminal de la tarea', merge: 'PR de la tarea',
   };
 
@@ -364,7 +364,7 @@
                 <button
                   class="ready"
                   title={t.state === 'failed'
-                    ? 'Conserva el PR y el worktree, reinicia los intentos y avisa al bot'
+                    ? 'Conserva el PR y la carpeta de trabajo, reinicia los intentos y avisa al bot'
                     : 'Vuelve a «en curso» y su bot sigue donde lo dejó'}
                   disabled={!store.connected}
                   onclick={(e) => {
@@ -390,7 +390,7 @@
           {/each}
     {/snippet}
     {#if !store.connected && !store.tasks.length}
-      <p class="board-message" role="status">Conéctate con el daemon para cargar las tareas del equipo.</p>
+      <p class="board-message" role="status">Conéctate con el servicio de omaBOT para cargar las tareas del equipo.</p>
     {:else if (store.taskLoadState === 'loading' || (store.taskLoadState === 'idle' && store.connected)) && !store.tasks.length}
       <p class="board-message" role="status">Cargando las tareas del equipo…</p>
     {:else if store.taskLoadState === 'error' && !store.tasks.length}

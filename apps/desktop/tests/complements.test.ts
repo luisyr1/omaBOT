@@ -25,6 +25,13 @@ for (const query of ['correo', 'email', 'buzón', 'buzon', 'Correos', 'enviar un
   });
 }
 
+test('«Preparar mi mañana» devuelve Gmail y Outlook al mismo nivel', () => {
+  const query = 'Preparar mi mañana';
+  assert.deepEqual(ids({ query }), ['gmail', 'outlook', 'calendar']);
+  assert.equal(entry('gmail').category, entry('outlook').category);
+  assert.equal(entry('gmail').route, entry('outlook').route);
+});
+
 test('las tareas de la issue encuentran sus complementos', () => {
   assert.deepEqual(ids({ query: 'preparar una reunión' }), ['gmail', 'outlook', 'calendar']);
   assert.deepEqual(ids({ query: 'campaña' }), ['campaigns']);

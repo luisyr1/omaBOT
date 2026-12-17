@@ -1633,7 +1633,7 @@ if ((complete)); then
     fi
     if [[ -n "$guard_pid" ]]; then
       if ((restarting_previous && was_active)); then
-        release_profile_guard arrancar || return 1
+        release_profile_guard "arrancar $installation_id" || return 1
       else
         release_profile_guard fin || return 1
       fi
@@ -1770,7 +1770,8 @@ if ((complete)); then
       systemd 15s reset-failed omabotd.service
     fi
     start_attempted=1
-    release_profile_guard arrancar
+    # Antes de soltar los cerrojos, la guarda deja el perfil reservado para esta identidad.
+    release_profile_guard "arrancar $installation_id"
     printf 'arranque_autorizado\n' >> "$operation_dir/recovery"
     start_authorized=1
     unblock_start

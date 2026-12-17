@@ -12,6 +12,70 @@ use uuid::Uuid;
 use super::{After, Hub, TurnId, TurnStatus, lock};
 
 #[tokio::test]
+async fn missing_engine_executable_has_a_clear_message_and_fake_engine_starts() {
+    let hub = Hub::for_tests();
+    let missing = omabot_engines::GrokEngine::new(omabot_engines::GrokConfig {
+        program: std::env::temp_dir()
+            .join("omaBOT-ejecutable-ficticio-ausente")
+            .join("grok"),
+        ..Default::default()
+    });
+    let error = match hub.start_engine_turn(&missing, Turn::default(), None).await {
+        Ok(_) => panic!("el ejecutable ficticio no debería iniciarse"),
+        Err(error) => error,
+    };
+    assert_eq!(
+        error,
+        "El servicio no encuentra esta IA. Consulta la guía de instalación o revisa Ajustes → Motores."
+    );
+    assert!(!error.contains("os error"));
+    assert!(!error.contains("/home/"));
+
+    let started = hub
+        .start_engine_turn(&omabot_engines::FakeEngine::new(), Turn::default(), None)
+        .await;
+    assert!(started.is_ok());
+}
+
+#[tokio::test]
+async fn missing_working_directory_keeps_its_spawn_error() {
+    let hub = Hub::for_tests();
+    struct MissingSpawn;
+    impl Engine for MissingSpawn {
+        fn name(&self) -> &'static str {
+            "grok"
+        }
+
+        fn start(
+            &self,
+            _turn: Turn,
+        ) -> omabot_engines::BoxFuture<'_, Result<EngineStream, EngineError>> {
+            Box::pin(async {
+                Err(EngineError::Spawn(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "detalle de prueba",
+                )))
+            })
+        }
+    }
+    let turn = Turn {
+        cwd: Some(
+            std::env::temp_dir()
+                .join("omaBOT-directorio-ficticio-ausente")
+                .join("proyecto"),
+        ),
+        ..Default::default()
+    };
+    let error = match hub.start_engine_turn(&MissingSpawn, turn, None).await {
+        Ok(_) => panic!("el turno con directorio ausente no debería iniciarse"),
+        Err(error) => error,
+    };
+    assert!(error.contains("falta el directorio de trabajo"), "{error}");
+    assert!(error.contains("detalle de prueba"), "{error}");
+    assert!(!error.contains("no encuentra esta IA"));
+}
+
+#[tokio::test]
 async fn overlapping_engine_key_updates_are_rejected_and_timeout_allows_retry() {
     use crate::secrets::{MemoryStore, Result, SecretError, SecretStore};
     use omabot_proto::{ErrorCode, KeyringStatus, SecretString};

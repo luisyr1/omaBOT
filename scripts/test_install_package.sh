@@ -196,7 +196,8 @@ case "$1" in
     ;;
   daemon-reload)
     if [[ ${SIM_SHORT_GUARD:-} && $(cat "$SIM_FAILURE" 2>/dev/null || true) == publicacion ]]; then
-      sleep 2
+      # Pausa real: tiene que durar más que el plazo de SIM_SHORT_GUARD.
+      "$SIM_REAL_SLEEP" 2
       for suffix in .lock .mcp.lock; do
         if flock -n "$XDG_RUNTIME_DIR/omabot/omabotd.sock$suffix" true; then
           echo "Se perdió un cerrojo" >&2
@@ -218,6 +219,19 @@ case "$1" in
     if sim-bloqueado; then exit 0; fi
     # Como systemd, iniciar una unidad ya activa conserva su proceso.
     if [[ -s "$SIM_STATE" ]]; then exit 0; fi
+    # Traspaso: la guarda ya ha terminado y el daemon del servicio aún no existe.
+    if [[ -n ${SIM_RIVAL_DAEMON:-} ]]; then
+      rival_status=0
+      (
+        cd -- "$SIM_RIVAL_DIR"
+        OMABOT_DATA_DIR="$XDG_DATA_HOME/omabot" OMABOT_SOCKET="$SIM_RIVAL_DIR/rival.sock" \
+          OMABOT_ENGINE=fake OMABOT_LOG_SINK=stderr XDG_CONFIG_HOME="$SIM_RIVAL_DIR/config" \
+          XDG_RUNTIME_DIR="$SIM_RIVAL_DIR/run" XDG_STATE_HOME="$SIM_RIVAL_DIR/state" \
+          timeout --kill-after=1s 5s "$SIM_RIVAL_DAEMON"
+      ) 9<&- </dev/null > "$SIM_RIVAL_DIR/log" 2>&1 || rival_status=$?
+      echo "$rival_status" > "$SIM_RIVAL_DIR/status"
+      stat -c %n "$XDG_DATA_HOME/omabot/"omabot.sqlite* > "$SIM_RIVAL_DIR/bases" 2>/dev/null || true
+    fi
     touch "$SIM_STARTED"
     [[ ! -e "$SIM_FAILED" ]]
     identity=$(sed -n 's/^Environment=OMABOT_INSTALLATION_ID=//p' "$SIM_UNIT")
@@ -231,7 +245,7 @@ case "$1" in
     chmod 700 -- "$XDG_DATA_HOME/omabot"
     version=$("$HOME/.local/bin/omabot" --version)
     failure=$(cat "$SIM_FAILURE" 2>/dev/null || true)
-    if [[ "$version" == 'omabot 1.1.0' && "$failure" == antes-de-migrar ]]; then
+    if [[ "$version" == 'omabot 1.1.0' && "$failure" == antes-de-migrar || "$failure" == sin-abrir ]]; then
       exit 1
     fi
     rm -f -- "$XDG_DATA_HOME/omabot/.omabot-install-check"
@@ -321,6 +335,7 @@ cat > "$tmp/daemon.c" <<'EOF'
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -346,6 +361,27 @@ int main(int argc, char **argv) {
         fclose(marker);
         if (matched != 1 || strlen(id) != 32) return 1;
         printf("%s %d\n", id, SCHEMA);
+        return 0;
+    }
+    if (argc == 5 && !strcmp(argv[1], "installation-profile") && !strcmp(argv[3], "--reservar")) {
+        const char *names[] = {".sim-installation", ".omabot-install-check"};
+        char path[4096];
+        int n = snprintf(path, sizeof path, "%s", argv[2]);
+        if (n < 0 || (size_t)n >= sizeof path) return 1;
+        char *name = strrchr(path, '/');
+        if (!name) return 1;
+        *name = '\0';
+        mkdir(path, 0700);
+        if (mkdir(argv[2], 0700)) return 1;
+        umask(077);
+        for (int i = 0; i < 2; i++) {
+            n = snprintf(path, sizeof path, "%s/%s", argv[2], names[i]);
+            if (n < 0 || (size_t)n >= sizeof path) return 1;
+            FILE *file = fopen(path, "w");
+            if (!file) return 1;
+            fprintf(file, "%s\n", argv[4]);
+            if (fclose(file)) return 1;
+        }
         return 0;
     }
     if (!getenv("SIM_DAEMON")) {
@@ -622,6 +658,16 @@ PY
   fi
   exit 0
 fi
+# El instalador sondea el servicio cada 1 s y los bots cada 2 s. Aquí se acortan esas pausas:
+# el número de sondeos no se comprueba y los plazos del instalador siguen siendo los reales.
+export SIM_REAL_SLEEP
+SIM_REAL_SLEEP=$(command -v sleep)
+cat > "$tmp/tools/sleep" <<'EOF'
+#!/bin/sh
+case "$*" in 1|2) set -- .2 ;; esac
+exec "$SIM_REAL_SLEEP" "$@"
+EOF
+chmod +x "$tmp/tools/sleep"
 # Dos partes independientes, cada una con su paquete y su perfil. Sin argumento van seguidas.
 part=${1:-todo}
 case "$part" in todo|instalacion|recuperacion) ;; *) exit 2 ;; esac
@@ -969,6 +1015,59 @@ fi
 [[ $part != instalacion ]] || exit 0
 
 # Parte «recuperacion»: perfiles ajenos, cortes, reversiones y actualización entre versiones.
+phase traspaso
+# Otro daemon real intenta abrir el perfil entre el fin de la guarda y el arranque del servicio.
+target_dir=${CARGO_TARGET_DIR:-"$repo/target"}
+real_daemon=$(realpath -- "$target_dir/debug/omabotd")
+[[ -x "$real_daemon" ]]
+install_with_rival() {
+  export SIM_RIVAL_DIR="$tmp/rival-$1"
+  mkdir -m 700 "$SIM_RIVAL_DIR"
+  SIM_RIVAL_DAEMON="$real_daemon" "${installer[@]}" --yes > "$SIM_RIVAL_DIR/instalador.log" 2>&1 || {
+    cat "$SIM_RIVAL_DIR/instalador.log" "$SIM_RIVAL_DIR/log"
+    exit 1
+  }
+  # Se retira por sí solo, sin llegar a pedir ningún cerrojo.
+  [[ $(cat "$SIM_RIVAL_DIR/status") == 1 && ! -e "$SIM_RIVAL_DIR/rival.sock.lock" ]] &&
+    grep -Fq 'el perfil está reservado para la instalación acreditada' "$SIM_RIVAL_DIR/log" || {
+    cat "$SIM_RIVAL_DIR/log"
+    exit 1
+  }
+  [[ -s "$SIM_STATE" && -e "$SIM_ENABLED" && ! -e "$data/.omabot-install-check" ]]
+}
+# Perfil nuevo: no puede crearlo ni abrir una base en él.
+install_with_rival nuevo
+[[ ! -s "$SIM_RIVAL_DIR/bases" ]]
+systemctl --user stop omabotd.service
+"${installer[@]}" --uninstall --yes
+# Perfil conservado con un esquema anterior: no puede migrarlo.
+python3 -c 'import sqlite3,sys; sqlite3.connect(sys.argv[1]).execute("PRAGMA user_version=50")' "$data/omabot.sqlite"
+db_before=$(sha256sum "$data/omabot.sqlite")
+install_with_rival conservado
+[[ $(cat "$SIM_RIVAL_DIR/bases") == "$data/omabot.sqlite" ]]
+[[ $(sha256sum "$data/omabot.sqlite") == "$db_before" ]]
+systemctl --user stop omabotd.service
+"${installer[@]}" --uninstall --yes
+rm -rf -- "$data" "$data".copia-reinstalacion-*
+
+phase reserva-interrumpida
+# El servicio no llega a abrir el perfil reservado: retirar y reinstalar sigue funcionando.
+printf 'sin-abrir\n' > "$SIM_FAILURE"
+if "${installer[@]}" --yes > "$tmp/sin-abrir.log" 2>&1; then exit 1; fi
+[[ -f "$data/.omabot-install-check" && ! -e "$data/omabot.sqlite" && ! -e "$SIM_STATE" ]]
+[[ $(stat -c %a "$data") == 700 && $(stat -c %a "$data/.omabot-install-check") == 600 ]]
+identity=$(cat "$data/.omabot-install-check")
+rm -- "$SIM_FAILURE"
+operation=("$HOME"/.local/bin/.omabot-install.*/)
+mv -- "${operation[0]%/}" "$tmp/registro-sin-abrir"
+"${installer[@]}" --uninstall --yes
+"${installer[@]}" --yes
+grep -Fxq "Environment=OMABOT_INSTALLATION_ID=$identity" "$SIM_UNIT"
+[[ -s "$SIM_STATE" && ! -e "$data/.omabot-install-check" ]]
+systemctl --user stop omabotd.service
+"${installer[@]}" --uninstall --yes
+rm -rf -- "$data"
+
 phase perfil
 # Una carpeta sin marca válida no se toca, incluso sin unidad.
 mkdir -p "$XDG_DATA_HOME/omabot"
@@ -1217,8 +1316,6 @@ phase fallo-real-tras-migrar
 # Si el sandbox impide bind(2), se verifica el fallo de socket tras confirmar la migración.
 real_data="$tmp/real-data"
 real_socket="$tmp/real.sock"
-target_dir=${CARGO_TARGET_DIR:-"$repo/target"}
-real_daemon="$target_dir/debug/omabotd"
 mkdir -m 700 -- "$real_data"
 read -r real_identity previous_schema latest_schema < <(python3 - "$real_data" "$repo" <<'PY'
 import os
@@ -1258,7 +1355,6 @@ db.close()
 print(identity, previous_schema, latest_schema)
 PY
 )
-[[ -x "$real_daemon" ]]
 coproc REAL_GUARD {
   python3 -B "$repo/packaging/systemd/restore-install-backup.py" \
     proteger "$real_data" "$real_socket" "$real_daemon" "$real_identity" "" \
@@ -1269,7 +1365,7 @@ read -r guard_state guard_identity <&"${REAL_GUARD[0]}"
 IFS= read -r -d '' migration_backup <&"${REAL_GUARD[0]}"
 IFS= read -r -d '' backup_schema <&"${REAL_GUARD[0]}"
 [[ -n "$migration_backup" && "$backup_schema" == "$previous_schema" ]]
-printf 'arrancar\n' >&"${REAL_GUARD[1]}"
+printf 'arrancar %s\n' "$real_identity" >&"${REAL_GUARD[1]}"
 wait "$REAL_GUARD_PID"
 (
   cd -- "$tmp"

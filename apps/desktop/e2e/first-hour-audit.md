@@ -109,7 +109,7 @@ informe y el enlace al chat del principal; con una tarea elegida en estrecho se 
 entradilla y la tarjeta se lleva a la vista. Una tarea sin PR con el informe entregado sale de
 «En curso» a la sección «Entregadas» («informe por revisar» hasta abrir su resultado, luego
 «informe visto»; la cabecera dice «N por revisar» o «Todo visto»), solo en la app: el daemon la
-sigue teniendo en curso. Sin PR no se muestra «CI · Sin datos»; con PR, la CI sigue.
+sigue teniendo en curso. Sin PR no se muestra «Comprobaciones · Sin datos»; con PR, las comprobaciones siguen.
 
 El caso de arranque vacío de Tareas se audita además en `tests/tasks-live.browser.ts`, con la
 `App.svelte` real y datos ficticios del puente Tauri. Recorre siempre ambos anchos (1280×800 y

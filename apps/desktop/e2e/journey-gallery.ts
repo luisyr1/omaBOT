@@ -573,7 +573,7 @@ async function attention() {
 }
 
 /**
- * «PR listo»: dos tareas esperando que se integren. La de Redactor cambia de cabecera con
+ * «PR listo»: dos tareas con «Espera tu aprobación». La de Redactor cambia de cabecera con
  * `pushPr(...)`; la otra solo está para comprobar que la bandeja no salta a ella. Como el daemon, la
  * clave del aviso lleva la cabecera y `approve_merge` se niega si la aprobada ya no es la del PR.
  */
@@ -777,7 +777,7 @@ let taskFailed = false;
 const failedItem = () => {
   const bot = tasks.find(({ id }) => id === TASK_ID)?.assigned_bot_id ?? redactor.id;
   return {
-    key: `task_failed:${TASK_ID}`, kind: 'task_failed', title: 'Tarea fallida: Resumir la reunión de ayer', bot_id: bot,
+    key: `task_failed:${TASK_ID}:1:1`, kind: 'task_failed', title: 'Tarea fallida: Resumir la reunión de ayer', bot_id: bot,
     channel_id: bots.find(({ id }) => id === bot)?.channel_id, task_id: TASK_ID, ref_id: TASK_ID, urgency: 'normal',
     created_at_ms: Math.max(Date.now() - 60_000, clock),
   };

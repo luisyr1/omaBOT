@@ -29,18 +29,18 @@
   let thresholdPct = $state('');
 
   const ITEM_LABEL: Record<DiskItemKind, string> = {
-    worktrees: 'Worktrees de tareas',
+    worktrees: 'Carpetas de trabajo de tareas',
     checkpoints: 'Puntos de control (tamaño lógico)',
     targets: 'de ellos, compilaciones (target/)',
     archive: 'Parches archivados',
-    logs: 'Logs del daemon',
+    logs: 'Logs del servicio de omaBOT',
     data: 'Resto de datos de omaBOT',
     other: 'Otros',
   };
   const KIND_LABEL: Record<string, string> = {
     turn: 'turno',
     job: 'orden en segundo plano',
-    setup: 'setup de worktree',
+    setup: 'preparación de la carpeta de trabajo',
     routine: 'rutina',
     other: 'otro',
   };
@@ -244,9 +244,9 @@
 
         <h4>Liberar espacio</h4>
         <p class="hint">
-          Borra los worktrees de tareas fusionadas o canceladas que no tienen cambios sin confirmar ni commits sin empujar{disk.freeable_bytes
+          Borra las carpetas de trabajo de tareas fusionadas o canceladas que no tienen cambios sin confirmar ni commits sin empujar{disk.freeable_bytes
             ? ` (ahora, ${size(disk.freeable_bytes)})`
-            : ''}. Con la casilla, también las compilaciones (target/) de los worktrees que nadie está usando: se regeneran al
+            : ''}. Con la casilla, también las compilaciones (target/) de las carpetas de trabajo que nadie está usando: se regeneran al
           compilar.
         </p>
         <div class="row">

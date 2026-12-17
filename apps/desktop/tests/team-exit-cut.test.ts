@@ -4,7 +4,7 @@
 // que Intro o un clic abran el chat una sola vez sin repetir el alta. Con
 // OMABOT_TEAM_CUT_CAPTURE=<carpeta> guarda las medidas y una captura de cada paso.
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -61,7 +61,9 @@ for (const [width, height] of [[480, 800], [1280, 800]] as const) {
         server: { host: '127.0.0.1', port: 0, strictPort: false },
         optimizeDeps: { noDiscovery: true, include: [] },
       });
-      let driver: ReturnType<typeof spawn> | undefined;
+      let driver: ChildProcess | undefined;
+      // Cierra la sesión WebDriver (y con ella Chromium) antes de parar ChromeDriver.
+      let closeSession: () => Promise<void> = async () => {};
       const steps: Record<string, unknown>[] = [];
       const label = `${width}x${height}-${activation}`;
       try {
@@ -92,7 +94,7 @@ for (const [width, height] of [[480, 800], [1280, 800]] as const) {
             args: ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', `--user-data-dir=${cacheDir}/perfil`],
           } } },
         });
-        t.after(() => wd('DELETE', `/session/${sessionId}`).catch(() => {}));
+        closeSession = () => withTimeout(wd('DELETE', `/session/${sessionId}`), 5_000).catch(() => {});
         const command = (method: string, route: string, body?: unknown) => wd(method, `/session/${sessionId}${route}`, body);
         const run = (script: string) => command('POST', '/execute/sync', { script, args: [] });
         await command('POST', '/goog/cdp/execute', { cmd: 'Emulation.setDeviceMetricsOverride',
@@ -182,12 +184,34 @@ for (const [width, height] of [[480, 800], [1280, 800]] as const) {
         assert.equal(later.activations, 1, 'la salida se activó más de una vez');
         assert.equal(later.view, 'chat');
       } finally {
-        if (captureDir) await writeFile(join(captureDir, `${label}.json`), JSON.stringify(steps, null, 2) + '\n');
-        driver?.kill('SIGTERM');
+        // Orden: sesión, después ChromeDriver (con límite y esperando a que termine), después Vite.
+        // Va primero para que un fallo al guardar las medidas no deje Chromium vivo.
+        await closeSession();
+        if (driver) await stopDriver(driver);
         await vite.close();
+        if (captureDir) await writeFile(join(captureDir, `${label}.json`), JSON.stringify(steps, null, 2) + '\n');
       }
     });
   }
+}
+
+/** Espera a que la promesa termine como mucho `ms` milisegundos; si no, la rechaza. */
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('Tiempo de espera agotado')), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/** Para ChromeDriver y espera a que el proceso termine; si no sale a tiempo, lo mata a la fuerza. */
+async function stopDriver(driver: ChildProcess, ms = 5_000): Promise<void> {
+  if (driver.exitCode !== null || driver.signalCode !== null) return;
+  const exited = new Promise<void>((resolve) => driver.once('exit', () => resolve()));
+  driver.kill('SIGTERM');
+  const gone = await withTimeout(exited.then(() => true), ms).catch(() => false);
+  if (!gone) driver.kill('SIGKILL');
+  await exited;
 }
 
 async function waitUntil<T>(probe: () => Promise<T>, timeout = 10_000): Promise<T> {

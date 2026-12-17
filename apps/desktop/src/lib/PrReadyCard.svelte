@@ -123,7 +123,7 @@
         {#if r}<span>{r.head} → {r.base}</span>{/if}
         {#if sha}<span>{shortSha(sha)}</span>{/if}
         {#if stat}
-          <span><span class="add">+{stat.additions}</span> <span class="del">−{stat.deletions}</span> en {stat.files} {stat.files === 1 ? 'fichero' : 'ficheros'} (diff local)</span>
+          <span><span class="add">+{stat.additions}</span> <span class="del">−{stat.deletions}</span> en {stat.files} {stat.files === 1 ? 'fichero' : 'ficheros'} (en esta copia)</span>
         {:else if files === null}
           <span>cambios: sin datos</span>
         {/if}
@@ -162,8 +162,8 @@
       <div class="more">
         {#if parts.rest}<div class="md">{@html renderMarkdown(parts.rest, { filePaths: false, diagrams: false })}</div>{/if}
         {#if files?.length}
-          <p class="hint">Ficheros del diff local de la tarea: la base de la forja puede haber avanzado.</p>
-          <ul class="files" aria-label="Ficheros cambiados (diff local)">
+          <p class="hint">Ficheros cambiados en la copia de la tarea: la rama principal puede haber avanzado desde entonces.</p>
+          <ul class="files" aria-label="Ficheros cambiados en la tarea">
             {#each files as f (f.path)}
               <li><code>{f.path}</code> <span class="add">+{f.additions}</span> <span class="del">−{f.deletions}</span></li>
             {/each}

@@ -13,9 +13,9 @@ import { createServer } from './vite-server.ts';
 const STEPS = [
   { state: 'pending', column: 'tasks-todo', label: 'pendiente', who: null, ci: null },
   { state: 'in_progress', column: 'tasks-doing', label: 'en curso', who: 'Forja', ci: null },
-  { state: 'pr_open', column: 'tasks-review', label: 'PR abierto', who: 'Forja', ci: 'CI · En verde' },
-  { state: 'awaiting_merge', column: 'tasks-merge', label: 'esperando que se integre', who: 'Forja', ci: 'CI · En verde' },
-  { state: 'merged', column: 'tasks-done', label: 'fusionada', who: 'Forja', ci: 'CI · En verde' },
+  { state: 'pr_open', column: 'tasks-review', label: 'PR abierto', who: 'Forja', ci: 'Comprobaciones · En verde' },
+  { state: 'awaiting_merge', column: 'tasks-merge', label: 'espera tu aprobación', who: 'Forja', ci: 'Comprobaciones · En verde' },
+  { state: 'merged', column: 'tasks-done', label: 'fusionada', who: 'Forja', ci: 'Comprobaciones · En verde' },
 ];
 
 test('Tareas: el primer encargo avanza de columna con eventos y sigue a la vista al terminar', { timeout: 120_000 }, async (t) => {
@@ -83,7 +83,7 @@ test('Tareas: el primer encargo avanza de columna con eventos y sigue a la vista
         column: col.querySelector(':scope > h2')?.id ?? (col.tagName === 'DETAILS' ? 'tasks-done' : null),
         label: article.querySelector('.state')?.textContent.trim(),
         who: article.querySelector('.who')?.textContent.trim() ?? null,
-        ci: [...article.querySelectorAll('span')].map((s) => s.textContent.trim()).find((s) => s.startsWith('CI ·')) ?? null,
+        ci: [...article.querySelectorAll('span')].map((s) => s.textContent.trim()).find((s) => s.startsWith('Comprobaciones ·')) ?? null,
         // Dentro del área visible del tablero (que tiene su propio desplazamiento).
         visible: (() => {
           const card = article.getBoundingClientRect();
@@ -288,7 +288,7 @@ test('Tareas: el primer encargo avanza de columna con eventos y sigue a la vista
         [...document.querySelectorAll('.board-wrap > header button')].find((button) => button.textContent.includes('Recargar')).click();`);
       await waitUntil(() => execute(`return window.__gallery.taskListWaiting === 1 || null`));
       await executeAsync('const done = arguments[arguments.length - 1]; window.__gallery.disconnect().then(done, (e) => done(String(e)));');
-      await waitUntil(() => execute(`return document.querySelector('.board-wrap')?.innerText.includes('Conéctate con el daemon') || null`));
+      await waitUntil(() => execute(`return document.querySelector('.board-wrap')?.innerText.includes('Conéctate con el servicio de omaBOT') || null`));
       await capture('sin-conexion');
       await execute('window.__gallery.addFirstTask()');
       await executeAsync('const done = arguments[arguments.length - 1]; window.__gallery.reconnect().then(done, (e) => done(String(e)));');

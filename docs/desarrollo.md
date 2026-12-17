@@ -175,6 +175,61 @@ de menú. Orden propuesto:
 y la notarización requieren una cuenta de desarrollador de Apple y
 certificados, así que dependen de una decisión aparte sobre coste y permisos.
 
+### Compilar y arrancar en macOS (segundo corte de #636)
+
+En un Mac con Apple Silicon, `omabotd`, `omabot` y la app de escritorio
+compilan y arrancan. Hace falta el Rust de `rust-toolchain.toml` (con
+rustup), las herramientas de línea de órdenes de Xcode, Node.js y un bash
+moderno: el de macOS es la 3.2 y los guiones usan sintaxis de bash 4.2 o
+posterior (`brew install bash`, y que vaya antes en el `PATH`).
+
+```sh
+cargo build -p omabotd -p omabot-cli
+(cd apps/desktop && npm ci && npm run build)
+cargo build -p omabot-desktop --features omabot-desktop/custom-protocol
+```
+
+Para probar, usa rutas temporales cortas y sin enlaces. El directorio temporal
+de macOS (`/var/folders/…`) pasa por el enlace `/var` → `/private/var`, que las
+aperturas ancladas rechazan, y es tan largo que un socket dentro supera los
+104 bytes de `sun_path`:
+
+```sh
+mkdir -p /private/tmp/ob && t=$(mktemp -d /private/tmp/ob/run.XXXX)
+export OMABOT_ENGINE=fake OMABOT_SECRETS=memory \
+  OMABOT_DATA_DIR="$t/d" OMABOT_SOCKET="$t/s.sock"
+target/debug/omabotd &
+target/debug/omabot status && target/debug/omabot say "hola"
+target/debug/omabot-desktop
+```
+
+Las pruebas de Cargo van con el mismo truco: `TMPDIR=/private/tmp/ob/ cargo
+test --workspace`.
+
+Qué cambia por plataforma:
+
+- **Aperturas ancladas** (`omabotd/src/anchored.rs`). En Linux siguen siendo
+  `openat2` con `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV` y
+  `O_PATH`. En macOS se recorre la ruta componente a componente desde
+  descriptores, con `O_NOFOLLOW`, sin `..` y comparando el dispositivo con
+  el de la raíz. En vez de `O_PATH` solo se abren ficheros normales y
+  directorios, y se comprueba que el inodo abierto es el que se vio. Lo usan
+  `wtsetup` (ficheros incluidos y `.omabot/worktree.toml`), la biblioteca,
+  los adjuntos de los bots y las skills, que ya no tienen ramas sin anclar
+  fuera de Linux.
+- **Disco.** Fuera de Linux, `df -P -k` en lugar de `df --output -B1`.
+- **Fallan de forma explícita, sin imitación:** `omabot actualizar` (necesita
+  `memfd` sellado), `omabot service` (systemd), la identidad del proceso par
+  (sin descriptor ligado al proceso, las acciones que la exigen siguen
+  denegadas), la limpieza anclada de `target/` y landlock.
+
+Qué falta: en un M3 Max con macOS 27.2, `TMPDIR=/private/tmp/ob/ cargo test
+--workspace` dejó 1916 pruebas en verde y 89 en rojo. Las rojas dependen de
+partes de Linux: el instalador y la actualización, systemd, los puntos de
+control, `/proc`, perfiles XDG y el juez de aprobaciones. `scripts/check.sh`
+tampoco pasa entero: `scripts/base-datos.py` usa `renameat2` y `/proc`. La CI
+de Linux sigue siendo la que valida.
+
 ### Instancia aislada en un worktree de bot (#57)
 
 Usa un perfil distinto y `OMABOT_SECRETS=memory` para cada prueba manual.
@@ -417,7 +472,7 @@ OMABOT_ENGINE=fake scripts/dev.sh start
 ```
 
 Abre «Tareas» en el carril y despliega «Terminadas». Sin conectar una forja
-real, «CI · Sin datos» es el resultado esperado. Toma la captura de la ventana
+real, «Comprobaciones · Sin datos» es el resultado esperado. Toma la captura de la ventana
 en ancho amplio y comprueba también el apilado en una ventana estrecha y el
 foco al usar Tab. Adjunta la imagen al PR y para la instancia de prueba con
 `scripts/dev.sh stop`.

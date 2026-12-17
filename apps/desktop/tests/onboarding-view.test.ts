@@ -130,7 +130,7 @@ test('sin IA lista se puede comprobar la instalación y recuperar la selección 
     install: { action: 'install', method: 'npm', command: "printf 'Instalación ficticia'" },
   });
   const start = await renderGuide(undefined, [missing]);
-  assert.match(start, /sin reiniciar[\s\S]*?Volver a comprobar\s*<\/button>[\s\S]*?Cómo instalarla/);
+  assert.match(start, /Con una sola IA basta[\s\S]*?<ol>[\s\S]*?Volver a comprobar\s*<\/button>[\s\S]*?Cómo instalarla/);
   assert.doesNotMatch(start, /Listas para usar|>Usar esta IA<|Añadir clave/);
 
   const login = engine('codex', 'Codex', 'needs_login');

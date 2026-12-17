@@ -32,19 +32,19 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::fd::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use omabot_proto::TaskId;
 use rustix::fd::OwnedFd;
-use rustix::fs::{CWD, FileType, Mode, OFlags, ResolveFlags, fstat, mkdirat, openat2};
+use rustix::fs::{FileType, Mode, OFlags, fstat, mkdirat};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 
+use crate::anchored;
 use crate::templates::{Value, parse_meta};
 
 /// Ruta del fichero de configuración, relativa a la raíz del repositorio.
@@ -96,7 +96,7 @@ impl RepoConfig {
     /// Lee `<repo>/.omabot/worktree.toml` de la copia principal. `Ok(None)` si no existe.
     pub fn load(repo: &Path) -> Result<Option<Self>, String> {
         let root = open_root(repo).map_err(|e| format!("{CONFIG_FILE}: {e}"))?;
-        let fd = match open_below(&root, Path::new(CONFIG_FILE), OFlags::PATH, Mode::empty()) {
+        let fd = match open_below(&root, Path::new(CONFIG_FILE), anchored::PATH, Mode::empty()) {
             Ok(fd) => fd,
             Err(Errno::NOENT) => return Ok(None),
             Err(e) => return Err(format!("{CONFIG_FILE}: {e}")),
@@ -305,34 +305,23 @@ pub fn copy_includes(repo: &Path, dest: &Path, cfg: &RepoConfig) -> Vec<IncludeC
     out
 }
 
-const DIR_FLAGS: OFlags = OFlags::PATH.union(OFlags::DIRECTORY);
+const DIR_FLAGS: OFlags = anchored::DIR;
 
 /// Abre una raíz (copia principal o worktree). Su ruta la pone el daemon y puede pasar por
 /// enlaces de la persona (p. ej. `~/Projects` enlazado): se siguen. Lo que se ancla es lo
 /// que hay por debajo, con `open_below`.
 fn open_root(path: &Path) -> rustix::io::Result<OwnedFd> {
-    openat2(
-        CWD,
-        path,
-        DIR_FLAGS | OFlags::CLOEXEC,
-        Mode::empty(),
-        ResolveFlags::empty(),
-    )
+    anchored::open_dir_following(path)
 }
 
+/// Sin salir de `root`, sin enlaces y sin cruzar montajes (ver [`crate::anchored`]).
 fn open_below(
     root: &OwnedFd,
     rel: &Path,
     flags: OFlags,
     mode: Mode,
 ) -> rustix::io::Result<OwnedFd> {
-    openat2(
-        root,
-        rel,
-        flags | OFlags::CLOEXEC,
-        mode,
-        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
-    )
+    anchored::open_below(root, rel, flags, mode)
 }
 
 fn read_regular(fd: &OwnedFd) -> Result<File, String> {
@@ -340,10 +329,8 @@ fn read_regular(fd: &OwnedFd) -> Result<File, String> {
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
         return Err("no es un fichero normal".into());
     }
-    // O_PATH no activa dispositivos ni bloquea en tuberías. Se abre el mismo
-    // inodo que se comprobó, no su nombre en el repositorio.
-    File::open(format!("/proc/self/fd/{}", fd.as_raw_fd()))
-        .map_err(|e| format!("abriendo el fichero comprobado: {e}"))
+    // Se abre el mismo inodo que se comprobó, no su nombre en el repositorio.
+    anchored::reopen_for_read(fd).map_err(|e| format!("abriendo el fichero comprobado: {e}"))
 }
 
 fn create_parents(root: &OwnedFd, path: &Path) -> rustix::io::Result<()> {
@@ -383,7 +370,7 @@ fn copy_one(
             "parece un secreto: solo se copia si está en include_secrets (y se aprueba)".into(),
         );
     }
-    let src = open_below(repo, &rel, OFlags::PATH, Mode::empty()).map_err(|e| match e {
+    let src = open_below(repo, &rel, anchored::PATH, Mode::empty()).map_err(|e| match e {
         Errno::NOENT => "no existe en la copia principal".into(),
         Errno::LOOP | Errno::XDEV => "es un enlace simbólico o sale del repositorio".into(),
         _ => format!("abriendo el fichero de la copia principal: {e}"),

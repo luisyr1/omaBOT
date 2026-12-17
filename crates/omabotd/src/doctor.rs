@@ -17,7 +17,10 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use omabot_engines::{EngineInfo, EngineKind, EngineStatus};
-use omabot_proto::{ConnectionTest, DoctorCheck, DoctorStatus, KeyringStatus};
+use omabot_proto::{
+    Bot, ConnectionTest, DoctorCheck, DoctorFrontEngine, DoctorModelStatus, DoctorStatus,
+    EngineEntry, EngineStatus as WireEngineStatus, KeyringStatus,
+};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::timeout;
@@ -281,6 +284,69 @@ pub(crate) fn engine_check(
         }
     }
     result
+}
+
+/// Motor del bot principal para la conclusión de la CLI. `engine`: ya resuelto; `entries`: el
+/// catálogo con la configuración y la última prueba de cada motor (no se sondea otra vez).
+pub(crate) fn front_engine(
+    bot: &Bot,
+    engine: &str,
+    entries: &[EngineEntry],
+    redact: impl Fn(&str) -> String,
+) -> DoctorFrontEngine {
+    let Some(entry) = entries.iter().find(|e| e.id == engine) else {
+        return DoctorFrontEngine {
+            bot: redact(&bot.name),
+            engine: engine.to_owned(),
+            display_name: engine.to_owned(),
+            kind: "cli".into(),
+            status: WireEngineStatus::NotInstalled,
+            model: DoctorModelStatus::Optional,
+            uses_keyring: false,
+            next_step: None,
+        };
+    };
+    let api = entry.kind == "api";
+    let local = matches!(engine, "ollama" | "lm-studio");
+    let model = match bot.model.as_deref().filter(|m| !m.trim().is_empty()) {
+        _ if !api => DoctorModelStatus::Optional,
+        _ if local && entry.status == WireEngineStatus::Ready && entry.models.is_empty() => {
+            DoctorModelStatus::NotAvailable
+        }
+        None => DoctorModelStatus::NotSelected,
+        // Ollama añade `:latest` a los modelos sin etiqueta.
+        Some(model)
+            if local
+                && entry.status == WireEngineStatus::Ready
+                && !entry
+                    .models
+                    .iter()
+                    .any(|m| m.id == model || m.id.strip_suffix(":latest") == Some(model)) =>
+        {
+            DoctorModelStatus::NotAvailable
+        }
+        Some(_) => DoctorModelStatus::Selected,
+    };
+    let status = match &entry.status {
+        // El detalle de una prueba de API puede citar la dirección del servidor.
+        WireEngineStatus::Broken { .. } if api => WireEngineStatus::Broken {
+            detail: "la última comprobación de la conexión falló".into(),
+        },
+        WireEngineStatus::Broken { detail } => WireEngineStatus::Broken {
+            detail: clip(&redact(detail), 200).0,
+        },
+        other => other.clone(),
+    };
+    DoctorFrontEngine {
+        bot: redact(&bot.name),
+        engine: entry.id.clone(),
+        display_name: entry.display_name.clone(),
+        kind: entry.kind.clone(),
+        status,
+        model,
+        uses_keyring: entry.needs_api_key || entry.has_api_key,
+        next_step: entry.next_step.as_deref().map(redact),
+    }
 }
 
 /// El motor por defecto es el falso: válido para pruebas, no para trabajar.
@@ -596,6 +662,17 @@ fn keyring_check(result: KeyringStatus) -> DoctorCheck {
     check("keyring", status, critical, detail, suggestion)
 }
 
+#[cfg(not(target_os = "linux"))]
+async fn disk_probe(data_dir: &Path) -> Option<u64> {
+    // Sin `df --output` (macOS): la misma medida que el aviso de disco.
+    let data_dir = std::path::absolute(data_dir).ok()?;
+    if !data_dir.exists() {
+        return None;
+    }
+    crate::disk::probe(&data_dir).await.ok().map(|fs| fs.free)
+}
+
+#[cfg(target_os = "linux")]
 async fn disk_probe(data_dir: &Path) -> Option<u64> {
     let data_dir = std::path::absolute(data_dir).ok()?;
     let result = run_command(
@@ -612,6 +689,7 @@ async fn disk_probe(data_dir: &Path) -> Option<u64> {
     parse_space(&result)
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_space(output: &[u8]) -> Option<u64> {
     let mut lines = std::str::from_utf8(output).ok()?.lines();
     lines.next()?;

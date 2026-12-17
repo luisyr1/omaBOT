@@ -73,7 +73,7 @@ test('marca la cobertura incompleta y tiene estados de carga, error y daemon ant
   assert.equal(approvalStatsView('unknown variant `get_approval_stats`').kind, 'unsupported');
   assert.match(component, /Leyendo el resumen de aprobaciones/);
   assert.match(component, /role="alert"/);
-  assert.match(component, /Este daemon no ofrece el resumen/);
+  assert.match(component, /Este servicio de omaBOT no ofrece el resumen/);
   assert.match(component, /Puede faltar alguna petición/);
 });
 

@@ -529,6 +529,17 @@ dice y no deja seguir con la versión antigua. Si no puede volver a leer las rut
   es la segura), `d` denegar (la respuesta segura de la pregunta), `s` permitir para la sesión,
   `1`–`9` elegir opción, `r` escribir otra respuesta (Esc vuelve), Intro u `o` abrir. Con el
   foco en un botón de una tarjeta, Intro y espacio pulsan ese botón.
+- **Descartar y limpiar (#1193)**: cada aviso informativo (error de bot, tarea fallida, poco disco,
+  rutina fallando, turno bloqueado, sesión del motor perdida, pasarela) tiene «Descartar»
+  (`dismiss_attention`), con el nombre accesible «Descartar: <título>». «Limpiar avisos (N)»
+  (`clear_attention`) aparece solo si hay informativos, y N cuenta solo esos: no entran PR listos,
+  preguntas, aprobaciones, propuestas, sugerencias ni borradores. «Deshacer» (`restore_attention`)
+  devuelve solo lo que quitó esa limpieza; lo descartado a mano sigue fuera. Preguntas y
+  aprobaciones no tienen descarte. Las propuestas, sugerencias y borradores conservan «Rechazar» o
+  «Descartar» en su tarjeta. Nada desaparece antes de que el daemon lo confirme: con un omabotd
+  anterior que no conoce estas peticiones, el aviso se queda y la bandeja dice que hay que
+  actualizar omaBOT. Tras quitar un aviso, el foco pasa al siguiente; si no queda ninguno, al
+  título «Te necesita».
 - **Peticiones de permiso (#760)**: la aprobación elegida dice qué bot pide permiso y para qué
   encargo, y qué hace cada opción ofrecida: «Permitir una vez», «Permitir para esta sesión» (hasta
   reiniciar omaBOT; se revoca en el panel del bot) y «Denegar»; si no admite «para esta sesión»,
@@ -686,7 +697,9 @@ mientras trabaja se muestra el estado del turno y la respuesta aparece en esa
 conversación.
 
 Si falta el daemon, el chat explica que omaBOT aún no puede responder y ofrece
-copiar `omabot service install` y `omabot service enable --ahora`. La conexión
+copiar `"$HOME/.local/bin/omabot" service install` y
+`"$HOME/.local/bin/omabot" service enable --ahora`. Llevan la ruta completa para
+que funcionen aunque la terminal aún no tenga `~/.local/bin` en `PATH`. La conexión
 se recupera automáticamente al arrancar el servicio. **Comprobar conexión**
 vuelve a consultar su estado; no sustituye al reintento automático del puente.
 

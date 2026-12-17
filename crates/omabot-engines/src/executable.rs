@@ -194,6 +194,21 @@ fn check_permissions(_path: &Path, _meta: &Metadata) -> Result<(), LookupError> 
     Ok(())
 }
 
+/// ¿Hay en `dir` un `.git` que pueda ser de un repositorio? Solo se descarta si no existe
+/// o si es un directorio real, legible y vacío: algunos sandboxes dejan uno así en las
+/// raíces temporales y Git tampoco lo reconoce. Ante cualquier error, cuenta como marcador.
+fn has_git_marker(dir: &Path) -> bool {
+    let marker = dir.join(".git");
+    match fs::symlink_metadata(&marker) {
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+        // Los metadatos no siguen enlaces: un enlace a un directorio no es un directorio.
+        Ok(meta) if meta.is_dir() => {
+            !fs::read_dir(&marker).is_ok_and(|mut entries| entries.next().is_none())
+        }
+        Ok(_) => true,
+    }
+}
+
 /// Recorre directorios y enlaces por separado. Comprobar solo canonicalize()
 /// ocultaría directorios inseguros intermedios en una cadena de enlaces.
 fn checked(
@@ -247,12 +262,7 @@ fn checked(
         if last || !protected_ancestor(&resolved, &meta) {
             check_permissions(&resolved, &meta)?;
         }
-        if meta.is_dir()
-            && home != Some(resolved.as_path())
-            // Algunos sandboxes montan marcadores Git vacíos sobre las raíces temporales.
-            && !(cfg!(test) && resolved == Path::new("/tmp"))
-            && fs::symlink_metadata(resolved.join(".git")).is_ok()
-        {
+        if meta.is_dir() && home != Some(resolved.as_path()) && has_git_marker(&resolved) {
             return Err(LookupError::Rejected(
                 resolved,
                 "está dentro de un repositorio Git",
@@ -536,6 +546,92 @@ fn children(dir: &Path, home: Option<&Path>, rejection: &mut Option<LookupError>
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    /// Busca un ejecutable bajo un proyecto cuyo `.git` prepara `marker`.
+    fn resolve_with_marker(marker: impl FnOnce(&Path)) -> Result<(), LookupError> {
+        // TMPDIR puede estar dentro del worktree, que el buscador rechaza.
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let project = root.path().canonicalize().unwrap().join("project");
+        let bin = project.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let program = bin.join("double");
+        fs::write(&program, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        // Sin marcador se acepta: un rechazo posterior solo puede deberse a él.
+        assert_eq!(checked(&program, true, 32, &[], None).unwrap(), program);
+
+        let git = project.join(".git");
+        marker(&git);
+        let result = checked(&program, true, 32, &[], None);
+        if git.is_dir() {
+            // Sin permiso de lectura no se podría borrar la carpeta temporal.
+            fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        if let Err(LookupError::Rejected(path, reason)) = &result {
+            assert_eq!(path, &project);
+            assert_eq!(*reason, "está dentro de un repositorio Git");
+        }
+        result.map(|found| assert_eq!(found, program))
+    }
+
+    #[test]
+    fn accepts_an_empty_git_directory() {
+        resolve_with_marker(|git| fs::create_dir(git).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn rejects_a_git_directory_with_any_entry() {
+        for name in ["HEAD", ".hidden"] {
+            let result = resolve_with_marker(|git| {
+                fs::create_dir(git).unwrap();
+                fs::write(git.join(name), "").unwrap();
+            });
+            assert!(
+                matches!(result, Err(LookupError::Rejected(..))),
+                "{name}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_a_git_file() {
+        for content in ["gitdir: elsewhere\n", ""] {
+            let result = resolve_with_marker(|git| fs::write(git, content).unwrap());
+            assert!(
+                matches!(result, Err(LookupError::Rejected(..))),
+                "{content:?}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_a_git_symlink_even_to_an_empty_directory() {
+        let result = resolve_with_marker(|git| {
+            let empty = git.with_file_name("empty");
+            fs::create_dir(&empty).unwrap();
+            symlink(&empty, git).unwrap();
+        });
+        assert!(
+            matches!(result, Err(LookupError::Rejected(..))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_an_unreadable_git_directory() {
+        // SAFETY: geteuid no recibe argumentos ni toca memoria de Rust.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root puede listar el directorio sin permiso de lectura.
+        }
+        let result = resolve_with_marker(|git| {
+            fs::create_dir(git).unwrap();
+            fs::set_permissions(git, fs::Permissions::from_mode(0o300)).unwrap();
+        });
+        assert!(
+            matches!(result, Err(LookupError::Rejected(..))),
+            "{result:?}"
+        );
+    }
 
     #[test]
     fn diagnoses_unreadable_mise_installs() {

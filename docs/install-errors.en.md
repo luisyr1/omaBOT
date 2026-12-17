@@ -43,7 +43,7 @@ English is a description of it. The quoted buttons («…») are exact labels.
 | Message, label or situation (exact text) | English | What to do | Source |
 | --- | --- | --- | --- |
 | «Necesitan un paso» | "Need a step" | Follow the instructions on the engine's card. omaBOT does not run the command for you. After installing the engine or signing in, press «Volver a comprobar» ("Check again"). | [instalar.md](instalar.md#conectar-un-motor) |
-| «Falta la clave» | "Key missing" | Go to **Ajustes → Modelos** ("Settings → Models"), enter the engine key and press «Probar conexión» ("Test connection"). The key is stored in the system keyring. | [instalar.md](instalar.md#si-algo-no-va) |
+| «Falta la clave» | "Key missing" | Go to **Ajustes → Motores → Modelos** ("Settings → Engines → Models"), enter the engine key and press «Probar conexión» ("Test connection"). The key is stored in the system keyring. | [instalar.md](instalar.md#si-algo-no-va) |
 | No se confirma el guardado de la clave | "The key save is not confirmed" | If the field is locked, press «Comprobar guardado» ("Check save"). It checks the previous attempt without sending the key again. Press «Cambiar la clave» ("Change the key") only if you want to abandon that attempt and start another one. | [instalar.md](instalar.md#si-algo-no-va) |
 | El llavero rechaza el guardado porque está bloqueado | "The keyring rejects the save because it is locked" | Unlock the omaBOT collection in your keyring manager. Because this attempt was rejected, you can save the key again with «Guardar de nuevo» ("Save again"). | [instalar.md](instalar.md#si-algo-no-va) |
 

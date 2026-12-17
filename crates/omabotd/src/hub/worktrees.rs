@@ -252,6 +252,14 @@ impl Hub {
         .await
         .map_err(|e| (omabot_proto::ErrorCode::Internal, e.to_string()))?
         .map_err(bad)?;
+        let validation_base = base.clone();
+        tokio::task::spawn_blocking({
+            let top = top.clone();
+            move || worktrees::validate_origin_base(&top, validation_base.as_deref())
+        })
+        .await
+        .map_err(|e| (omabot_proto::ErrorCode::Internal, e.to_string()))?
+        .map_err(bad)?;
         if let Some(cfg) = cfg.as_ref().filter(|c| c.needs_approval()) {
             self.ensure_setup_approved(&top, cfg, asker).await?;
         }

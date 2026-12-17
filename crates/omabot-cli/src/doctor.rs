@@ -1,5 +1,6 @@
-//! `omabot doctor [--json]`: diagnóstico del entorno (#26).
+//! `omabot doctor [--json] [--detalle]`: diagnóstico del entorno (#26).
 //!
+//! Empieza por una conclusión ([`conclude`]): «Listo para usar» o el primer paso que falta.
 //! La CLI mira lo que solo ve ella (el socket, la versión de protocolo y la sesión gráfica en
 //! la que corre la app) y le pide al daemon el resto con `doctor` (datos, base de datos,
 //! motores, forjas, repositorios, log, llavero…). Sale con 1 si falla algo crítico. `--json`
@@ -10,8 +11,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use omabot_proto::{
-    DoctorCheck, DoctorReport, DoctorStatus, Reply, Request, transport::LocalStream,
-    version::CLIENT_PROTOCOL_VERSION,
+    DOCTOR_FORGE_ACCOUNT_PREFIX, DoctorCheck, DoctorConclusion, DoctorFrontEngine,
+    DoctorModelStatus, DoctorReport, DoctorStatus, EngineStatus, Reply, Request,
+    transport::LocalStream, version::CLIENT_PROTOCOL_VERSION,
 };
 
 use crate::{Conn, Res};
@@ -20,16 +22,19 @@ use crate::{Conn, Res};
 const TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) fn run(args: &[String]) -> Res<()> {
-    let json = match args {
-        [] => false,
-        [arg] if arg == "--json" => true,
-        _ => return Err("uso: omabot doctor [--json]".into()),
-    };
+    let (mut json, mut detailed) = (false, false);
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            "--detalle" => detailed = true,
+            _ => return Err("uso: omabot doctor [--json] [--detalle]".into()),
+        }
+    }
     if !json {
         eprintln!("Comprobando el entorno (motores y forjas pueden tardar unos segundos)…");
     }
     let report = collect(connect(), &Session::from_env(), true).report;
-    write_report(&report, json, io::stdout().lock()).map_err(|e| e.to_string())?;
+    write_report(&report, json, detailed, io::stdout().lock()).map_err(|e| e.to_string())?;
     if report.ok {
         Ok(())
     } else {
@@ -78,20 +83,248 @@ pub(crate) fn collect(
     include_forge_accounts: bool,
 ) -> Collected {
     let mut checks = Vec::new();
-    let (conn, daemon_version) = daemon_checks(socket, &mut checks, include_forge_accounts);
+    let mut front_engine = None;
+    let (conn, daemon_version) = daemon_checks(
+        socket,
+        &mut checks,
+        &mut front_engine,
+        include_forge_accounts,
+    );
     checks.push(session_check(session));
     checks.push(notify_check(session));
     checks.push(deep_links_check(session));
+    let conclusion = Some(conclude(&checks, front_engine.as_ref()));
     Collected {
-        report: DoctorReport::new(checks),
+        report: DoctorReport {
+            front_engine,
+            conclusion,
+            ..DoctorReport::new(checks)
+        },
         conn,
         daemon_version,
     }
 }
 
+/// Comprobaciones sin las que no se puede ni hablar con los bots, por orden: daemon y base.
+const BASE_CHECKS: [&str; 5] = [
+    "daemon",
+    "protocol",
+    "daemon_doctor",
+    "data_dir",
+    "database",
+];
+const SERVICE_GUIDE: &str = "docs/servicio.md";
+const CORE_GUIDE: &str = "docs/nucleo.md";
+
+fn missing_step(
+    blocker: &str,
+    detail: impl Into<String>,
+    next_step: Option<String>,
+    guide: Option<&str>,
+) -> DoctorConclusion {
+    DoctorConclusion {
+        ready: false,
+        title: "Falta un paso".into(),
+        detail: detail.into(),
+        next_step,
+        guide: guide.map(str::to_owned),
+        blocker: Some(blocker.into()),
+    }
+}
+
+/// Conclusión para empezar a usar omaBOT: solo el primer bloqueo, por orden (daemon, base,
+/// motor del bot principal y, si ese motor guarda una clave, el llavero). Lo demás (motores
+/// que ese bot no usa, forjas, enlaces `omabot://`…) se queda en el detalle.
+fn conclude(checks: &[DoctorCheck], front: Option<&DoctorFrontEngine>) -> DoctorConclusion {
+    let failed = |id: &str| {
+        checks
+            .iter()
+            .find(|c| c.id == id && c.status == DoctorStatus::Failed)
+    };
+    if let Some(c) = BASE_CHECKS.iter().find_map(|id| failed(id)) {
+        return missing_step(
+            &c.id,
+            &c.detail,
+            c.suggestion.clone(),
+            (c.id == "daemon").then_some(SERVICE_GUIDE),
+        );
+    }
+    let Some(front) = front else {
+        return missing_step(
+            "engine",
+            "omabotd no ha indicado qué motor usa el bot principal.",
+            Some(
+                "Actualiza omabotd, reinícialo con `systemctl --user restart omabotd` y repite `omabot doctor`."
+                    .into(),
+            ),
+            Some(SERVICE_GUIDE),
+        );
+    };
+    // Sin llavero no se puede guardar ni leer la clave: va antes que pedirla o probarla.
+    if front.uses_keyring
+        && let Some(c) = failed("keyring")
+    {
+        return missing_step(
+            &c.id,
+            format!(
+                "{} guarda su clave en el llavero. {}",
+                front.display_name, c.detail
+            ),
+            c.suggestion.clone(),
+            Some(CORE_GUIDE),
+        );
+    }
+    if let Some(conclusion) = engine_blocker(checks, front) {
+        return conclusion;
+    }
+    let mut detail = if front.kind == "cli" {
+        format!(
+            "{} usa {}, con la sesión iniciada.",
+            front.bot, front.display_name
+        )
+    } else {
+        format!("{} usa {}, que responde.", front.bot, front.display_name)
+    };
+    if checks
+        .iter()
+        .any(|c| c.critical && c.status == DoctorStatus::Failed)
+    {
+        detail.push_str(" Hay otros fallos (✗) en el detalle que conviene arreglar.");
+    }
+    DoctorConclusion {
+        ready: true,
+        title: "Listo para usar".into(),
+        detail,
+        next_step: None,
+        guide: None,
+        blocker: None,
+    }
+}
+
+/// Qué le falta al motor del bot principal, si le falta algo.
+fn engine_blocker(checks: &[DoctorCheck], front: &DoctorFrontEngine) -> Option<DoctorConclusion> {
+    let DoctorFrontEngine {
+        bot, display_name, ..
+    } = front;
+    let id = format!("engine.{}", front.engine);
+    let api = front.kind == "api";
+    let bot_settings = format!("Ajustes → Bots y permisos → {bot}");
+    let engine_settings = "Ajustes → Motores → Modelos";
+    let choose_engine = format!("En la app, abre {bot_settings} y elige un motor.");
+
+    if front.engine.is_empty() {
+        return Some(missing_step(
+            "engine",
+            format!("{bot} no tiene un motor asignado."),
+            Some(choose_engine),
+            None,
+        ));
+    }
+    if front.engine == "fake" {
+        // Elegir motor solo sirve si ya hay alguno preparado; si no, antes toca prepararlo.
+        let usable = checks
+            .iter()
+            .any(|c| c.id.starts_with("engine.") && c.status == DoctorStatus::Ok);
+        let prepare = checks
+            .iter()
+            .find(|c| c.id == "engine.default")
+            .and_then(|c| c.suggestion.clone());
+        return Some(missing_step(
+            "engine.default",
+            format!("{bot} usa el motor de pruebas, que solo da respuestas simuladas."),
+            if usable {
+                Some(choose_engine)
+            } else {
+                prepare.or(Some(choose_engine))
+            },
+            Some(SERVICE_GUIDE),
+        ));
+    }
+
+    let (detail, step, guide) = match &front.status {
+        EngineStatus::Ready => match front.model {
+            DoctorModelStatus::Optional | DoctorModelStatus::Selected => return None,
+            DoctorModelStatus::NotSelected => (
+                format!("{bot} usa {display_name}, pero no tiene un modelo elegido."),
+                format!("En la app, abre {bot_settings} y elige un modelo."),
+                None,
+            ),
+            DoctorModelStatus::NotAvailable => (
+                format!("{display_name} responde, pero no tiene el modelo que necesita {bot}."),
+                format!(
+                    "Descarga un modelo en {display_name} y selecciónalo en {bot_settings}."
+                ),
+                None,
+            ),
+        },
+        EngineStatus::NotInstalled => (
+            format!("{bot} usa {display_name}, que no está instalado o configurado."),
+            front.next_step.clone().unwrap_or(choose_engine),
+            Some(SERVICE_GUIDE),
+        ),
+        EngineStatus::NeedsLogin => (
+            format!("{bot} usa {display_name}, que no tiene la sesión iniciada."),
+            front.next_step.clone().unwrap_or_else(|| {
+                format!("En una terminal, inicia sesión en la CLI de {display_name}.")
+            }),
+            Some(SERVICE_GUIDE),
+        ),
+        EngineStatus::Broken { detail } => (
+            format!("{bot} usa {display_name}, que no funciona: {detail}"),
+            match front.engine.as_str() {
+                "ollama" => format!(
+                    "Arranca Ollama (`ollama serve`) o revisa su dirección en {engine_settings}."
+                ),
+                _ if api => format!(
+                    "En la app, abre {engine_settings}, revisa {display_name} y pulsa «Probar conexión»."
+                ),
+                _ => front.next_step.clone().unwrap_or_else(|| {
+                    format!("En una terminal, ejecuta la CLI de {display_name} con `--version` y corrige el error.")
+                }),
+            },
+            (!api).then_some(SERVICE_GUIDE),
+        ),
+        EngineStatus::NeedsApiKey => (
+            format!("{bot} usa {display_name}, que necesita una clave de API."),
+            format!(
+                "En la app, abre {engine_settings}, pega la clave de {display_name} y pulsa «Probar conexión»."
+            ),
+            None,
+        ),
+        EngineStatus::Unchecked if api => (
+            format!("{bot} usa {display_name}, con la conexión sin comprobar."),
+            format!(
+                "En la app, abre {engine_settings}, revisa {display_name} y pulsa «Probar conexión»."
+            ),
+            None,
+        ),
+        EngineStatus::Unchecked => (
+            format!(
+                "{bot} usa {display_name}, con la sesión sin comprobar: no se sabe si funciona."
+            ),
+            format!(
+                "Comprueba la sesión en la CLI de {display_name} y escribe a {bot} en la app: si responde, funciona."
+            ),
+            Some(SERVICE_GUIDE),
+        ),
+    };
+    let mut conclusion = missing_step(&id, detail, Some(step), guide);
+    // Estas CLI no dicen si hay sesión: si no falla nada más, solo queda probarlas.
+    if front.status == EngineStatus::Unchecked
+        && matches!(front.engine.as_str(), "grok" | "hermes" | "acp")
+        && !checks
+            .iter()
+            .any(|c| c.critical && c.status == DoctorStatus::Failed)
+    {
+        conclusion.title = "Casi listo".into();
+    }
+    Some(conclusion)
+}
+
 fn daemon_checks(
     socket: io::Result<LocalStream>,
     checks: &mut Vec<DoctorCheck>,
+    front_engine: &mut Option<DoctorFrontEngine>,
     include_forge_accounts: bool,
 ) -> (Option<Conn>, Option<String>) {
     let (stream, connection_error) = match socket {
@@ -174,7 +407,8 @@ fn daemon_checks(
         Ok(Reply::Doctor { report })
             if report.schema_version == omabot_proto::DOCTOR_SCHEMA_VERSION =>
         {
-            checks.extend(report.checks)
+            checks.extend(report.checks);
+            *front_engine = report.front_engine;
         }
         _ => checks.push(check(
             "daemon_doctor",
@@ -259,7 +493,7 @@ fn session_check(s: &Session) -> DoctorCheck {
 }
 
 /// Busca un ejecutable en el PATH de la sesión (también permite dobles en pruebas).
-fn executable(path: Option<&std::ffi::OsStr>, name: &str) -> Option<PathBuf> {
+pub(crate) fn executable(path: Option<&std::ffi::OsStr>, name: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     std::env::split_paths(path?)
         .map(|dir| dir.join(name))
@@ -380,11 +614,63 @@ fn mark(status: DoctorStatus) -> &'static str {
     }
 }
 
-/// Texto para la persona: una línea por comprobación, la sugerencia debajo y un resumen.
-pub(crate) fn report_text(report: &DoctorReport) -> String {
+fn is_unverified_account(c: &DoctorCheck) -> bool {
+    c.id.starts_with(DOCTOR_FORGE_ACCOUNT_PREFIX) && c.status != DoctorStatus::Ok
+}
+
+/// Junta en una línea las cuentas de forja sin verificar, donde salía la primera.
+fn group_unverified_accounts(checks: &[DoctorCheck]) -> Vec<DoctorCheck> {
+    let accounts = || checks.iter().filter(|c| is_unverified_account(c));
+    let count = accounts().count();
+    let status = if accounts().any(|c| c.status != DoctorStatus::Unavailable) {
+        DoctorStatus::Warning
+    } else {
+        DoctorStatus::Unavailable
+    };
+    let mut group = Some(check(
+        "forge_account",
+        status,
+        false,
+        if count == 1 {
+            "1 cuenta de forja sin verificar.".to_owned()
+        } else {
+            format!("{count} cuentas de forja sin verificar.")
+        },
+        Some("Para verlas por separado: `omabot doctor --detalle`."),
+    ));
+    checks
+        .iter()
+        .filter_map(|c| {
+            if is_unverified_account(c) {
+                group.take()
+            } else {
+                Some(c.clone())
+            }
+        })
+        .collect()
+}
+
+/// Texto para la persona: la conclusión, una línea por comprobación con la sugerencia debajo y
+/// un resumen. `detailed`: las cuentas de forja sin verificar, una a una.
+pub(crate) fn report_text(report: &DoctorReport, detailed: bool) -> String {
     let mut out = String::new();
+    if let Some(c) = &report.conclusion {
+        out.push_str(&format!("{}: {}\n", c.title, c.detail));
+        if let Some(step) = &c.next_step {
+            out.push_str(&format!("    → {step}\n"));
+        }
+        if let Some(guide) = &c.guide {
+            out.push_str(&format!("    Más ayuda: {guide}\n"));
+        }
+        out.push_str("\nDetalle:\n");
+    }
+    let checks = if detailed {
+        report.checks.clone()
+    } else {
+        group_unverified_accounts(&report.checks)
+    };
     let (mut ok, mut warn, mut failed) = (0, 0, 0);
-    for c in &report.checks {
+    for c in &checks {
         match c.status {
             DoctorStatus::Ok => ok += 1,
             DoctorStatus::Warning => warn += 1,
@@ -403,12 +689,17 @@ pub(crate) fn report_text(report: &DoctorReport) -> String {
     out
 }
 
-fn write_report(report: &DoctorReport, json: bool, mut out: impl Write) -> io::Result<()> {
+fn write_report(
+    report: &DoctorReport,
+    json: bool,
+    detailed: bool,
+    mut out: impl Write,
+) -> io::Result<()> {
     if json {
         serde_json::to_writer(&mut out, report)?;
         return writeln!(out);
     }
-    out.write_all(report_text(report).as_bytes())
+    out.write_all(report_text(report, detailed).as_bytes())
 }
 
 #[cfg(test)]
@@ -438,7 +729,7 @@ mod tests {
                     Some(step),
                 )]);
                 let mut text = vec![];
-                write_report(&report, false, &mut text).unwrap();
+                write_report(&report, false, false, &mut text).unwrap();
                 let text = String::from_utf8(text).unwrap();
                 assert!(text.starts_with(&format!(
                     "{marker} {id}: Ningún bot lo usa.\n    → {step}\n"
@@ -446,7 +737,7 @@ mod tests {
                 assert_eq!(text.contains("alguno crítico"), critical);
 
                 let mut json = vec![];
-                write_report(&report, true, &mut json).unwrap();
+                write_report(&report, true, false, &mut json).unwrap();
                 assert_eq!(report.schema_version, 1);
                 assert_eq!(
                     serde_json::from_slice::<DoctorReport>(&json).unwrap(),
@@ -454,6 +745,242 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn healthy() -> Vec<DoctorCheck> {
+        ["daemon", "protocol", "data_dir", "database", "keyring"]
+            .map(|id| check(id, DoctorStatus::Ok, true, "Bien.", None))
+            .to_vec()
+    }
+
+    fn front(engine: &str, kind: &str, status: EngineStatus) -> DoctorFrontEngine {
+        DoctorFrontEngine {
+            bot: "Ficticio".into(),
+            engine: engine.into(),
+            display_name: format!("Motor {engine}"),
+            kind: kind.into(),
+            status,
+            model: if kind == "api" {
+                DoctorModelStatus::Selected
+            } else {
+                DoctorModelStatus::Optional
+            },
+            uses_keyring: false,
+            next_step: None,
+        }
+    }
+
+    fn step(c: &DoctorConclusion) -> &str {
+        c.next_step.as_deref().unwrap()
+    }
+
+    #[test]
+    fn conclusion_is_ready_when_the_front_engine_works() {
+        for kind in ["cli", "api"] {
+            let c = conclude(&healthy(), Some(&front("demo", kind, EngineStatus::Ready)));
+            assert!(c.ready);
+            assert_eq!(c.title, "Listo para usar");
+            assert!(c.next_step.is_none() && c.blocker.is_none());
+            assert!(!c.detail.contains('✗'));
+        }
+    }
+
+    #[test]
+    fn conclusion_for_a_stopped_daemon_gives_the_command() {
+        let report = collect(
+            Err(io::Error::from(io::ErrorKind::ConnectionRefused)),
+            &no_session(),
+            true,
+        )
+        .report;
+        let c = report.conclusion.as_ref().unwrap();
+        assert!(!c.ready);
+        assert_eq!(c.blocker.as_deref(), Some("daemon"));
+        assert!(step(c).contains("systemctl --user start omabotd"));
+        let text = report_text(&report, false);
+        assert!(
+            text.starts_with("Falta un paso: omabotd está parado"),
+            "{text}"
+        );
+        assert!(text.contains("Más ayuda: docs/servicio.md\n\nDetalle:\n✗ daemon"));
+    }
+
+    #[test]
+    fn conclusion_reports_only_the_first_blocker() {
+        let mut checks = healthy();
+        let mut engine = front("openai", "api", EngineStatus::NeedsApiKey);
+        engine.uses_keyring = true;
+        for c in &mut checks {
+            c.status = DoctorStatus::Failed;
+        }
+        for expected in ["daemon", "protocol", "data_dir", "database", "keyring"] {
+            let c = conclude(&checks, Some(&engine));
+            assert_eq!(c.blocker.as_deref(), Some(expected));
+            checks.iter_mut().find(|c| c.id == expected).unwrap().status = DoctorStatus::Ok;
+        }
+        let c = conclude(&checks, Some(&engine));
+        assert_eq!(c.blocker.as_deref(), Some("engine.openai"));
+        assert!(step(&c).contains("Ajustes → Motores → Modelos"));
+    }
+
+    #[test]
+    fn conclusion_without_a_usable_engine_says_where_to_choose_it() {
+        // Un daemon anterior no dice el motor: no se da por bueno.
+        let c = conclude(&healthy(), None);
+        assert!(!c.ready && step(&c).contains("Actualiza omabotd"));
+
+        let c = conclude(
+            &healthy(),
+            Some(&front("", "cli", EngineStatus::NotInstalled)),
+        );
+        assert!(c.detail.contains("no tiene un motor asignado"));
+        assert!(step(&c).contains("Ajustes → Bots y permisos → Ficticio"));
+
+        // Con el motor de pruebas, primero hay que preparar uno de verdad; si lo hay, elegirlo.
+        let mut checks = healthy();
+        checks.push(check(
+            "engine.default",
+            DoctorStatus::Warning,
+            false,
+            "fake",
+            Some("Instala un motor ficticio."),
+        ));
+        let fake = front("fake", "cli", EngineStatus::Ready);
+        let c = conclude(&checks, Some(&fake));
+        assert!(!c.ready);
+        assert_eq!(step(&c), "Instala un motor ficticio.");
+        checks.push(check("engine.codex", DoctorStatus::Ok, false, "", None));
+        assert!(step(&conclude(&checks, Some(&fake))).contains("elige un motor"));
+
+        let mut missing = front("codex", "cli", EngineStatus::NotInstalled);
+        missing.next_step = Some("Instala la CLI ficticia.".into());
+        let c = conclude(&healthy(), Some(&missing));
+        assert_eq!(c.blocker.as_deref(), Some("engine.codex"));
+        assert_eq!(step(&c), "Instala la CLI ficticia.");
+
+        let mut local = front("ollama", "api", EngineStatus::Ready);
+        for (model, expected) in [
+            (DoctorModelStatus::NotSelected, "elige un modelo"),
+            (DoctorModelStatus::NotAvailable, "Descarga un modelo"),
+        ] {
+            local.model = model;
+            let c = conclude(&healthy(), Some(&local));
+            assert!(!c.ready && step(&c).contains(expected), "{c:?}");
+        }
+        local.status = EngineStatus::Broken {
+            detail: "no responde".into(),
+        };
+        assert!(step(&conclude(&healthy(), Some(&local))).contains("ollama serve"));
+    }
+
+    #[test]
+    fn conclusion_for_an_engine_without_session_gives_the_login_step() {
+        let mut engine = front("codex", "cli", EngineStatus::NeedsLogin);
+        engine.next_step = Some("Ejecuta codex login y vuelve a comprobar.".into());
+        // El daemon lo da como aviso, no como fallo: aun así bloquea.
+        let mut checks = healthy();
+        checks.push(check("engine.codex", DoctorStatus::Warning, true, "", None));
+        let c = conclude(&checks, Some(&engine));
+        assert!(!c.ready);
+        assert!(c.detail.contains("no tiene la sesión iniciada"));
+        assert!(step(&c).contains("codex login"));
+    }
+
+    #[test]
+    fn conclusion_never_calls_an_unchecked_session_ready() {
+        for (kind, expected) in [
+            ("cli", "sesión sin comprobar"),
+            ("api", "conexión sin comprobar"),
+        ] {
+            let c = conclude(
+                &healthy(),
+                Some(&front("demo", kind, EngineStatus::Unchecked)),
+            );
+            assert!(!c.ready);
+            assert_eq!(c.title, "Falta un paso");
+            assert!(c.detail.contains(expected), "{}", c.detail);
+        }
+    }
+
+    #[test]
+    fn conclusion_is_almost_ready_when_the_cli_cannot_report_its_session() {
+        let unchecked = |id: &str| front(id, "cli", EngineStatus::Unchecked);
+        for id in ["grok", "hermes", "acp"] {
+            let c = conclude(&healthy(), Some(&unchecked(id)));
+            assert_eq!((c.title.as_str(), c.ready), ("Casi listo", false));
+            assert_eq!(c.blocker, Some(format!("engine.{id}")));
+            assert!(c.detail.contains("sesión sin comprobar"));
+            assert!(step(&c).contains("escribe a Ficticio en la app"));
+
+            // Con la base mal u otro fallo crítico, no es lo único pendiente.
+            for failing in ["database", "git"] {
+                let mut checks = healthy();
+                checks.retain(|c| c.id != failing);
+                checks.push(check(failing, DoctorStatus::Failed, true, "Falla.", None));
+                let c = conclude(&checks, Some(&unchecked(id)));
+                assert_eq!(c.title, "Falta un paso", "{id}, {failing}");
+            }
+        }
+        // Estas sí saben decirlo: sin respuesta, falta comprobarla.
+        for id in ["claude", "codex"] {
+            let c = conclude(&healthy(), Some(&unchecked(id)));
+            assert_eq!(c.title, "Falta un paso", "{id}");
+        }
+    }
+
+    #[test]
+    fn conclusion_ignores_irrelevant_warnings() {
+        let mut checks = healthy();
+        // El llavero no importa si el motor no guarda ninguna clave.
+        checks.retain(|c| c.id != "keyring");
+        for (id, status) in [
+            ("engine.grok", DoctorStatus::Warning),
+            ("engine.ollama", DoctorStatus::Unavailable),
+            ("forge_account.forja.bot", DoctorStatus::Warning),
+            ("desktop.deep_links", DoctorStatus::Warning),
+        ] {
+            checks.push(check(id, status, false, "Aviso.", None));
+        }
+        let engine = front("codex", "cli", EngineStatus::Ready);
+        let c = conclude(&checks, Some(&engine));
+        assert!(c.ready && !c.detail.contains('✗'));
+        // Un fallo crítico ajeno no bloquea, pero tampoco se calla: el código de salida es 1.
+        checks.push(check("keyring", DoctorStatus::Failed, true, "Falla.", None));
+        let c = conclude(&checks, Some(&engine));
+        assert!(c.ready && c.detail.contains("otros fallos (✗)"));
+    }
+
+    #[test]
+    fn unverified_forge_accounts_are_grouped_unless_detailed() {
+        let account = |bot: &str, status| {
+            check(
+                &format!("forge_account.forja.{bot}"),
+                status,
+                false,
+                format!("Bot {bot}."),
+                None,
+            )
+        };
+        let report = DoctorReport::new(vec![
+            account("uno", DoctorStatus::Warning),
+            account("dos", DoctorStatus::Ok),
+            account("tres", DoctorStatus::Unavailable),
+        ]);
+        let text = report_text(&report, false);
+        assert!(text.starts_with("! forge_account: 2 cuentas de forja sin verificar."));
+        assert!(text.contains("--detalle") && text.contains("✓ forge_account.forja.dos"));
+        assert!(!text.contains("Bot uno") && !text.contains("Bot tres"));
+        assert!(text.contains("1 bien, 1 avisos"), "{text}");
+
+        let text = report_text(&report, true);
+        assert!(text.contains("Bot uno") && text.contains("Bot tres"));
+        assert!(!text.contains("cuentas de forja sin verificar"));
+
+        // El JSON no agrupa nada.
+        let mut json = vec![];
+        write_report(&report, true, false, &mut json).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(value["checks"].as_array().unwrap().len(), 3);
     }
 
     pub(crate) fn no_session() -> Session {
@@ -476,7 +1003,7 @@ mod tests {
         .report;
         assert!(!report.ok);
         let mut out = Vec::new();
-        write_report(&report, true, &mut out).unwrap();
+        write_report(&report, true, false, &mut out).unwrap();
         let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(value["schema_version"], 1);
         assert_eq!(value["checks"][0]["id"], "daemon");
@@ -604,7 +1131,7 @@ mod tests {
         );
         assert!(!actual.ok);
         assert_eq!(find(&actual, "versions").status, DoctorStatus::Warning);
-        let output = report_text(&actual);
+        let output = report_text(&actual, false);
         assert!(output.contains("✓ daemon"), "{output}");
         assert!(output.contains("✗ git: Falta Git."));
         assert!(output.contains("    → Instala Git."));

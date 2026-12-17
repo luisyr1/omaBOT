@@ -83,12 +83,11 @@ const entry = `
       install: { action: 'install', command: 'ORDEN_FICTICIA' } }] });
     await settle();
     const help = document.querySelector('.guide-help');
-    expect(visible(help, 'sin reiniciar') && visible(help, 'terminal') && !button('Usar esta IA') &&
+    expect(visible(help, 'sin reiniciar') && visible(help, 'Con una sola IA basta') && visible(help, 'terminal') && !button('Usar esta IA') &&
       !document.querySelector('[role=alert]'), 'Faltan instrucciones de instalación');
     const summary = document.querySelector('.engine-details summary');
     expect(visible(summary, 'Cómo instalarla'), 'Instrucciones inaccesibles');
-    summary.click();
-    await settle();
+    // La primera tarjeta llega desplegada sin IA lista: la orden se ve sin pulsar el resumen.
     expect(visible(document.querySelector('code'), 'ORDEN_FICTICIA'), 'Orden oculta');
 
     await refresh();

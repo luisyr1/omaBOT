@@ -60,7 +60,7 @@ async function checkCi({ mount, TaskCi, api, store }) {
   store.mergeVersion.a = 2;
   await check('Consultando controles', 6);
   reads[5].resolve(reply('bbb'));
-  await check('CI · En verde', 6);
+  await check('Comprobaciones · En verde', 6);
   task.head_sha = 'ccc';
   await check('Consultando controles', 7);
   reads[6].resolve(reply('ccc', 'no_checks'));

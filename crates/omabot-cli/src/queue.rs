@@ -131,11 +131,11 @@ fn parse_edit(args: &[String]) -> Res<(&str, String)> {
     if !valid_reference(reference) {
         return Err(format!("referencia de cola no válida. {USO}"));
     }
-    let words: Vec<&str> = words
-        .iter()
-        .map(String::as_str)
-        .filter(|w| *w != "--")
-        .collect();
+    let words = if words.first().is_some_and(|word| word == "--") {
+        &words[1..]
+    } else {
+        words
+    };
     let text = words.join(" ");
     if !non_empty(&text) {
         return Err(format!("texto nuevo no válido. {USO}"));
@@ -350,6 +350,22 @@ mod tests {
         assert_eq!(
             parse_edit(&argv(&["id", "texto", "nuevo"])).unwrap().1,
             "texto nuevo"
+        );
+        assert_eq!(
+            parse_edit(&argv(&["id", "--", "texto"])).unwrap().1,
+            "texto"
+        );
+        assert_eq!(
+            parse_edit(&argv(&["id", "--", "parte", "--", "--", "parte"]))
+                .unwrap()
+                .1,
+            "parte -- -- parte"
+        );
+        assert_eq!(
+            parse_edit(&argv(&["id", "parte", "--", "parte"]))
+                .unwrap()
+                .1,
+            "parte -- parte"
         );
         for args in [
             &[][..],

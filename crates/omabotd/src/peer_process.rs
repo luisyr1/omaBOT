@@ -92,6 +92,7 @@ impl PeerProcess {
         }
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn capture(
         pid: Option<i32>,
         anchor: ProcessAnchor,

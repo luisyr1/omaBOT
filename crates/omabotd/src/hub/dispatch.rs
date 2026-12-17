@@ -46,6 +46,20 @@ pub(crate) const MAX_SUMMARY: usize = 4000;
 pub(crate) const MAX_NEXT: usize = 1000;
 /// Tamaño máximo del resultado estructurado de un informe (#364).
 pub(crate) const MAX_RESULT_BYTES: usize = 16 * 1024;
+
+fn dispatch_context(task: &Task, prompt: String) -> String {
+    let mut context = format!(
+        "Contexto de tarea (generado por omaBOT):\ntask_id: {}",
+        task.id
+    );
+    if let Some(number) = task.pr_number {
+        context.push_str(&format!("\nPR: #{number}"));
+        if let Some(sha) = task.head_sha.as_deref() {
+            context.push_str(&format!("\nSHA: {sha}"));
+        }
+    }
+    format!("{prompt}\n\n---\n{context}\n---")
+}
 /// Herramienta con la que se informa (para comprobar que el trabajador puede usarla).
 pub(crate) const REPORT_TOOL: &str = "task_report";
 
@@ -247,6 +261,12 @@ impl Hub {
         let task = self
             .dbx(|s| s.get_task(task_id))?
             .ok_or_else(|| not_found(format!("no existe la tarea {task_id}")))?;
+        if prompt.trim().is_empty() {
+            return Err(bad("mensaje vacío"));
+        }
+        // El contexto lo añade el daemon al mensaje entregado; el prompt original permanece
+        // intacto y cada reanudación parte del nuevo encargo, por lo que no se acumula.
+        let prompt = dispatch_context(&task, prompt);
         if task.state.is_terminal() || task.state == TaskState::Failed {
             return Err(bad(format!(
                 "la tarea «{}» está {}: no se le pueden encargar más intentos",
@@ -1291,6 +1311,89 @@ mod tests {
             )
             .await,
         )
+    }
+
+    fn delivered_text(hub: &Hub, bot: &Bot) -> String {
+        hub.db(|s| s.recent_messages(bot.channel_id.unwrap(), 20))
+            .unwrap()
+            .into_iter()
+            .rev()
+            .find(|message| message.recipient_bot_id == Some(bot.id))
+            .unwrap()
+            .text
+    }
+
+    #[tokio::test]
+    async fn work_dispatch_adds_task_and_pr_context() {
+        let (hub, coordi, worker, task) = setup();
+        let task = hub
+            .update_task(task.id, |task| {
+                task.pr_number = Some(42);
+                task.head_sha = Some("abcdef012345".into());
+            })
+            .unwrap();
+        let _held = hold_turns(&hub, &worker).await;
+        hub.dispatch_task(&coordi, &worker, task.id, "Arregla el login.".into(), None)
+            .unwrap();
+        let message = delivered_text(&hub, &worker);
+        assert!(message.starts_with("Arregla el login."));
+        assert!(message.contains(&format!("task_id: {}", task.id)));
+        assert!(message.contains("PR: #42"));
+        assert!(message.contains("SHA: abcdef012345"));
+    }
+
+    #[tokio::test]
+    async fn review_dispatch_context_is_not_duplicated_when_resumed() {
+        let (hub, coordi, _, task) = setup();
+        let reviewer = hub.test_bot("Revisor", &[CAP_REVIEW, CAP_WORKER]);
+        let task = hub
+            .update_task(task.id, |task| task.state = TaskState::InProgress)
+            .unwrap();
+        let task = hub
+            .update_task(task.id, |task| {
+                task.state = TaskState::PrOpen;
+                task.pr_number = Some(43);
+                task.head_sha = Some("123456789abc".into());
+            })
+            .unwrap();
+        let _held = hold_turns(&hub, &reviewer).await;
+        hub.dispatch_task(&coordi, &reviewer, task.id, "Revisa el PR.".into(), None)
+            .unwrap();
+        hub.dispatch_task(
+            &coordi,
+            &reviewer,
+            task.id,
+            "Comprueba también los tests.".into(),
+            None,
+        )
+        .unwrap();
+        let message = delivered_text(&hub, &reviewer);
+        assert!(message.starts_with("Comprueba también los tests."));
+        assert_eq!(
+            message
+                .matches("Contexto de tarea (generado por omaBOT):")
+                .count(),
+            1
+        );
+        assert!(message.contains(&format!("task_id: {}", task.id)));
+        assert!(message.contains("PR: #43"));
+        assert!(message.contains("SHA: 123456789abc"));
+    }
+
+    #[tokio::test]
+    async fn bot_send_without_task_id_keeps_prompt_unchanged() {
+        let (hub, coordi, worker, _) = setup();
+        let _held = hold_turns(&hub, &worker).await;
+        ok_result(
+            call(
+                &hub,
+                &coordi,
+                "bot_send",
+                json!({"bot": "Pixel", "prompt": "Hola."}),
+            )
+            .await,
+        );
+        assert_eq!(delivered_text(&hub, &worker), "Hola.");
     }
 
     /// Espera (como mucho 10 s) a que `f` devuelva algo.

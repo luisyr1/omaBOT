@@ -269,7 +269,7 @@
             {#if e.pinned}<span class="pinned">fijada</span>{/if}
             {#if e.until}<span class="out">hasta {e.until}</span>{/if}
             {#if e.protected && !e.pinned}<span class="safe" title="El ordenado no puede borrarla ni reescribirla">protegida</span>{/if}
-            {#if i < outside}<span class="out">fuera del prompt</span>{/if}
+            {#if i < outside}<span class="out">el bot no la recibe</span>{/if}
           </div>
           {#if editing === e.id}
             <!-- svelte-ignore a11y_autofocus -->

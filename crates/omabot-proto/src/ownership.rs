@@ -11,7 +11,9 @@ use std::{io, path::Path};
 use uuid::Uuid;
 
 pub const MARKER_FILE: &str = ".omabot-owner";
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const FORMAT: &str = "omabot-data-dir";
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,7 +229,7 @@ fn create_linux(
     create_linux_with_writer(
         dir,
         Uuid::now_v7(),
-        0o777,
+        0o700,
         before_open,
         before_publish,
         |marker, contents| marker.write_all(contents).and_then(|()| marker.sync_all()),
@@ -245,7 +247,7 @@ fn create_linux_with_writer(
 ) -> io::Result<bool> {
     use std::{ffi::CString, fs::File, os::fd::AsRawFd};
 
-    // El store conserva la responsabilidad de crear padres y aplicar su umask.
+    // El store conserva la responsabilidad de crear padres; esta carpeta nace privada.
     let (parent, name) = open_parent(dir)?;
     if !private_parent(parent.as_raw_fd())? {
         return Ok(false);
@@ -320,14 +322,6 @@ fn create_linux_with_writer(
         return Err(error);
     }
     drop(marker);
-    // Los perfiles normales conservan la umask del store. Los del instalador
-    // se crean con permisos privados desde el principio.
-    if mode == 0o777 && unsafe { libc::fchmod(temp.as_raw_fd(), final_mode) } != 0 {
-        let error = io::Error::last_os_error();
-        unsafe { libc::unlinkat(temp.as_raw_fd(), marker_name.as_ptr(), 0) };
-        cleanup_named();
-        return Err(error);
-    }
     if let Err(error) = temp.sync_all() {
         unsafe { libc::unlinkat(temp.as_raw_fd(), marker_name.as_ptr(), 0) };
         cleanup_named();

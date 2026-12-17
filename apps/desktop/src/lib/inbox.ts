@@ -11,14 +11,50 @@ export function applyApprovalExplanation(questions: Question[], id: string, summ
 /** Última lectura de la bandeja: hasta leerla bien no se puede decir que no hay nada. */
 export type AttentionLoad = { kind: 'loading' } | { kind: 'ready' } | { kind: 'error'; message: string };
 
+const UNSUPPORTED_REQUEST = /unknown request|unknown variant|unsupported request|not supported|no compatible request/i;
+
 /** Un omabotd anterior no conoce `attention` (bandeja vacía); cualquier otro fallo es un error. */
 export function attentionLoadFailed(error: unknown): AttentionLoad {
   const message = String(error);
-  if (/unknown request|unknown variant|unsupported request|not supported|no compatible request/i.test(message)) {
+  if (UNSUPPORTED_REQUEST.test(message)) {
     return { kind: 'ready' };
   }
   return { kind: 'error', message };
 }
+
+/** Un omabotd anterior no conoce una petición (p. ej. `clear_attention`). */
+export function isUnsupportedRequest(error: unknown): boolean {
+  return UNSUPPORTED_REQUEST.test(String(error));
+}
+
+/**
+ * Avisos informativos: los que se pueden descartar de uno en uno o con «Limpiar avisos». Es la misma
+ * lista que `is_informative` del daemon, sin PR listos (decisión pendiente, nunca se limpia).
+ * Preguntas, aprobaciones, propuestas, sugerencias y borradores no entran.
+ */
+const INFORMATIVE_KINDS: ReadonlySet<string> = new Set([
+  'bot_error',
+  'task_failed',
+  'blocked',
+  'signed_out',
+  'routine_failing',
+  'disk_low',
+  'gateway_delivery',
+]);
+
+export function isInformative(item: Pick<AttentionItem, 'kind'>): boolean {
+  return INFORMATIVE_KINDS.has(item.kind);
+}
+
+/** N de «Limpiar avisos (N)»: cuántos de la bandeja se quitarían. */
+export function clearableCount(items: readonly Pick<AttentionItem, 'kind'>[]): number {
+  return items.filter(isInformative).length;
+}
+
+/** Lo que se dice cuando el daemon no sabe quitar avisos: el aviso se queda visible. */
+export const UNSUPPORTED_DISMISS = 'Este omabotd es anterior y no sabe quitar avisos: el aviso sigue en la bandeja. Actualiza omaBOT y vuelve a intentarlo.';
+export const UNSUPPORTED_CLEAR = 'Este omabotd es anterior y no sabe limpiar avisos: siguen en la bandeja. Actualiza omaBOT y vuelve a intentarlo.';
+export const UNSUPPORTED_RESTORE = 'Este omabotd es anterior y no sabe deshacer la limpieza: los avisos siguen quitados. Actualiza omaBOT y vuelve a intentarlo.';
 
 /**
  * Cabecera de «Te necesita». «Nada pendiente.» solo con la bandeja leída, conectada y vacía: ni
@@ -568,12 +604,12 @@ export function failedTaskGuide(
     : current && (current.state === 'failed' || current.state === 'blocked') && clipped ? `Su informe del intento ${current.attempt}: «${clipped}»`
     : current?.state === 'missing' ? `En el intento ${current.attempt} terminó sin entregar informe.`
     : 'No consta su informe: puedes verlo en «Ver tarea».';
-  const boss = coordinator ?? 'el bot principal';
+  const boss = coordinator ? `pídele a ${coordinator}` : 'pídele al bot principal';
   return {
     lead: `${who} no pudo terminar «${task.title}».`,
     reason,
     pending: 'La tarea está parada y no se reintenta sola.',
-    next: `Para seguir, pídele a ${boss} que la reintente (la misma tarea, sin crear otra) o que se la encargue a otro bot.${
+    next: `Para seguir, ${boss} que la reintente (la misma tarea, sin crear otra) o que se la encargue a otro bot.${
       coordinator ? ` «Pedírselo a ${coordinator}» deja el mensaje preparado en su chat; no se envía hasta que lo mandes.` : ''}`,
     prompt: `Vuelve a intentar la tarea «${task.title}» (${task.id}), la misma, sin crear otra. `,
   };

@@ -1,0 +1,642 @@
+//! Presentación del comparador local de Search Console (#920).
+
+use omabot_proto::campaign_report::MetricValue;
+use omabot_proto::search_report::{SearchComparison, SearchReport};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Write};
+use std::path::Path;
+
+use crate::local_csv::ReadError;
+
+const MAX_ROWS: usize = 200;
+const DEFAULT_THRESHOLD: u64 = 100;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Options<'a> {
+    pub previous: &'a str,
+    pub current: &'a str,
+    pub json: bool,
+    pub threshold: u64,
+    pub volume: u64,
+    pub export_tasks: Option<&'a str>,
+    pub revision: Option<&'a str>,
+}
+
+const DEFAULT_VOLUME: u64 = 1000;
+const HELP: &str = "uso: omabot informe-busquedas ANTERIOR.csv ACTUAL.csv [--json] [--umbral N] [--volumen N] [--exportar-tareas SALIDA.csv] [--revision AAAA-MM-DD]\nMuestra pequeña: menos de N impresiones (por defecto, 100; --umbral 0 lo desactiva).\nVolumen alto: al menos N impresiones (por defecto, 1000); --volumen 0 desactiva esta marca.\n--exportar-tareas crea una tarea por comparación marcada; --revision fija la próxima revisión (por defecto, hoy + 28 días).";
+
+pub(super) fn run(args: &[String]) -> crate::Res<()> {
+    let options = parse_options(args)?;
+    let previous_path = std::path::Path::new(options.previous);
+    let current_path = std::path::Path::new(options.current);
+    let previous_csv = read_csv(previous_path)?;
+    let current_csv = read_csv(current_path)?;
+    let previous_name = previous_path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let current_name = current_path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let report = omabot_proto::search_report::compare_csv(
+        &previous_name,
+        &previous_csv,
+        &current_name,
+        &current_csv,
+        options.threshold,
+    )
+    .map_err(|error| format!("no se pudo comparar el CSV: {}", error.0))?;
+    let output = if let Some(path) = options.export_tasks {
+        let revision = revision_date(options.revision)?;
+        export_tasks(&report, options.volume, Path::new(path), &revision)?
+    } else if options.json {
+        super::campaign_report::json_line(&json_report(&report, options.volume))?
+    } else {
+        render_markdown(&report, options.threshold, options.volume)
+    };
+    print!("{output}");
+    Ok(())
+}
+
+fn read_csv(path: &std::path::Path) -> crate::Res<String> {
+    crate::local_csv::read_csv_quiet(path).map_err(|error| match error {
+        ReadError::NotFound => "no existe uno de los archivos indicados".into(),
+        other => other.describe("el archivo"),
+    })
+}
+
+pub(super) fn parse_options(args: &[String]) -> Result<Options<'_>, String> {
+    let mut paths = Vec::new();
+    let mut json = false;
+    let mut threshold = DEFAULT_THRESHOLD;
+    let mut volume = DEFAULT_VOLUME;
+    let mut export_tasks = None;
+    let mut revision = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json = true,
+            "--umbral" => {
+                i += 1;
+                let Some(value) = args.get(i) else {
+                    return Err("--umbral necesita un número entero no negativo".into());
+                };
+                threshold = value
+                    .parse()
+                    .map_err(|_| "--umbral necesita un número entero no negativo".to_owned())?;
+            }
+            "--volumen" => {
+                i += 1;
+                let Some(value) = args.get(i) else {
+                    return Err("--volumen necesita un número entero no negativo".into());
+                };
+                volume = value
+                    .parse()
+                    .map_err(|_| "--volumen necesita un número entero no negativo".to_owned())?;
+            }
+            "--exportar-tareas" => {
+                i += 1;
+                let Some(value) = args.get(i) else {
+                    return Err("--exportar-tareas necesita un archivo de salida".into());
+                };
+                export_tasks = Some(value.as_str());
+            }
+            "--revision" => {
+                i += 1;
+                let Some(value) = args.get(i) else {
+                    return Err("--revision necesita una fecha AAAA-MM-DD".into());
+                };
+                revision = Some(value.as_str());
+            }
+            value if value.starts_with('-') => {
+                return Err(format!("opción desconocida\n{HELP}"));
+            }
+            path => paths.push(path),
+        }
+        i += 1;
+    }
+    match paths.as_slice() {
+        [previous, current] => {
+            if json && export_tasks.is_some() {
+                return Err("--exportar-tareas no se combina con --json".into());
+            }
+            if revision.is_some() && export_tasks.is_none() {
+                return Err("--revision requiere --exportar-tareas".into());
+            }
+            Ok(Options {
+                previous,
+                current,
+                json,
+                threshold,
+                volume,
+                export_tasks,
+                revision,
+            })
+        }
+        _ => Err(HELP.into()),
+    }
+}
+
+fn revision_date(value: Option<&str>) -> crate::Res<String> {
+    let date = if let Some(value) = value {
+        if value.len() != 10 {
+            return Err("fecha de revisión inválida: usa AAAA-MM-DD".into());
+        }
+        value
+            .parse::<jiff::civil::Date>()
+            .map_err(|_| "fecha de revisión inválida: usa AAAA-MM-DD".to_owned())?
+    } else {
+        jiff::ZonedDateTime::now()
+            .date()
+            .checked_add(jiff::Span::new().days(28))
+            .map_err(|_| "no se pudo calcular la fecha de revisión".to_owned())?
+    };
+    Ok(date.to_string())
+}
+
+const TASK_HYPOTHESIS: &str = "el título o la descripción podrían no responder a la consulta";
+const TASK_PROPOSAL: &str = "revisar título y descripción";
+const TASK_SUCCESS: &str = "CTR actual frente a la mediana del segmento";
+
+fn task_id(row: &SearchComparison) -> String {
+    let mut hash = Sha256::new();
+    for value in [
+        Some(row.key.query.as_str()),
+        Some(row.key.page.as_str()),
+        row.key.device.as_deref(),
+        row.key.country.as_deref(),
+    ] {
+        match value {
+            Some(value) => {
+                hash.update([1]);
+                hash.update((value.len() as u64).to_be_bytes());
+                hash.update(value.as_bytes());
+            }
+            None => hash.update([0]),
+        }
+    }
+    let digest = hash.finalize();
+    digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn csv_field(value: &str) -> String {
+    let value = omabot_proto::contacts_report::neutralize_cell(value);
+    let value = crate::local_csv::plain(&value);
+    format!("\"{}\"", value.replace('"', "\"\""))
+}
+
+fn export_tasks(
+    report: &SearchReport,
+    volume: u64,
+    path: &Path,
+    revision: &str,
+) -> crate::Res<String> {
+    let (medians, _) = evaluation(report, volume);
+    let mut csv = String::from(
+        "id,url,consulta,dispositivo,país,observación,hipótesis,propuesta,indicador de éxito,próxima revisión\n",
+    );
+    for row in &report.comparisons {
+        if !is_high_volume_low_ctr(row, volume, &medians) {
+            continue;
+        }
+        let observation = format!(
+            "Periodo actual: {} clics, {} impresiones, CTR {}",
+            row.current
+                .clicks
+                .map_or_else(|| "sin datos".into(), |n| n.to_string()),
+            row.current
+                .impressions
+                .map_or_else(|| "sin datos".into(), |n| n.to_string()),
+            metric(row.current.ctr, 100.0, "%")
+        );
+        let fields = [
+            task_id(row),
+            row.key.page.clone(),
+            row.key.query.clone(),
+            row.key.device.clone().unwrap_or_default(),
+            row.key.country.clone().unwrap_or_default(),
+            observation,
+            TASK_HYPOTHESIS.to_owned(),
+            TASK_PROPOSAL.to_owned(),
+            TASK_SUCCESS.to_owned(),
+            revision.to_owned(),
+        ];
+        csv.push_str(
+            &fields
+                .iter()
+                .map(|field| csv_field(field))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        csv.push('\n');
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path).map_err(|error| match error.kind() {
+        ErrorKind::AlreadyExists => "el archivo de salida ya existe y no se sobrescribe".to_owned(),
+        ErrorKind::NotFound => "no existe la carpeta del archivo de salida".into(),
+        ErrorKind::PermissionDenied => "no tienes permiso para crear el archivo de salida".into(),
+        _ => format!("no se pudo crear el archivo de salida: {}", error.kind()),
+    })?;
+    if let Err(error) = file
+        .write_all(csv.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(format!(
+            "no se pudo escribir el archivo de salida: {}",
+            error.kind()
+        ));
+    }
+    Ok(format!(
+        "Tareas exportadas: {}.\n",
+        csv.lines().count().saturating_sub(1)
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+struct Segment {
+    device: Option<String>,
+    country: Option<String>,
+}
+
+type SegmentKey = (Option<String>, Option<String>);
+type SegmentMedians = std::collections::BTreeMap<SegmentKey, f64>;
+
+#[derive(Serialize)]
+struct JsonComparison<'a> {
+    #[serde(flatten)]
+    comparison: &'a SearchComparison,
+    high_volume_low_ctr: bool,
+}
+
+#[derive(Serialize)]
+struct JsonReport<'a> {
+    comparisons: Vec<JsonComparison<'a>>,
+    possible_internal_competition: &'a [omabot_proto::search_report::QueryCompetition],
+    unevaluated_segments: Vec<Segment>,
+}
+
+fn evaluation(report: &SearchReport, volume: u64) -> (SegmentMedians, Vec<Segment>) {
+    let mut segments: std::collections::BTreeMap<SegmentKey, Vec<f64>> =
+        std::collections::BTreeMap::new();
+    if volume == 0 {
+        return (std::collections::BTreeMap::new(), Vec::new());
+    }
+    for row in &report.comparisons {
+        if row.current.impressions.is_some_and(|n| n >= volume)
+            && let MetricValue::Value(ctr) = row.current.ctr
+        {
+            segments
+                .entry((row.key.device.clone(), row.key.country.clone()))
+                .or_default()
+                .push(ctr);
+        }
+    }
+    let medians: std::collections::BTreeMap<_, _> = segments
+        .iter_mut()
+        .filter(|(_, values)| values.len() >= 3)
+        .map(|(key, values)| {
+            values.sort_by(f64::total_cmp);
+            let middle = values.len() / 2;
+            let median = if values.len() % 2 == 0 {
+                (values[middle - 1] + values[middle]) / 2.0
+            } else {
+                values[middle]
+            };
+            (key.clone(), median)
+        })
+        .collect();
+    let unevaluated = segments
+        .iter()
+        .filter(|(_, values)| values.len() < 3)
+        .map(|((device, country), _)| Segment {
+            device: device.clone(),
+            country: country.clone(),
+        })
+        .collect();
+    (medians, unevaluated)
+}
+
+fn is_high_volume_low_ctr(row: &SearchComparison, volume: u64, medians: &SegmentMedians) -> bool {
+    volume > 0
+        && row.current.impressions.is_some_and(|n| n >= volume)
+        && medians
+            .get(&(row.key.device.clone(), row.key.country.clone()))
+            .is_some_and(
+                |median| matches!(row.current.ctr, MetricValue::Value(ctr) if ctr < median / 2.0),
+            )
+}
+
+fn json_report(report: &SearchReport, volume: u64) -> JsonReport<'_> {
+    let (medians, unevaluated_segments) = evaluation(report, volume);
+    JsonReport {
+        comparisons: report
+            .comparisons
+            .iter()
+            .map(|comparison| JsonComparison {
+                comparison,
+                high_volume_low_ctr: is_high_volume_low_ctr(comparison, volume, &medians),
+            })
+            .collect(),
+        possible_internal_competition: &report.possible_internal_competition,
+        unevaluated_segments,
+    }
+}
+
+pub(super) fn render_markdown(report: &SearchReport, threshold: u64, volume: u64) -> String {
+    let (medians, unevaluated_segments) = evaluation(report, volume);
+    let mut rows: Vec<_> = report.comparisons.iter().collect();
+    rows.sort_by(|a, b| {
+        change_magnitude(b)
+            .total_cmp(&change_magnitude(a))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    let omitted = rows.len().saturating_sub(MAX_ROWS);
+    rows.truncate(MAX_ROWS);
+
+    let mut out = String::from(
+        "# Comparación de búsquedas\n\n| Consulta | Página | Dispositivo | País | Clics anterior | Clics actual | Impresiones anterior | Impresiones actual | CTR anterior | CTR actual | Diferencia CTR (p. p.) | Cambio de clics | Aviso |\n| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n",
+    );
+    for row in rows {
+        out.push_str(&format!(
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+            cell(&row.key.query),
+            cell(&row.key.page),
+            optional(&row.key.device),
+            optional(&row.key.country),
+            number(row.previous.clicks),
+            number(row.current.clicks),
+            number(row.previous.impressions),
+            number(row.current.impressions),
+            metric(row.previous.ctr, 100.0, " %"),
+            metric(row.current.ctr, 100.0, " %"),
+            metric(row.ctr_change_points, 1.0, " p. p."),
+            metric(row.clicks_change_relative, 100.0, " %"),
+            {
+                let mut alerts = Vec::new();
+                if row.small_sample {
+                    alerts.push("muestra pequeña");
+                }
+                if is_high_volume_low_ctr(row, volume, &medians) {
+                    alerts.push("volumen alto, CTR bajo");
+                }
+                alerts.join(", ")
+            },
+        ));
+    }
+    if threshold > 0 {
+        out.push_str(&format!(
+            "\nMuestra pequeña: menos de {threshold} impresiones.\n"
+        ));
+    }
+    if volume > 0 {
+        out.push_str(&format!("\nVolumen alto, CTR bajo: impresiones actuales ≥ {volume} y CTR menor que la mitad de la mediana de CTR de las filas actuales del mismo dispositivo y país con al menos {volume} impresiones.\n"));
+        if !unevaluated_segments.is_empty() {
+            out.push_str("Segmentos no evaluados (menos de 3 filas comparables):\n");
+            for segment in unevaluated_segments {
+                out.push_str(&format!(
+                    "- Dispositivo: {}; país: {}\n",
+                    optional(&segment.device),
+                    optional(&segment.country)
+                ));
+            }
+        }
+    }
+    if omitted > 0 {
+        out.push_str(&format!(
+            "\nSe omiten {omitted} filas; se muestran las 200 con mayor cambio absoluto de clics.\n"
+        ));
+    }
+    if !report.possible_internal_competition.is_empty() {
+        out.push_str("\n## Posible competencia interna\n\n| Consulta | Dispositivo | País | Páginas |\n| --- | --- | --- | --- |\n");
+        for item in &report.possible_internal_competition {
+            let pages = item
+                .pages
+                .iter()
+                .map(|p| cell(p))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!(
+                "| {} | {} | {} | {} |\n",
+                cell(&item.query),
+                optional(&item.device),
+                optional(&item.country),
+                pages
+            ));
+        }
+    }
+    out
+}
+
+fn change_magnitude(row: &SearchComparison) -> f64 {
+    match (row.previous.clicks, row.current.clicks) {
+        (Some(a), Some(b)) => (b as f64 - a as f64).abs(),
+        (None, None) => 0.0,
+        _ => 0.0,
+    }
+}
+
+fn number(value: Option<u64>) -> String {
+    value.map_or_else(|| "sin datos".into(), |n| n.to_string())
+}
+
+fn metric(value: MetricValue, scale: f64, suffix: &str) -> String {
+    match value {
+        MetricValue::Value(n) => format!("{:.2}", n * scale).replace('.', ",") + suffix,
+        MetricValue::NoBase => "sin base".into(),
+        MetricValue::Missing => "sin datos".into(),
+    }
+}
+
+fn optional(value: &Option<String>) -> String {
+    value.as_deref().map_or_else(|| "sin datos".into(), cell)
+}
+
+fn cell(value: &str) -> String {
+    let mut out = String::new();
+    for c in crate::local_csv::plain(value).chars() {
+        if matches!(
+            c,
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '~' | '&' | '$' | ':' | '@'
+        ) || (c == '.' && out.to_ascii_lowercase().ends_with("www"))
+        {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_field_neutralizes_full_width_and_newline_formula_prefixes() {
+        assert_eq!(csv_field("＝1+1"), "\"'＝1+1\"");
+        assert_eq!(csv_field("\n=1+1"), "\"' =1+1\"");
+    }
+
+    #[test]
+    fn parses_options_and_requires_two_files() {
+        let args = [
+            "antes.csv",
+            "ahora.csv",
+            "--umbral",
+            "25",
+            "--volumen",
+            "1500",
+            "--json",
+        ]
+        .map(str::to_owned);
+        let options = parse_options(&args).unwrap();
+        assert_eq!(options.previous, "antes.csv");
+        assert_eq!(options.current, "ahora.csv");
+        assert_eq!(options.threshold, 25);
+        assert_eq!(options.volume, 1500);
+        assert!(options.json);
+        assert!(parse_options(&["antes.csv".into()]).is_err());
+        assert!(parse_options(&["a".into(), "b".into(), "--umbral".into(), "-1".into()]).is_err());
+        for invalid in ["-1", "abc", "18446744073709551616"] {
+            let args = ["a", "b", "--volumen", invalid].map(str::to_owned);
+            assert!(parse_options(&args).is_err(), "--volumen {invalid}");
+        }
+        let missing_volume = ["a", "b", "--volumen"].map(str::to_owned);
+        assert!(parse_options(&missing_volume).is_err());
+        let defaults_args = ["antes.csv".into(), "ahora.csv".into()];
+        let defaults = parse_options(&defaults_args).unwrap();
+        assert_eq!(defaults.threshold, 100);
+        assert_eq!(defaults.volume, DEFAULT_VOLUME);
+        let disabled_args = [
+            "antes.csv".into(),
+            "ahora.csv".into(),
+            "--umbral".into(),
+            "0".into(),
+        ];
+        let disabled = parse_options(&disabled_args).unwrap();
+        assert_eq!(disabled.threshold, 0);
+        let volume_disabled_args = [
+            "antes.csv".into(),
+            "ahora.csv".into(),
+            "--volumen".into(),
+            "0".into(),
+        ];
+        assert_eq!(parse_options(&volume_disabled_args).unwrap().volume, 0);
+    }
+
+    #[test]
+    fn renders_missing_values_baselines_small_samples_and_competition() {
+        let previous = "query,page,device,country,clicks,impressions\nboots,/p1,mobile,usa,0,10\nboots,/p2,mobile,usa,1,10\n";
+        let current = "query,page,device,country,clicks,impressions\nboots,/p1,mobile,usa,2,20\nboots,/p2,mobile,usa,,10\nnew,/p3,mobile,usa,,\n";
+        let report =
+            omabot_proto::search_report::compare_csv("antes", previous, "ahora", current, 30)
+                .unwrap();
+        let out = render_markdown(&report, 30, DEFAULT_VOLUME);
+        assert!(out.contains("sin datos"), "{out}");
+        assert!(out.contains("sin base"), "{out}");
+        assert!(out.contains("muestra pequeña"), "{out}");
+        assert!(
+            out.contains("Muestra pequeña: menos de 30 impresiones"),
+            "{out}"
+        );
+        assert!(out.contains("## Posible competencia interna"), "{out}");
+        assert!(out.contains("boots | mobile | usa | /p1, /p2"), "{out}");
+        let competition = out.split("## Posible competencia interna").nth(1).unwrap();
+        assert!(
+            !competition.contains("/p3"),
+            "una fila sin impresiones no compite: {out}"
+        );
+    }
+
+    #[test]
+    fn markdown_limits_rows_by_absolute_click_change() {
+        let mut previous = String::from("query,page,clicks,impressions\n");
+        let mut current = String::from("query,page,clicks,impressions\n");
+        for n in 0..201 {
+            previous.push_str(&format!("q{n},/p,1,500\n"));
+            current.push_str(&format!("q{n},/p,{},500\n", n + 2));
+        }
+        let report =
+            omabot_proto::search_report::compare_csv("antes", &previous, "ahora", &current, 0)
+                .unwrap();
+        let out = render_markdown(&report, 0, DEFAULT_VOLUME);
+        assert!(out.contains("Se omiten 1 filas"), "{out}");
+        assert!(out.contains("| q200 |"), "{out}");
+        assert!(!out.contains("| q0 |"));
+    }
+
+    #[test]
+    fn zero_threshold_suppresses_small_sample_marks_and_note() {
+        let previous = "query,page,clicks,impressions\nboots,/p,1,5\n";
+        let current = "query,page,clicks,impressions\nboots,/p,2,8\n";
+        let report =
+            omabot_proto::search_report::compare_csv("antes", previous, "ahora", current, 0)
+                .unwrap();
+        let out = render_markdown(&report, 0, DEFAULT_VOLUME);
+
+        assert!(!out.contains("muestra pequeña"), "{out}");
+        assert!(!out.contains("Muestra pequeña:"), "{out}");
+    }
+
+    #[test]
+    fn marca_ctr_bajo_con_mediana_del_segmento_y_omite_segmento_pequeno() {
+        let current = "query,page,clicks,impressions,device,country\na,/a,10,1000,mobile,ES\nb,/b,40,1000,mobile,ES\nc,/c,60,1000,mobile,ES\nd,/d,10,1000,mobile,ES\ne,/e,1,1000,desktop,ES\nf,/f,10,1000,desktop,ES\ng,/g,1,1000,mobile,FR\n";
+        let report =
+            omabot_proto::search_report::compare_csv("antes", current, "ahora", current, 0)
+                .unwrap();
+        let out = render_markdown(&report, 0, 1000);
+        assert!(out.contains("| /d |"));
+        let low_ctr_row = out.lines().find(|line| line.contains("| /d |")).unwrap();
+        assert!(
+            low_ctr_row.contains("volumen alto, CTR bajo"),
+            "{low_ctr_row}"
+        );
+        let small_segment = out.lines().find(|line| line.contains("| /e |")).unwrap();
+        assert!(
+            !small_segment.contains("volumen alto, CTR bajo"),
+            "{small_segment}"
+        );
+        let other_country = out.lines().find(|line| line.contains("| /g |")).unwrap();
+        assert!(
+            !other_country.contains("volumen alto, CTR bajo"),
+            "la mediana no debe mezclar países: {other_country}"
+        );
+        assert!(out.contains("Segmentos no evaluados (menos de 3 filas comparables)"));
+        assert!(out.contains("Dispositivo: desktop; país: ES"));
+        assert!(out.contains("Dispositivo: mobile; país: FR"));
+        assert!(out.contains("menor que la mitad de la mediana de CTR"));
+
+        let json = serde_json::to_value(json_report(&report, 1000)).unwrap();
+        let low_ctr = json["comparisons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["key"]["page"] == "/d")
+            .unwrap();
+        assert_eq!(low_ctr["high_volume_low_ctr"], true);
+        let unevaluated = json["unevaluated_segments"].as_array().unwrap();
+        assert_eq!(unevaluated.len(), 2);
+        assert!(
+            unevaluated
+                .iter()
+                .any(|segment| { segment["device"] == "desktop" && segment["country"] == "ES" })
+        );
+        assert!(
+            unevaluated
+                .iter()
+                .any(|segment| { segment["device"] == "mobile" && segment["country"] == "FR" })
+        );
+
+        assert!(HELP.contains("--volumen 0 desactiva esta marca"));
+    }
+}

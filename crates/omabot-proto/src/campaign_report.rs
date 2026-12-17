@@ -75,7 +75,104 @@ struct CampaignKey {
     currency: String,
 }
 
-/// Interpreta CSV con cabeceras `date,impressions,clicks,conversions,spend,revenue,currency`.
+/// Campos reconocidos: clave interna y cabeceras admitidas, ya normalizadas.
+const FIELDS: [(&str, &[&str]); 9] = [
+    ("date", &["fecha", "date"]),
+    ("currency", &["moneda", "currency"]),
+    ("campaign", &["campana", "campaign"]),
+    ("impressions", &["impresiones", "impressions"]),
+    ("clicks", &["clics", "clicks"]),
+    ("conversions", &["conversiones", "conversions"]),
+    ("spend", &["gasto", "coste", "spend"]),
+    ("revenue", &["ingresos", "revenue"]),
+    ("period", &["periodo", "period"]),
+];
+const REQUIRED: [&str; 2] = ["date", "currency"];
+
+/// Columna reconocida, con la cabecera tal como aparece en el CSV para los errores.
+struct Column {
+    index: usize,
+    name: String,
+}
+
+type Columns = BTreeMap<&'static str, Column>;
+
+/// Minúsculas y sin tildes, tanto compuestas (`ñ`) como descompuestas (`n` + U+0303).
+fn normalize_header(name: &str) -> String {
+    name.trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| !matches!(c, '\u{300}'..='\u{36f}'))
+        .map(|c| match c {
+            'á' | 'à' | 'ä' | 'â' => 'a',
+            'é' | 'è' | 'ë' | 'ê' => 'e',
+            'í' | 'ì' | 'ï' | 'î' => 'i',
+            'ó' | 'ò' | 'ö' | 'ô' => 'o',
+            'ú' | 'ù' | 'ü' | 'û' => 'u',
+            'ñ' => 'n',
+            c => c,
+        })
+        .collect()
+}
+
+fn accepted_headers(key: &str) -> String {
+    FIELDS
+        .iter()
+        .find(|(field, _)| *field == key)
+        .map(|(_, names)| names.join("/"))
+        .unwrap_or_default()
+}
+
+fn recognize_columns(header: &[String]) -> Result<Columns, CsvReportError> {
+    let mut columns = Columns::new();
+    let mut ignored: BTreeMap<String, usize> = BTreeMap::new();
+    for (index, original) in header.iter().enumerate() {
+        let name = original.trim();
+        let normalized = normalize_header(name);
+        let field = FIELDS
+            .iter()
+            .find(|(_, names)| names.contains(&normalized.as_str()));
+        let previous = match field {
+            Some((key, _)) => columns
+                .insert(
+                    key,
+                    Column {
+                        index,
+                        name: name.to_string(),
+                    },
+                )
+                .map(|column| column.index),
+            // Las columnas ajenas al informe no se equiparan por sus tildes.
+            None => ignored.insert(name.to_ascii_lowercase(), index),
+        };
+        if let Some(previous) = previous {
+            return Err(CsvReportError(format!(
+                "Cabecera duplicada: «{}» (columna {}) y «{name}» (columna {}) representan el mismo campo; deja solo una",
+                header[previous].trim(),
+                previous + 1,
+                index + 1
+            )));
+        }
+    }
+    let missing: Vec<_> = REQUIRED
+        .into_iter()
+        .filter(|key| !columns.contains_key(key))
+        .map(accepted_headers)
+        .collect();
+    if !missing.is_empty() {
+        let accepted = FIELDS.map(|(key, _)| accepted_headers(key));
+        return Err(CsvReportError(format!(
+            "Faltan columnas obligatorias: {}. Cabeceras admitidas (sin distinguir mayúsculas ni tildes): {}. Obligatorias: {}; las demás son opcionales",
+            missing.join(", "),
+            accepted.join(", "),
+            REQUIRED.map(accepted_headers).join(", ")
+        )));
+    }
+    Ok(columns)
+}
+
+/// Interpreta CSV con las cabeceras de [`FIELDS`], en español o inglés, sin distinguir
+/// mayúsculas ni tildes. Las fechas solo se aceptan como AAAA-MM-DD.
 /// Agrupa solo por campaña y moneda; no combina etiquetas de periodo distintas.
 /// Acepta formato monetario español con `;` y formato decimal con `.` con `,`.
 pub fn report_from_csv(source: &str, csv: &str) -> Result<Vec<CampaignMetrics>, CsvReportError> {
@@ -85,18 +182,7 @@ pub fn report_from_csv(source: &str, csv: &str) -> Result<Vec<CampaignMetrics>, 
     let Some(header) = rows.first() else {
         return Err(CsvReportError("CSV vacío".into()));
     };
-    let mut indexes = BTreeMap::new();
-    for (index, name) in header.iter().enumerate() {
-        let name = name.trim().to_ascii_lowercase();
-        if indexes.insert(name.clone(), index).is_some() {
-            return Err(CsvReportError(format!("Cabecera duplicada: {name}")));
-        }
-    }
-    for required in ["date", "currency"] {
-        if !indexes.contains_key(required) {
-            return Err(CsvReportError(format!("Falta la columna {required}")));
-        }
-    }
+    let columns = recognize_columns(header)?;
     let mut groups: BTreeMap<CampaignKey, Totals> = BTreeMap::new();
     let mut seen = BTreeSet::new();
     let mut duplicates: BTreeMap<CampaignKey, Vec<usize>> = BTreeMap::new();
@@ -112,33 +198,34 @@ pub fn report_from_csv(source: &str, csv: &str) -> Result<Vec<CampaignMetrics>, 
             )));
         }
         let row_number = offset + 1;
-        let currency = cell(row, &indexes, "currency").trim().to_ascii_uppercase();
-        let date = cell(row, &indexes, "date").trim().to_string();
-        if currency.is_empty() || date.is_empty() {
-            return Err(CsvReportError(format!(
-                "Fila {row_number}: fecha o moneda vacía"
-            )));
+        let currency = cell(row, &columns, "currency").trim().to_ascii_uppercase();
+        let date = cell(row, &columns, "date").trim().to_string();
+        for (key, value) in [("date", &date), ("currency", &currency)] {
+            if value.is_empty() {
+                return Err(CsvReportError(format!(
+                    "Fila {row_number}: «{}» está vacía",
+                    label(&columns, key)
+                )));
+            }
         }
         if !valid_iso_date(&date) {
             return Err(CsvReportError(format!(
-                "Fila {row_number}: date debe usar AAAA-MM-DD"
+                "Fila {row_number}: «{}» debe ser una fecha real en formato AAAA-MM-DD, por ejemplo 2026-01-31; otros formatos, como DD/MM/AAAA, son ambiguos y no se interpretan",
+                label(&columns, "date")
             )));
         }
-        if indexes.contains_key("period") {
-            let period = cell(row, &indexes, "period").trim();
+        if columns.contains_key("period") {
+            let period = cell(row, &columns, "period").trim();
             if !period.is_empty() {
                 periods.insert(period.to_string());
                 if periods.len() > 1 {
                     return Err(CsvReportError(
-                        "CSV con varios periodos: la comparación de periodos no está incluida en este corte".into(),
+                        "CSV con varios periodos: guarda cada periodo en su propio archivo para compararlos".into(),
                     ));
                 }
             }
         }
-        let campaign = indexes
-            .get("campaign")
-            .and_then(|index| row.get(*index))
-            .map(|value| value.trim())
+        let campaign = Some(cell(row, &columns, "campaign").trim())
             .filter(|value| !value.is_empty())
             .map(str::to_string);
         let key = CampaignKey { campaign, currency };
@@ -155,11 +242,11 @@ pub fn report_from_csv(source: &str, csv: &str) -> Result<Vec<CampaignMetrics>, 
             totals.date_end = date.clone();
         }
         totals.rows.push(row_number);
-        let impressions = optional_integer(row, &indexes, "impressions", delimiter, row_number)?;
-        let clicks = optional_integer(row, &indexes, "clicks", delimiter, row_number)?;
-        let conversions = optional_integer(row, &indexes, "conversions", delimiter, row_number)?;
-        let spend = optional_money_cents(row, &indexes, "spend", delimiter, row_number)?;
-        let revenue = optional_money_cents(row, &indexes, "revenue", delimiter, row_number)?;
+        let impressions = optional_integer(row, &columns, "impressions", delimiter, row_number)?;
+        let clicks = optional_integer(row, &columns, "clicks", delimiter, row_number)?;
+        let conversions = optional_integer(row, &columns, "conversions", delimiter, row_number)?;
+        let spend = optional_money_cents(row, &columns, "spend", delimiter, row_number)?;
+        let revenue = optional_money_cents(row, &columns, "revenue", delimiter, row_number)?;
         totals.impressions_missing |= impressions.is_none();
         totals.clicks_missing |= clicks.is_none();
         totals.conversions_missing |= conversions.is_none();
@@ -170,35 +257,35 @@ pub fn report_from_csv(source: &str, csv: &str) -> Result<Vec<CampaignMetrics>, 
             &mut totals.impressions_seen,
             impressions,
             row_number,
-            "impressions",
+            label(&columns, "impressions"),
         )?;
         add_integer_total(
             &mut totals.clicks,
             &mut totals.clicks_seen,
             clicks,
             row_number,
-            "clicks",
+            label(&columns, "clicks"),
         )?;
         add_integer_total(
             &mut totals.conversions,
             &mut totals.conversions_seen,
             conversions,
             row_number,
-            "conversions",
+            label(&columns, "conversions"),
         )?;
         add_integer_total(
             &mut totals.spend_cents,
             &mut totals.spend_seen,
             spend,
             row_number,
-            "spend",
+            label(&columns, "spend"),
         )?;
         add_integer_total(
             &mut totals.revenue_cents,
             &mut totals.revenue_seen,
             revenue,
             row_number,
-            "revenue",
+            label(&columns, "revenue"),
         )?;
         if impressions.is_none()
             || clicks.is_none()
@@ -262,7 +349,7 @@ fn add_integer_total(
 ) -> Result<(), CsvReportError> {
     if let Some(value) = value {
         *total = total.checked_add(value).ok_or_else(|| {
-            CsvReportError(format!("Fila {row}: desbordamiento al sumar {field}"))
+            CsvReportError(format!("Fila {row}: desbordamiento al sumar «{field}»"))
         })?;
         *seen = true;
     }
@@ -271,18 +358,19 @@ fn add_integer_total(
 
 fn optional_money_cents(
     row: &[String],
-    indexes: &BTreeMap<String, usize>,
+    columns: &Columns,
     key: &str,
     delimiter: char,
     row_number: usize,
 ) -> Result<Option<u64>, CsvReportError> {
-    let value = cell(row, indexes, key).trim();
+    let value = cell(row, columns, key).trim();
     if value.is_empty() {
         return Ok(None);
     }
+    let name = label(columns, key);
     let invalid = || {
         CsvReportError(format!(
-            "Fila {row_number}: {key} tiene formato monetario inválido"
+            "Fila {row_number}: «{name}» tiene formato monetario inválido"
         ))
     };
     let (decimal_separator, grouping_separator) = match delimiter {
@@ -297,7 +385,7 @@ fn optional_money_cents(
     if let Some(part) = fractional {
         if part.len() > 2 {
             return Err(CsvReportError(format!(
-                "Fila {row_number}: {key} tiene más de dos cifras decimales"
+                "Fila {row_number}: «{name}» tiene más de dos cifras decimales"
             )));
         }
         if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
@@ -403,29 +491,36 @@ fn ranges(source: &str, rows: &[usize]) -> Vec<SourceRange> {
     output
 }
 
-fn cell<'a>(row: &'a [String], indexes: &BTreeMap<String, usize>, key: &str) -> &'a str {
-    indexes
+fn cell<'a>(row: &'a [String], columns: &Columns, key: &str) -> &'a str {
+    columns
         .get(key)
-        .and_then(|i| row.get(*i))
+        .and_then(|column| row.get(column.index))
         .map(String::as_str)
         .unwrap_or("")
 }
 
+/// Cabecera original del campo; la clave interna solo si el CSV no trae esa columna.
+fn label<'a>(columns: &'a Columns, key: &'a str) -> &'a str {
+    columns.get(key).map_or(key, |column| &column.name)
+}
+
 fn optional_integer(
     row: &[String],
-    indexes: &BTreeMap<String, usize>,
+    columns: &Columns,
     key: &str,
     _delimiter: char,
     number: usize,
 ) -> Result<Option<u64>, CsvReportError> {
-    let value = cell(row, indexes, key).trim();
+    let value = cell(row, columns, key).trim();
     if value.is_empty() {
         return Ok(None);
     }
-    value
-        .parse()
-        .map(Some)
-        .map_err(|_| CsvReportError(format!("Fila {number}: {key} no es entero válido")))
+    value.parse().map(Some).map_err(|_| {
+        CsvReportError(format!(
+            "Fila {number}: «{}» no es entero válido",
+            label(columns, key)
+        ))
+    })
 }
 
 fn detect_delimiter(csv: &str) -> char {
@@ -467,9 +562,498 @@ fn parse_csv(csv: &str, delimiter: char) -> Result<Vec<Vec<String>>, CsvReportEr
     Ok(rows)
 }
 
+/// Intervalo inclusivo de fechas con datos.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeriodSpan {
+    pub date_start: String,
+    pub date_end: String,
+    pub days: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComparedMetric {
+    Impressions,
+    Clicks,
+    Conversions,
+    Spend,
+    Revenue,
+    Ctr,
+    ClickConversionRate,
+    Cpa,
+    Roas,
+}
+
+/// Unidad de los valores y de la diferencia de un [`MetricChange`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetricUnit {
+    Count,
+    /// Importe en la moneda de la campaña.
+    Currency,
+    /// Tanto por uno: una diferencia de 0,01 es un punto porcentual.
+    Fraction,
+    /// Veces, sin unidad.
+    Ratio,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MetricChange {
+    pub metric: ComparedMetric,
+    pub unit: MetricUnit,
+    pub previous: MetricValue,
+    pub current: MetricValue,
+    /// Actual menos anterior, en `unit`.
+    pub difference: MetricValue,
+    /// Diferencia entre el valor anterior, en tanto por uno. `NoBase` si el anterior
+    /// no existe o es cero.
+    pub relative_change: MetricValue,
+}
+
+/// Una campaña y moneda en los dos periodos. `None` indica que no aparece en ese periodo.
+/// Cada lado conserva su fuente, filas, fechas y días incompletos.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CampaignComparison {
+    pub campaign: Option<String>,
+    pub currency: String,
+    pub previous: Option<CampaignMetrics>,
+    pub current: Option<CampaignMetrics>,
+    pub changes: Vec<MetricChange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeriodComparison {
+    /// Fechas que cubre cada informe entero; `None` si no tiene campañas.
+    pub previous_period: Option<PeriodSpan>,
+    pub current_period: Option<PeriodSpan>,
+    /// Fechas comunes a los dos periodos.
+    pub overlap: Option<PeriodSpan>,
+    pub different_duration: bool,
+    pub campaigns: Vec<CampaignComparison>,
+}
+
+/// Compara dos resultados de [`report_from_csv`], emparejando campaña y moneda exactas.
+/// No suma entre campañas ni convierte monedas.
+pub fn compare_periods(
+    previous: &[CampaignMetrics],
+    current: &[CampaignMetrics],
+) -> PeriodComparison {
+    let previous_period = report_span(previous);
+    let current_period = report_span(current);
+    let (overlap, different_duration) = match (&previous_period, &current_period) {
+        (Some(a), Some(b)) => (
+            // Las fechas AAAA-MM-DD se ordenan igual como texto.
+            span(
+                (&a.date_start).max(&b.date_start),
+                (&a.date_end).min(&b.date_end),
+            ),
+            a.days != b.days,
+        ),
+        _ => (None, false),
+    };
+    let mut pairs: BTreeMap<CampaignKey, [Option<&CampaignMetrics>; 2]> = BTreeMap::new();
+    for (side, report) in [previous, current].into_iter().enumerate() {
+        for metrics in report {
+            let key = CampaignKey {
+                campaign: metrics.campaign.clone(),
+                currency: metrics.currency.clone(),
+            };
+            pairs.entry(key).or_default()[side] = Some(metrics);
+        }
+    }
+    PeriodComparison {
+        previous_period,
+        current_period,
+        overlap,
+        different_duration,
+        campaigns: pairs
+            .into_iter()
+            .map(|(key, [previous, current])| CampaignComparison {
+                campaign: key.campaign,
+                currency: key.currency,
+                changes: changes(previous, current),
+                previous: previous.cloned(),
+                current: current.cloned(),
+            })
+            .collect(),
+    }
+}
+
+impl CampaignMetrics {
+    /// Fechas con datos de esta campaña.
+    pub fn period(&self) -> Option<PeriodSpan> {
+        span(&self.date_start, &self.date_end)
+    }
+}
+
+fn report_span(report: &[CampaignMetrics]) -> Option<PeriodSpan> {
+    let start = report.iter().map(|m| &m.date_start).min()?;
+    let end = report.iter().map(|m| &m.date_end).max()?;
+    span(start, end)
+}
+
+fn span(start: &str, end: &str) -> Option<PeriodSpan> {
+    let days = day_number(end)? - day_number(start)? + 1;
+    (days > 0).then(|| PeriodSpan {
+        date_start: start.into(),
+        date_end: end.into(),
+        days,
+    })
+}
+
+/// Días desde una fecha fija del calendario gregoriano; solo sirve para restar.
+fn day_number(date: &str) -> Option<i64> {
+    if !valid_iso_date(date) {
+        return None;
+    }
+    let part = |range: std::ops::Range<usize>| date.get(range)?.parse::<i64>().ok();
+    let (year, month, day) = (part(0..4)?, part(5..7)?, part(8..10)?);
+    // El año empieza en marzo para que el día bisiesto sea el último.
+    let (year, month) = if month > 2 {
+        (year, month - 3)
+    } else {
+        (year - 1, month + 9)
+    };
+    let leap_days = year.div_euclid(4) - year.div_euclid(100) + year.div_euclid(400);
+    Some(year * 365 + leap_days + (month * 153 + 2) / 5 + day)
+}
+
+fn changes(
+    previous: Option<&CampaignMetrics>,
+    current: Option<&CampaignMetrics>,
+) -> Vec<MetricChange> {
+    type Read = fn(&CampaignMetrics) -> MetricValue;
+    fn known(value: Option<f64>) -> MetricValue {
+        value.map_or(MetricValue::Missing, MetricValue::Value)
+    }
+    fn count(value: Option<u64>) -> MetricValue {
+        known(value.map(|v| v as f64))
+    }
+    let metrics: [(ComparedMetric, MetricUnit, Read); 9] = [
+        (ComparedMetric::Impressions, MetricUnit::Count, |m| {
+            count(m.impressions)
+        }),
+        (ComparedMetric::Clicks, MetricUnit::Count, |m| {
+            count(m.clicks)
+        }),
+        (ComparedMetric::Conversions, MetricUnit::Count, |m| {
+            count(m.conversions)
+        }),
+        (ComparedMetric::Spend, MetricUnit::Currency, |m| {
+            known(m.spend)
+        }),
+        (ComparedMetric::Revenue, MetricUnit::Currency, |m| {
+            known(m.revenue)
+        }),
+        (ComparedMetric::Ctr, MetricUnit::Fraction, |m| m.ctr),
+        (
+            ComparedMetric::ClickConversionRate,
+            MetricUnit::Fraction,
+            |m| m.click_conversion_rate,
+        ),
+        (ComparedMetric::Cpa, MetricUnit::Currency, |m| m.cpa),
+        (ComparedMetric::Roas, MetricUnit::Ratio, |m| m.roas),
+    ];
+    metrics
+        .into_iter()
+        .map(|(metric, unit, read)| {
+            let before = previous.map_or(MetricValue::Missing, read);
+            let after = current.map_or(MetricValue::Missing, read);
+            let difference = difference(metric, before, after);
+            MetricChange {
+                metric,
+                unit,
+                previous: before,
+                current: after,
+                difference,
+                relative_change: match (before, difference) {
+                    (MetricValue::Value(0.0), _) => MetricValue::NoBase,
+                    (MetricValue::Value(base), MetricValue::Value(d)) => {
+                        MetricValue::Value(d / base)
+                    }
+                    (MetricValue::Value(_), other) => other,
+                    _ => MetricValue::NoBase,
+                },
+            }
+        })
+        .collect()
+}
+
+fn difference(metric: ComparedMetric, previous: MetricValue, current: MetricValue) -> MetricValue {
+    match (previous, current) {
+        (MetricValue::Value(a), MetricValue::Value(b)) => {
+            let difference = b - a;
+            MetricValue::Value(match metric {
+                // Los recuentos son enteros: cualquier diferencia es real.
+                ComparedMetric::Impressions
+                | ComparedMetric::Clicks
+                | ComparedMetric::Conversions => difference,
+                // Los totales vienen en céntimos: se quita solo el ruido por debajo de uno.
+                ComparedMetric::Spend | ComparedMetric::Revenue => {
+                    (difference * 100.0).round() / 100.0
+                }
+                // Dos cocientes iguales pueden diferir en los últimos bits: no es un cambio.
+                ComparedMetric::Ctr
+                | ComparedMetric::ClickConversionRate
+                | ComparedMetric::Cpa
+                | ComparedMetric::Roas => {
+                    if difference.abs() <= a.abs().max(b.abs()) * 4.0 * f64::EPSILON {
+                        0.0
+                    } else {
+                        difference
+                    }
+                }
+            })
+        }
+        (MetricValue::Missing, _) | (_, MetricValue::Missing) => MetricValue::Missing,
+        _ => MetricValue::NoBase,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const COMPARE_HEADER: &str =
+        "date,campaign,impressions,clicks,conversions,spend,revenue,currency\n";
+
+    fn compare(previous: &str, current: &str) -> PeriodComparison {
+        let read = |source, rows| report_from_csv(source, &format!("{COMPARE_HEADER}{rows}"));
+        compare_periods(
+            &read("antes.csv", previous).unwrap(),
+            &read("ahora.csv", current).unwrap(),
+        )
+    }
+
+    fn change(comparison: &CampaignComparison, metric: ComparedMetric) -> &MetricChange {
+        comparison
+            .changes
+            .iter()
+            .find(|change| change.metric == metric)
+            .unwrap()
+    }
+
+    #[test]
+    fn compara_dos_periodos_desde_los_totales_y_conserva_el_origen() {
+        let result = compare(
+            "2026-01-01,A,200,20,2,40,120,EUR\n2026-01-02,A,800,20,2,40,120,EUR\n",
+            "2026-01-03,A,1000,50,10,100,200,EUR\n2026-01-04,A,1000,50,10,100,200,EUR\n",
+        );
+        assert_eq!(result.campaigns.len(), 1);
+        let a = &result.campaigns[0];
+        let near = |value, expected: f64| assert!((metric(value) - expected).abs() < 1e-9);
+        for (name, unit, previous, current, difference, relative) in [
+            (
+                ComparedMetric::Impressions,
+                MetricUnit::Count,
+                1000.0,
+                2000.0,
+                1000.0,
+                1.0,
+            ),
+            (
+                ComparedMetric::Spend,
+                MetricUnit::Currency,
+                80.0,
+                200.0,
+                120.0,
+                1.5,
+            ),
+            // Con la suma de las tasas diarias saldría 0,125 y no 0,04.
+            (
+                ComparedMetric::Ctr,
+                MetricUnit::Fraction,
+                0.04,
+                0.05,
+                0.01,
+                0.25,
+            ),
+            (
+                ComparedMetric::ClickConversionRate,
+                MetricUnit::Fraction,
+                0.1,
+                0.2,
+                0.1,
+                1.0,
+            ),
+            (
+                ComparedMetric::Cpa,
+                MetricUnit::Currency,
+                20.0,
+                10.0,
+                -10.0,
+                -0.5,
+            ),
+            (
+                ComparedMetric::Roas,
+                MetricUnit::Ratio,
+                3.0,
+                2.0,
+                -1.0,
+                -1.0 / 3.0,
+            ),
+        ] {
+            let change = change(a, name);
+            assert_eq!(change.unit, unit);
+            near(change.previous, previous);
+            near(change.current, current);
+            near(change.difference, difference);
+            near(change.relative_change, relative);
+        }
+        for (side, source) in [(&a.previous, "antes.csv"), (&a.current, "ahora.csv")] {
+            assert_eq!(
+                side.as_ref().unwrap().sources,
+                [SourceRange {
+                    source: source.into(),
+                    first_row: 2,
+                    last_row: 3
+                }]
+            );
+        }
+        assert_eq!(result.overlap, None);
+        assert!(!result.different_duration);
+        assert_eq!(result.current_period.unwrap().days, 2);
+    }
+
+    #[test]
+    fn anterior_cero_no_tiene_base_y_un_dato_ausente_no_es_cero() {
+        let result = compare(
+            "2026-01-01,A,0,0,0,0,,EUR\n",
+            "2026-01-02,A,100,10,,5,20,EUR\n",
+        );
+        let a = &result.campaigns[0];
+        let clicks = change(a, ComparedMetric::Clicks);
+        assert_eq!(clicks.difference, MetricValue::Value(10.0));
+        assert_eq!(clicks.relative_change, MetricValue::NoBase);
+        // Anterior ausente: sin diferencia ni base.
+        let revenue = change(a, ComparedMetric::Revenue);
+        assert_eq!(revenue.previous, MetricValue::Missing);
+        assert_eq!(revenue.difference, MetricValue::Missing);
+        assert_eq!(revenue.relative_change, MetricValue::NoBase);
+        // Actual ausente: no es una caída a cero.
+        assert_eq!(
+            change(a, ComparedMetric::Conversions).difference,
+            MetricValue::Missing
+        );
+        let ctr = change(a, ComparedMetric::Ctr);
+        assert_eq!(ctr.previous, MetricValue::NoBase);
+        assert_eq!(ctr.difference, MetricValue::NoBase);
+        assert_eq!(ctr.relative_change, MetricValue::NoBase);
+
+        let result = compare(
+            "2026-01-01,A,100,10,1,5,20,EUR\n",
+            "2026-01-02,A,100,,1,5,20,EUR\n",
+        );
+        let clicks = change(&result.campaigns[0], ComparedMetric::Clicks);
+        assert_eq!(clicks.relative_change, MetricValue::Missing);
+        assert_eq!(
+            result.campaigns[0]
+                .current
+                .as_ref()
+                .unwrap()
+                .incomplete_days,
+            ["2026-01-02"]
+        );
+    }
+
+    #[test]
+    fn no_empareja_monedas_ni_nombres_distintos() {
+        let result = compare(
+            "2026-01-01,A,1,1,1,10,20,EUR\n2026-01-01,Vieja,1,1,1,1,1,EUR\n",
+            "2026-01-02,A,1,1,1,30,60,USD\n2026-01-02,a,1,1,1,1,1,EUR\n",
+        );
+        let found: Vec<_> = result
+            .campaigns
+            .iter()
+            .map(|c| {
+                (
+                    c.campaign.as_deref().unwrap(),
+                    c.currency.as_str(),
+                    c.previous.is_some(),
+                    c.current.is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("A", "EUR", true, false),
+                ("A", "USD", false, true),
+                ("Vieja", "EUR", true, false),
+                ("a", "EUR", false, true),
+            ]
+        );
+        for campaign in &result.campaigns {
+            for change in &campaign.changes {
+                assert_eq!(change.difference, MetricValue::Missing);
+                let absent = if campaign.previous.is_none() {
+                    change.previous
+                } else {
+                    change.current
+                };
+                assert_eq!(absent, MetricValue::Missing);
+            }
+        }
+    }
+
+    #[test]
+    fn detecta_solape_y_duracion_distinta_tambien_entre_meses() {
+        let row = |date: &str| format!("{date},A,1,1,1,1,1,EUR\n");
+        let result = compare(
+            &(row("2028-02-27") + &row("2028-03-01")),
+            &(row("2028-03-01") + &row("2028-03-02")),
+        );
+        assert_eq!(result.previous_period.unwrap().days, 4); // 2028 es bisiesto.
+        assert!(result.different_duration);
+        assert_eq!(
+            result.overlap,
+            Some(PeriodSpan {
+                date_start: "2028-03-01".into(),
+                date_end: "2028-03-01".into(),
+                days: 1
+            })
+        );
+        for (start, end, days) in [
+            ("2025-12-31", "2026-01-01", 2),
+            ("2026-01-01", "2026-12-31", 365),
+            ("2100-02-28", "2100-03-01", 2),
+        ] {
+            assert_eq!(span(start, end).unwrap().days, days);
+        }
+        assert_eq!(compare_periods(&[], &[]).previous_period, None);
+    }
+
+    #[test]
+    fn el_redondeo_binario_no_se_presenta_como_cambio() {
+        let result = compare(
+            "2026-01-01,A,1,1,1,0.10,1,EUR\n",
+            "2026-01-02,A,1,1,3,0.30,1,EUR\n",
+        );
+        assert_eq!(
+            change(&result.campaigns[0], ComparedMetric::Cpa).difference,
+            MetricValue::Value(0.0)
+        );
+    }
+
+    #[test]
+    fn conserva_una_unidad_y_un_centimo_en_totales_grandes() {
+        let result = compare(
+            "2026-01-01,A,1000000000000,1000000000000,1000000000000,10000000000.00,0.10,EUR\n",
+            "2026-01-02,A,1000000000001,1000000000001,999999999999,10000000000.01,0.30,EUR\n",
+        );
+        let a = &result.campaigns[0];
+        for (name, expected) in [
+            (ComparedMetric::Impressions, 1.0),
+            (ComparedMetric::Clicks, 1.0),
+            (ComparedMetric::Conversions, -1.0),
+            (ComparedMetric::Spend, 0.01),
+            (ComparedMetric::Revenue, 0.2),
+        ] {
+            let change = change(a, name);
+            assert_eq!(change.difference, MetricValue::Value(expected), "{name:?}");
+            assert_ne!(change.relative_change, MetricValue::Value(0.0), "{name:?}");
+        }
+    }
 
     fn metric(value: MetricValue) -> f64 {
         match value {
@@ -669,6 +1253,120 @@ mod tests {
             report_from_csv("duplicado.csv", csv),
             Err(CsvReportError(message)) if message.contains("Cabecera duplicada") && message.contains("currency")
         ));
+    }
+
+    fn error(csv: &str) -> String {
+        report_from_csv("ficticio.csv", csv).unwrap_err().0
+    }
+
+    #[test]
+    fn excel_espanol_da_el_mismo_informe_que_el_csv_ingles() {
+        let english = "date,campaign,impressions,clicks,conversions,spend,revenue,currency,period\n2026-01-01,Invierno,1000,40,4,1234.50,2469.00,EUR,enero\n";
+        let expected = report_from_csv("ficticio.csv", english).unwrap();
+        assert_eq!(expected[0].campaign.as_deref(), Some("Invierno"));
+        assert_eq!(expected[0].spend, Some(1234.5));
+        for header in [
+            "Fecha;Campaña;Impresiones;Clics;Conversiones;Gasto;Ingresos;Moneda;Periodo",
+            "FECHA; CAMPAÑA ;IMPRESIONES;CLICS;CONVERSIONES;COSTE;INGRESOS;MONEDA;PERÍODO",
+            "fecha;campana;impresiones;clics;conversiones;coste;ingresos;moneda;período",
+            "fecha;campan\u{303}a;impresiones;clicks;conversiones;spend;ingresos;currency;peri\u{301}odo",
+        ] {
+            let csv = format!(
+                "\u{feff}{header}\r\n2026-01-01;Invierno;1000;40;4;1.234,50;2469,00;EUR;enero\r\n"
+            );
+            assert_eq!(
+                report_from_csv("ficticio.csv", &csv).unwrap(),
+                expected,
+                "{header}"
+            );
+        }
+    }
+
+    #[test]
+    fn rechaza_cabeceras_equivalentes_y_nombra_ambas() {
+        for (first, second) in [
+            ("Gasto", "Coste"),
+            ("Campaña", "CAMPANA"),
+            ("clics", "Clicks"),
+            ("Período", "periodo"),
+        ] {
+            let message = error(&format!(
+                "fecha;{first};moneda;{second}\n2026-01-01;1;EUR;1\n"
+            ));
+            assert!(
+                message.contains(&format!(
+                    "«{first}» (columna 2) y «{second}» (columna 4) representan el mismo campo"
+                )),
+                "{message}"
+            );
+        }
+        // Las columnas que el informe ignora siguen sin equipararse por sus tildes.
+        assert!(report_from_csv("f.csv", "date,currency,año,ano\n2026-01-01,EUR,1,2\n").is_ok());
+    }
+
+    #[test]
+    fn columnas_ausentes_enumeran_admitidas_y_obligatorias() {
+        let message = error("clics;gasto\n1;1\n");
+        assert!(
+            message.starts_with("Faltan columnas obligatorias: fecha/date, moneda/currency."),
+            "{message}"
+        );
+        for (_, names) in FIELDS {
+            assert!(message.contains(&names.join("/")), "{message}");
+        }
+        assert!(
+            message.contains("Obligatorias: fecha/date, moneda/currency; las demás son opcionales"),
+            "{message}"
+        );
+        let message = error("Fecha;clics\n2026-01-01;1\n");
+        assert!(
+            message.starts_with("Faltan columnas obligatorias: moneda/currency."),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn no_adivina_fechas_ambiguas_y_ensena_un_ejemplo_valido() {
+        for date in [
+            "03/04/2026",
+            "31/01/2026",
+            "03-04-2026",
+            "2026/01/31",
+            "2026-02-30",
+        ] {
+            let message = error(&format!("Fecha;Moneda\n{date};EUR\n"));
+            assert!(message.starts_with("Fila 2: «Fecha» debe ser"), "{message}");
+            assert!(message.contains("AAAA-MM-DD, por ejemplo 2026-01-31"));
+        }
+    }
+
+    #[test]
+    fn los_errores_de_fila_usan_la_cabecera_original() {
+        let header = "Fecha;Moneda;CLICS;Coste;Ingresos";
+        for (row, expected) in [
+            (";EUR;1;1;1", "«Fecha» está vacía"),
+            ("2026-01-01;;1;1;1", "«Moneda» está vacía"),
+            ("2026-01-01;EUR;x;1;1", "«CLICS» no es entero válido"),
+            (
+                "2026-01-01;EUR;1;x;1",
+                "«Coste» tiene formato monetario inválido",
+            ),
+            (
+                "2026-01-01;EUR;1;1;1,234",
+                "«Ingresos» tiene más de dos cifras decimales",
+            ),
+        ] {
+            assert_eq!(
+                error(&format!("{header}\n{row}\n")),
+                format!("Fila 2: {expected}")
+            );
+        }
+        let message = error(&format!(
+            "{header}\n2026-01-01;EUR;{};1;1\n2026-01-02;EUR;1;1;1\n",
+            u64::MAX
+        ));
+        assert_eq!(message, "Fila 3: desbordamiento al sumar «CLICS»");
+        assert!(error("Date,Currency,Clicks\n2026-01-01,EUR,x\n").contains("«Clicks»"));
     }
 
     #[test]

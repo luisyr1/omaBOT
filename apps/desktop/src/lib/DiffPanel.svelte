@@ -183,11 +183,11 @@
 
   <div class="files">
     {#if loading && !diff}
-      <p class="hint">Cargando el diff…</p>
+      <p class="hint">Cargando los cambios…</p>
     {:else if diff && !diff.files.length}
-      <p class="hint">Sin cambios respecto a la base.</p>
+      <p class="hint">Sin cambios respecto a la rama principal.</p>
     {:else if diff}
-      <p class="hint">{annotating ? 'Pulsa una línea para dejarle una nota al bot.' : 'Solo lectura · selecciona un fichero para ver su diff.'}</p>
+      <p class="hint">{annotating ? 'Pulsa una línea para dejarle una nota al bot.' : 'Solo lectura · selecciona un fichero para ver sus cambios.'}</p>
       <div class="file-list" role="group" aria-label="Ficheros con cambios">
         {#each diff.files as f (f.path)}
           <button class="fhead" onclick={() => { selected = f.path; target = null; }} aria-pressed={file?.path === f.path}>
@@ -251,7 +251,7 @@
           </section>
         {/key}
       {/if}
-      {#if diff.truncated}<p class="hint">El diff es grande: algunos ficheros van sin trozos.</p>{/if}
+      {#if diff.truncated}<p class="hint">Hay muchos cambios: algunos ficheros aparecen sin el detalle de sus líneas.</p>{/if}
     {/if}
   </div>
 

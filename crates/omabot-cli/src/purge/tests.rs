@@ -208,6 +208,7 @@ impl Sandbox {
             data,
             socket: root.join("run/omabot/omabotd.sock"),
             proc_root: root.join("proc"),
+            omabot: "omabot".into(),
         };
         let s = Self {
             temp,
@@ -372,6 +373,18 @@ fn the_whole_folder_goes_to_the_trash_and_can_be_restored() {
 }
 
 #[test]
+fn recovery_steps_use_the_full_path_outside_the_path() {
+    let mut s = Sandbox::new();
+    s.world.omabot = "'/opt/mi app/omabot'".into();
+    let out = s.run(&mut Script::new(CONFIRM)).unwrap();
+    for order in ["install\n", "status. ", "enable --ahora\n"] {
+        let order = format!("'/opt/mi app/omabot' service {order}");
+        assert!(out.contains(&order), "falta {order:?} en {out}");
+    }
+    assert!(!out.contains("omabot service"), "{out}");
+}
+
+#[test]
 fn nothing_moves_without_a_terminal_or_the_exact_words() {
     let mut s = Sandbox::new();
     let before = snapshot(&s.home());
@@ -508,6 +521,128 @@ fn a_failed_move_leaves_the_data_and_the_service() {
         // Y se puede repetir.
         s.run(&mut Script::new(CONFIRM)).unwrap();
     }
+}
+
+#[test]
+fn a_replacement_at_publish_is_returned_and_the_credited_folder_is_preserved() {
+    let mut s = Sandbox::new();
+    let original = snapshot(&s.world.data);
+    let reserve = s.reserve();
+    let saved = reserve.join("original-acreditada");
+    let substitute = reserve.join("omabot");
+    let mut hook = |step| {
+        if step == Step::Publish {
+            fs::rename(&substitute, &saved)?;
+            private(&substitute);
+            put(&substitute.join("sustituta.txt"), "ficticio");
+        }
+        Ok(())
+    };
+
+    let err = s
+        .run_with(&mut Script::new(CONFIRM), &mut hook)
+        .unwrap_err();
+
+    assert!(err.contains(&format!("{:?}", s.world.data)), "{err}");
+    assert!(err.contains(&format!("{saved:?}")), "{err}");
+    assert!(err.contains("no es la carpeta acreditada"), "{err}");
+    assert_eq!(
+        snapshot(&s.world.data),
+        BTreeMap::from([(PathBuf::from("sustituta.txt"), b"ficticio".to_vec()),])
+    );
+    assert_eq!(snapshot(&saved), original);
+    s.assert_empty_trash();
+    assert_eq!(s.service.removed, 0);
+}
+
+#[test]
+fn a_replacement_between_the_last_check_and_rename_is_rolled_back() {
+    let mut s = Sandbox::new();
+    let original = snapshot(&s.world.data);
+    let reserve = s.reserve();
+    let saved = reserve.join("original-acreditada");
+    let substitute = reserve.join("omabot");
+    let mut hook = |step| {
+        if step == Step::Rename {
+            fs::rename(&substitute, &saved)?;
+            private(&substitute);
+            put(&substitute.join("sustituta.txt"), "ficticio");
+        }
+        Ok(())
+    };
+
+    let err = s
+        .run_with(&mut Script::new(CONFIRM), &mut hook)
+        .unwrap_err();
+
+    assert!(err.contains(&format!("{:?}", s.world.data)), "{err}");
+    assert!(err.contains(&format!("{saved:?}")), "{err}");
+    assert!(err.contains("no es la carpeta acreditada"), "{err}");
+    assert_eq!(
+        snapshot(&s.world.data),
+        BTreeMap::from([(PathBuf::from("sustituta.txt"), b"ficticio".to_vec()),])
+    );
+    assert_eq!(snapshot(&saved), original);
+    s.assert_empty_trash();
+    assert_eq!(s.service.removed, 0);
+}
+
+#[test]
+fn a_move_verification_error_restores_the_original_without_mentioning_the_reserve() {
+    let mut s = Sandbox::new();
+    let before = snapshot(&s.world.data);
+    let reserve = s.reserve();
+    let err = s.fails_at(Step::Moved, &mut || Err(io::Error::other("fallo ficticio")));
+
+    assert!(err.contains("no se pudo comprobar la identidad"), "{err}");
+    assert!(err.contains("fallo ficticio"), "{err}");
+    assert!(!err.contains(&format!("{reserve:?}")), "{err}");
+    assert_eq!(snapshot(&s.world.data), before);
+    assert!(!reserve.exists());
+    s.assert_empty_trash();
+    assert_eq!(s.service.removed, 0);
+}
+
+#[test]
+fn a_replacement_that_cannot_be_rolled_back_stays_in_the_trash_with_its_note() {
+    let mut s = Sandbox::new();
+    let original = snapshot(&s.world.data);
+    let reserve = s.reserve();
+    let saved = reserve.join("original-acreditada");
+    let substitute = reserve.join("omabot");
+    let place = s.trash().join("files/omabot");
+    let note = s.trash().join("info/omabot.trashinfo");
+    let mut hook = |step| {
+        if step == Step::Rename {
+            fs::rename(&substitute, &saved)?;
+            private(&substitute);
+            put(&substitute.join("sustituta.txt"), "ficticio");
+        }
+        if step == Step::Moved {
+            private(&substitute);
+            put(&substitute.join("bloqueo.txt"), "ficticio");
+        }
+        Ok(())
+    };
+
+    let err = s
+        .run_with(&mut Script::new(CONFIRM), &mut hook)
+        .unwrap_err();
+
+    assert!(err.contains(&format!("{place:?}")), "{err}");
+    assert!(err.contains(&format!("{note:?}")), "{err}");
+    assert!(err.contains("No se ha quitado el servicio"), "{err}");
+    assert!(note.exists());
+    assert_eq!(
+        snapshot(&place),
+        BTreeMap::from([(PathBuf::from("sustituta.txt"), b"ficticio".to_vec())])
+    );
+    assert_eq!(snapshot(&saved), original);
+    assert_eq!(
+        fs::read_to_string(substitute.join("bloqueo.txt")).unwrap(),
+        "ficticio"
+    );
+    assert_eq!(s.service.removed, 0);
 }
 
 /// La carpeta ya está en la papelera, pero el disco no lo confirma: no es un éxito.
@@ -679,6 +814,11 @@ fn a_swap_at_the_last_instant_gives_the_newcomer_back() {
         Ok(())
     });
     assert!(err.contains("cambió en el último momento"), "{err}");
+    assert!(
+        !err.contains(&format!("{:?}", s.reserve())),
+        "no debe mencionar una reserva que ya se eliminó: {err}"
+    );
+    assert!(err.contains("no se sabe dónde está"), "{err}");
     assert_eq!(fs::read_to_string(data.join("ajeno")).unwrap(), "ajeno");
     assert!(aside.join("omabot.sqlite").exists());
     s.assert_empty_trash();

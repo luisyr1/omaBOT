@@ -9,8 +9,8 @@ export const TASK_LABELS: Record<TaskState, string> = {
   in_progress: 'en curso',
   pr_open: 'PR abierto',
   in_review: 'en revisión',
-  changes_requested: 'cambios pedidos',
-  awaiting_merge: 'esperando que se integre',
+  changes_requested: 'en corrección',
+  awaiting_merge: 'espera tu aprobación',
   stopped: 'parada',
   merged: 'fusionada',
   cancelled: 'cancelada',
@@ -24,8 +24,8 @@ export const TASK_GUIDANCE: Record<TaskState, string> = {
   in_progress: 'El bot está trabajando; abre Actividad para ver sus avances.',
   pr_open: 'El PR está abierto y espera revisión.',
   in_review: 'El PR está en revisión.',
-  changes_requested: 'El revisor pidió cambios antes de continuar.',
-  awaiting_merge: 'El PR está listo; te toca decidir si se fusiona.',
+  changes_requested: 'Un revisor pidió cambios; el bot los corrige antes de seguir.',
+  awaiting_merge: 'El PR está listo; te toca decidir si se integra.',
   stopped: 'El turno está parado; puedes retomarlo.',
   merged: 'Los cambios ya están integrados.',
   cancelled: 'La tarea se canceló antes de terminar.',
@@ -55,8 +55,8 @@ export const COLUMNS: { id: string; title: string; states: TaskState[]; closed?:
   // sigue teniendo «en curso».
   { id: 'delivered', title: 'Entregadas', states: [] },
   { id: 'review', title: 'En revisión', states: ['pr_open', 'in_review'] },
-  { id: 'changes', title: 'Cambios pedidos', states: ['changes_requested'] },
-  { id: 'merge', title: 'Esperando que se integre', states: ['awaiting_merge'] },
+  { id: 'changes', title: 'En corrección', states: ['changes_requested'] },
+  { id: 'merge', title: 'Espera tu aprobación', states: ['awaiting_merge'] },
   { id: 'done', title: 'Terminadas', states: ['merged', 'cancelled', 'failed'], closed: true },
 ];
 

@@ -101,7 +101,7 @@
     </div>
 
     <ul class="facts">
-      <li>CI <strong style:color={CI_COLORS[r.ci]}>{CI_LABELS[r.ci]}</strong></li>
+      <li>Comprobaciones del servidor <strong style:color={CI_COLORS[r.ci]}>{CI_LABELS[r.ci]}</strong></li>
       <li class:bad={conflicts.tone === 'bad'} class:unknown={conflicts.tone === 'warn'}>{conflicts.text}</li>
       <li class:bad={r.changes_requested}>{r.changes_requested ? 'Cambios pedidos' : 'Sin cambios pedidos'}</li>
       {#if r.draft}<li class="bad">Borrador</li>{/if}
@@ -118,7 +118,7 @@
 
     <div class="actions">
       {#if onShowDiff && task?.worktree_path}
-        <button class="btn" onclick={onShowDiff}>Ver el diff</button>
+        <button class="btn" onclick={onShowDiff}>Ver los cambios</button>
       {/if}
       <button class="btn" onclick={() => open(r.pr_url)}>Abrir en la forja</button>
       <button class="btn" onclick={() => refresh++} disabled={loading}>Recargar</button>
@@ -142,7 +142,7 @@
       </section>
     {/if}
   {:else}
-    <p class="hint" role="status">CI · Sin datos{loading ? ' · Consultando la forja…' : ''}</p>
+    <p class="hint" role="status">Comprobaciones del servidor · Sin datos{loading ? ' · Consultando la forja…' : ''}</p>
     {#if !loading && store.connected && task?.head_sha && task.pr_number}
       <button class="btn" onclick={() => refresh++}>Recargar</button>
     {/if}

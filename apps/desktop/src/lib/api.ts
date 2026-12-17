@@ -640,6 +640,10 @@ export const api = {
     }),
   /** «Hecho, quitar» (#537): quita a mano un PR listo de la bandeja para esa cabecera. */
   dismissAttention: (key: string) => request({ type: 'dismiss_attention', key }),
+  /** «Limpiar avisos» (#1193): descarta los informativos (no PR listos) y devuelve sus claves para deshacer. */
+  clearAttention: async () => (await request<{ type?: string; keys?: string[] }>({ type: 'clear_attention' })).keys ?? [],
+  /** «Deshacer» de la limpieza: quita solo las marcas de esas claves. */
+  restoreAttention: (keys: string[]) => request({ type: 'restore_attention', keys }),
   /** Marca un canal como leído (hasta `messageId` o el último), para todos los clientes. */
   markRead: async (channel: string, messageId?: string) =>
     (await request<{ unread: ChannelUnread }>({ type: 'mark_read', channel, message_id: messageId })).unread,

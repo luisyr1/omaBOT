@@ -232,7 +232,7 @@ impl Hub {
             .await
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) async fn run_task_checks_with_timeout(
         &self,
         task: &Task,

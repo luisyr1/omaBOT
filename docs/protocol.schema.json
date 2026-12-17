@@ -2878,6 +2878,127 @@
       ],
       "type": "object"
     },
+    "DoctorConclusion": {
+      "description": "Conclusión de `omabot doctor`: listo, o el primer paso que falta.",
+      "properties": {
+        "blocker": {
+          "description": "Qué bloquea: `daemon`, `database`, `engine.codex`, `keyring`…",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "detail": {
+          "type": "string"
+        },
+        "guide": {
+          "description": "Documento del repositorio con más ayuda.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "next_step": {
+          "description": "Qué hacer y dónde (pantalla de la app o comando).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ready": {
+          "type": "boolean"
+        },
+        "title": {
+          "description": "«Listo para usar», «Casi listo» o «Falta un paso».",
+          "type": "string"
+        }
+      },
+      "required": [
+        "detail",
+        "ready",
+        "title"
+      ],
+      "type": "object"
+    },
+    "DoctorFrontEngine": {
+      "description": "Motor con el que trabaja el bot principal, según el catálogo ya sondeado. Sin URL ni claves.",
+      "properties": {
+        "bot": {
+          "description": "Nombre del bot.",
+          "type": "string"
+        },
+        "display_name": {
+          "type": "string"
+        },
+        "engine": {
+          "description": "Motor ya resuelto (nunca `default`). Vacío: sin asignar.",
+          "type": "string"
+        },
+        "kind": {
+          "description": "`cli` o `api`.",
+          "type": "string"
+        },
+        "model": {
+          "$ref": "#/definitions/DoctorModelStatus"
+        },
+        "next_step": {
+          "description": "Paso que propone el catálogo, ya redactado.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/definitions/EngineStatus"
+        },
+        "uses_keyring": {
+          "description": "Su clave se guarda en el llavero, así que lo necesita para trabajar.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "bot",
+        "display_name",
+        "engine",
+        "kind",
+        "model",
+        "status",
+        "uses_keyring"
+      ],
+      "type": "object"
+    },
+    "DoctorModelStatus": {
+      "description": "Modelo elegido en la ficha de un bot.",
+      "oneOf": [
+        {
+          "enum": [
+            "selected"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "El motor elige uno si la ficha no lo indica.",
+          "enum": [
+            "optional"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "El motor exige un modelo y la ficha no lo tiene.",
+          "enum": [
+            "not_selected"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "El servicio local responde, pero no tiene ese modelo (o ninguno).",
+          "enum": [
+            "not_available"
+          ],
+          "type": "string"
+        }
+      ]
+    },
     "DoctorReport": {
       "description": "Diagnóstico del entorno (`omabot doctor`, #26). Formato estable para la CLI y la app (`omabot doctor --json`). Sin secretos; las rutas del directorio personal salen con `~`.",
       "properties": {
@@ -2886,6 +3007,28 @@
             "$ref": "#/definitions/DoctorCheck"
           },
           "type": "array"
+        },
+        "conclusion": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DoctorConclusion"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Si se puede empezar a usar omaBOT o qué paso falta. La calcula la CLI."
+        },
+        "front_engine": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DoctorFrontEngine"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Motor del bot principal. Lo rellena el daemon; falta en los anteriores."
         },
         "ok": {
           "description": "`false` si alguna comprobación crítica ha fallado (`omabot doctor` sale con 1).",
@@ -9928,6 +10071,28 @@
           "type": "object"
         },
         {
+          "description": "Claves que acaba de descartar `clear_attention`, conservadas para poder deshacer.",
+          "properties": {
+            "keys": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": {
+              "enum": [
+                "attention_cleared"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "keys",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Reacciones (#379): las de un canal ([`Request::ListReactions`]) o, tras [`Request::React`], las del mensaje o la pregunta, con la pregunta si se ha respondido.",
           "properties": {
             "channel_id": {
@@ -15546,7 +15711,7 @@
           "type": "object"
         },
         {
-          "description": "«Hecho, quitar» (#537): la persona quita a mano un elemento de la bandeja por su `key`. Por ahora solo un PR listo con su cabecera (`pr_ready:<tarea>:<sha>`) que esté ahora en la bandeja: un commit nuevo es otra clave y vuelve a aparecer. Con la comprobación de [`Request::ApproveMerge`]: se niega al puente MCP de los bots y a quien no se presenta, pero no prueba que el cliente sea una persona (ADR 0007). Responde [`Reply::Attention`] ya sin él y emite `attention_changed`. Un daemon anterior responde que no conoce la petición.",
+          "description": "Descarta un aviso informativo visible por su `key`; incluye PR listos al descartar uno a uno, pero no al limpiar en bloque. Las claves identifican el suceso, así que uno nuevo vuelve a aparecer. Se niega al puente MCP de los bots y exige la autorización de cliente de persona comprobada para [`Request::ApproveMerge`] (ADR 0007). Responde [`Reply::Attention`] ya sin él y emite `attention_changed`. Un daemon anterior responde que no conoce la petición.",
           "properties": {
             "key": {
               "type": "string"
@@ -15560,6 +15725,43 @@
           },
           "required": [
             "key",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Quita todos los avisos informativos visibles (excepto PR listos), sin tocar decisiones pendientes.",
+          "properties": {
+            "type": {
+              "enum": [
+                "clear_attention"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Restaura únicamente claves previamente descartadas, para deshacer una limpieza.",
+          "properties": {
+            "keys": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": {
+              "enum": [
+                "restore_attention"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "keys",
             "type"
           ],
           "type": "object"

@@ -20,7 +20,7 @@
   {#if state.kind === 'loading'}
     <p class="hint" role="status">Leyendo el resumen de aprobaciones…</p>
   {:else if state.kind === 'unsupported'}
-    <p class="hint" role="status">Este daemon no ofrece el resumen de aprobaciones. Actualízalo para ver estos datos.</p>
+    <p class="hint" role="status">Este servicio de omaBOT no ofrece el resumen de aprobaciones. Actualízalo para ver estos datos.</p>
   {:else if state.kind === 'error'}
     <p class="hint" role="alert">{state.message}</p>
   {:else}

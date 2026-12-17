@@ -62,7 +62,10 @@ compilar. Ejecuta todo desde una terminal de esa sesión, en la raíz de la copi
 
 ## Actualizar y desinstalar
 
-- Actualizar: [consulta y elige la revisión](instalar.md#actualizar). Compila de nuevo en el equipo.
+- Actualizar, en tres pasos:
+  1. Guarda antes una copia manual: [guardar una copia](instalar.md#guardar-una-copia).
+  2. Actualiza: [consulta y elige la revisión](instalar.md#actualizar). Compila de nuevo en el equipo.
+  3. Comprueba el resultado con `"$HOME/.local/bin/omabot" doctor`.
 - Desinstalar: `scripts/install.sh --uninstall`. Conserva los datos y la configuración.
   Lee antes [qué se queda](instalar.md#desinstalar).
 

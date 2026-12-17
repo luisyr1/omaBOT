@@ -1698,7 +1698,7 @@ async fn circuit_respects_exponential_backoff_opens_once_and_recovers() {
             .unwrap()
             .0
             .iter()
-            .filter(|i| i.key == "gateway_circuit:telegram")
+            .filter(|i| i.key.starts_with("gateway_circuit:telegram:"))
             .count()
     };
     assert_eq!(circuit_notice(), 1);

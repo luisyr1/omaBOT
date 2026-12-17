@@ -216,7 +216,10 @@ test('un estado de una versión futura sigue accesible con etiqueta de respaldo'
 test('cada estado explica qué espera o cómo terminó la tarea', () => {
   assert.equal(taskStatus('pending').guidance, 'Espera a que un bot la tome.');
   assert.equal(taskStatus('in_progress').guidance, 'El bot está trabajando; abre Actividad para ver sus avances.');
-  assert.equal(taskStatus('awaiting_merge').guidance, 'El PR está listo; te toca decidir si se fusiona.');
+  assert.equal(taskStatus('awaiting_merge').guidance, 'El PR está listo; te toca decidir si se integra.');
+  assert.equal(taskStatus('changes_requested').guidance, 'Un revisor pidió cambios; el bot los corrige antes de seguir.');
+  assert.equal(taskStatus('changes_requested').label, 'en corrección');
+  assert.equal(taskStatus('awaiting_merge').label, 'espera tu aprobación');
   assert.equal(taskStatus('failed').guidance, 'El intento terminó con error; abre Actividad para ver el motivo.');
   assert.deepEqual(Object.keys(TASK_GUIDANCE).sort(), Object.keys(TASK_LABELS).sort());
 });
@@ -291,4 +294,20 @@ test('la CI solo describe el PR y la cabecera que aparecen en la tarea', () => {
   assert.equal(taskCiLabel({ ...task, head_sha: 'otra' }, readiness), 'Sin datos');
   assert.equal(taskCiLabel({ ...task, pr_number: 5 }, readiness), 'Sin datos');
   assert.equal(taskCiLabel(task, null), 'Sin datos');
+});
+
+test('al reabrir, un encargo con informe guardado aparece una sola vez por ID y cuenta una vez como resultado', () => {
+  const task: Task = { id: 'tarea', title: 'Encargo ficticio', state: 'in_progress', created_at_ms: 1, updated_at_ms: 1 };
+  // El informe ya estaba guardado; al reabrir, la lista y el evento en vivo traen la misma tarea,
+  // y el intento en vivo aún figura en marcha.
+  const stored = [attempt('i-1', 1, 'done', { summary: 'Informe ficticio' })];
+  const sync = new TaskSnapshots();
+  const ticket = sync.start();
+  sync.event({ ...task, updated_at_ms: 2 });
+  const tasks = sync.finish(ticket, [task]) ?? [];
+  assert.equal(tasks.filter((t) => t.id === 'tarea').length, 1, 'una sola tarjeta para el ID');
+  const work = latestWorkDispatch('tarea', stored, [attempt('i-1', 1, 'running')]);
+  assert.equal(work?.summary, 'Informe ficticio');
+  assert.equal(taskColumn(tasks[0], work), 'delivered');
+  assert.deepEqual(taskCounts(tasks, () => work, () => false), { open: 0, results: ['tarea'] });
 });

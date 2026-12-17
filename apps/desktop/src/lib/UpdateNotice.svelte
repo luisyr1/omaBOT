@@ -12,7 +12,7 @@
   const reasons = {
     profile_error: 'Solo se puede actualizar la instalación predeterminada de omaBOT.',
     build_error: 'No se pudo preparar la actualización.',
-    unsupported_daemon: 'El daemon instalado no admite la espera segura. Deja terminar los encargos y actualiza manualmente una vez.',
+    unsupported_daemon: 'El servicio de omaBOT instalado no admite la espera segura. Deja terminar los encargos y actualiza manualmente una vez.',
   };
   // La confirmación vale solo para la oferta mostrada: otra comprobación la retira.
   let confirming = $state.raw<object>();

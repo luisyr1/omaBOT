@@ -4005,6 +4005,8 @@ mod tests {
                 .map(|i| i.key)
                 .collect()
         };
+        let mut failing_key = None;
+        let mut paused_key = None;
         for n in 1..=6usize {
             hub.fire_routine(&hub.routine(r.id).unwrap(), RunReason::Schedule, None)
                 .unwrap();
@@ -4015,11 +4017,25 @@ mod tests {
                 1 => assert!(keys(&hub).is_empty()),
                 2..=4 => {
                     assert!(now.enabled);
-                    assert_eq!(keys(&hub), vec![format!("routine_failing:{}", r.id)]);
+                    let current = keys(&hub);
+                    assert_eq!(current.len(), 1);
+                    assert!(current[0].starts_with(&format!("routine_failing:{}:", r.id)));
+                    if let Some(first) = &failing_key {
+                        assert_eq!(&current[0], first, "la misma racha conserva su clave");
+                    } else {
+                        failing_key = Some(current[0].clone());
+                    }
                 }
                 _ => {
                     assert!(now.paused_by_failures() && now.next_run_ms.is_none());
-                    assert_eq!(keys(&hub), vec![format!("routine_paused:{}", r.id)]);
+                    let current = keys(&hub);
+                    assert_eq!(current.len(), 1);
+                    assert!(current[0].starts_with(&format!("routine_paused:{}:", r.id)));
+                    if let Some(first) = &paused_key {
+                        assert_eq!(&current[0], first, "el aviso de pausa conserva su clave");
+                    } else {
+                        paused_key = Some(current[0].clone());
+                    }
                 }
             }
         }

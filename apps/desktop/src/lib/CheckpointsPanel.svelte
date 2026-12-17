@@ -50,7 +50,7 @@
 
 <section aria-label="Puntos de control">
   <button onclick={reload} disabled={busy}>Actualizar</button>
-  {#if busy}<p role="status">Comprobando el worktree…</p>{/if}
+  {#if busy}<p role="status">Comprobando la carpeta de trabajo de la tarea…</p>{/if}
   {#if error}<p role="alert">{error}</p>{/if}
   {#if message}<p role="status">{message}</p>{/if}
   {#if points.length}
@@ -69,7 +69,7 @@
   {#if pending}
     <div class="preview">
       <h3>Cambios que aplicará la restauración</h3>
-      <p>Se reemplazará el contenido del worktree. La rama y el índice de Git no cambian.</p>
+      <p>Se reemplazará el contenido de la carpeta de trabajo de la tarea. La rama y el índice de Git no cambian.</p>
       {#if pending.preview.diff}
         <pre>{pending.preview.diff}</pre>
       {:else}

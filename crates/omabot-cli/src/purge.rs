@@ -34,7 +34,7 @@ use rustix::fs::{
 };
 use rustix::io::Errno;
 
-use super::{Res, human_size};
+use super::{Res, human_size, program::quoted};
 
 const CONFIRM: &str = "mover mis datos";
 
@@ -47,6 +47,8 @@ pub(crate) struct World {
     pub protected: Result<Vec<PathBuf>, ()>,
     pub socket: PathBuf,
     pub proc_root: PathBuf,
+    /// Cómo escribir `omabot` en las órdenes ([`crate::program::name`]).
+    pub omabot: String,
 }
 
 pub(crate) trait Console {
@@ -76,11 +78,29 @@ enum Step {
     SyncNote,
     /// Antes de pasarla a la papelera.
     Publish,
+    /// Después de comprobar la entrada y justo antes del rename.
+    Rename,
+    /// Después del rename y antes de comprobar qué objeto llegó.
+    Moved,
     /// Ya en la papelera, antes de asegurarlo en el disco.
     Settle,
 }
 
 type Hook<'a> = &'a mut dyn FnMut(Step) -> io::Result<()>;
+
+#[derive(Clone)]
+enum PublishError {
+    Returnable(String),
+    KeptInTrash(String),
+}
+
+impl std::fmt::Display for PublishError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Returnable(message) | Self::KeptInTrash(message) => f.write_str(message),
+        }
+    }
+}
 
 fn me() -> u32 {
     // SAFETY: geteuid no falla ni toca memoria.
@@ -430,11 +450,6 @@ fn open_trash(world: &World, root: &File, create: bool) -> Res<Option<Trash>> {
     }))
 }
 
-/// Una ruta para pegar en la terminal.
-fn quoted(path: &Path) -> String {
-    format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
-}
-
 /// Cómo devolver a su sitio a mano la carpeta de inodo `id`, y quitar después su apunte, si lo tiene,
 /// y la reserva. Con `-nT`, `mv` no reemplaza ni se mete en lo que haya, pero puede terminar bien sin
 /// haber movido nada: lo demás solo se quita tras comprobar que la carpeta ha llegado.
@@ -678,8 +693,40 @@ impl<'a> Reserve<'a> {
         match back {
             Ok(()) => {
                 let synced = self.dir.sync_all().and_then(|()| parent.sync_all());
+                let returned_original = same_folder(parent, self.name, self.opened.directory());
                 let left = self.discard();
-                let mut out = not_moved(data, &format!("{why}. La carpeta ha vuelto a su sitio"));
+                let remaining = fs::read_dir(&self.path)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|entry| entry.file_name() != clue_name(self.name))
+                    .map(|entry| entry.path())
+                    .collect::<Vec<_>>();
+                let mut out = match returned_original {
+                    Ok(true) => not_moved(data, &format!("{why}. La carpeta ha vuelto a su sitio")),
+                    Ok(false) => {
+                        let whereabouts = if remaining.is_empty() {
+                            "La carpeta original ya no estaba en su sitio; omaBOT no la ha movido a \
+                             la papelera y no se sabe dónde está."
+                                .to_owned()
+                        } else {
+                            format!(
+                                "La carpeta acreditada puede seguir apartada en {:?} (contenido: \
+                                 {remaining:?}); comprueba esas rutas antes de continuar.",
+                                self.path
+                            )
+                        };
+                        format!(
+                            "{why}. La carpeta que quedó en la reserva se ha devuelto a {data:?}, \
+                             pero no es la carpeta acreditada. {whereabouts} El servicio sigue igual."
+                        )
+                    }
+                    Err(e) => format!(
+                        "{why}. La carpeta que quedó en la reserva se ha devuelto a {data:?}, pero \
+                         no se pudo comprobar si es la acreditada ({e}). No se puede confirmar dónde \
+                         está la carpeta original. El servicio sigue igual."
+                    ),
+                };
                 out.push_str(&left);
                 if let Err(e) = synced {
                     let _ = write!(
@@ -799,7 +846,12 @@ impl Trash {
         }
         let name = match self.publish(world, &reserve, hook) {
             Ok(name) => name,
-            Err(why) => return Err(reserve.give_back(&why)),
+            Err(PublishError::KeptInTrash(why)) => {
+                return Err(format!(
+                    "{why}. No se ha quitado el servicio; no continúes hasta resolverlo."
+                ));
+            }
+            Err(PublishError::Returnable(why)) => return Err(reserve.give_back(&why)),
         };
         let place = self.place(&name);
         hook(Step::Settle)
@@ -824,7 +876,12 @@ impl Trash {
     /// Pasa lo reservado a la papelera con el primer nombre libre, que devuelve. Antes deja el
     /// apunte con el que el gestor de archivos sabe devolverlo a su sitio. Si falla, sigue en la
     /// reserva.
-    fn publish(&self, world: &World, reserve: &Reserve, hook: Hook) -> Res<OsString> {
+    fn publish(
+        &self,
+        world: &World,
+        reserve: &Reserve,
+        hook: Hook,
+    ) -> Result<OsString, PublishError> {
         const TRIES: u32 = 1000;
         let name = reserve.name;
         let text = format!(
@@ -843,7 +900,11 @@ impl Trash {
             let mut file = match openat(&self.info, &note, flags, Mode::from_raw_mode(0o600)) {
                 Ok(file) => File::from(file),
                 Err(Errno::EXIST) => continue,
-                Err(e) => return Err(format!("no se pudo escribir en la papelera: {e}")),
+                Err(e) => {
+                    return Err(PublishError::Returnable(format!(
+                        "no se pudo escribir en la papelera: {e}"
+                    )));
+                }
             };
             // El nombre del apunte está en `info`: sin asegurarla, un corte podría perderlo.
             let done = file
@@ -852,34 +913,86 @@ impl Trash {
                 .and_then(|()| hook(Step::SyncNote))
                 .and_then(|()| self.info.sync_all())
                 .and_then(|()| reserve.leave_clue(&self.place(&chosen)))
-                .map_err(|e| format!("no se pudo asegurar en el disco el apunte: {e}"))
-                .and_then(|()| hook(Step::Check).map_err(|e| e.to_string()))
-                .and_then(|()| reserve.check(world))
-                .and_then(|()| hook(Step::Publish).map_err(|e| e.to_string()))
+                .map_err(|e| {
+                    PublishError::Returnable(format!(
+                        "no se pudo asegurar en el disco el apunte: {e}"
+                    ))
+                })
                 .and_then(|()| {
+                    hook(Step::Check).map_err(|e| PublishError::Returnable(e.to_string()))
+                })
+                .and_then(|()| reserve.check(world).map_err(PublishError::Returnable))
+                .and_then(|()| {
+                    hook(Step::Publish).map_err(|e| PublishError::Returnable(e.to_string()))
+                })
+                .and_then(|()| {
+                    hook(Step::Rename)
+                        .map_err(|e| PublishError::Returnable(e.to_string()))?;
                     let free = RenameFlags::NOREPLACE;
                     match renameat_with(&reserve.dir, name, &self.files, &chosen, free) {
-                        Ok(()) => Ok(true),
+                        Ok(()) => {
+                            let identity = hook(Step::Moved)
+                                .and_then(|()| {
+                                    same_folder(&self.files, &chosen, reserve.opened.directory())
+                                });
+                            let problem = match identity {
+                                Ok(true) => return Ok(true),
+                                Ok(false) => "la carpeta movida no era la acreditada".to_owned(),
+                                Err(e) => format!(
+                                    "no se pudo comprobar la identidad de la carpeta movida ({e})"
+                                ),
+                            };
+                            match renameat_with(
+                                &self.files,
+                                &chosen,
+                                &reserve.dir,
+                                name,
+                                RenameFlags::NOREPLACE,
+                            ) {
+                                Ok(()) => Err(PublishError::Returnable(format!(
+                                    "{problem}; no se ha dejado en la papelera"
+                                ))),
+                                Err(e) => {
+                                    Err(PublishError::KeptInTrash(format!(
+                                        "{problem} y no se pudo \
+                                         revertir sin sobrescribir ({e}); la carpeta sigue en {:?}, \
+                                         con su apunte en {:?}. La carpeta acreditada puede seguir \
+                                         apartada en {:?}",
+                                        self.place(&chosen),
+                                        self.path.join("info").join(&note),
+                                        reserve.path
+                                    )))
+                                }
+                            }
+                        }
                         Err(Errno::EXIST) => Ok(false),
-                        Err(Errno::XDEV) => Err("la papelera está en otro disco o volumen".into()),
-                        Err(e) => Err(e.to_string()),
+                        Err(Errno::XDEV) => Err(PublishError::Returnable(
+                            "la papelera está en otro disco o volumen".into(),
+                        )),
+                        Err(e) => Err(PublishError::Returnable(e.to_string())),
                     }
                 });
-            if done == Ok(true) {
+            if matches!(done, Ok(true)) {
                 return Ok(chosen);
             }
+            if let Err(error @ PublishError::KeptInTrash(_)) = &done {
+                return Err(error.clone());
+            }
             if let Err(left) = unlinkat(&self.info, &note, AtFlags::empty()) {
-                let why = done
-                    .err()
-                    .unwrap_or_else(|| "el nombre está ocupado".into());
-                return Err(format!(
+                let why = done.err().map_or_else(
+                    || "el nombre está ocupado".to_owned(),
+                    |error| error.to_string(),
+                );
+                return Err(PublishError::Returnable(format!(
                     "{why}. En la papelera queda un apunte suelto, {note:?}, que puedes borrar \
                      ({left})"
-                ));
+                )));
             }
             done?;
         }
-        Err(format!("ya hay demasiadas cosas llamadas {name:?}"))
+        Err(PublishError::Returnable(format!(
+            "ya hay demasiadas cosas llamadas {name:?}"
+        )))
     }
 }
 
@@ -1030,13 +1143,14 @@ fn run_with(
          omaBOT:\n  1. No arranques omaBOT todavía: crearía una carpeta vacía en el sitio de la \
          tuya. Si ya\n     ha pasado, páralo y cambia de nombre esa carpeta.\n  2. Abre la papelera \
          en tu gestor de archivos y restaura la carpeta. Volverá a\n     {0:?}\n  3. Vuelve a poner \
-         el servicio, sin arrancarlo: omabot service install\n  4. Mira la línea «Datos» de omabot \
+         el servicio, sin arrancarlo: {omabot} service install\n  4. Mira la línea «Datos» de {omabot} \
          service status. Si no dice\n     {0:?}\n     no lo arranques: usaría otra carpeta. Pon \
          esa ruta en OMABOT_DATA_DIR con\n     systemctl --user edit omabotd\n  5. Arráncalo: \
-         omabot service enable --ahora\n\
+         {omabot} service enable --ahora\n\
          \nVaciar la papelera los borra para siempre. Hasta entonces siguen ocupando \
          espacio.\n\n{KEPT}",
-        world.data
+        world.data,
+        omabot = world.omabot
     ))
 }
 

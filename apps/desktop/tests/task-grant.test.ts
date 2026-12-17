@@ -50,7 +50,7 @@ test('mantiene el texto fijo y el botón utilizable con el reloj adelantado o at
   } finally {
     Date.now = originalNow;
   }
-  const expected = `Caduca sola, como máximo ${TASK_GRANT_MAX_HOURS} horas después de permitirlo. También acaba si la tarea se cierra, se detiene, falla o cambia de bot, si cambia el worktree verificado o si se reinicia omaBOT.`;
+  const expected = `Caduca sola, como máximo ${TASK_GRANT_MAX_HOURS} horas después de permitirlo. También acaba si la tarea se cierra, se detiene, falla o cambia de bot, si cambia la carpeta de trabajo verificada o si se reinicia omaBOT.`;
   assert.deepEqual(texts, [expected, expected]);
 });
 

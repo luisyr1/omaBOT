@@ -39,7 +39,6 @@ pub const ENV_SKILLS_DIRS: &str = "OMABOT_SKILLS_DIRS";
 pub const MAX_FORCED_SKILLS: usize = 3;
 
 /// Tamaño máximo de un fichero de apoyo que se lee con `skill_read`.
-#[cfg(any(target_os = "linux", test))]
 pub const MAX_SKILL_READ_FILE_BYTES: usize = 64 * 1024;
 
 /// Carpetas extra según el entorno (ver [`ENV_SKILLS_DIRS`]).
@@ -329,7 +328,6 @@ struct Scanned {
     md: SkillMd,
     dir: PathBuf,
     text: String,
-    #[cfg(target_os = "linux")]
     root: rustix::fd::OwnedFd,
 }
 
@@ -438,17 +436,6 @@ impl SkillLibrary {
     }
 
     pub(crate) fn preview_file(&self, name: &str, rel: &str) -> Result<SkillDetail, String> {
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (name, rel);
-            Err("la lectura segura de ficheros de apoyo no está disponible en este sistema".into())
-        }
-        #[cfg(target_os = "linux")]
-        self.preview_file_linux(name, rel)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn preview_file_linux(&self, name: &str, rel: &str) -> Result<SkillDetail, String> {
         let s = self.find(name)?;
         if !s.info.files.iter().any(|f| f == rel) {
             return Err(format!(
@@ -651,11 +638,10 @@ impl SkillLibrary {
 /// Lee una skill de `dir`. `Ok(None)` si no hay carpeta o no tiene `SKILL.md`.
 fn scan(source_dir: &Path, name: &str, source: SkillSource) -> Result<Option<Scanned>, String> {
     let dir = source_dir.join(name);
-    #[cfg(target_os = "linux")]
     let (root, text, files, bytes) = {
         use crate::hub::library::{open_regular_below, open_root, resolve_below};
         use omabot_proto::ErrorCode::NotFound;
-        use rustix::{fs::OFlags, io::Errno};
+        use rustix::io::Errno;
         let opened = if source == SkillSource::External {
             // Solo la raíz configurada por la persona puede ser un enlace a dotfiles.
             let target = match source_dir.canonicalize() {
@@ -664,19 +650,17 @@ fn scan(source_dir: &Path, name: &str, source: SkillSource) -> Result<Option<Sca
                 Err(_) => return Err("no se pudo resolver la raíz externa de skills".into()),
             };
             open_root(&target).and_then(|root| {
-                resolve_below(&root, Path::new(name), OFlags::PATH | OFlags::DIRECTORY).map_err(
-                    |error| {
-                        let code = if error == Errno::NOENT {
-                            NotFound
-                        } else {
-                            omabot_proto::ErrorCode::Forbidden
-                        };
-                        (
-                            code,
-                            "no se pudo abrir la skill bajo la raíz externa".into(),
-                        )
-                    },
-                )
+                resolve_below(&root, Path::new(name), crate::anchored::DIR).map_err(|error| {
+                    let code = if error == Errno::NOENT {
+                        NotFound
+                    } else {
+                        omabot_proto::ErrorCode::Forbidden
+                    };
+                    (
+                        code,
+                        "no se pudo abrir la skill bajo la raíz externa".into(),
+                    )
+                })
             })
         } else {
             open_root(&dir)
@@ -696,21 +680,6 @@ fn scan(source_dir: &Path, name: &str, source: SkillSource) -> Result<Option<Sca
         let text = read_text(body, SKILL_FILE, MAX_SKILL_FILE_BYTES)?;
         let (files, bytes) = walk_open(&root)?;
         (root, text, files, bytes)
-    };
-    #[cfg(not(target_os = "linux"))]
-    let (text, files, bytes) = {
-        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
-            || !fs::symlink_metadata(dir.join(SKILL_FILE)).is_ok_and(|m| m.is_file())
-        {
-            return Ok(None);
-        }
-        let files = walk(&dir)?;
-        let bytes = files
-            .iter()
-            .filter_map(|f| fs::symlink_metadata(dir.join(f)).ok())
-            .map(|m| m.len())
-            .sum();
-        (read_capped(&dir.join(SKILL_FILE))?, files, bytes)
     };
     let md = parse_skill_md(&text)?;
     let description = full_description(&md).ok_or("SKILL.md no tiene description")?;
@@ -732,27 +701,16 @@ fn scan(source_dir: &Path, name: &str, source: SkillSource) -> Result<Option<Sca
         md,
         dir,
         text,
-        #[cfg(target_os = "linux")]
         root,
     }))
 }
 
 fn read_capped(path: &Path) -> Result<String, String> {
-    #[cfg(target_os = "linux")]
-    {
-        use crate::hub::library::{open_regular_below, open_root};
-        let parent = path.parent().ok_or("falta la carpeta de SKILL.md")?;
-        let root = open_root(parent).map_err(|(_, message)| message)?;
-        let file =
-            open_regular_below(&root, Path::new(SKILL_FILE)).map_err(|(_, message)| message)?;
-        read_text(file, SKILL_FILE, MAX_SKILL_FILE_BYTES)
-    }
-    #[cfg(not(target_os = "linux"))]
-    read_text(
-        fs::File::open(path).map_err(|e| e.to_string())?,
-        SKILL_FILE,
-        MAX_SKILL_FILE_BYTES,
-    )
+    use crate::hub::library::{open_regular_below, open_root};
+    let parent = path.parent().ok_or("falta la carpeta de SKILL.md")?;
+    let root = open_root(parent).map_err(|(_, message)| message)?;
+    let file = open_regular_below(&root, Path::new(SKILL_FILE)).map_err(|(_, message)| message)?;
+    read_text(file, SKILL_FILE, MAX_SKILL_FILE_BYTES)
 }
 
 fn read_text(file: fs::File, label: &str, limit: usize) -> Result<String, String> {
@@ -776,8 +734,8 @@ fn read_text(file: fs::File, label: &str, limit: usize) -> Result<String, String
     String::from_utf8(bytes).map_err(|_| format!("«{label}» no es texto (UTF-8)"))
 }
 
-#[cfg(target_os = "linux")]
 fn walk_open(root: &rustix::fd::OwnedFd) -> Result<(Vec<PathBuf>, u64), String> {
+    use crate::anchored::PATH;
     use crate::hub::library::resolve_below;
     use rustix::fs::{Dir, FileType, OFlags, fstat};
     use rustix::io::Errno;
@@ -803,9 +761,10 @@ fn walk_open(root: &rustix::fd::OwnedFd) -> Result<(Vec<PathBuf>, u64), String> 
                 continue;
             }
             let path = dir.join(name);
-            let fd = match resolve_below(root, &path, OFlags::PATH) {
+            let fd = match resolve_below(root, &path, PATH) {
                 Ok(fd) => fd,
-                Err(Errno::LOOP | Errno::XDEV | Errno::NOENT) => continue,
+                // EOPNOTSUPP: en macOS, una entrada que no es fichero ni carpeta.
+                Err(Errno::LOOP | Errno::XDEV | Errno::NOENT | Errno::OPNOTSUPP) => continue,
                 Err(e) => return Err(e.to_string()),
             };
             let stat = fstat(&fd).map_err(|e| e.to_string())?;
@@ -1004,7 +963,6 @@ pub fn forced_block(skills: &[SkillDetail]) -> String {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn skill_support_allows_a_linked_external_root_but_not_its_children() {
         let base = tmp();
@@ -1220,23 +1178,20 @@ metadata:
         lib.import(&src.join(SKILL_FILE), Some("notas"), false, |_| Ok(()))
             .unwrap();
         lib.import(&src, None, true, |_| Ok(())).unwrap();
-        #[cfg(target_os = "linux")]
-        {
-            assert_eq!(
-                lib.read_file("notas", "LICENSE").unwrap(),
-                "MIT License (ejemplo)"
-            );
-            assert!(
-                lib.read_file("notas", "datos.bin")
-                    .unwrap_err()
-                    .contains("UTF-8")
-            );
-            assert!(
-                lib.read_file("notas", "grande.txt")
-                    .unwrap_err()
-                    .contains("texto")
-            );
-        }
+        assert_eq!(
+            lib.read_file("notas", "LICENSE").unwrap(),
+            "MIT License (ejemplo)"
+        );
+        assert!(
+            lib.read_file("notas", "datos.bin")
+                .unwrap_err()
+                .contains("UTF-8")
+        );
+        assert!(
+            lib.read_file("notas", "grande.txt")
+                .unwrap_err()
+                .contains("texto")
+        );
         assert!(lib.read_file("notas", "../../etc/passwd").is_err());
         assert!(lib.read_file("notas", "enlace").is_err());
         // Demasiados ficheros: fuera.

@@ -341,12 +341,38 @@ fn users_of(_proc_root: &Path, _roots: &[PathBuf]) -> Result<Vec<String>, String
     Err("no se pueden inspeccionar los procesos fuera de Linux".into())
 }
 
+/// Longitud máxima de una ruta de socket Unix en Linux (`sun_path`, con el NUL final).
+const UNIX_PATH_MAX: usize = 108;
+/// Cola de la ruta del socket que usan las pruebas: `<dir>/run/omabotd.sock`.
+const SOCKET_TAIL: &str = "/run/omabotd.sock";
+/// Caracteres aleatorios que `tempfile` añade tras el prefijo.
+const RANDOM_LEN: usize = 6;
+/// Directorio de respaldo si el de `TMPDIR` no deja sitio para un socket.
+const FALLBACK_BASE: &str = "/tmp";
+
 impl TempDir {
     /// Directorio nuevo con `prefix` en el directorio temporal del sistema (empieza por
     /// `omabot-`, que es lo que vigila `scripts/restos-temporales.sh`). Se borra al
-    /// terminar el hilo del test.
+    /// terminar el hilo del test. Si `TMPDIR` es tan largo que un socket no cabe, usa
+    /// `/tmp` con el mismo prefijo.
     pub fn new(prefix: &str) -> Self {
-        Self::new_in(&std::env::temp_dir(), prefix)
+        let base = Self::base_for_socket(&std::env::temp_dir(), prefix);
+        Self::new_in(&base, prefix)
+    }
+
+    /// `base` si un socket cabe dentro de un directorio `prefix` creado en él; si no,
+    /// [`FALLBACK_BASE`].
+    fn base_for_socket(base: &Path, prefix: &str) -> PathBuf {
+        if base.as_os_str().len() + 1 + prefix.len() + RANDOM_LEN + SOCKET_TAIL.len()
+            < UNIX_PATH_MAX
+        {
+            return base.to_path_buf();
+        }
+        eprintln!(
+            "tmpdir: {} es demasiado largo para un socket; se usa {FALLBACK_BASE}",
+            base.display()
+        );
+        PathBuf::from(FALLBACK_BASE)
     }
 
     /// Como [`TempDir::new`], dentro de `base`.

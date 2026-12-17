@@ -6,8 +6,9 @@ const panel = readFileSync(new URL('../src/lib/GoalPanel.svelte', import.meta.ur
 const tasks = readFileSync(new URL('../src/lib/tasks.ts', import.meta.url), 'utf8');
 
 test('la columna de integración usa español y no «Esperando merge»', () => {
-  assert.match(tasks, /Esperando que se integre/);
+  assert.match(tasks, /Espera tu aprobación/);
   assert.doesNotMatch(tasks, /Esperando merge/);
+  assert.doesNotMatch(tasks, /Esperando que se integre/);
 });
 
 test('el bloque de objetivo explica en lenguaje llano qué se comprueba', () => {

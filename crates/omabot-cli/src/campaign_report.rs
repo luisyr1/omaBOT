@@ -1,0 +1,687 @@
+//! `omabot informe-campana ARCHIVO.csv`: métricas de campaña desde un CSV local (#917).
+//! Con `--comparar ANTERIOR.csv ACTUAL.csv`, diferencias entre dos periodos.
+//!
+//! Solo lee los ficheros: no conecta con el daemon ni usa la red. El cálculo es de
+//! [`omabot_proto::campaign_report`]; aquí se lee con límites y se presenta. Todo lo que viene
+//! del CSV o del nombre del fichero se neutraliza antes de llegar a la terminal.
+
+use std::path::Path;
+
+use omabot_proto::campaign_report::{
+    CampaignMetrics, ComparedMetric, MetricUnit, MetricValue, PeriodComparison, PeriodSpan,
+    SourceRange, compare_periods, report_from_csv,
+};
+
+use crate::Res;
+use crate::local_csv::{plain, read_csv, shown, unsafe_char};
+
+const HELP: &str = "uso: omabot informe-campana [--json] ARCHIVO.csv
+     omabot informe-campana [--json] --comparar ANTERIOR.csv ACTUAL.csv";
+
+const COMPARISON_FOOTER: &str = "
+## Cómo leer la comparación
+
+- Diferencia = actual − anterior. En CTR y conversión por clic, en puntos porcentuales (p. p.).
+- Cambio = diferencia ÷ anterior × 100. «Sin base»: el valor anterior no existe o es cero.
+- CTR = clics ÷ impresiones × 100
+- Conversión por clic = conversiones ÷ clics × 100
+- CPA = gasto ÷ conversiones, en la moneda de la campaña
+- ROAS = ingresos ÷ gasto
+
+Cada total se suma antes de dividir, las tasas no se suman y el resultado se redondea a dos decimales.
+En una tasa, «Sin base» indica que su denominador es cero. «Sin dato»: falta algún valor necesario; no se toma como cero.
+Solo se comparan campañas con el mismo nombre y la misma moneda, sin convertirla.
+La duración va de la primera a la última fecha con filas; un día intermedio sin ninguna fila no se detecta.
+En las filas de origen, la cabecera del CSV es la fila 1.
+Las cifras no explican causas ni señalan una campaña ganadora.
+";
+
+const FOOTER: &str = "
+## Fórmulas
+
+- CTR = clics ÷ impresiones × 100
+- Conversión por clic = conversiones ÷ clics × 100
+- CPA = gasto ÷ conversiones, en la moneda de la fila
+- ROAS = ingresos ÷ gasto
+
+Cada total se suma antes de dividir y el resultado se redondea a dos decimales.
+«Sin base»: el denominador es cero. «Sin dato»: falta algún valor necesario; no se toma como cero.
+En las filas de origen, la cabecera del CSV es la fila 1.
+Las monedas no se convierten ni se mezclan. Las cifras no explican causas ni señalan una campaña ganadora.
+";
+
+pub(super) fn cmd_campaign_report(args: &[String]) -> Res<()> {
+    let (input, json) = parse(args)?;
+    let out = match input {
+        Input::Single(path) => build(Path::new(path), json)?,
+        Input::Compare(previous, current) => {
+            build_comparison(Path::new(previous), Path::new(current), json)?
+        }
+    };
+    print!("{out}");
+    Ok(())
+}
+
+#[derive(Debug, PartialEq)]
+enum Input<'a> {
+    Single(&'a str),
+    Compare(&'a str, &'a str),
+}
+
+fn parse(args: &[String]) -> Res<(Input<'_>, bool)> {
+    let (mut paths, mut json, mut compare, mut literal) = (Vec::new(), false, false, false);
+    for arg in args {
+        match arg.as_str() {
+            "--" if !literal => literal = true,
+            "--json" if !literal => json = true,
+            "--comparar" if !literal => compare = true,
+            other if !literal && other.starts_with('-') => {
+                return Err(format!("opción desconocida: {}\n{HELP}", plain(other)));
+            }
+            other => paths.push(other),
+        }
+    }
+    let input = match (compare, paths.as_slice()) {
+        (false, [path]) => Input::Single(path),
+        (true, [previous, current]) => Input::Compare(previous, current),
+        (false, []) => return Err(HELP.into()),
+        (false, _) => return Err(format!("solo se admite un archivo\n{HELP}")),
+        (true, _) => {
+            return Err(format!(
+                "--comparar necesita dos archivos: el anterior y el actual\n{HELP}"
+            ));
+        }
+    };
+    Ok((input, json))
+}
+
+fn build(path: &Path, json: bool) -> Res<String> {
+    let report = load(path)?;
+    if json {
+        report.iter().map(json_line).collect()
+    } else {
+        Ok(render_markdown(&report))
+    }
+}
+
+fn build_comparison(previous: &Path, current: &Path, json: bool) -> Res<String> {
+    let comparison = compare_periods(&load(previous)?, &load(current)?);
+    if json {
+        json_line(&comparison)
+    } else {
+        Ok(render_comparison(&comparison))
+    }
+}
+
+fn load(path: &Path) -> Res<Vec<CampaignMetrics>> {
+    let csv = read_csv(path)?;
+    // Solo el nombre: el informe se comparte y la ruta puede identificar a la persona.
+    let source = path.file_name().unwrap_or_default().to_string_lossy();
+    let report = report_from_csv(&source, &csv)
+        .map_err(|e| format!("no se pudo interpretar {}: {}", shown(path), plain(&e.0)))?;
+    if report.is_empty() {
+        return Err(format!("{} no tiene filas de datos", shown(path)));
+    }
+    Ok(report)
+}
+
+/// Un objeto por línea, como las demás órdenes con `--json`.
+pub(super) fn json_line<T: serde::Serialize>(value: &T) -> Res<String> {
+    let mut out = String::new();
+    let line = serde_json::to_string(value).map_err(|e| e.to_string())?;
+    // serde_json no escapa DEL, los controles C1 ni los de dirección. Fuera de las
+    // cadenas no pueden aparecer, así que escaparlos aquí conserva el valor.
+    for c in line.chars() {
+        if unsafe_char(c) {
+            let mut units = [0; 2];
+            for unit in c.encode_utf16(&mut units) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('\n');
+    Ok(out)
+}
+
+fn render_markdown(report: &[CampaignMetrics]) -> String {
+    let mut out = String::from(
+        "# Informe de campañas\n\n\
+         | Campaña | Moneda | Periodo | CTR | Conversión por clic | CPA | ROAS | Fuente |\n\
+         | --- | --- | --- | ---: | ---: | ---: | ---: | --- |\n",
+    );
+    let mut notices = String::new();
+    for m in report {
+        let campaign = campaign_name(m.campaign.as_deref());
+        let currency = markdown(&m.currency);
+        out.push_str(&format!(
+            "| {campaign} | {currency} | {} a {} | {} | {} | {} | {} | {} |\n",
+            m.date_start,
+            m.date_end,
+            metric(m.ctr, 100.0, " %"),
+            metric(m.click_conversion_rate, 100.0, " %"),
+            metric(m.cpa, 1.0, &format!(" {currency}")),
+            metric(m.roas, 1.0, ""),
+            sources(&m.sources),
+        ));
+        if !m.incomplete_days.is_empty() {
+            notices.push_str(&format!(
+                "- Campaña {campaign} ({currency}): faltan datos en {}.\n",
+                m.incomplete_days.join(", ")
+            ));
+        }
+        if !m.duplicate_rows.is_empty() {
+            let rows: Vec<_> = m.duplicate_rows.iter().map(usize::to_string).collect();
+            notices.push_str(&format!(
+                "- Campaña {campaign} ({currency}): filas repetidas que no se han sumado: {}.\n",
+                rows.join(", ")
+            ));
+        }
+    }
+    if !notices.is_empty() {
+        out.push_str("\n## Avisos\n\n");
+        out.push_str(&notices);
+    }
+    out.push_str(FOOTER);
+    out
+}
+
+fn render_comparison(comparison: &PeriodComparison) -> String {
+    let mut out = String::from("# Comparación de periodos\n\n");
+    let mut notices = String::new();
+    let periods = (&comparison.previous_period, &comparison.current_period);
+    if let (Some(previous), Some(current)) = periods {
+        out.push_str(&format!(
+            "- Anterior: {}\n- Actual: {}\n",
+            period(previous),
+            period(current)
+        ));
+        if let Some(overlap) = &comparison.overlap {
+            notices.push_str(&format!(
+                "- Los periodos se solapan: {}.\n",
+                period(overlap)
+            ));
+        }
+        if comparison.different_duration {
+            notices.push_str(&format!(
+                "- Los periodos no duran lo mismo: {} antes y {} ahora. Los totales no son directamente comparables.\n",
+                days(previous.days),
+                days(current.days)
+            ));
+        }
+    }
+    let mut sections = String::new();
+    for c in &comparison.campaigns {
+        let currency = markdown(&c.currency);
+        let title = format!("{} ({currency})", campaign_name(c.campaign.as_deref()));
+        sections.push_str(&format!("\n## {title}\n\n"));
+        for (label, side) in [("anterior", &c.previous), ("actual", &c.current)] {
+            let Some(m) = side else {
+                sections.push_str(&format!("- Periodo {label}: la campaña no aparece.\n"));
+                notices.push_str(&format!(
+                    "- Campaña {title}: no aparece en el periodo {label}; no se calcula la diferencia.\n"
+                ));
+                continue;
+            };
+            sections.push_str(&format!(
+                "- Periodo {label}: {} a {}; {}\n",
+                m.date_start,
+                m.date_end,
+                sources(&m.sources)
+            ));
+            if !m.incomplete_days.is_empty() {
+                notices.push_str(&format!(
+                    "- Campaña {title}, periodo {label}: días incompletos: {}.\n",
+                    m.incomplete_days.join(", ")
+                ));
+            }
+            if !m.duplicate_rows.is_empty() {
+                let rows: Vec<_> = m.duplicate_rows.iter().map(usize::to_string).collect();
+                notices.push_str(&format!(
+                    "- Campaña {title}, periodo {label}: filas repetidas que no se han sumado: {}.\n",
+                    rows.join(", ")
+                ));
+            }
+        }
+        // Una campaña puede cubrir menos días que el archivo en el que está.
+        let span = |side: &Option<CampaignMetrics>| Some(side.as_ref()?.period()?.days);
+        if let (Some(previous), Some(current)) = (span(&c.previous), span(&c.current))
+            && previous != current
+        {
+            notices.push_str(&format!(
+                "- Campaña {title}: sus datos cubren {} antes y {} ahora.\n",
+                days(previous),
+                days(current)
+            ));
+        }
+        sections.push_str(
+            "\n| Métrica | Anterior | Actual | Diferencia | Cambio |\n\
+             | --- | ---: | ---: | ---: | ---: |\n",
+        );
+        for change in &c.changes {
+            let money = format!(" {currency}");
+            let (scale, unit, difference_unit) = match change.unit {
+                MetricUnit::Count | MetricUnit::Ratio => (1.0, "", ""),
+                MetricUnit::Currency => (1.0, money.as_str(), money.as_str()),
+                MetricUnit::Fraction => (100.0, " %", " p. p."),
+            };
+            let decimals = if change.unit == MetricUnit::Count {
+                0
+            } else {
+                2
+            };
+            let value = |side: &Option<CampaignMetrics>, value| match side {
+                None => "No aparece".into(),
+                Some(_) if decimals == 0 => number(value, 1.0, 0, "", false),
+                Some(_) => metric(value, scale, unit),
+            };
+            sections.push_str(&format!(
+                "| {} | {} | {} | {} | {} |\n",
+                metric_name(change.metric),
+                value(&c.previous, change.previous),
+                value(&c.current, change.current),
+                number(change.difference, scale, decimals, difference_unit, true),
+                number(change.relative_change, 100.0, 2, " %", true),
+            ));
+        }
+    }
+    if !notices.is_empty() {
+        out.push_str("\n## Avisos\n\n");
+        out.push_str(&notices);
+    }
+    out.push_str(&sections);
+    out.push_str(COMPARISON_FOOTER);
+    out
+}
+
+fn campaign_name(name: Option<&str>) -> String {
+    name.map_or_else(|| "*Sin campaña*".into(), markdown)
+}
+
+fn metric_name(metric: ComparedMetric) -> &'static str {
+    match metric {
+        ComparedMetric::Impressions => "Impresiones",
+        ComparedMetric::Clicks => "Clics",
+        ComparedMetric::Conversions => "Conversiones",
+        ComparedMetric::Spend => "Gasto",
+        ComparedMetric::Revenue => "Ingresos",
+        ComparedMetric::Ctr => "CTR",
+        ComparedMetric::ClickConversionRate => "Conversión por clic",
+        ComparedMetric::Cpa => "CPA",
+        ComparedMetric::Roas => "ROAS",
+    }
+}
+
+fn period(span: &PeriodSpan) -> String {
+    format!(
+        "{} a {} ({})",
+        span.date_start,
+        span.date_end,
+        days(span.days)
+    )
+}
+
+fn days(count: i64) -> String {
+    format!("{count} {}", if count == 1 { "día" } else { "días" })
+}
+
+fn metric(value: MetricValue, scale: f64, unit: &str) -> String {
+    number(value, scale, 2, unit, false)
+}
+
+/// Con `signed`, los aumentos llevan «+»; el cero va siempre sin signo.
+fn number(value: MetricValue, scale: f64, decimals: usize, unit: &str, signed: bool) -> String {
+    match value {
+        MetricValue::NoBase => "Sin base".into(),
+        MetricValue::Missing => "Sin dato".into(),
+        MetricValue::Value(v) => {
+            let text = format!("{:.decimals$}", (v * scale).abs()).replace('.', ",");
+            let sign = match v {
+                v if v < 0.0 => "-",
+                v if v > 0.0 && signed => "+",
+                _ => "",
+            };
+            // Un valor pequeño no es un cero.
+            if v != 0.0 && text == "0,00" {
+                let side = if v > 0.0 { '<' } else { '>' };
+                format!("{side} {sign}0,01{unit}")
+            } else {
+                format!("{sign}{text}{unit}")
+            }
+        }
+    }
+}
+
+/// «ventas.csv, filas 2-4, 7»: todos los tramos salen de la misma fuente.
+fn sources(ranges: &[SourceRange]) -> String {
+    let Some(first) = ranges.first() else {
+        return "Sin dato".into();
+    };
+    let rows: Vec<_> = ranges
+        .iter()
+        .map(|r| {
+            if r.first_row == r.last_row {
+                r.first_row.to_string()
+            } else {
+                format!("{}-{}", r.first_row, r.last_row)
+            }
+        })
+        .collect();
+    let label = if first.first_row == first.last_row && ranges.len() == 1 {
+        "fila"
+    } else {
+        "filas"
+    };
+    format!("{}, {label} {}", markdown(&first.source), rows.join(", "))
+}
+
+/// Texto literal dentro de una celda: sin formato, HTML, enlaces ni columnas de más.
+fn markdown(text: &str) -> String {
+    let mut out = String::new();
+    for c in plain(text).chars() {
+        // «:», «@» y el punto de «www.» evitan los enlaces automáticos.
+        if matches!(
+            c,
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '~' | '&' | '$' | ':' | '@'
+        ) || (c == '.' && out.to_ascii_lowercase().ends_with("www"))
+        {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, File};
+
+    use super::*;
+    use crate::local_csv::MAX_BYTES;
+
+    const HEADER: &str = "date,campaign,impressions,clicks,conversions,spend,revenue,currency\n";
+
+    fn report(csv: &str, json: bool) -> Res<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ventas.csv");
+        fs::write(&path, csv).unwrap();
+        build(&path, json)
+    }
+
+    fn rows(rows: &str) -> String {
+        report(&format!("{HEADER}{rows}"), false).unwrap()
+    }
+
+    #[test]
+    fn shows_the_issue_example_with_source_and_formulas() {
+        let out = rows("2026-01-01,Invierno,1000,40,4,80,240,EUR\n");
+        assert!(
+            out.contains(
+                "| Invierno | EUR | 2026-01-01 a 2026-01-01 | 4,00 % | 10,00 % | 20,00 EUR | 3,00 | ventas.csv, fila 2 |\n"
+            ),
+            "{out}"
+        );
+        assert!(out.ends_with(FOOTER));
+        assert!(!out.contains("## Avisos"), "{out}");
+    }
+
+    #[test]
+    fn distinguishes_zero_base_missing_data_and_tiny_values() {
+        let out = rows("2026-01-01,Cero,0,0,0,0,0,EUR\n");
+        assert!(
+            out.contains("| Sin base | Sin base | Sin base | Sin base |"),
+            "{out}"
+        );
+
+        let out = rows(
+            "2026-01-01,A,100000,1,1,5,5,EUR\n2026-01-02,B,10,,1,5,,EUR\n2026-01-02,B,10,,1,5,,EUR\n",
+        );
+        assert!(out.contains("| < 0,01 % | 100,00 % |"), "{out}");
+        assert!(
+            out.contains("| Sin dato | Sin dato | 5,00 EUR | Sin dato |"),
+            "{out}"
+        );
+        assert!(
+            out.contains("- Campaña B (EUR): faltan datos en 2026-01-02.\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("filas repetidas que no se han sumado: 4."),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn keeps_currencies_apart_and_lists_every_source_range() {
+        let out = rows(
+            "2026-01-01,A,100,10,1,10,20,EUR\n2026-01-02,A,100,10,1,10,20,EUR\n2026-01-02,A,100,10,1,30,30,USD\n2026-01-03,A,100,10,1,10,20,EUR\n",
+        );
+        assert!(
+            out.contains("| 10,00 EUR | 2,00 | ventas.csv, filas 2-3, 5 |"),
+            "{out}"
+        );
+        assert!(
+            out.contains("| 30,00 USD | 1,00 | ventas.csv, fila 4 |"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn accepts_decimal_comma_and_missing_campaign() {
+        let out = report(
+            "date;impressions;clicks;conversions;spend;revenue;currency\n2026-01-01;100;4;2;41,50;83,00;EUR\n",
+            false,
+        )
+        .unwrap();
+        assert!(out.contains("| *Sin campaña* | EUR |"), "{out}");
+        assert!(out.contains("| 20,75 EUR | 2,00 |"), "{out}");
+    }
+
+    #[test]
+    fn spanish_excel_headers_keep_the_json_field_names() {
+        let csv = "\u{feff}Fecha;Campaña;Impresiones;Clics;Conversiones;Gasto;Ingresos;Moneda\r\n2026-01-01;Invierno;1000;40;4;80,00;240,00;EUR\r\n";
+        let english = format!("{HEADER}2026-01-01,Invierno,1000,40,4,80,240,EUR\n");
+        for json in [false, true] {
+            assert_eq!(report(csv, json), report(&english, json));
+        }
+        let json = report(csv, true).unwrap();
+        assert!(json.contains("\"impressions\":1000"), "{json}");
+    }
+
+    #[test]
+    fn neutralizes_markdown_and_terminal_sequences() {
+        let out = rows(
+            "2026-01-01,\"a|b\\|\u{1b}[31m\u{9b}2J\u{202e}\n<b>[x](https://e.example) www.e.example\",10,1,1,1,1,E|R\n",
+        );
+        assert!(
+            out.contains(
+                "| a\\|b\\\\\\|\u{fffd}\\[31m\u{fffd}2J\u{fffd} \\<b\\>\\[x\\](https\\://e.example) www\\.e.example | E\\|R |"
+            ),
+            "{out}"
+        );
+        assert!(!out.chars().any(|c| c != '\n' && unsafe_char(c)));
+    }
+
+    #[test]
+    fn json_is_one_safe_object_per_line_and_keeps_values() {
+        let csv = format!(
+            "{HEADER}2026-01-01,\"a\u{1b}\u{9b}\u{202e}\u{e0041}\",1000,40,4,80,240,EUR\n2026-01-01,b,0,0,0,0,0,USD\n"
+        );
+        let out = report(&csv, true).unwrap();
+        assert!(!out.chars().any(|c| c != '\n' && unsafe_char(c)), "{out}");
+        let parsed: Vec<CampaignMetrics> = out
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(parsed, report_from_csv("ventas.csv", &csv).unwrap());
+    }
+
+    #[test]
+    fn same_input_gives_the_same_output() {
+        let csv = format!(
+            "{HEADER}2026-01-01,B,30,7,3,10,20,USD\n2026-01-01,A,30,7,3,10,20,EUR\n2026-01-01,A,30,7,3,10,20,USD\n"
+        );
+        for json in [false, true] {
+            assert_eq!(report(&csv, json), report(&csv, json));
+        }
+    }
+
+    #[test]
+    fn explains_unusable_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = |path: &Path| build(path, false).unwrap_err();
+        assert!(error(&dir.path().join("no\u{1b}.csv")).starts_with("no existe el archivo «"));
+        assert!(!error(&dir.path().join("no\u{1b}.csv")).contains('\u{1b}'));
+        assert!(error(dir.path()).contains("no es un archivo normal"));
+
+        let path = dir.path().join("datos.csv");
+        fs::write(&path, b"date,currency\n\xff").unwrap();
+        assert!(error(&path).contains("no está en UTF-8"));
+
+        let file = File::create(&path).unwrap();
+        file.set_len(MAX_BYTES + 1).unwrap();
+        assert!(error(&path).contains("supera el límite de 5 MiB"));
+
+        for (csv, expected) in [
+            ("", "CSV vacío"),
+            (HEADER, "no tiene filas de datos"),
+            (
+                "date,clicks\n2026-01-01,1\n",
+                "Faltan columnas obligatorias: moneda/currency.",
+            ),
+            (
+                "currency,clicks\nEUR,1\n",
+                "Faltan columnas obligatorias: fecha/date.",
+            ),
+            ("\u{1b}x,\u{1b}x\n", "Cabecera duplicada: «\u{fffd}x»"),
+        ] {
+            let message = report(csv, false).unwrap_err();
+            assert!(message.contains(expected), "{message}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_devices() {
+        let error = build(Path::new("/dev/null"), false).unwrap_err();
+        assert!(error.contains("no es un archivo normal"), "{error}");
+    }
+
+    #[test]
+    fn parses_arguments() {
+        let v = |args: &[&str]| args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parse(&v(&["a.csv", "--json"])),
+            Ok((Input::Single("a.csv"), true))
+        );
+        assert_eq!(
+            parse(&v(&["--", "--json"])),
+            Ok((Input::Single("--json"), false))
+        );
+        for args in [
+            &["--comparar", "a.csv", "b.csv", "--json"][..],
+            &["--json", "--comparar", "a.csv", "b.csv"],
+        ] {
+            assert_eq!(
+                parse(&v(args)),
+                Ok((Input::Compare("a.csv", "b.csv"), true))
+            );
+        }
+        for bad in [
+            &[][..],
+            &["a.csv", "b.csv"],
+            &["--otro", "a.csv"],
+            &["--comparar"],
+            &["--comparar", "a.csv"],
+            &["--comparar", "a.csv", "b.csv", "c.csv"],
+        ] {
+            assert!(parse(&v(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    fn comparison(previous: &str, current: &str, json: bool) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ["antes.csv", "ahora.csv"].map(|name| dir.path().join(name));
+        for (path, rows) in paths.iter().zip([previous, current]) {
+            fs::write(path, format!("{HEADER}{rows}")).unwrap();
+        }
+        build_comparison(&paths[0], &paths[1], json).unwrap()
+    }
+
+    #[test]
+    fn comparison_shows_values_differences_units_and_sources() {
+        let out = comparison(
+            "2026-01-01,Invierno,1000,40,4,80,240,EUR\n",
+            "2026-01-02,Invierno,2000,100,20,200,400,EUR\n",
+            false,
+        );
+        for line in [
+            "- Anterior: 2026-01-01 a 2026-01-01 (1 día)",
+            "## Invierno (EUR)",
+            "- Periodo anterior: 2026-01-01 a 2026-01-01; antes.csv, fila 2",
+            "- Periodo actual: 2026-01-02 a 2026-01-02; ahora.csv, fila 2",
+            "| Impresiones | 1000 | 2000 | +1000 | +100,00 % |",
+            "| Gasto | 80,00 EUR | 200,00 EUR | +120,00 EUR | +150,00 % |",
+            "| CTR | 4,00 % | 5,00 % | +1,00 p. p. | +25,00 % |",
+            "| Conversión por clic | 10,00 % | 20,00 % | +10,00 p. p. | +100,00 % |",
+            "| CPA | 20,00 EUR | 10,00 EUR | -10,00 EUR | -50,00 % |",
+            "| ROAS | 3,00 | 2,00 | -1,00 | -33,33 % |",
+        ] {
+            assert!(out.lines().any(|l| l == line), "{line}\n{out}");
+        }
+        assert!(!out.contains("## Avisos"), "{out}");
+        assert!(out.ends_with(COMPARISON_FOOTER));
+    }
+
+    #[test]
+    fn comparison_warns_and_does_not_invent_values() {
+        let out = comparison(
+            "2026-01-01,A,0,0,1,5,5,EUR\n2026-01-03,A,0,0,1,5,5,EUR\n2026-01-01,Vieja,9,1,1,1,1,EUR\n",
+            "2026-01-03,A,10,1,,5,5,EUR\n2026-01-03,A,10,1,,5,5,EUR\n2026-01-03,Nueva,9,1,1,1,1,USD\n",
+            false,
+        );
+        for line in [
+            "- Los periodos se solapan: 2026-01-03 a 2026-01-03 (1 día).",
+            "- Los periodos no duran lo mismo: 3 días antes y 1 día ahora. Los totales no son directamente comparables.",
+            "- Campaña A (EUR): sus datos cubren 3 días antes y 1 día ahora.",
+            "- Campaña A (EUR), periodo actual: días incompletos: 2026-01-03.",
+            "- Campaña A (EUR), periodo actual: filas repetidas que no se han sumado: 3.",
+            "- Campaña Vieja (EUR): no aparece en el periodo actual; no se calcula la diferencia.",
+            "- Campaña Nueva (USD): no aparece en el periodo anterior; no se calcula la diferencia.",
+            "| Impresiones | 0 | 10 | +10 | Sin base |",
+            "| Conversiones | 2 | Sin dato | Sin dato | Sin dato |",
+            "| CTR | Sin base | 10,00 % | Sin base | Sin base |",
+            "| Clics | 1 | No aparece | Sin dato | Sin dato |",
+            "| Clics | No aparece | 1 | Sin dato | Sin base |",
+        ] {
+            assert!(out.lines().any(|l| l == line), "{line}\n{out}");
+        }
+    }
+
+    #[test]
+    fn comparison_json_is_one_safe_object_and_keeps_values() {
+        let out = comparison(
+            "2026-01-01,\"a\u{1b}\u{202e}\",1000,40,4,80,240,EUR\n",
+            "2026-01-02,\"a\u{1b}\u{202e}\",2000,100,20,200,400,EUR\n",
+            true,
+        );
+        assert_eq!(out.lines().count(), 1);
+        assert!(!out.chars().any(|c| c != '\n' && unsafe_char(c)), "{out}");
+        let parsed: PeriodComparison = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed.campaigns[0].changes.len(), 9);
+        assert_eq!(
+            parsed.campaigns[0].campaign.as_deref(),
+            Some("a\u{1b}\u{202e}")
+        );
+    }
+
+    #[test]
+    fn signed_numbers_keep_tiny_changes_visible() {
+        let show = |v| number(MetricValue::Value(v), 1.0, 2, "", true);
+        assert_eq!(show(0.0), "0,00");
+        assert_eq!(show(0.001), "< +0,01");
+        assert_eq!(show(-0.001), "> -0,01");
+        assert_eq!(show(-1.5), "-1,50");
+    }
+}

@@ -203,7 +203,12 @@ impl Hub {
                     .into(),
             ),
         }
-        let mut item = AttentionItem::new(ATTENTION_KEY, AttentionKind::DiskLow, title, since);
+        let mut item = AttentionItem::new(
+            format!("{ATTENTION_KEY}:{since}"),
+            AttentionKind::DiskLow,
+            title,
+            since,
+        );
         item.source = "disk".into();
         item.detail = Some(detail.join("\n"));
         item.urgency = Urgency::High;
@@ -581,7 +586,7 @@ mod tests {
             .filter(|i| i.kind == AttentionKind::DiskLow)
             .collect();
         assert_eq!(disk.len(), 1);
-        assert_eq!(disk[0].key, ATTENTION_KEY);
+        assert!(disk[0].key.starts_with(ATTENTION_KEY));
         assert!(disk[0].title.starts_with("Queda poco disco"));
         assert!(
             disk[0]

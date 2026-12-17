@@ -155,7 +155,7 @@
       <button class="btn" type="button" disabled={!store.connected || !store.bots.length || pending} onclick={() => edit()}>Nueva rutina</button>
     {/if}
   </header>
-  {#if !store.connected}<p role="status">Sin conexión con el daemon.</p>{/if}
+  {#if !store.connected}<p role="status">Sin conexión con el servicio de omaBOT.</p>{/if}
   {#if error}<p role="alert">{error}</p>{/if}
   {#if notice}<p role="status">{notice}</p>{/if}
   {#if reload}
@@ -190,7 +190,7 @@
       <option value="">Todos los bots</option>
       {#each store.bots as bot (bot.id)}<option value={bot.id}>{bot.name}</option>{/each}
     </select></label>
-    {#if store.connected && !canToggle}<p>Este daemon no permite cambiar el estado con el interruptor.</p>{/if}
+    {#if store.connected && !canToggle}<p>Este servicio de omaBOT no permite cambiar el estado con el interruptor.</p>{/if}
     {#if visible && !visible.length}<p>No hay rutinas para mostrar.</p>{/if}
     {#if visible?.length}
       <ul class="routine-list">

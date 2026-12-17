@@ -12,6 +12,7 @@
 //! # }
 //! ```
 
+mod anchored;
 mod assign;
 mod attachments;
 pub mod awake;
@@ -72,5 +73,7 @@ pub use hub::engine_landlock_enabled;
 pub use plugins::ForgeFactory;
 #[doc(hidden)]
 pub use secrets::MemoryStore;
+#[cfg(target_os = "linux")]
+pub use server::reserve_installation_profile;
 pub use server::{Daemon, StartupReload};
 pub use tools::{ToolSession, ToolSessions};

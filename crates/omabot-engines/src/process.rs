@@ -709,7 +709,7 @@ fn group_alive(pgid: libc::pid_t) -> bool {
     r == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, unix))]
 pub(crate) mod tests {
     use std::path::Path;
     use std::process::Stdio;
@@ -721,6 +721,20 @@ pub(crate) mod tests {
     use super::*;
 
     /// ¿Sigue vivo el proceso `pid`? Un zombi cuenta como muerto.
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn alive(pid: u32) -> bool {
+        // Sin /proc: `ps` da el estado; «Z» es un zombi y sin salida ya no existe.
+        std::process::Command::new("ps")
+            .args(["-o", "state=", "-p", &pid.to_string()])
+            .output()
+            .ok()
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .and_then(|state| state.trim().chars().next())
+            .is_some_and(|state| state != 'Z')
+    }
+
+    /// ¿Sigue vivo el proceso `pid`? Un zombi cuenta como muerto.
+    #[cfg(target_os = "linux")]
     pub(crate) fn alive(pid: u32) -> bool {
         match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
             // El estado va tras el nombre entre paréntesis: «pid (comm) S …».

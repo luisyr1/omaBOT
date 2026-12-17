@@ -4,9 +4,8 @@
 # Uso: scripts/check.sh [--rapido|--ligero]
 #
 # Sin opciones ejecuta todos los controles (lo que usan las personas y la CI).
-# `--rapido` (o OMABOT_CHECK_FAST=1) omite los pasos de npm cuando apps/desktop
-# no cambia respecto a origin/main y ya existe apps/desktop/dist. Lo usa el
-# bucle del bot programador tras cada turno. Rust se comprueba siempre entero.
+# `--rapido` (o OMABOT_CHECK_FAST=1) selecciona los controles según el alcance
+# clasificado por la misma política que usa la CI. Lo usa el bucle del bot.
 # `--ligero` (o OMABOT_CHECK_LIGHT=1) comprueba formato, guiones, Clippy de los
 # paquetes Rust tocados y, si apps/desktop cambia, tipos y pruebas de la app.
 # Las pruebas Rust dirigidas y el resto los pasa la CI de la forja. Lo usa el
@@ -18,7 +17,7 @@ unset OMABOT_CHECK_RESULT_PATH
 uso() {
   printf '%s\n' 'Uso: scripts/check.sh [--rapido|--ligero]' \
     '--ligero: controles dirigidos; las pruebas Rust y el resto los comprueba la CI (también OMABOT_CHECK_LIGHT=1).' \
-    '--rapido: omite npm si apps/desktop no cambia frente a origin/main (también OMABOT_CHECK_FAST=1).'
+    '--rapido: omite controles largos que no corresponden al alcance (también OMABOT_CHECK_FAST=1).'
 }
 
 rapido=0
@@ -130,9 +129,20 @@ fi
 if [[ -v CARGO_BUILD_JOBS ]]; then
   limpio+=("CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS")
 fi
+npm_completo=1
+check_fast_disponible=0
 # shellcheck source=scripts/check-sccache.sh
 source scripts/check-sccache.sh
 configurar_sccache
+if [[ -f scripts/check-fast.sh ]]; then
+  check_fast_disponible=1
+  # shellcheck source=scripts/check-fast.sh
+  source scripts/check-fast.sh
+else
+  # Sin el auxiliar no se puede reducir npm con seguridad.
+  npm_completo=1
+  ajustar_npm_alcance_rust() { npm_completo=1; }
+fi
 
 paso() {
   local nombre=$1
@@ -161,29 +171,84 @@ escritorio() {
   shift
   (cd apps/desktop && paso "$nombre" "$@")
 }
+if [[ -f scripts/check-desktop-changed.sh ]]; then
+  source scripts/check-desktop-changed.sh
+else
+  # Las pruebas aisladas pueden copiar solo check.sh; en ese caso se ejecuta
+  # la ruta conservadora, sin omitir controles de escritorio.
+  escritorio_cambiado() { return 0; }
+fi
 
-# ¿Hay cambios en apps/desktop frente a origin/main (commits, índice, árbol o
-# archivos nuevos)? Sin origin/main se asume que sí.
-escritorio_cambiado() {
-  local base
-  base=$(git merge-base HEAD origin/main 2>/dev/null) || return 0
-  git diff --quiet "$base" -- apps/desktop || return 0
-  [[ -n $(git ls-files --others --exclude-standard -- apps/desktop) ]]
-}
-
-npm_completo=1
+rapido_alcance=todo
 if (( ligero )); then
   npm_completo=0
   printf '%s\n' 'Modo ligero: se omite la batería completa; la CI de la forja comprueba el resto.'
 elif (( rapido )); then
-  if escritorio_cambiado; then
-    printf '%s\n' 'Modo rápido: apps/desktop ha cambiado; se ejecutan también los controles de npm.'
-  elif [[ -d apps/desktop/dist && -d apps/desktop/node_modules ]]; then
-    npm_completo=0
-    printf '%s\n' 'Modo rápido: apps/desktop no cambia frente a origin/main; se omiten npm ci, check y build.'
+  if base=$(git rev-parse --verify origin/main^{commit} 2>/dev/null) && \
+     ancestor=$(git merge-base "$base" HEAD 2>/dev/null); then
+    # Carga exactamente el clasificador de la base de CI y le entrega el diff
+    # combinado (HEAD, índice y árbol); los no seguidos se añaden aparte.
+    if alcance=$(python3 -I - "$base" "$ancestor" <<'PY'
+import os
+import subprocess
+import sys
+
+base, ancestor = sys.argv[1:]
+source = subprocess.run(
+    ["git", "show", f"{base}:scripts/ci-alcance.py"],
+    check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+).stdout
+namespace = {"__name__": "ci_alcance", "__file__": "scripts/ci-alcance.py"}
+exec(compile(source, namespace["__file__"], "exec"), namespace)
+diff = subprocess.run(
+    ["git", "diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none",
+     "--raw", "--no-abbrev", "-z", ancestor, "--"],
+    check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+).stdout
+untracked = subprocess.run(
+    ["git", "ls-files", "--others", "--exclude-standard", "-z"],
+    check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+).stdout
+paths, irregular = namespace["parse_raw"](diff)
+for path in (p for p in untracked.split(b"\0") if p):
+    decoded = os.fsdecode(path)
+    paths.append(decoded)
+    try:
+        mode = os.stat(decoded, follow_symlinks=False).st_mode
+    except OSError:
+        irregular.append(decoded)
+    else:
+        import stat
+        if not stat.S_ISREG(mode):
+            irregular.append(decoded)
+rust, desktop = namespace["decide"](paths, irregular)
+print("docs" if not rust and not desktop else
+      "app" if not rust and desktop else
+      "rust" if rust and not desktop else "todo")
+PY
+    ); then
+      rapido_alcance=$alcance
+    else
+      printf '%s\n' 'Modo rápido: no se pudo clasificar el diff; se ejecutan todos los controles.'
+    fi
   else
-    printf '%s\n' 'Modo rápido: falta apps/desktop/dist; se prepara una vez.'
+    printf '%s\n' 'Modo rápido: falta origin/main o su ancestro común; se ejecutan todos los controles.'
   fi
+  case "$rapido_alcance" in
+    docs)
+      if (( check_fast_disponible )); then
+        npm_completo=0
+      fi
+      printf '%s\n' 'Modo rápido (docs): se omiten npm, build, Clippy, recuperación y pruebas Rust; la CI verifica el workspace completo.' ;;
+    app)
+      printf '%s\n' 'Modo rápido (app): se conservan npm, build y Clippy; se omiten las pruebas largas de Rust, que verifica la CI.' ;;
+    rust)
+      ajustar_npm_alcance_rust
+      printf '%s\n' 'La CI verifica el workspace completo.' ;;
+    *)
+      rapido_alcance=todo
+      printf '%s\n' 'Modo rápido: alcance vacío, dudoso o no reconocido; se ejecutan todos los controles.' ;;
+  esac
 fi
 
 printf '%s\n' 'Modo de pruebas: motor falso, llavero en memoria, sin Hyprland ni CLIs reales.'
@@ -215,12 +280,18 @@ paso 'Pruebas de edad de dependencias' python3 -B -m unittest discover -s script
 paso 'Pruebas de convenciones de PR' python3 -B -m unittest discover -s scripts -p test_check_pr.py
 paso 'Pruebas del guion de base de datos' python3 -B -m unittest discover -s scripts -p test_base_datos.py
 paso 'Pruebas de selección de paquetes Rust' python3 -B -m unittest discover -s scripts -p test_check_light_rust.py
+paso 'Pruebas del resumen de fallos Rust' python3 -B -m unittest discover -s scripts -p test_resumen_fallos_rust.py
 paso_interno 'Pruebas del alcance de la CI' test_ci_alcance.py
 paso 'Prueba de invocación de Clippy ligero' bash scripts/test-check-light-rust.sh
+paso 'Prueba de detección de cambios de escritorio ligero' bash scripts/test-check-desktop-changed.sh
+paso 'Prueba de npm en alcance Rust rápido' bash scripts/test-check-fast.sh
 paso_interno 'Pruebas de auditoría de publicación' test_auditoria_publicacion.py
 paso_interno 'Pruebas de preparación del árbol público' test_preparar_publicacion.py
 paso 'Pruebas del informe de tamaño' python3 -B -m unittest discover -s scripts -p test_tamano_binarios.py
-paso 'Pruebas de preparación de releases' python3 -B -m unittest discover -s scripts -p test_release.py
+# Aísla esta fase de un daemon de otra compilación que pudiera quedar en target/.
+# La recuperación real se prueba después del build actual, con el daemon recién compilado.
+paso 'Pruebas de preparación de releases' env "CARGO_TARGET_DIR=$temporal/release-target" \
+  python3 -B -m unittest discover -s scripts -p test_release.py
 paso 'Pruebas de requisitos por distribución' python3 -B -m unittest discover -s scripts -p test_entorno_linux.py
 paso 'Pruebas del lanzador de Omarchy' python3 -B -m unittest discover -s scripts -p test_desktop_launcher.py
 if (( npm_completo )) || "${limpio[@]}" "${node_check[@]}" 2>/dev/null; then
@@ -291,17 +362,49 @@ if (( npm_completo )); then
   # Tauri necesita frontendDist (apps/desktop/dist) para compilar sus pruebas.
   escritorio 'Compilación de Vite' npm run build
 fi
-paso 'Compilar el workspace' cargo build --locked --workspace
-paso 'Recuperación tras migrar con el daemon real' \
-  env OMABOT_TEST_SIMULATE_PEER=1 bash scripts/test_install_package.sh recuperacion
-if (( npm_completo )); then
-  paso 'Recuperación de actualizaciones al reabrir el escritorio' node scripts/test_update_cli_desktop.mjs
+if [[ "$rapido_alcance" != docs ]]; then
+  paso 'Compilar el workspace' cargo build --locked --workspace
+  if [[ "$rapido_alcance" != app ]]; then
+    paso 'Recuperación tras migrar con el daemon real' \
+      env OMABOT_TEST_SIMULATE_PEER=1 bash scripts/test_install_package.sh recuperacion
+  fi
+  if (( npm_completo )); then
+    paso 'Recuperación de actualizaciones al reabrir el escritorio' node scripts/test_update_cli_desktop.mjs
+  fi
+  paso 'Avisos de Clippy' cargo clippy --locked --workspace --all-targets -- -D warnings
 fi
-paso 'Avisos de Clippy' cargo clippy --locked --workspace --all-targets -- -D warnings
-# Las pruebas escriben en el TMPDIR aislado ($temporal): un directorio `omabot-*` nuevo
-# en él al terminar es de esta batería y no se ha borrado (#455).
-bash scripts/restos-temporales.sh foto "$temporal" > "$temporal/restos-antes"
-paso 'Pruebas Rust' cargo test --locked --workspace
-paso 'Restos temporales de las pruebas' \
-  bash scripts/restos-temporales.sh comparar "$temporal" "$temporal/restos-antes"
+if [[ "$rapido_alcance" != docs && "$rapido_alcance" != app ]]; then
+  # TMPDIR corto para los sockets de los tests; trap EXIT elimina ambos árboles.
+  rust_tmp=$(mktemp -d /tmp/obXXXXXX)
+  trap 'rm -rf -- "$temporal" "${rust_tmp:-}"' EXIT
+  # Las pruebas escriben en el TMPDIR aislado: un directorio `omabot-*` nuevo
+  # en él al terminar es de esta batería y no se ha borrado (#455).
+  bash scripts/restos-temporales.sh foto "$rust_tmp" > "$temporal/restos-antes"
+  # Un /tmp/.git puede romper las pruebas de motores (crates/omabot-engines) que
+  # miran el directorio temporal. Solo se avisa: este control no lo toca.
+  if [[ -e /tmp/.git ]]; then
+    printf '%s\n' 'Aviso: existe /tmp/.git; puede hacer fallar las pruebas de motores de las pruebas Rust. Este control no lo borra ni lo modifica.' >&2
+  fi
+  printf '\n== Pruebas Rust ==\n'
+  inicio=$SECONDS
+  set +e
+  "${limpio[@]}" "TMPDIR=$rust_tmp" cargo test --locked --workspace 2>&1 | tee "$temporal/pruebas-rust.log"
+  rust_status=${PIPESTATUS[0]}
+  set -e
+  if (( rust_status != 0 )); then
+    printf 'Control fallido: Pruebas Rust (código %s)\n' "$rust_status" >&2
+    # Al final de la salida: nombres de las pruebas fallidas y su primer error.
+    resumen=$(python3 -B -I scripts/resumen-fallos-rust.py "$temporal/pruebas-rust.log" 2>/dev/null) \
+      || resumen='No se pudo generar el resumen de las pruebas Rust fallidas.'
+    printf '\n%s\n' "$resumen"
+    # Se repite al final: la salida que recibe el bot se recorta por el principio.
+    if [[ -e /tmp/.git ]]; then
+      printf '%s\n' 'Aviso: existe /tmp/.git; puede haber hecho fallar las pruebas de motores. Este control no lo borra ni lo modifica.'
+    fi
+    exit "$rust_status"
+  fi
+  printf '(%s s)\n' "$((SECONDS - inicio))"
+  paso 'Restos temporales de las pruebas' \
+    bash scripts/restos-temporales.sh comparar "$rust_tmp" "$temporal/restos-antes"
+fi
 printf '\n%s (%s s)\n' 'Todos los controles terminaron correctamente.' "$((SECONDS - inicio_total))"

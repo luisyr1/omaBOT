@@ -7,7 +7,7 @@ export const supportsTaskGrants = (capabilities: string[] | undefined): boolean 
 export const TASK_GRANT_MAX_HOURS = 8;
 
 export function taskGrantExpiryNotice(): string {
-  return `Caduca sola, como máximo ${TASK_GRANT_MAX_HOURS} horas después de permitirlo. También acaba si la tarea se cierra, se detiene, falla o cambia de bot, si cambia el worktree verificado o si se reinicia omaBOT.`;
+  return `Caduca sola, como máximo ${TASK_GRANT_MAX_HOURS} horas después de permitirlo. También acaba si la tarea se cierra, se detiene, falla o cambia de bot, si cambia la carpeta de trabajo verificada o si se reinicia omaBOT.`;
 }
 
 export function taskGrantOfferAvailable(offer: TaskGrantOffer | null): offer is TaskGrantOffer {

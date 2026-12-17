@@ -42,13 +42,13 @@ pub(crate) mod vault;
 pub(crate) use jobs::JobResult;
 mod external_agents;
 mod initial_team;
-#[cfg(target_os = "linux")]
 pub(crate) mod library;
 mod memory;
 pub(crate) mod merge;
 mod merge_info;
 mod minutes;
 mod noreply;
+mod office_export;
 mod openai_api;
 pub(crate) mod origin;
 mod pages;
@@ -1221,10 +1221,29 @@ impl Hub {
                 .flatten()
                 .is_some_and(|bot| bot.id == id)
         });
+        let cwd = turn.cwd.clone();
         engine
             .start(self.model_turn(turn))
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| match e {
+                omabot_engines::EngineError::Spawn(error)
+                    if error.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    let cwd_is_missing = cwd.as_ref().is_some_and(|path| {
+                        std::fs::metadata(path)
+                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                    });
+                    if cwd_is_missing {
+                        format!(
+                            "No se pudo iniciar el motor porque falta el directorio de trabajo: {error}"
+                        )
+                    } else {
+                        "El servicio no encuentra esta IA. Consulta la guía de instalación o revisa Ajustes → Motores."
+                            .to_owned()
+                    }
+                }
+                error => error.to_string(),
+            })
     }
 
     async fn engine_landlock(
@@ -3023,9 +3042,11 @@ impl Hub {
                 return self.answer_form(id, values);
             }
             // La atiende `server.rs`, que sabe qué cliente la manda (#537).
-            Request::DismissAttention { .. } => {
+            Request::DismissAttention { .. }
+            | Request::ClearAttention
+            | Request::RestoreAttention { .. } => {
                 return Err(bad(
-                    "dismiss_attention solo se atiende desde una conexión de cliente",
+                    "las acciones de la bandeja solo se atienden desde una conexión de cliente",
                 ));
             }
             Request::Attention => self.attention_reply()?,
@@ -3525,18 +3546,12 @@ impl Hub {
             Request::SetBotSkills { bot_id, skills } => Reply::Skills {
                 skills: self.set_bot_skills(bot_id, skills)?,
             },
-            #[cfg(target_os = "linux")]
             Request::ListBotLibrary { bot_id } => self.list_bot_library(bot_id).await?,
-            #[cfg(target_os = "linux")]
             Request::ReadBotLibraryFile {
                 bot_id,
                 file,
                 offset,
             } => self.read_bot_library_file(bot_id, file, offset).await?,
-            #[cfg(not(target_os = "linux"))]
-            Request::ListBotLibrary { .. } | Request::ReadBotLibraryFile { .. } => {
-                return Err((ErrorCode::Forbidden, "la biblioteca necesita Linux".into()));
-            }
             Request::UploadAttachment {
                 upload_id,
                 name,

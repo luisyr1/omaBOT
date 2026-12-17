@@ -7,14 +7,18 @@ mod app;
 mod bots;
 mod brief;
 mod bugreport;
+mod campaign_report;
 mod checkpoints;
 mod ci;
+mod contacts_lists;
+mod contacts_report;
 mod drafts;
 mod fallback;
 mod gateways;
 mod goals;
 mod inbox;
 mod injection;
+mod local_csv;
 mod logs;
 mod memory;
 mod merge;
@@ -22,12 +26,14 @@ mod notes;
 mod openai_api;
 mod pages;
 mod permissions;
+mod program;
 #[cfg(target_os = "linux")]
 mod purge;
 mod receipts;
 mod rounds;
 mod routines;
 mod search;
+pub mod search_report;
 mod secrets;
 #[cfg(target_os = "linux")]
 mod service;
@@ -57,6 +63,16 @@ use omabot_proto::{
 mod doctor;
 mod queue;
 
+/// Carpeta de datos de omaBOT: `OMABOT_DATA_DIR`, o `omabot` en `XDG_DATA_HOME` (o en
+/// `~/.local/share`). Misma resolución que omabot-store, sin enlazar el almacén SQLite a la CLI.
+pub(crate) fn data_dir() -> std::path::PathBuf {
+    std::env::var_os("OMABOT_DATA_DIR")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| dirs::data_dir().map(|base| base.join("omabot")))
+        .unwrap_or_else(|| std::env::temp_dir().join("omabot"))
+}
+
 const USAGE: &str = "\
 omabot — habla con tu equipo de bots
 
@@ -75,15 +91,73 @@ Uso:
                                  Consulta o cambia los modelos auxiliares sin reiniciar
   omabot config path             Ruta del archivo config.toml
   omabot config show             Ajustes efectivos y su origen
-  omabot doctor [--json]         Diagnóstico del entorno: daemon y protocolo, datos y base de
-                                 datos, motores, forjas, repositorios, log, sesión y llavero;
+  omabot doctor [--json] [--detalle]
+                                 Dice si omaBOT está listo o qué paso falta y, debajo, el
+                                 diagnóstico: daemon y protocolo, datos y base de datos,
+                                 motores, forjas, repositorios, log, sesión y llavero;
                                  ✓ bien, ! aviso, ✗ fallo (sale con 1 si es crítico), · no
-                                 aplica. Sin secretos; --json para la app
+                                 aplica. Sin secretos; --json para la app; --detalle muestra
+                                 una a una las cuentas de forja sin verificar
   omabot bugreport [-o FICHERO] [-n LÍNEAS]
                                  Informe de fallo local: versiones, doctor, errores recientes,
                                  las últimas LÍNEAS (200) del log redactadas y los pánicos.
                                  Lo guarda en $XDG_STATE_HOME/omabot/bugreports (-o -: por
                                  stdout) para que lo revises; no envía nada
+  omabot revisar-contactos [--json] ARCHIVO.csv
+                                 Únicos, duplicados, coincidencias dudosas y filas aptas o
+                                 excluidas de una lista de contactos, en Markdown (--json: un
+                                 solo objeto). No muestra correos, nombres ni empresas: solo
+                                 números de fila. «Apto» es que el archivo indica permiso y no
+                                 consta baja, no una autorización legal. Lee un CSV UTF-8 de
+                                 hasta 5 MiB, sin usar la red ni necesitar omaBOT en marcha.
+                                 Columna obligatoria: correo; baja y permiso hacen falta para
+                                 que haya aptos; nombre y empresa son opcionales. Con más de
+                                 200 filas, la tabla solo lleva las excluidas y las dudosas.
+  omabot revisar-contactos --exportar-aptos SALIDA.csv ARCHIVO.csv
+                                 Guarda en SALIDA.csv los contactos aptos, uno por fila y en
+                                 el orden de los aptos, con las columnas originales. Antepone
+                                 un apóstrofo a las celdas que empiezan por =, +, -, @
+                                 (también de ancho completo), tabulador, retorno o salto de
+                                 línea. Nunca sobrescribe: si SALIDA.csv existe,
+                                 falla. Por pantalla solo sale el recuento
+  omabot revisar-contactos --exportar-revision SALIDA.csv A.csv [B.csv …]
+                                 Guarda en SALIDA.csv una fila por fila de entrada: lista,
+                                 fila, id de contacto, clase, apto (sí/no) y causa de
+                                 exclusión. Sin correos, nombres ni empresas. El id son los 16
+                                 primeros hex del SHA-256 del correo normalizado (vacío si no
+                                 es válido): igual en cualquier lista y ejecución. Nunca
+                                 sobrescribe
+  omabot revisar-contactos [--json] A.csv B.csv [C.csv …]
+                                 Cruza de 2 a 5 listas por correo: cada fila sale como «lista
+                                 N, fila M», en el orden de los archivos, nunca con su nombre.
+                                 Si una lista indica baja o un permiso denegado o desconocido,
+                                 el contacto queda excluido aunque otra dé permiso, y el
+                                 motivo dice qué lista y fila lo indican. Repetir un archivo
+                                 no añade contactos
+  omabot informe-campana [--json] ARCHIVO.csv
+                                 CTR, conversión por clic, CPA y ROAS por campaña y moneda, en
+                                 Markdown (--json: un objeto por línea). Lee un CSV UTF-8 de
+                                 hasta 5 MiB, sin usar la red ni necesitar omaBOT en marcha.
+                                 Columnas obligatorias: fecha (AAAA-MM-DD) y moneda; para las
+                                 métricas, impresiones, clics, conversiones, gasto (o coste) e
+                                 ingresos; campaña y periodo son opcionales. No distingue
+                                 mayúsculas ni tildes. También valen en inglés: date, currency,
+                                 impressions, clicks, conversions, spend, revenue, campaign y
+                                 period
+  omabot informe-campana [--json] --comparar ANTERIOR.csv ACTUAL.csv
+                                 Valor anterior, actual, diferencia y cambio por campaña y
+                                 moneda (--json: un solo objeto). Avisa si los periodos se
+                                 solapan, duran distinto o tienen días incompletos
+  omabot informe-busquedas ANTERIOR.csv ACTUAL.csv [--json] [--umbral N] [--volumen N (por defecto 1000; 0 desactiva)] [--exportar-tareas SALIDA.csv] [--revision AAAA-MM-DD]
+                                 Compara CSV locales de Search Console: clics, impresiones, CTR,
+                                 diferencia de CTR en puntos y cambio relativo de clics por
+                                 consulta, página, dispositivo y país. Marca muestras pequeñas
+                                 con menos de 100 impresiones ( --umbral N; 0 desactiva);
+                                 marca «volumen alto, CTR bajo» con --volumen N (mínimo 3 filas
+                                 del mismo dispositivo y país) y lista aparte la posible
+                                 competencia interna. Markdown muestra 200 filas; --json todas.
+                                 --exportar-tareas crea una tarea por marca; --revision fija la
+                                 próxima revisión (por defecto, hoy + 28 días).
   omabot bots                    Lista los bots
   omabot bots create --name NOMBRE --engine MOTOR [--role PLANTILLA | --template PLANTILLA]
                                  Crea un bot sin conceder capacidades ni reglas de plantilla.
@@ -464,6 +538,17 @@ Usage:
   omabot config                  View configuration
   omabot doctor [--json]         Diagnose the environment
   omabot bugreport               Save a local diagnostic report
+  omabot revisar-contactos       Review or cross local CSV contact lists without showing personal data
+  omabot informe-campana         Report campaign metrics from a local CSV
+  omabot informe-busquedas ANTERIOR.csv ACTUAL.csv [--json] [--umbral N] [--volumen N (default 1000; 0 disables)] [--exportar-tareas OUTPUT.csv] [--revision YYYY-MM-DD]
+                                 Compare Search Console clicks, impressions and CTR by query,
+                                 page, device and country. Mark samples below 100 impressions
+                                 (--umbral N; 0 disables) and list possible
+                                 Mark high-volume low CTR with --volumen N (minimum 3 matching
+                                 device and country rows), and list internal competition separately.
+                                 Markdown shows at most 200 rows; --json returns all comparisons.
+                                 --exportar-tareas creates one task per mark; --revision sets
+                                 the next review date (default: today + 28 days).
   omabot bots                    List or create bots
   omabot bot                     Manage a bot
   omabot permisos                View or change permissions
@@ -594,6 +679,9 @@ fn main() -> ExitCode {
         Some("config") => cmd_config(&args[1..]),
         Some("doctor") => doctor::run(&args[1..]),
         Some("bugreport") => bugreport::cmd_bugreport(&args[1..]),
+        Some("revisar-contactos") => contacts_report::cmd_contacts_report(&args[1..]),
+        Some("informe-campana") => campaign_report::cmd_campaign_report(&args[1..]),
+        Some("informe-busquedas") => search_report::run(&args[1..]),
         Some("bots") => bots::run(&args[1..]),
         Some("bot") if args.get(1).is_some_and(|a| a == "borrar") => cmd_delete_bot(&args[2..]),
         Some("bot") => permissions::cmd_bot_permissions(&args[1..]),
@@ -768,7 +856,9 @@ impl Conn {
     fn open_until(deadline: Option<Instant>) -> Res<Self> {
         fn connect() -> Res<LocalStream> {
             let path = omabot_proto::paths::socket_path();
-            LocalStream::connect(&path).map_err(|e| daemon_connection_error(e.kind()))
+            LocalStream::connect(&path).map_err(|e| {
+                daemon_connection_error(e.kind(), &program::name(), &program::daemon_name())
+            })
         }
         let stream = if let Some(deadline) = deadline {
             // Si el socket tiene llena la cola de conexiones, connect también puede bloquear.
@@ -926,19 +1016,20 @@ impl Conn {
     }
 }
 
-fn daemon_connection_error(kind: std::io::ErrorKind) -> String {
+/// `omabot` y `omabotd` son cómo escribir esas órdenes ([`program::name`], [`program::daemon_name`]).
+fn daemon_connection_error(kind: std::io::ErrorKind, omabot: &str, omabotd: &str) -> String {
     let (cause, recovery) = match kind {
         std::io::ErrorKind::PermissionDenied => (
             "no tienes permiso para acceder al socket de omabotd",
-            "Inicia omaBOT con tu misma cuenta; no uses `sudo`. Revisa los permisos de datos y vuelve a intentarlo.",
+            "Inicia omaBOT con tu misma cuenta; no uses `sudo`. Revisa los permisos de datos y vuelve a intentarlo.".to_owned(),
         ),
         std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => (
             "omabotd no responde (puede estar parado o el servicio no estar instalado)",
-            "Prueba `omabot service install` y `omabot service enable --ahora`; si aún no has instalado el servicio, también puedes ejecutar `omabotd`.",
+            format!("Prueba `{omabot} service install` y `{omabot} service enable --ahora`; si aún no has instalado el servicio, también puedes ejecutar `{omabotd}`."),
         ),
         _ => (
             "no se pudo conectar con omabotd",
-            "Comprueba `omabot service status`; para ver el diagnóstico ejecuta `omabot doctor`.",
+            format!("Comprueba `{omabot} service status`; para ver el diagnóstico ejecuta `{omabot} doctor`."),
         ),
     };
     format!("{cause}.\n  {recovery}")
@@ -2845,18 +2936,33 @@ mod tests {
 
     #[test]
     fn daemon_connection_errors_give_first_use_steps_without_paths() {
-        let stopped = daemon_connection_error(std::io::ErrorKind::ConnectionRefused);
+        let error = |kind| daemon_connection_error(kind, "omabot", "omabotd");
+        let stopped = error(std::io::ErrorKind::ConnectionRefused);
+        assert!(stopped.contains("también puedes ejecutar `omabotd`."));
         assert!(stopped.contains("omabot service install"));
         assert!(stopped.contains("omabot service enable --ahora"));
         assert!(!stopped.contains('/'));
 
-        let denied = daemon_connection_error(std::io::ErrorKind::PermissionDenied);
+        let denied = error(std::io::ErrorKind::PermissionDenied);
         assert!(denied.contains("no uses `sudo`"));
         assert!(denied.contains("permisos"));
 
-        let other = daemon_connection_error(std::io::ErrorKind::Other);
+        let other = error(std::io::ErrorKind::Other);
         assert!(other.contains("omabot service status"));
         assert!(other.contains("omabot doctor"));
+    }
+
+    #[test]
+    fn daemon_connection_errors_use_the_full_path_outside_the_path() {
+        let error =
+            |kind| daemon_connection_error(kind, "'/opt/mi app/omabot'", "'/opt/mi app/omabotd'");
+        let stopped = error(std::io::ErrorKind::NotFound);
+        assert!(stopped.contains("también puedes ejecutar `'/opt/mi app/omabotd'`."));
+        assert!(stopped.contains("`'/opt/mi app/omabot' service install`"));
+        assert!(stopped.contains("`'/opt/mi app/omabot' service enable --ahora`"));
+        let other = error(std::io::ErrorKind::Other);
+        assert!(other.contains("`'/opt/mi app/omabot' service status`"));
+        assert!(other.contains("`'/opt/mi app/omabot' doctor`"));
     }
 
     #[test]

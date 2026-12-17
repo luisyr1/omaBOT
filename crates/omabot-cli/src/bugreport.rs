@@ -24,7 +24,7 @@ use omabot_proto::{
     Request,
 };
 
-use crate::{Res, doctor, logs};
+use crate::{Res, doctor, logs, program};
 
 /// Informes de pánico que entran (los más recientes).
 const CRASHES: usize = 3;
@@ -112,6 +112,7 @@ pub fn cmd_bugreport(args: &[String]) -> Res<()> {
         local_log: &local_log,
         crashes: &crashes,
         kernel: fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default(),
+        omabot: &program::shareable_name(),
     });
     let text = redact(&text);
     match opts.out.as_deref() {
@@ -494,6 +495,8 @@ struct Inputs<'a> {
     local_log: &'a [String],
     crashes: &'a [(String, String)],
     kernel: String,
+    /// Cómo escribir `omabot` en las órdenes ([`program::shareable_name`]).
+    omabot: &'a str,
 }
 
 /// Bloque de código con una valla más larga que cualquier racha de comillas del contenido.
@@ -556,7 +559,10 @@ fn render(i: &Inputs<'_>) -> String {
             check.suggestion = None;
         }
     }
-    out.push_str(&fenced("text", &redact(&doctor::report_text(&report))));
+    out.push_str(&fenced(
+        "text",
+        &redact(&doctor::report_text(&report, false)),
+    ));
     out.push('\n');
     let json = redact(&serde_json::to_string_pretty(&report).unwrap_or_default());
     out.push_str("<details><summary>JSON</summary>\n\n");
@@ -596,7 +602,10 @@ fn render(i: &Inputs<'_>) -> String {
 
     out.push_str("## Informes de pánico\n\n");
     if i.daemon_version.is_none() {
-        out.push_str("El daemon no responde. Prueba `omabot doctor` y consulta el servicio con `omabot service status`.\n\n");
+        out.push_str(&format!(
+            "El daemon no responde. Prueba `{0} doctor` y consulta el servicio con `{0} service status`.\n\n",
+            i.omabot
+        ));
     }
     if i.crashes.is_empty() {
         out.push_str("(ninguno)\n");
@@ -724,6 +733,7 @@ mod tests {
             local_log: &[],
             crashes: &crashes,
             kernel: "6.0".into(),
+            omabot: "omabot",
         });
         for needle in [
             "**omaBOT no envía nada**",
@@ -752,11 +762,33 @@ mod tests {
             local_log: &s(&["línea local"]),
             crashes: &[],
             kernel: String::new(),
+            omabot: "omabot",
         });
         assert!(text.contains("- omabotd: no responde"));
         assert!(text.contains("origen: archivos locales"));
         assert!(text.contains("línea local"));
         assert!(text.contains("(el daemon no responde: no se han podido leer)"));
+        assert!(text.contains(
+            "Prueba `omabot doctor` y consulta el servicio con `omabot service status`."
+        ));
+    }
+
+    #[test]
+    fn commands_outside_the_path_survive_redaction() {
+        let text = redact(&render(&Inputs {
+            now_ms: 0,
+            report: &DoctorReport::new(vec![]),
+            daemon_version: None,
+            data: None,
+            local_log: &[],
+            crashes: &[],
+            kernel: String::new(),
+            omabot: "\"$HOME\"/'mi app/omabot'",
+        }));
+        assert!(
+            text.contains("`\"$HOME\"/'mi app/omabot' service status`"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -776,6 +808,7 @@ mod tests {
             local_log: &[],
             crashes: &[],
             kernel: String::new(),
+            omabot: "omabot",
         });
         assert!(text.contains("\"checks\": []"));
         assert!(!text.contains("cuenta-ficticia-solo-local"));
@@ -799,6 +832,7 @@ mod tests {
             local_log: &[],
             crashes: &[],
             kernel: String::new(),
+            omabot: "omabot",
         });
         assert!(text.contains("✗ forge.ficticia: Detalle de forja omitido"));
         assert!(!text.contains("cuenta-ficticia"));

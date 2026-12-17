@@ -243,8 +243,8 @@
       if (left) return;
       if (isCredentialError(reason) && reason.kind === 'daemon') {
         error = reason.code === 'bad_request'
-          ? 'Esta versión del daemon no admite comprobar el guardado. Pulsa «Cambiar la clave» para guardarla de nuevo.'
-          : 'El daemon no ha podido confirmar el intento anterior. Pulsa «Cambiar la clave» para guardarla de nuevo.';
+          ? 'Esta versión del servicio de omaBOT no admite comprobar el guardado. Pulsa «Cambiar la clave» para guardarla de nuevo.'
+          : 'El servicio de omaBOT no ha podido confirmar el intento anterior. Pulsa «Cambiar la clave» para guardarla de nuevo.';
       } else {
         error = 'No se pudo comprobar el guardado. Vuelve a comprobarlo cuando se restablezca la conexión.';
       }
@@ -389,7 +389,7 @@
   }
 </script>
 
-{#snippet engineCard(engine: EngineEntry, proposed: boolean = false)}
+{#snippet engineCard(engine: EngineEntry, proposed: boolean = false, openSetup: boolean = false)}
   {@const login = loginCommandFor(engine)}
   {@const command = engine.status.state === 'not_installed' ? engine.install?.command : login}
   <article class="engine-card" class:proposed>
@@ -421,7 +421,7 @@
       </button>
     {/if}
     {#if engine.status.state === 'not_installed' || login || engine.next_step}
-      <details class="engine-details">
+      <details class="engine-details" open={openSetup}>
         <summary>{setupTitle(engine)}</summary>
         <div class="details-body">
           {#if command}
@@ -533,7 +533,18 @@
       {#if !selected && !editingSelection && savedChoice?.status.state === 'needs_login' && loginCommandFor(savedChoice)}
         <p class="guide-help">Conservamos tu elección de {savedChoice.display_name}. Abre «Cómo iniciar sesión» en su tarjeta, ejecuta la orden en una terminal y pulsa «Volver a comprobar» para continuar.</p>
       {:else if !selected && candidates.some((engine) => engine.install?.command || loginCommandFor(engine))}
+        {#if readyEngines.length}
         <p class="guide-help">Para instalar una IA o iniciar sesión, copia la orden de su tarjeta y ejecútala en una terminal. omaBOT no la ejecuta. Vuelve aquí sin reiniciar omaBOT y pulsa «Volver a comprobar». Cuando esté lista, pulsa «Usar esta IA».</p>
+        {:else}
+        <div class="guide-help">
+          <p>Con una sola IA basta. omaBOT no ejecuta estas órdenes por ti.</p>
+          <ol>
+            <li>Abre la terminal, la aplicación para escribir órdenes: está en el menú de aplicaciones como «Terminal» o similar.</li>
+            <li>Copia la orden de una tarjeta, pégala en la terminal y pulsa Intro.</li>
+            <li>Vuelve aquí sin reiniciar omaBOT y pulsa «Volver a comprobar». Cuando esté lista, pulsa «Usar esta IA».</li>
+          </ol>
+        </div>
+        {/if}
       {/if}
       <button type="button" class="btn" onclick={() => void recheckEngines()} aria-disabled={store.enginesLoading}>
         Volver a comprobar
@@ -612,8 +623,8 @@
         {#if setupEngines.length}
           <section class="engine-group" aria-labelledby="setup-title">
             <h2 id="setup-title">Necesitan un paso</h2>
-            {#each setupEngines as engine (engine.id)}
-              {@render engineCard(engine)}
+            {#each setupEngines as engine, index (engine.id)}
+              {@render engineCard(engine, false, !readyEngines.length && index === 0)}
             {/each}
           </section>
         {/if}

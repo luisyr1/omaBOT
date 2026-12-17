@@ -73,6 +73,14 @@ impl Hub {
             &detected,
             |t| self.shareable(t),
         ));
+        // El del bot principal, con lo ya detectado: de él depende poder empezar.
+        let configs = self.dbx(|s| s.list_engine_configs()).unwrap_or_default();
+        let entries = self.catalog.entries(&detected, &configs);
+        let front_engine = bots.iter().find(|b| b.is_front).map(|b| {
+            doctor::front_engine(b, self.resolve_engine(&b.engine), &entries, |t| {
+                self.shareable(t)
+            })
+        });
         // Bots dormidos por el límite de uso de su motor, por motor.
         let sleeping: Vec<(String, String)> = {
             let states = lock(&self.states);
@@ -142,7 +150,10 @@ impl Hub {
         // Rondas de los bots (#219): solo lo guardado.
         checks.push(self.round_doctor_check());
         checks.push(self.brief_doctor_check());
-        DoctorReport::new(checks)
+        DoctorReport {
+            front_engine,
+            ..DoctorReport::new(checks)
+        }
     }
 
     async fn doctor_forges(&self, bots: &[Bot], include_accounts: bool) -> Vec<DoctorCheck> {
@@ -468,6 +479,55 @@ mod tests {
                 .filter(|c| c.id.starts_with("engine."))
                 .all(|c| !c.critical || c.id == "engine.default")
         );
+    }
+
+    #[tokio::test]
+    async fn doctor_names_the_front_bot_engine_without_secrets_or_urls() {
+        use omabot_proto::{DoctorModelStatus, EngineEntry, EngineStatus, ModelEntry};
+
+        let hub = Hub::for_tests();
+        let mut bot = hub.dbx(|s| s.create_bot("Ficticio", "ollama")).unwrap();
+        hub.dbx(|s| s.set_front(bot.id)).unwrap();
+        let front = hub.doctor_report(false).await.front_engine.unwrap();
+        assert_eq!(
+            (front.bot.as_str(), front.engine.as_str()),
+            ("Ficticio", "ollama")
+        );
+
+        let mut entries: Vec<EngineEntry> = hub.catalog.entries(&[], &[]);
+        let probe = |bot: &Bot, entries: &[EngineEntry]| {
+            doctor::front_engine(bot, &bot.engine, entries, str::to_owned)
+        };
+        let ollama = entries.iter().position(|e| e.id == "ollama").unwrap();
+        assert_eq!(probe(&bot, &entries).model, DoctorModelStatus::NotSelected);
+        entries[ollama].status = EngineStatus::Ready;
+        assert_eq!(probe(&bot, &entries).model, DoctorModelStatus::NotAvailable);
+        entries[ollama].models.push(ModelEntry {
+            id: "demo:latest".into(),
+            display_name: "Demo".into(),
+        });
+        assert_eq!(probe(&bot, &entries).model, DoctorModelStatus::NotSelected);
+        for (model, expected) in [
+            ("demo", DoctorModelStatus::Selected),
+            ("demo:latest", DoctorModelStatus::Selected),
+            ("otro", DoctorModelStatus::NotAvailable),
+        ] {
+            bot.model = Some(model.into());
+            assert_eq!(probe(&bot, &entries).model, expected, "{model}");
+        }
+        assert!(!probe(&bot, &entries).uses_keyring);
+        entries[ollama].status = EngineStatus::Broken {
+            detail: "http://servidor-ficticio:1/v1".into(),
+        };
+        let broken = serde_json::to_string(&probe(&bot, &entries)).unwrap();
+        assert!(!broken.contains("servidor-ficticio"), "{broken}");
+
+        bot.engine = "openai".into();
+        let openai = probe(&bot, &entries);
+        assert!(openai.uses_keyring);
+        assert_eq!(openai.status, EngineStatus::NeedsApiKey);
+        bot.engine = "desconocido".into();
+        assert_eq!(probe(&bot, &entries).status, EngineStatus::NotInstalled);
     }
 
     #[tokio::test]

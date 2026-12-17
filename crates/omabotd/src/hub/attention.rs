@@ -58,6 +58,8 @@ pub(crate) struct AttentionState {
     last: Mutex<Option<u64>>,
     /// Último error de cada bot, para el detalle de `bot_error`.
     errors: Mutex<HashMap<BotId, String>>,
+    incidents: Mutex<HashMap<BotId, i64>>,
+    incident_states: Mutex<HashMap<BotId, BotState>>,
     /// Bots cuyo último error fue que su motor perdió la sesión (#371), con el motor.
     signed_out: Mutex<HashMap<BotId, (&'static str, String)>>,
     /// Origen de las preguntas que no se deduce de la pregunta (solo en memoria).
@@ -138,14 +140,60 @@ fn fingerprint(
     h.finish()
 }
 
-/// ¿Se puede quitar a mano? `pr_ready:<tarea>:<sha>`, con el id de una tarea y un SHA válido.
-fn is_dismissable(key: &str) -> bool {
-    let mut parts = key.split(':');
+/// Avisos que pueden descartarse de uno en uno. PR listo es una decisión pendiente.
+fn is_informative(kind: AttentionKind) -> bool {
     matches!(
-        (parts.next(), parts.next(), parts.next(), parts.next()),
-        (Some("pr_ready"), Some(task), Some(sha), None)
-            if task.parse::<TaskId>().is_ok() && valid_sha(sha)
+        kind,
+        AttentionKind::BotError
+            | AttentionKind::TaskFailed
+            | AttentionKind::PrReady
+            | AttentionKind::Blocked
+            | AttentionKind::SignedOut
+            | AttentionKind::RoutineFailing
+            | AttentionKind::DiskLow
+            | AttentionKind::GatewayDelivery
     )
+}
+
+fn is_clearable(kind: AttentionKind) -> bool {
+    is_informative(kind) && kind != AttentionKind::PrReady
+}
+
+fn valid_dismissal_key(key: &str) -> bool {
+    let mut parts = key.split(':');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some("pr_ready"), Some(task), Some(sha), None) => {
+            task.parse::<TaskId>().is_ok() && valid_sha(sha)
+        }
+        (Some("task_failed"), Some(task), Some(generation), Some(attempt)) => {
+            task.parse::<TaskId>().is_ok()
+                && generation.parse::<u64>().is_ok_and(|value| value > 0)
+                && (attempt == "sin-intento" || attempt.parse::<u32>().is_ok())
+        }
+        (Some(prefix), Some(_), None, None) => matches!(
+            prefix,
+            "task_failed"
+                | "bot_error"
+                | "blocked"
+                | "signed_out"
+                | "disk_low"
+                | "gateway_delivery"
+                | "gateway_circuit"
+                | "gateway_incidents"
+        ),
+        (Some(prefix), Some(_), Some(_), None) => matches!(
+            prefix,
+            "task_failed"
+                | "bot_error"
+                | "blocked"
+                | "signed_out"
+                | "routine_failing"
+                | "routine_paused"
+                | "gateway_circuit"
+                | "gateway_incidents"
+        ),
+        _ => false,
+    }
 }
 
 /// Elementos y no leídos en total. Los de los chats pospuestos o archivados no cuentan: no
@@ -164,6 +212,12 @@ fn totals(
 }
 
 impl Hub {
+    fn next_attention_incident(&self, bot: BotId) {
+        let mut incidents = lock(&self.attention.incidents);
+        let incident = incidents.entry(bot).or_insert(0);
+        *incident = now_ms().max(incident.saturating_add(1));
+    }
+
     /// Registra una fuente de elementos de la bandeja (ver [`AttentionProvider`]).
     #[allow(dead_code)] // El primer usuario es la fusión con aprobación (#68).
     pub(crate) fn add_attention_provider(&self, provider: Arc<dyn AttentionProvider>) {
@@ -335,8 +389,27 @@ impl Hub {
                 ),
                 _ => continue,
             };
+            let key = if kind == AttentionKind::TaskFailed {
+                let (generation, attempt) = self.dbx(|s| {
+                    let generation = s.task_failure_generation(t.id)?.unwrap_or(1);
+                    let attempt = s
+                        .list_dispatches(t.id)?
+                        .into_iter()
+                        .next_back()
+                        .map(|d| d.attempt);
+                    Ok((generation, attempt))
+                })?;
+                format!(
+                    "{key}:{}:{}:{}",
+                    t.id,
+                    generation,
+                    attempt.map_or_else(|| "sin-intento".to_owned(), |n| n.to_string())
+                )
+            } else {
+                format!("{key}:{}", t.id)
+            };
             let mut item = AttentionItem::new(
-                format!("{key}:{}", t.id),
+                key,
                 kind,
                 one_line(self, &title, MAX_ATTENTION_TITLE_CHARS),
                 t.updated_at_ms,
@@ -564,6 +637,12 @@ impl Hub {
             .iter()
             .filter(|r| r.fail_streak >= ROUTINE_FAILING_STREAK)
         {
+            let runs = self.dbx(|s| s.list_routine_runs(r.id, r.fail_streak.max(5)))?;
+            let streak_start = runs
+                .get(r.fail_streak.saturating_sub(1) as usize)
+                .map_or(r.last_run_ms.unwrap_or(r.updated_at_ms), |run| {
+                    run.started_at_ms
+                });
             let paused = r.paused_by_failures();
             let (key, title) = if paused {
                 (
@@ -582,14 +661,13 @@ impl Hub {
                 continue;
             };
             let mut item = AttentionItem::new(
-                format!("{key}:{}", r.id),
+                format!("{key}:{}:{streak_start}", r.id),
                 AttentionKind::RoutineFailing,
                 one_line(self, &title, MAX_ATTENTION_TITLE_CHARS),
                 r.last_run_ms.unwrap_or(r.updated_at_ms),
             );
             item.source = "routine".into();
-            let last_error = self
-                .dbx(|s| s.list_routine_runs(r.id, 5))?
+            let last_error = runs
                 .into_iter()
                 .find(|run| run.status == RoutineRunStatus::Failed)
                 .and_then(|run| run.note);
@@ -633,7 +711,12 @@ impl Hub {
                 ),
                 _ => continue,
             };
-            let mut item = AttentionItem::new(format!("{key}:{}", bot.id), kind, title, now);
+            let incident = lock(&self.attention.incidents)
+                .get(&bot.id)
+                .copied()
+                .unwrap_or(bot.created_at_ms);
+            let mut item =
+                AttentionItem::new(format!("{key}:{}:{incident}", bot.id), kind, title, now);
             item.detail = errors
                 .get(&bot.id)
                 .and_then(|e| detail(self, e, MAX_ATTENTION_DETAIL_CHARS));
@@ -687,13 +770,22 @@ impl Hub {
 
     /// La atadura del par no demuestra presencia humana ni abre un diálogo.
     pub(crate) fn dismiss_attention_from(&self, conn_id: u64, key: &str) -> Reply {
-        self.dismiss_attention_with(conn_id, key, &ProcReader)
+        self.attention_action_with(conn_id, Some(key), None, &ProcReader)
     }
 
-    fn dismiss_attention_with(
+    pub(crate) fn clear_attention_from(&self, conn_id: u64) -> Reply {
+        self.attention_action_with(conn_id, None, None, &ProcReader)
+    }
+
+    pub(crate) fn restore_attention_from(&self, conn_id: u64, keys: &[String]) -> Reply {
+        self.attention_action_with(conn_id, None, Some(keys), &ProcReader)
+    }
+
+    fn attention_action_with(
         &self,
         conn_id: u64,
-        key: &str,
+        key: Option<&str>,
+        restore: Option<&[String]>,
         reader: &impl ProcessReader,
     ) -> Reply {
         let forbidden = |message: &str| Reply::Error {
@@ -727,10 +819,17 @@ impl Hub {
                 return forbidden(reason.message());
             }
         }
-        match self
-            .dismiss_attention(key)
-            .and_then(|()| self.attention_reply())
-        {
+        let result = if let Some(keys) = restore {
+            self.restore_informative_attention(keys)
+                .and_then(|()| self.attention_reply())
+        } else if let Some(key) = key {
+            self.dismiss_attention(key)
+                .and_then(|()| self.attention_reply())
+        } else {
+            self.clear_informative_attention()
+                .map(|keys| Reply::AttentionCleared { keys })
+        };
+        match result {
             Ok(reply) => reply,
             Err((code, message)) => Reply::Error {
                 code,
@@ -740,23 +839,47 @@ impl Hub {
         }
     }
 
-    /// «Hecho, quitar» (#537, ver `Request::DismissAttention`). Solo un PR listo ligado a su
-    /// cabecera (sin SHA en la clave, un commit nuevo no lo traería de vuelta) y que esté ahora
-    /// en la bandeja: no se puede esconder por adelantado una cabecera que aún no se ha visto.
+    /// Quita un aviso informativo que esté actualmente en la bandeja.
     fn dismiss_attention(&self, key: &str) -> Result<(), Failure> {
-        if !is_dismissable(key) {
+        if !valid_dismissal_key(key) {
             return Err(bad(
-                "solo se puede quitar a mano un PR listo con su cabecera (pr_ready:<tarea>:<sha>)",
+                "la clave no identifica un aviso informativo descartable",
             ));
         }
         let (items, _) = self.attention()?;
-        if !items
-            .iter()
-            .any(|i| i.kind == AttentionKind::PrReady && i.key == key)
-        {
-            return Err(not_found("ese PR listo ya no está en la bandeja"));
+        if !items.iter().any(|i| is_informative(i.kind) && i.key == key) {
+            return Err(not_found("ese aviso informativo ya no está en la bandeja"));
         }
         if self.dbx(|s| s.dismiss_attention(key, now_ms()))? {
+            self.touch_attention();
+        }
+        Ok(())
+    }
+
+    fn clear_informative_attention(&self) -> Result<Vec<String>, Failure> {
+        let (items, _) = self.attention()?;
+        let keys: Vec<_> = items
+            .iter()
+            .filter(|i| is_clearable(i.kind))
+            .map(|i| i.key.clone())
+            .collect();
+        let mut cleared = Vec::new();
+        for key in keys {
+            if self.dbx(|s| s.dismiss_attention(&key, now_ms()))? {
+                cleared.push(key);
+            }
+        }
+        if !cleared.is_empty() {
+            self.touch_attention();
+        }
+        Ok(cleared)
+    }
+
+    fn restore_informative_attention(&self, keys: &[String]) -> Result<(), Failure> {
+        if keys.len() > 1000 || keys.iter().any(|key| key.len() > 512) {
+            return Err(bad("lista de claves demasiado grande"));
+        }
+        if !self.dbx(|s| s.restore_attention(keys))?.is_empty() {
             self.touch_attention();
         }
         Ok(())
@@ -786,6 +909,7 @@ impl Hub {
     /// El último error de `bot` es que el motor `engine` perdió la sesión (#371).
     /// `message` es el error ya redactado que se ha emitido.
     pub(crate) fn note_signed_out(&self, bot: BotId, engine: &'static str, message: &str) {
+        self.next_attention_incident(bot);
         lock(&self.attention.errors).insert(bot, message.to_owned());
         lock(&self.attention.signed_out).insert(bot, (engine, message.to_owned()));
         self.touch_attention();
@@ -794,11 +918,19 @@ impl Hub {
     /// Lo que el vigilante apunta de cada evento (el último error de cada bot).
     fn note_attention_event(&self, event: &Event) {
         match event {
+            Event::BotStateChanged { bot_id, state } => {
+                let previous = lock(&self.attention.incident_states).insert(*bot_id, *state);
+                if matches!(state, BotState::Error | BotState::Blocked) && previous != Some(*state)
+                {
+                    self.next_attention_incident(*bot_id);
+                }
+            }
             Event::Error {
                 message,
                 bot_id: Some(bot),
                 ..
             } => {
+                self.next_attention_incident(*bot);
                 lock(&self.attention.errors).insert(*bot, message.clone());
                 // Otro error: ya no es (solo) la sesión perdida.
                 let mut signed_out = lock(&self.attention.signed_out);
@@ -807,6 +939,8 @@ impl Hub {
                 }
             }
             Event::BotDeleted { bot_id } => {
+                lock(&self.attention.incident_states).remove(bot_id);
+                lock(&self.attention.incidents).remove(bot_id);
                 lock(&self.attention.errors).remove(bot_id);
                 lock(&self.attention.signed_out).remove(bot_id);
             }
@@ -891,7 +1025,7 @@ impl Hub {
 mod tests {
     use super::*;
     use crate::config::Config;
-    use omabot_proto::{AttentionKind, Task, Urgency};
+    use omabot_proto::{AttentionKind, Dispatch, DispatchKind, DispatchState, Task, Urgency};
     use omabot_store::Store;
     use uuid::Uuid;
 
@@ -1316,6 +1450,187 @@ mod tests {
         assert_eq!(code, ErrorCode::NotFound);
     }
 
+    #[tokio::test]
+    async fn clear_dismisses_informative_items_but_preserves_pending_questions() {
+        let hub = hub();
+        let task_id = Uuid::now_v7();
+        let failed_key = format!("task_failed:{task_id}:42");
+        let pr_key = format!("pr_ready:{task_id}:abc1234");
+        hub.add_attention_provider(Arc::new(Fixed(vec![
+            AttentionItem::new(failed_key.clone(), AttentionKind::TaskFailed, "fallo", 42),
+            AttentionItem::new(pr_key.clone(), AttentionKind::PrReady, "PR", 42),
+            AttentionItem::new("question:pending", AttentionKind::Question, "pregunta", 42),
+            AttentionItem::new("approval:pending", AttentionKind::Approval, "aprobar", 42),
+        ])));
+        assert_eq!(
+            hub.clear_informative_attention().unwrap(),
+            std::slice::from_ref(&failed_key)
+        );
+        let after_clear = keys(&hub);
+        assert_eq!(
+            after_clear,
+            ["approval:pending", "question:pending", pr_key.as_str()]
+        );
+        assert!(
+            hub.dbx(|s| s.attention_dismissals())
+                .unwrap()
+                .contains(&failed_key)
+        );
+        hub.restore_informative_attention(std::slice::from_ref(&failed_key))
+            .unwrap();
+        assert!(keys(&hub).contains(&failed_key));
+    }
+
+    #[tokio::test]
+    async fn a_later_task_failure_has_a_new_dismissal_identity() {
+        let hub = hub();
+        let now = now_ms();
+        let bot = hub.dbx(|s| s.front_bot()).unwrap().unwrap();
+        let mut failed = task(TaskState::Failed, "fallo", now);
+        hub.dbx(|s| s.insert_task(&failed)).unwrap();
+        let dispatch = |attempt, started_at_ms| Dispatch {
+            id: Uuid::now_v7(),
+            task_id: failed.id,
+            bot_id: bot.id,
+            dispatched_by: None,
+            attempt,
+            kind: DispatchKind::Work,
+            state: DispatchState::Failed,
+            summary: None,
+            next: None,
+            turn_id: None,
+            reminded: false,
+            started_at_ms,
+            ended_at_ms: Some(started_at_ms + 1),
+            report_schema: None,
+            result: None,
+            schema_errors: Vec::new(),
+        };
+        hub.dbx(|s| s.insert_dispatch(&dispatch(1, now))).unwrap();
+        let old_key = format!("task_failed:{}:1:1", failed.id);
+        assert!(keys(&hub).contains(&old_key));
+        hub.dismiss_attention(&old_key).unwrap();
+        failed.title = "fallo editado".into();
+        failed.updated_at_ms = now + 1;
+        hub.dbx(|s| s.update_task(&failed)).unwrap();
+        assert!(!keys(&hub).contains(&old_key));
+        hub.dbx(|s| s.insert_dispatch(&dispatch(2, now + 2)))
+            .unwrap();
+        let new_key = format!("task_failed:{}:1:2", failed.id);
+        assert!(keys(&hub).contains(&new_key));
+        assert!(!keys(&hub).contains(&old_key));
+    }
+
+    #[tokio::test]
+    async fn reentering_failed_without_a_new_dispatch_has_a_new_dismissal_identity() {
+        let hub = hub();
+        let now = now_ms();
+        let bot = hub.dbx(|s| s.front_bot()).unwrap().unwrap();
+        let failed = task(TaskState::Failed, "fallo", now);
+        hub.dbx(|s| s.insert_task(&failed)).unwrap();
+        let dispatch = Dispatch {
+            id: Uuid::now_v7(),
+            task_id: failed.id,
+            bot_id: bot.id,
+            dispatched_by: None,
+            attempt: 9,
+            kind: DispatchKind::Work,
+            state: DispatchState::Failed,
+            summary: None,
+            next: None,
+            turn_id: None,
+            reminded: false,
+            started_at_ms: now,
+            ended_at_ms: Some(now + 1),
+            report_schema: None,
+            result: None,
+            schema_errors: Vec::new(),
+        };
+        hub.dbx(|s| s.insert_dispatch(&dispatch)).unwrap();
+        let old_key = format!("task_failed:{}:1:9", failed.id);
+        assert!(keys(&hub).contains(&old_key));
+        hub.dismiss_attention(&old_key).unwrap();
+
+        hub.update_task(failed.id, |task| task.state = TaskState::Pending)
+            .unwrap();
+        hub.update_task(failed.id, |task| task.state = TaskState::Failed)
+            .unwrap();
+
+        let new_key = format!("task_failed:{}:2:9", failed.id);
+        assert!(keys(&hub).contains(&new_key));
+        assert!(!keys(&hub).contains(&old_key));
+    }
+
+    #[tokio::test]
+    async fn a_done_retry_that_fails_on_ci_uses_its_attempt_and_stays_dismissed_on_edit() {
+        let hub = hub();
+        let now = now_ms();
+        let bot = hub.dbx(|s| s.front_bot()).unwrap().unwrap();
+        let mut failed = task(TaskState::Failed, "fallo", now);
+        hub.dbx(|s| s.insert_task(&failed)).unwrap();
+        let dispatch = |attempt, state, started_at_ms| Dispatch {
+            id: Uuid::now_v7(),
+            task_id: failed.id,
+            bot_id: bot.id,
+            dispatched_by: None,
+            attempt,
+            kind: DispatchKind::Work,
+            state,
+            summary: None,
+            next: None,
+            turn_id: None,
+            reminded: false,
+            started_at_ms,
+            ended_at_ms: Some(started_at_ms + 1),
+            report_schema: None,
+            result: None,
+            schema_errors: Vec::new(),
+        };
+        hub.dbx(|s| s.insert_dispatch(&dispatch(1, DispatchState::Failed, now)))
+            .unwrap();
+        let first_key = format!("task_failed:{}:1:1", failed.id);
+        assert!(keys(&hub).contains(&first_key));
+        hub.dismiss_attention(&first_key).unwrap();
+
+        hub.update_task(failed.id, |task| task.state = TaskState::Pending)
+            .unwrap();
+        hub.dbx(|s| s.insert_dispatch(&dispatch(2, DispatchState::Done, now + 2)))
+            .unwrap();
+        hub.update_task(failed.id, |task| task.state = TaskState::Failed)
+            .unwrap();
+
+        let retry_key = format!("task_failed:{}:2:2", failed.id);
+        assert!(keys(&hub).contains(&retry_key));
+        assert!(!keys(&hub).contains(&first_key));
+        hub.dismiss_attention(&retry_key).unwrap();
+        failed.title = "fallo por CI editado".into();
+        failed.updated_at_ms = now + 3;
+        hub.dbx(|s| s.update_task(&failed)).unwrap();
+        assert!(!keys(&hub).contains(&retry_key));
+    }
+
+    #[tokio::test]
+    async fn a_new_error_event_while_bot_stays_in_error_returns_the_notice() {
+        let hub = hub();
+        let bot = hub.dbx(|s| s.front_bot()).unwrap().unwrap();
+        hub.set_state(bot.id, BotState::Error);
+        let event = |message: &str| Event::Error {
+            message: message.into(),
+            bot_id: Some(bot.id),
+            message_id: None,
+            task_id: None,
+        };
+        hub.note_attention_event(&event("primer fallo"));
+        let first = keys(&hub)
+            .into_iter()
+            .find(|key| key.starts_with("bot_error:"))
+            .unwrap();
+        hub.dismiss_attention(&first).unwrap();
+        assert!(!keys(&hub).iter().any(|key| key.starts_with("bot_error:")));
+        hub.note_attention_event(&event("otro fallo en el mismo estado"));
+        assert!(keys(&hub).iter().any(|key| key.starts_with("bot_error:")));
+    }
+
     /// La tarjeta de respaldo (sin solicitud de merge) también se quita, sigue oculta si luego
     /// se abre la solicitud de esa cabecera y vuelve con una cabecera nueva.
     #[tokio::test]
@@ -1358,10 +1673,20 @@ mod tests {
             };
             assert!(message.contains(reason));
         };
-        let dismiss = |reader: &FakeProcess| hub.dismiss_attention_with(conn.conn_id, &key, reader);
+        let dismiss = |reader: &FakeProcess| {
+            hub.attention_action_with(conn.conn_id, Some(&key), None, reader)
+        };
         forbidden(dismiss(&reader), "hello");
         hub.identify_client(conn.conn_id, MCP_CLIENT, None);
         forbidden(dismiss(&reader), "los bots");
+        forbidden(
+            hub.attention_action_with(conn.conn_id, None, None, &reader),
+            "los bots",
+        );
+        forbidden(
+            hub.attention_action_with(conn.conn_id, None, Some(&[]), &reader),
+            "los bots",
+        );
         hub.identify_client(conn.conn_id, "omabot-desktop", None);
 
         for name in ["LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH"] {
@@ -1378,7 +1703,7 @@ mod tests {
         let daemon = hub.connect_client(Some(43), PeerProcess::capture_fake(43, &reader));
         hub.identify_client(daemon.conn_id, "omabot-desktop", None);
         forbidden(
-            hub.dismiss_attention_with(daemon.conn_id, &key, &reader),
+            hub.attention_action_with(daemon.conn_id, Some(&key), None, &reader),
             Denial::DaemonExecutable.message(),
         );
         reader.image = None;

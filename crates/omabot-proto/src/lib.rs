@@ -24,6 +24,7 @@ pub mod brief;
 pub mod campaign_report;
 pub mod chat;
 pub mod ci;
+pub mod contacts_report;
 pub mod diffnotes;
 pub mod dispatches;
 pub mod drafts;
@@ -47,6 +48,7 @@ pub mod routines;
 #[cfg(test)]
 mod schema;
 pub mod search;
+pub mod search_report;
 pub mod secrets;
 pub mod sharing;
 pub mod skills;
@@ -1299,6 +1301,65 @@ pub struct DoctorReport {
     /// `false` si alguna comprobación crítica ha fallado (`omabot doctor` sale con 1).
     pub ok: bool,
     pub checks: Vec<DoctorCheck>,
+    /// Motor del bot principal. Lo rellena el daemon; falta en los anteriores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub front_engine: Option<DoctorFrontEngine>,
+    /// Si se puede empezar a usar omaBOT o qué paso falta. La calcula la CLI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conclusion: Option<DoctorConclusion>,
+}
+
+/// Motor con el que trabaja el bot principal, según el catálogo ya sondeado. Sin URL ni claves.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorFrontEngine {
+    /// Nombre del bot.
+    pub bot: String,
+    /// Motor ya resuelto (nunca `default`). Vacío: sin asignar.
+    pub engine: String,
+    pub display_name: String,
+    /// `cli` o `api`.
+    pub kind: String,
+    pub status: EngineStatus,
+    pub model: DoctorModelStatus,
+    /// Su clave se guarda en el llavero, así que lo necesita para trabajar.
+    pub uses_keyring: bool,
+    /// Paso que propone el catálogo, ya redactado.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
+}
+
+/// Modelo elegido en la ficha de un bot.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoctorModelStatus {
+    /// El motor elige uno si la ficha no lo indica.
+    Optional,
+    Selected,
+    /// El motor exige un modelo y la ficha no lo tiene.
+    NotSelected,
+    /// El servicio local responde, pero no tiene ese modelo (o ninguno).
+    NotAvailable,
+}
+
+/// Conclusión de `omabot doctor`: listo, o el primer paso que falta.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorConclusion {
+    pub ready: bool,
+    /// «Listo para usar», «Casi listo» o «Falta un paso».
+    pub title: String,
+    pub detail: String,
+    /// Qué hacer y dónde (pantalla de la app o comando).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
+    /// Documento del repositorio con más ayuda.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guide: Option<String>,
+    /// Qué bloquea: `daemon`, `database`, `engine.codex`, `keyring`…
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker: Option<String>,
 }
 
 /// Estado del llavero, en una sonda o en un error de acceso.
@@ -1326,6 +1387,8 @@ impl DoctorReport {
                 .iter()
                 .any(|check| check.critical && check.status == DoctorStatus::Failed),
             checks,
+            front_engine: None,
+            conclusion: None,
         }
     }
 }
@@ -2633,15 +2696,20 @@ pub enum Request {
     /// Bandeja «Te necesita» (#83): lo pendiente de la persona en todos los bots y canales,
     /// ordenado, y los no leídos de cada canal. Responde [`Reply::Attention`].
     Attention,
-    /// «Hecho, quitar» (#537): la persona quita a mano un elemento de la bandeja por su `key`.
-    /// Por ahora solo un PR listo con su cabecera (`pr_ready:<tarea>:<sha>`) que esté ahora en
-    /// la bandeja: un commit nuevo es otra clave y vuelve a aparecer. Con la comprobación de
-    /// [`Request::ApproveMerge`]: se niega al puente MCP de los bots y a quien no se presenta,
-    /// pero no prueba que el cliente sea una persona (ADR 0007).
+    /// Descarta un aviso informativo visible por su `key`; incluye PR listos al descartar uno a
+    /// uno, pero no al limpiar en bloque. Las claves identifican el suceso, así que uno nuevo
+    /// vuelve a aparecer. Se niega al puente MCP de los bots y exige la autorización de cliente
+    /// de persona comprobada para [`Request::ApproveMerge`] (ADR 0007).
     /// Responde [`Reply::Attention`] ya sin él y emite `attention_changed`. Un daemon anterior
     /// responde que no conoce la petición.
     DismissAttention {
         key: String,
+    },
+    /// Quita todos los avisos informativos visibles (excepto PR listos), sin tocar decisiones pendientes.
+    ClearAttention,
+    /// Restaura únicamente claves previamente descartadas, para deshacer una limpieza.
+    RestoreAttention {
+        keys: Vec<String>,
     },
     /// Marca como leído un canal (`channel`: nombre o UUID) hasta `message_id` o, sin él, hasta
     /// su último mensaje. La marca es común a todos los clientes y nunca retrocede. Responde
@@ -3362,6 +3430,10 @@ pub enum Reply {
         /// Chats pospuestos o archivados (#381) que siguen así. Ausente en daemons anteriores.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         snoozes: Vec<ChannelSnooze>,
+    },
+    /// Claves que acaba de descartar `clear_attention`, conservadas para poder deshacer.
+    AttentionCleared {
+        keys: Vec<String>,
     },
     /// Reacciones (#379): las de un canal ([`Request::ListReactions`]) o, tras
     /// [`Request::React`], las del mensaje o la pregunta, con la pregunta si se ha respondido.
@@ -4169,6 +4241,9 @@ mod tests {
         assert_eq!(v["schema_version"], DOCTOR_SCHEMA_VERSION);
         assert_eq!(v["checks"][0]["status"], "warning");
         assert!(v["checks"][0].get("suggestion").is_none());
+        // Los campos opcionales no aparecen si faltan, y un informe anterior se sigue leyendo.
+        assert_eq!(v.as_object().unwrap().len(), 3);
+        assert_eq!(serde_json::from_value::<DoctorReport>(v).unwrap(), report);
         let mut failed = report.checks.clone();
         failed[0].status = DoctorStatus::Failed;
         assert!(!DoctorReport::new(failed).ok);

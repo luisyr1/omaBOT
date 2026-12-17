@@ -129,7 +129,7 @@
     <h1>Modelos auxiliares</h1>
     <p class="lede">Los cambios se aplican sin reiniciar. Si eliges un modelo de terceros, el texto indicado en cada fila sale del equipo y se envía al proveedor configurado. «Probar» solo envía texto ficticio.</p>
     {#if settings?.environment}
-      <p role="status">OMABOT_UTILITY_ENGINE fija <strong>{settings.environment}</strong> para todos los usos. Para cambiar los selectores, quita esa variable del entorno del daemon.</p>
+      <p role="status">OMABOT_UTILITY_ENGINE fija <strong>{settings.environment}</strong> para todos los usos. Para cambiar los selectores, quita esa variable del entorno del servicio de omaBOT.</p>
     {/if}
     {#if error}<p role="alert">{error}</p>{/if}
     {#if settings}
@@ -200,7 +200,7 @@
         </article>
       {/each}
     {:else if store.connected && !supported}
-      <p role="status">Actualiza el daemon para configurar los modelos auxiliares.</p>
+      <p role="status">Actualiza omaBOT para configurar los modelos auxiliares.</p>
     {:else if !error}
       <p role="status">{store.connected ? 'Cargando modelos auxiliares…' : 'Sin conexión con omabotd.'}</p>
     {/if}

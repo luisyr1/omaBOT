@@ -125,7 +125,7 @@ const pending = (
   target: { type: 'pending', issue, demo },
 });
 
-const MAIL_TASKS = 'correo, correo electrónico, email, e-mail, mail, buzón, bandeja de entrada, responder mensajes, redactar, borrador, preparar una reunión';
+const MAIL_TASKS = 'correo, correo electrónico, email, e-mail, mail, buzón, bandeja de entrada, responder mensajes, redactar, borrador, preparar una reunión, mañana';
 const MAIL_DEMO: Demo = {
   request: '«Dime qué correo corre más prisa y prepara una respuesta».',
   material: [
@@ -155,7 +155,7 @@ export const COMPLEMENTS: readonly Complement[] = [
     result: 'Jueves de 10:00 a 11:00, sin cruces con la agenda de ejemplo.',
   }, {
     id: 'calendar', title: 'Calendario (CalDAV)', blurb: 'Consultar la agenda y encontrar huecos.',
-    category: 'office', route: 'account', tasks: 'preparar una reunión, agenda, cita, evento, hueco, disponibilidad, horario, convocatoria',
+    category: 'office', route: 'account', tasks: 'preparar una reunión, agenda, cita, evento, hueco, disponibilidad, horario, convocatoria, mañana',
   }),
   pending(915, {
     request: '«Prepara tres piezas para el lanzamiento de Café Imaginario».',

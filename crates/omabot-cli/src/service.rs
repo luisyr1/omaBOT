@@ -40,6 +40,8 @@ struct Env {
     /// Directorio del `omabot` en marcha: ahí se busca primero `omabotd`.
     bin_dir: Option<PathBuf>,
     path: Option<OsString>,
+    /// Cómo escribir `omabot` en las órdenes que se enseñan ([`crate::program::name`]).
+    omabot: String,
 }
 
 impl Env {
@@ -55,6 +57,7 @@ impl Env {
                 .ok()
                 .and_then(|p| p.parent().map(Path::to_path_buf)),
             path: std::env::var_os("PATH"),
+            omabot: crate::program::name(),
         })
     }
 
@@ -87,12 +90,7 @@ fn user_systemctl(args: &[&str]) -> Res<String> {
 
 pub fn cmd_uninstall(args: &[String]) -> Res<()> {
     let mode = uninstall_options(args, omabot_proto::paths::has_profile())?;
-    // Misma resolución que omabot-store, sin enlazar el almacén SQLite a la CLI.
-    let data = std::env::var_os("OMABOT_DATA_DIR")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| dirs::data_dir().map(|base| base.join("omabot")))
-        .unwrap_or_else(|| std::env::temp_dir().join("omabot"));
+    let data = crate::data_dir();
     let env = Env::real()?;
     let out = match mode {
         Uninstall::KeepData => uninstall_preserving(&env, &data, &mut user_systemctl)?,
@@ -142,6 +140,7 @@ fn purge_world(data: PathBuf) -> crate::purge::World {
         protected: protected_directories(home.as_deref()),
         socket: omabot_proto::paths::socket_path(),
         proc_root,
+        omabot: crate::program::name(),
     }
 }
 
@@ -211,9 +210,10 @@ impl crate::purge::Service for PurgeService<'_> {
             Installed::Modified(_) | Installed::NotAFile => {
                 return Err(format!(
                     "{} no es la unidad que instaló omaBOT y podría volver a arrancarlo: no se \
-                     mueve nada. Quítala antes con omabot service uninstall --forzar o con \
+                     mueve nada. Quítala antes con {} service uninstall --forzar o con \
                      systemctl --user disable omabotd",
-                    self.env.unit().display()
+                    self.env.unit().display(),
+                    self.env.omabot
                 ));
             }
         }
@@ -1096,29 +1096,34 @@ fn install(
     if let Some(backup) = backup {
         out.push_str(&format!("\nLa anterior está en {}", dir.shown(&backup)));
     }
-    out.push_str(
+    out.push_str(&format!(
         "\nNo se ha activado ni arrancado nada. Sigue con:\n  \
-         omabot service enable           al iniciar sesión\n  \
-         omabot service enable --ahora   y además arráncalo ya\n\
+         {0} service enable           al iniciar sesión\n  \
+         {0} service enable --ahora   y además arráncalo ya\n\
          Si omabotd ya corre como servicio, la unidad nueva vale desde su próximo reinicio.",
-    );
+        env.omabot
+    ));
     Ok(out)
 }
 
 fn enable(env: &Env, now: bool, systemctl: Systemctl) -> Res<String> {
+    let omabot = &env.omabot;
     if matches!(installed(env)?.1, Installed::Missing) {
-        return Err("la unidad no está instalada: empieza por omabot service install".into());
+        return Err(format!(
+            "la unidad no está instalada: empieza por {omabot} service install"
+        ));
     }
     systemctl(&["daemon-reload"])?;
     if now {
         systemctl(&["enable", "--now", UNIT])?;
-        return Ok("omabotd activado y arrancado. Míralo con omabot service status".into());
+        return Ok(format!(
+            "omabotd activado y arrancado. Míralo con {omabot} service status"
+        ));
     }
     systemctl(&["enable", UNIT])?;
-    Ok(
-        "omabotd arrancará al iniciar sesión. Para arrancarlo ya: omabot service enable --ahora"
-            .into(),
-    )
+    Ok(format!(
+        "omabotd arrancará al iniciar sesión. Para arrancarlo ya: {omabot} service enable --ahora"
+    ))
 }
 
 /// Propiedades `CLAVE=VALOR` de `systemctl show`.
@@ -1319,8 +1324,10 @@ fn manager_value(text: &str) -> Option<String> {
 
 fn status(env: &Env, systemctl: Systemctl) -> Res<String> {
     let unit = env.unit();
+    let omabot = &env.omabot;
     let current = installed(env);
     let file = match &current {
+        // scripts/install.sh compara esta línea entera: aquí la orden no lleva la ruta.
         Ok((_, Installed::Missing)) => "no instalada (omabot service install)".to_owned(),
         Ok((_, Installed::Untouched(..))) => format!("{} (la de omaBOT)", unit.display()),
         Ok((_, Installed::Modified(_))) => format!("{} (con cambios tuyos)", unit.display()),
@@ -1340,13 +1347,19 @@ fn status(env: &Env, systemctl: Systemctl) -> Res<String> {
         or_dash(p.get("UnitFileState")),
     ));
     if p.get("LoadState") == "not-found" {
-        out.push_str("\nPara instalar el servicio: omabot service install; luego actívalo con omabot service enable --ahora");
+        out.push_str(&format!("\nPara instalar el servicio: {omabot} service install; luego actívalo con {omabot} service enable --ahora"));
     } else if p.get("ActiveState") != "active" && p.get("UnitFileState") == "masked" {
-        out.push_str(
-            "\nPara desenmascararlo y arrancarlo: systemctl --user unmask omabotd.service; luego ejecuta omabot service enable --ahora",
-        );
+        out.push_str(&format!(
+            "\nPara desenmascararlo y arrancarlo: systemctl --user unmask omabotd.service; luego ejecuta {omabot} service enable --ahora",
+        ));
     } else if p.get("ActiveState") != "active" && p.get("UnitFileState") == "disabled" {
-        out.push_str("\nPara habilitarlo y arrancarlo: omabot service enable --ahora");
+        out.push_str(&format!(
+            "\nPara habilitarlo y arrancarlo: {omabot} service enable --ahora"
+        ));
+    } else if p.get("ActiveState") == "inactive" && p.get("UnitFileState") == "enabled" {
+        out.push_str(&format!(
+            "\nPara arrancarlo ahora: {omabot} service enable --ahora"
+        ));
     }
     let fragment = p.get("FragmentPath");
     if !fragment.is_empty() && Path::new(fragment) != unit {
@@ -1365,10 +1378,10 @@ fn status(env: &Env, systemctl: Systemctl) -> Res<String> {
         ));
     }
     if p.get("ActiveState") == "failed" {
-        out.push_str(
+        out.push_str(&format!(
             "\nPara volver a intentarlo: systemctl --user reset-failed omabotd y \
-             omabot service enable --ahora",
-        );
+             {omabot} service enable --ahora",
+        ));
     }
     if p.get("NeedDaemonReload") == "yes" {
         out.push_str("\nLa unidad ha cambiado en disco: systemctl --user daemon-reload");
@@ -1637,9 +1650,10 @@ fn uninstall(env: &Env, force: bool, stop: StopPolicy, systemctl: Systemctl) -> 
         if let Err(e) = systemctl(&["daemon-reload"]) {
             return Err(format!(
                 "systemd no se ha recargado ({e}). De la unidad {}: {}.\n{after}: repite la orden \
-                 para quitarlo o reactívalo con omabot service enable",
+                 para quitarlo o reactívalo con {} service enable",
                 unit.display(),
-                dir.put_back(&dir, &aside)
+                dir.put_back(&dir, &aside),
+                env.omabot
             ));
         }
         format!("Servicio quitado; tu unidad está en {}", dir.shown(&aside))
@@ -1689,6 +1703,7 @@ mod tests {
                 config: dir.path().join("config"),
                 bin_dir: Some(bin_dir),
                 path: None,
+                omabot: "omabot".into(),
             };
             Self {
                 dir,
@@ -2046,6 +2061,73 @@ mod tests {
     }
 
     #[test]
+    fn status_says_how_to_start_an_enabled_but_stopped_service() {
+        let mut f = Fixture::new();
+        f.run("install").unwrap();
+        // Instalada y habilitada, pero parada: basta con arrancarla, sin reinstalar.
+        let out = f.run("status").unwrap();
+        assert!(
+            out.contains("Para arrancarlo ahora: omabot service enable --ahora"),
+            "{out}"
+        );
+        assert!(!out.contains("service install"), "{out}");
+        assert!(
+            !out.contains("unmask") && !out.contains("habilitarlo"),
+            "{out}"
+        );
+
+        // Activa: no hay nada que arrancar, la línea no aparece.
+        f.active = "active";
+        let out = f.run("status").unwrap();
+        assert!(!out.contains("Para arrancarlo ahora"), "{out}");
+
+        // Ausente: conserva sus instrucciones de instalación, no la de arrancar.
+        let mut missing = Fixture::new();
+        missing.loaded = Some(("not-found", missing.env.unit()));
+        let out = missing.run("status").unwrap();
+        assert!(out.contains("omabot service install"), "{out}");
+        assert!(!out.contains("Para arrancarlo ahora"), "{out}");
+    }
+
+    #[test]
+    fn messages_use_the_full_path_outside_the_path() {
+        let mut f = Fixture::new();
+        f.env.omabot = "'/opt/mi app/omabot'".into();
+        let enable = "'/opt/mi app/omabot' service enable --ahora";
+        let install = "'/opt/mi app/omabot' service install";
+
+        assert!(f.run("enable").unwrap_err().ends_with(install));
+        f.loaded = Some(("not-found", f.env.unit()));
+        let out = f.run("status").unwrap();
+        // scripts/install.sh compara esta línea entera.
+        assert_eq!(
+            out.lines().next(),
+            Some("Unidad:   no instalada (omabot service install)")
+        );
+        assert!(out.contains(install) && out.contains(enable), "{out}");
+
+        f.loaded = None;
+        assert!(f.run("install").unwrap().contains(enable));
+        assert!(f.run("enable").unwrap().ends_with(enable));
+        assert!(
+            f.run("enable --ahora")
+                .unwrap()
+                .ends_with("'/opt/mi app/omabot' service status")
+        );
+        for (active, state) in [
+            ("inactive", "enabled"),
+            ("inactive", "disabled"),
+            ("inactive", "masked"),
+            ("failed", "enabled"),
+        ] {
+            (f.active, f.unit_file_state) = (active, state);
+            let out = f.run("status").unwrap();
+            assert!(out.contains(enable), "{active} {state}: {out}");
+            assert!(!out.contains("omabot service"), "{out}");
+        }
+    }
+
+    #[test]
     fn top_level_uninstall_reports_and_preserves_data() {
         let mut f = Fixture::new();
         let data = f.dir.path().join("datos");
@@ -2099,6 +2181,7 @@ mod tests {
                     config: env.config.clone(),
                     bin_dir: None,
                     path: None,
+                    omabot: "omabot".into(),
                 };
                 let mut service = PurgeService { env, systemctl };
                 let data = Path::new("/casa/.local/share/omabot");
@@ -2160,6 +2243,7 @@ mod tests {
             protected: Ok(Vec::new()),
             socket: temp.path().join("run/omabotd.sock"),
             proc_root: temp.path().join("proc"),
+            omabot: "omabot".into(),
         };
         for (answer, why) in [
             (Err("fallo ficticio"), "fallo ficticio"),
@@ -2180,6 +2264,7 @@ mod tests {
                     config: temp.path().join("config"),
                     bin_dir: None,
                     path: None,
+                    omabot: "omabot".into(),
                 },
                 systemctl: &mut |_| answer.map(str::to_owned).map_err(str::to_owned),
             };
@@ -2205,6 +2290,7 @@ mod tests {
                     config: env.config.clone(),
                     bin_dir: None,
                     path: None,
+                    omabot: "omabot".into(),
                 };
                 let mut service = PurgeService { env, systemctl };
                 service.verify(Path::new(data)).map(|()| String::new())
@@ -2913,6 +2999,7 @@ mod tests {
             config: temp.path().join("unit-config"),
             bin_dir: None,
             path: None,
+            omabot: "omabot".into(),
         };
 
         let out = purge_preview_paths(
@@ -2994,6 +3081,7 @@ mod tests {
             config: temp.path().join("config"),
             bin_dir: None,
             path: None,
+            omabot: "omabot".into(),
         };
 
         let out = purge_preview_paths(&env, &control_path, None, None, None, None, None);
@@ -3143,6 +3231,7 @@ mod tests {
                     config: env.config.clone(),
                     bin_dir: None,
                     path: None,
+                    omabot: "omabot".into(),
                 };
                 let systemctl = &mut |args: &[&str]| {
                     if args == ["daemon-reload"] {

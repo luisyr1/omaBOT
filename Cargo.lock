@@ -2669,6 +2669,7 @@ dependencies = [
  "rusqlite",
  "rustix",
  "semver",
+ "sha2 0.10.9",
  "serde",
  "serde_json",
  "tempfile",

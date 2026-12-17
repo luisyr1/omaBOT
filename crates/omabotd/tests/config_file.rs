@@ -231,7 +231,15 @@ fn rejects_unreadable_content_and_fifo_without_blocking() {
     fs::write(fixture.file(), [0xff]).unwrap();
     fixture.rejects(&[], "No se pudo leer config.toml");
     fs::remove_file(fixture.file()).unwrap();
-    rustix::fs::mkfifoat(rustix::fs::CWD, fixture.file(), rustix::fs::Mode::RUSR).unwrap();
+    // `mkfifo(1)` existe en Linux y macOS; `mkfifoat` de rustix, solo en Linux.
+    assert!(
+        std::process::Command::new("mkfifo")
+            .args(["-m", "400"])
+            .arg(fixture.file())
+            .status()
+            .unwrap()
+            .success()
+    );
     fixture.rejects(&[], "se espera un archivo regular");
 }
 

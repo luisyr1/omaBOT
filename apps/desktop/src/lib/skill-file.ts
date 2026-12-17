@@ -4,7 +4,7 @@ export function checkSkillFileReply<T extends { file?: string; file_content?: st
   file: string,
 ): T {
   if (reply.file !== file || typeof reply.file_content !== 'string') {
-    throw new Error('Actualiza el daemon de omaBOT para leer los ficheros de apoyo.');
+    throw new Error('Actualiza el servicio de omaBOT para leer los ficheros de apoyo.');
   }
   return reply;
 }

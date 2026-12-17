@@ -969,7 +969,8 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
        * prepara un mensaje: ni con doble pulsación ni al reconectar envía, reintenta ni autoriza nada.
        */
       async function firstFailure() {
-        const KEY = 'task_failed:tarea-resumen';
+        // Clave vigente: `task_failed:<tarea>:<intento>:<despacho>` (la del último intento).
+        const KEY = 'task_failed:tarea-resumen:1:1';
         const card = `#right-panel li[data-attention-key="${KEY}"]`;
         const failedCard = (): Promise<Shown | null> => execute(`
           const li = document.querySelector(arguments[0]);
@@ -1667,7 +1668,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
           await tabTo('.rail-item[aria-label^="Tareas"]');
           await keys(enter);
           const boardCard = '.board article:has(#task-title-tarea-saludo)';
-          assert.match(await shows(boardCard, 'CI · En verde'), /esperando que se integre.*Añadir el saludo a la portada.*PR #42/);
+          assert.match(await shows(boardCard, 'Comprobaciones · En verde'), /espera tu aprobación.*Añadir el saludo a la portada.*PR #42/);
           await tabTo('#task-title-tarea-saludo');
           const title = await where();
           assert.ok(title.ring && title.inView, 'la tarjeta enfocada no se ve');
@@ -1675,13 +1676,13 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
           await waitUntil(() => execute('return !!document.querySelector(arguments[0])', [`${ASIDE} [role="tab"]`]), driver, text);
           await tabToLabel(`${ASIDE} [role="tab"]`, 'PR listo');
           await keys(enter);
-          await shows(ASIDE, A, 'CI en verde', 'Saluda por su nombre', 'Sin conflictos');
+          await shows(ASIDE, A, 'Comprobaciones del servidor en verde', 'Saluda por su nombre', 'Sin conflictos');
           await accessible(ASIDE, 'detalle del PR');
           await capture('tareas');
 
           await tabToLabel(ASIDE, 'Recargar');
           await keys(enter);
-          await shows(ASIDE, A, 'CI en verde');
+          await shows(ASIDE, A, 'Comprobaciones del servidor en verde');
           await keepsFocus(ASIDE, 'al recargar el PR en Tareas');
 
           // 2. Commit nuevo con el foco en el detalle.
@@ -1695,7 +1696,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
           // 3. La tarjeta: resumen, CI y SHA corto.
           await tabToLabel(ASIDE, TO_INBOX);
           await keys(enter);
-          const ready = await shows(CARD, B, 'CI en verde');
+          const ready = await shows(CARD, B, 'Comprobaciones en verde');
           assert.ok(ready.includes(`Saluda por su nombre a quien entra (versión ${B})`) && ready.includes(`Fusionar ${B}`), ready);
           await keepsFocus(INBOX, 'al abrir la tarjeta');
           await accessible(INBOX, 'tarjeta');
@@ -1715,7 +1716,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
           expect(chosen === `pr_ready:tarea-saludo:${full(C)}`, `al cambiar la cabecera, la bandeja elige otro PR: ${chosen}`);
           await keepsFocus(CARD, 'al cambiar la cabecera durante la confirmación');
           await warns(B, C, 'durante la confirmación');
-          const changed = await shows(CARD, C, 'CI en verde');
+          const changed = await shows(CARD, C, 'Comprobaciones en verde');
           expect(changed.includes(`ha cambiado de ${B} a ${C}`), `la tarjeta no avisa del cambio: «${changed}»`);
           assert.ok(!changed.includes('Sí, fusionar'), 'la confirmación pasa a la versión nueva');
           assert.deepEqual(await journey('mergeRequests'), []);
@@ -1733,7 +1734,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
           await capture('fusionando');
           await journey('holdMerge(false)');
           await shows(`${INBOX} [role="alert"]`, `la cabecera del PR #42 ha cambiado: aprobaste ${C} y ahora es ${D}`);
-          await shows(CARD, D, 'CI en verde');
+          await shows(CARD, D, 'Comprobaciones en verde');
           await keepsFocus(CARD, 'tras negarse el daemon');
           assert.deepEqual(await journey('mergeRequests'), [full(C)]);
           assert.deepEqual(await journey('merged'), []);
@@ -1759,7 +1760,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
           assert.ok(!(await content(CARD)).includes('Sí, fusionar'), 'se puede confirmar una cabecera caducada');
           await capture('caducada');
           await journey('noticePr()');
-          await shows(CARD, E, 'CI en verde');
+          await shows(CARD, E, 'Comprobaciones en verde');
           await keepsFocus(CARD, 'al ponerse al día la bandeja');
 
           // 8. La versión nueva aún no está lista: el aviso sale de la bandeja y se dice por qué.
@@ -1772,17 +1773,17 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
           await journey(`pushPr('${G}')`);
           await waitUntil(() => execute(`return !!document.querySelector('[data-attention-key^="pr_ready:tarea-saludo"]')`), driver, text);
           await keys(String.fromCharCode(0xE015)); // Flecha abajo
-          await shows(CARD, G, 'CI en verde');
+          await shows(CARD, G, 'Comprobaciones en verde');
 
           // 9. «Ver cambios» vuelve a Tareas y, de allí, se fusiona la versión que se ve, una vez.
           await tabToLabel(CARD, 'Ver cambios');
           await keys(enter);
-          await shows(ASIDE, G, 'CI en verde');
+          await shows(ASIDE, G, 'Comprobaciones del servidor en verde');
           await keepsFocus(ASIDE, 'tras «Ver cambios»');
           await capture('ver-cambios');
           await tabToLabel(ASIDE, TO_INBOX);
           await keys(enter);
-          await shows(CARD, G, 'CI en verde');
+          await shows(CARD, G, 'Comprobaciones en verde');
           await confirmMerge();
           await keys(enter);
           await waitUntil(() => execute(`return !document.querySelector('[data-attention-key^="pr_ready:tarea-saludo"]')`), driver, text);
@@ -2096,9 +2097,8 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
           visibleOn('tab-1', await note('tab-1'), 'Volver a comprobar');
           await keys(TAB);
           visibleOn('tab-2', await note('tab-2'), 'Cómo iniciar sesión');
-          await keys(enter);
-          await settle();
-          assert.equal(await execute(`return document.activeElement.closest('details')?.open ?? false`), true, 'Intro no abre «Cómo iniciar sesión»');
+          // La primera tarjeta llega desplegada sin IA lista: no hace falta Intro ni clic.
+          assert.equal(await execute(`return document.activeElement.closest('details')?.open ?? false`), true, '«Cómo iniciar sesión» no viene desplegada');
           const howTo = await guideText();
           assert.ok(howTo.includes('claude auth login'), `«Cómo iniciar sesión» no muestra la orden: «${howTo}»`);
           assert.equal(await fitsWidth(), true, 'con la orden abierta, la guía no cabe a lo ancho');
@@ -3595,7 +3595,8 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
               const header = await execute(`
                 const panel = document.querySelector('#right-panel');
                 const inbox = panel.querySelector('section.inbox');
-                const button = [...inbox.querySelectorAll(':scope > header > button')].find((b) => b.textContent.trim() === 'Avisos');
+                // «Avisos» va dentro de su contenedor de cabecera desde #1193 (limpiar y deshacer van a su lado).
+                const button = [...inbox.querySelectorAll(':scope > header button')].find((b) => b.textContent.trim() === 'Avisos');
                 const sub = inbox.querySelector(':scope > header p.sub[role="status"]');
                 const p = panel.getBoundingClientRect(), b = button.getBoundingClientRect(), s = sub.getBoundingClientRect();
                 return {
@@ -3720,7 +3721,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
           const r = article.getBoundingClientRect();
           return { column: section.querySelector('h2').id, heading: section.querySelector('h2').textContent.replace(/\\s+/g, ' ').trim(),
             label: article.querySelector('.state')?.textContent.trim(),
-            ci: [...article.querySelectorAll('span')].some((s) => s.textContent.trim().startsWith('CI ·')),
+            ci: [...article.querySelectorAll('span')].some((s) => s.textContent.trim().startsWith('Comprobaciones ·')),
             visible: r.height > 0 && r.top >= 0 && r.bottom <= innerHeight + 1 && r.left >= 0 && r.right <= innerWidth + 1 };`);
         if (width < 720) await click('button.nav-toggle', 'Menú');
         await click('.rail-item', 'Tareas');
@@ -3904,7 +3905,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
         return {
           column: section?.querySelector('h2')?.id ?? null,
           heading: section?.querySelector('h2')?.textContent.replace(/\\s+/g, ' ').trim() ?? null,
-          ci: [...article.querySelectorAll('span')].some((s) => s.textContent.trim().startsWith('CI ·')),
+          ci: [...article.querySelectorAll('span')].some((s) => s.textContent.trim().startsWith('Comprobaciones ·')),
           label: article.querySelector('.state')?.textContent.trim(),
           who: article.querySelector('.who')?.textContent.trim(),
           result: aside.querySelector('.result')?.innerText.trim() ?? null,
@@ -3923,7 +3924,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
       await capture('tareas-en-curso');
       assert.equal(following.who, 'Redactor');
       assert.equal(following.column, 'tasks-doing');
-      assert.equal(following.ci, false, 'sin PR no se muestra «CI · Sin datos»');
+      assert.equal(following.ci, false, 'sin PR no se muestra «Comprobaciones del servidor · Sin datos»');
       assert.equal(following.asideTitle, 'Resumir la reunión de ayer');
       expect(following.asideVisible, 'la actividad de la tarea no se ve sin desplazar');
       expect(following.cardVisible, 'el estado y el título de la tarjeta seguida no se ven sin desplazar');

@@ -20,6 +20,7 @@
   import {
     approvalLead,
     captureApprovalGroup,
+    clearableCount,
     composerBusy,
     type FailedTaskRead,
     KIND_LABEL,
@@ -35,12 +36,17 @@
     isAnswerable,
     isBrowserHandoff,
     isFormQuestion,
+    isInformative,
     isSecretRequest,
+    isUnsupportedRequest,
     partialApprovalNotice,
     permissionDecision,
     permissionGuide,
     permissionOutcome,
     respondToApprovalSelection,
+    UNSUPPORTED_CLEAR,
+    UNSUPPORTED_DISMISS,
+    UNSUPPORTED_RESTORE,
     withoutAnswered,
   } from './inbox';
   import { lookFor, nameOf } from './look';
@@ -74,7 +80,10 @@
   let replyInput = $state<HTMLInputElement | null>(null);
   let list = $state<HTMLElement | null>(null);
   let summary: HTMLParagraphElement;
+  let heading = $state<HTMLElement | null>(null);
   let showSettings = $state(false);
+  /** Claves que «Limpiar avisos» acaba de quitar: «Deshacer» las devuelve (`restore_attention`). */
+  let cleared = $state<string[]>([]);
 
   const question = (item: AttentionItem | undefined) =>
     item?.ref_id ? store.questions.find((q) => q.id === item.ref_id) : undefined;
@@ -89,6 +98,8 @@
   const items = $derived(withPostponedLast(groups.map((g) => g.lead), new Set(postponed)));
   const restOf = $derived(new Map(groups.map((g) => [g.lead.key, g.rest])));
   const current = $derived(items[cursor] as AttentionItem | undefined);
+  /** N de «Limpiar avisos (N)»: solo los informativos visibles (no PR listos, preguntas ni aprobaciones). */
+  const clearable = $derived(clearableCount(items));
 
   /** Borradores abiertos (#346): el texto entero, que en la bandeja va recortado. */
   let drafts = $state<Draft[]>([]);
@@ -283,13 +294,12 @@
    * los botones apagados no bastan). Si falla, antes de proponer otro intento se vuelve a leer la
    * bandeja para decir si `keys` siguen pendientes.
    */
-  async function act(fn: () => Promise<unknown>, keys: readonly string[] = []) {
+  async function act(fn: () => Promise<unknown>, keys: readonly string[] = [], unsupported = '') {
     if (busy) return;
     if (!store.connected) {
       actionError = OFFLINE_ERROR;
       return;
     }
-    const focused = !!list?.contains(document.activeElement);
     busy = true;
     actionError = '';
     outcome = '';
@@ -305,6 +315,11 @@
       const live = new Set(store.attention.map((i) => i.key));
       // Sin «Error:» repetidos: si el motivo ya dice «No se pudo…», no se antepone otra vez.
       const reason = String(e).replaceAll('Error: ', '').replace(/\.$/, '');
+      // Un daemon anterior no sabe quitar avisos: se dice tal cual y el aviso queda donde estaba.
+      if (unsupported && isUnsupportedRequest(e)) {
+        actionError = unsupported;
+        return void (await finishAction());
+      }
       actionError = `${reason.startsWith('No se pudo') ? reason : `No se pudo: ${reason}`}. ${
         // Si el motivo ya dice cómo seguir («mira el PR antes de…»), no se le lleva la contraria.
         !keys.length ? (/volver a intentarlo|vuelve a aprobar/.test(reason) ? '' : 'Vuelve a intentarlo.')
@@ -317,10 +332,53 @@
     } finally {
       busy = false;
     }
-    // Si se ha ido el elemento cuyo botón se pulsó, el foco pasa al siguiente. Si la persona ya
-    // está en otra parte de la ventana, no se le quita.
+    await finishAction();
+  }
+
+  /**
+   * Si el elemento que tenía el foco desapareció, el foco pasa al siguiente aviso (el cursor ya cae
+   * en él) o, si no queda ninguno, al título de la bandeja. Si la persona está en otra parte de la
+   * ventana, no se le quita.
+   */
+  async function finishAction() {
     await tick();
-    if (focused && (!document.activeElement || document.activeElement === document.body)) keepFocus(list, cursor, null);
+    // La lista ya puede tener el foco por haber desaparecido su tarjeta: también cuenta como perdido.
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== list) return;
+    if (items.length) {
+      // El cursor ya cae en el siguiente aviso: el foco va a su botón principal, no solo a la lista.
+      const next = list?.querySelector<HTMLElement>(`[data-index="${cursor}"] button.main, [data-index="${cursor}"] [data-card]`);
+      if (next) next.focus();
+      else keepFocus(list, cursor, null);
+    } else heading?.focus();
+  }
+
+  /** Descarta un aviso informativo (#1193). Solo se quita cuando el daemon lo confirma. */
+  function dismiss(item: AttentionItem) {
+    if (!isInformative(item)) return;
+    void act(() => api.dismissAttention(item.key), [item.key], UNSUPPORTED_DISMISS);
+  }
+
+  /** «Limpiar avisos (N)»: quita los informativos y guarda sus claves para «Deshacer». */
+  function clearInformative() {
+    void act(async () => {
+      const keys = await api.clearAttention();
+      cleared = keys;
+      outcome = keys.length
+        ? `${keys.length === 1 ? '1 aviso quitado' : `${keys.length} avisos quitados`} de la bandeja. «Deshacer» los devuelve.`
+        : 'No había avisos informativos que quitar.';
+    }, [], UNSUPPORTED_CLEAR);
+  }
+
+  /** «Deshacer» de la última limpieza: solo vuelven las claves que esa limpieza quitó. */
+  function undoClear() {
+    const keys = cleared;
+    if (!keys.length) return;
+    void act(async () => {
+      await api.restoreAttention(keys);
+      cleared = [];
+      outcome = `${keys.length === 1 ? '1 aviso vuelve' : `${keys.length} avisos vuelven`} a la bandeja.`;
+    }, keys, UNSUPPORTED_RESTORE);
   }
 
   /**
@@ -653,7 +711,7 @@
 <section class="inbox" class:compact aria-label="Te necesita">
   <header>
     <div>
-      <h2>Te necesita</h2>
+      <h2 tabindex="-1" bind:this={heading}>Te necesita</h2>
       <p class="sub" role="status" tabindex="-1" bind:this={summary}>
         {attentionSummary(items.length, store.attentionLoad, store.connected)}
         {#if store.unreadTotal}· {store.unreadTotal} sin leer{/if}
@@ -668,7 +726,15 @@
         </p>
       {/if}
     </div>
-    <button class="btn" onclick={() => (showSettings = !showSettings)} aria-expanded={showSettings}>Avisos</button>
+    <div class="head-actions">
+      {#if clearable}
+        <button class="btn" disabled={busy || !store.connected} onclick={clearInformative}>Limpiar avisos ({clearable})</button>
+      {/if}
+      {#if cleared.length}
+        <button class="btn" disabled={busy || !store.connected} onclick={undoClear}>Deshacer</button>
+      {/if}
+      <button class="btn" onclick={() => (showSettings = !showSettings)} aria-expanded={showSettings}>Avisos</button>
+    </div>
   </header>
 
   {#if showSettings}
@@ -977,6 +1043,11 @@
                 <button class="btn primary" disabled={busy || !store.connected} onclick={() => approve(item, singleSnapshot)}>{skill ? 'Guardar y activar' : 'Aceptar'}</button>
                 <button class="btn" disabled={busy || !store.connected} onclick={() => deny(item, singleSnapshot)}>Rechazar</button>
               {/if}
+              {#if isInformative(item)}
+                <!-- Solo avisos informativos (#1193): preguntas, aprobaciones y PR listos no se descartan. -->
+                <button class="btn" disabled={busy || !store.connected} aria-label={`Descartar: ${item.title}`}
+                  onclick={() => dismiss(item)}>Descartar</button>
+              {/if}
               <button class="btn" onclick={() => open(item)}
                 >{item.kind === 'pr_ready'
                   ? 'Revisar PR'
@@ -1089,8 +1160,16 @@
     min-width: 0;
     overflow-wrap: anywhere;
   }
-  header > .btn {
+  .head-actions {
     flex-shrink: 0;
+  }
+  /* «Limpiar», «Deshacer» y «Avisos» van juntos; en 480 px pasan a otra línea sin desbordar. */
+  .head-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 8px;
+    max-width: 100%;
   }
   h2 {
     margin: 0;

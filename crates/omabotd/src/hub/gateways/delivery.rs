@@ -815,7 +815,7 @@ impl Hub {
                 && !self.gateways.off
             {
                 let mut item = AttentionItem::new(
-                    format!("gateway_circuit:{}", kind.as_str()),
+                    format!("gateway_circuit:{}:{since}", kind.as_str()),
                     AttentionKind::GatewayDelivery,
                     format!("{} ha pausado los envíos", kind.label()),
                     since,
@@ -829,7 +829,7 @@ impl Hub {
                 && failed + uncertain > 0
             {
                 let mut item = AttentionItem::new(
-                    format!("gateway_incidents:{}", kind.as_str()),
+                    format!("gateway_incidents:{}:{since}", kind.as_str()),
                     AttentionKind::GatewayDelivery,
                     format!("Envíos de {} sin confirmar", kind.label()),
                     since,

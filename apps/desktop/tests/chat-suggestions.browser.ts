@@ -96,6 +96,17 @@ test('Chat: los botones reales conservan trabajo y una captura pendiente vuelve 
     await connect('disconnected');
     await waitUntil(() => execute('return !!document.querySelector(".offline-title")'));
     assert.equal(await execute('return document.activeElement.id'), 'msg');
+    const serviceCommands = [
+      '"$HOME/.local/bin/omabot" service install',
+      '"$HOME/.local/bin/omabot" service enable --ahora',
+    ];
+    assert.deepEqual(await execute('return [...document.querySelectorAll(".offline-command code")].map((el) => el.textContent)'),
+      serviceCommands, 'las órdenes no dependen del PATH de la terminal');
+    assert.deepEqual(await execute(`const copied = [];
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text) => { copied.push(text); } } });
+      document.querySelectorAll('.offline-command button').forEach((button) => button.click());
+      delete navigator.clipboard;
+      return copied;`), serviceCommands, 'cada botón copia la orden que muestra');
     await connect('connected');
     await waitUntil(() => execute('return !!document.querySelector("button.chip:enabled")'));
     assert.equal(await execute('return document.activeElement.id'), 'msg');

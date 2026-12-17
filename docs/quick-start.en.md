@@ -60,10 +60,39 @@ The first time you open omaBOT, it asks **¿Con qué IA quieres trabajar?**
 To go through the guide again later, open **Ajustes → General → Retomar la
 guía**.
 
+### If the AI is not ready
+
+Each card shows its state in a badge. Two states need a step outside omaBOT:
+
+- **Sin instalar** (not installed): open **Cómo instalarla** on the card.
+- **Falta iniciar sesión** (sign-in missing): open **Cómo iniciar sesión** on
+  the card.
+
+Some AIs show **Cómo configurarla** (set it up) instead. If the card shows a
+command, press **Copiar** (copy), run it in your own terminal and follow the
+provider's steps; omaBOT does not run it for you. If it shows only instructions,
+follow them.
+
+Then return to omaBOT and press **Volver a comprobar** (check again). The line
+under the button says what changed. The button appears while no AI is selected.
+If you had already chosen the AI and it is no longer ready, press **Elegir otra
+IA** (choose another AI) to return to the list, then press **Volver a
+comprobar**.
+
+When the card moves to **Listas para usar** (ready to use), continue this way:
+
+1. Press **Usar esta IA** on the card.
+2. If **Prepara el acceso** appears, press **Siguiente**. If it asks for a key
+   instead, use the key messages in [Connect an engine](install-errors.en.md#connect-an-engine).
+3. In **Prepara a Coordi**, press **Abrir el chat**.
+
+If you closed the guide before finishing, open **Ajustes → General → Retomar la
+guía**. To choose the AI directly, open **Ajustes → Motores → Modelos**.
+
 ## 4. Create a first team
 
-You can start with Coordi alone. Adding a teammate to the team is verified in
-this version. Handing work out to that teammate is not confirmed yet (see step 5).
+You can talk with Coordi alone, or add Redactor to try a task with a teammate.
+Redactor can receive tasks from Coordi and report back, as described in step 5.
 
 1. Open **Ajustes → Bots y permisos → Preparar el equipo**.
 2. Under **Propuestas para empezar**, press **Añadir Redactor al equipo** on the
@@ -74,21 +103,19 @@ You do not need a repository or a forge connected for this.
 
 ## 5. Send your first task
 
-In the chat with Coordi, type a request and press **Enviar**. Coordi answers
-in the chat. A Spanish example you can paste as it is:
+In the chat with Coordi, paste a request that names Redactor and press
+**Enviar**. Coordi assigns the task to Redactor and answers in the chat. A
+Spanish example you can paste as it is:
 
-> Coordi, resume estas notas en tres ideas. El sábado haremos un taller de
-> dibujo en la biblioteca. Empezaremos a las diez y terminaremos a las doce.
-> Habrá papel y lápices para todos.
+> Coordi, encarga a Redactor que resuma estas notas en tres ideas. El sábado
+> haremos un taller de dibujo en la biblioteca. Empezaremos a las diez y
+> terminaremos a las doce. Habrá papel y lápices para todos.
 
-**Known limitation:** this version does not confirm that Coordi can hand this
-task to Redactor. The Redactor template only grants the `memory` capability
-(`prompts/templates/writer/template.toml`), not `worker`, which is the one
-that lets a bot receive and report tasks. Do not expect a task in **Tareas**
-assigned to Redactor until this is fixed. The team step above is verified;
-the delegation step is not.
+The Redactor template grants the `worker` capability
+(`prompts/templates/writer/template.toml`), so Redactor can receive the task
+and report its result.
 
-If Coordi does create a task, you can follow it in these places:
+Follow the task in these places:
 
 - **Tareas** shows the task and its state.
 - **Te necesita** in the sidebar lists questions that need your answer.
@@ -102,7 +129,5 @@ If you do not see the sidebar, press **Menú**.
   step with what you see and report differences.
 - Coordi needs an AI engine that is available and signed in. omaBOT does not
   provide one.
-- Handing work to a teammate such as Redactor is not confirmed in this version
-  (see the known limitation in step 5).
 - The UI text is in Spanish. Screenshots will be added once they are captured
   without personal data.

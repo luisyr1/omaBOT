@@ -12,6 +12,8 @@ use crate::{Conn, Res, unexpected};
 
 const HELP: &str = "omabot bandeja — gestiona lo que te necesita\n\
 Uso: omabot bandeja [--json]\n\
+     omabot bandeja descartar ID\n\
+     omabot bandeja limpiar\n\
      omabot bandeja posponer CANAL [MINUTOS]\n\
      omabot bandeja archivar CANAL\n\
      omabot bandeja despertar CANAL\n\
@@ -22,6 +24,8 @@ Ejemplos:\n\
   omabot bandeja archivar general\n\
   omabot bandeja despertar general\n\
   omabot bandeja leido general\n\
+  omabot bandeja descartar task_failed:ID:GENERACIÓN:INTENTO\n\
+  omabot bandeja limpiar\n\
 Usa -h o --help tras bandeja o cualquier subcomando para ver esta ayuda.";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -40,6 +44,10 @@ enum Action<'a> {
     MarkRead {
         channel: &'a str,
     },
+    Dismiss {
+        key: &'a str,
+    },
+    Clear,
     Help,
 }
 
@@ -52,6 +60,19 @@ fn parse(args: &[String]) -> Result<Action<'_>, &'static str> {
             Ok(Action::Help)
         } else {
             Err("uso inválido; consulta omabot bandeja --help")
+        };
+    }
+    if verb == "limpiar" {
+        return if rest.is_empty() {
+            Ok(Action::Clear)
+        } else {
+            Err("uso inválido; consulta omabot bandeja --help")
+        };
+    }
+    if verb == "descartar" {
+        return match rest {
+            [key] if !key.is_empty() => Ok(Action::Dismiss { key }),
+            _ => Err("indica el ID exacto del aviso; consulta omabot bandeja --help"),
         };
     }
     let (subcommand, params) = match verb.as_str() {
@@ -142,7 +163,26 @@ pub fn cmd_inbox(args: &[String]) -> Res<()> {
         } => run_snooze(channel, minutes, archive),
         Action::Wake { channel } => run_wake(channel),
         Action::MarkRead { channel } => run_mark_read(channel),
+        Action::Dismiss { key } => {
+            run_attention_action(Request::DismissAttention { key: key.into() })
+        }
+        Action::Clear => run_attention_action(Request::ClearAttention),
         Action::List { json } => run_list(json),
+    }
+}
+
+fn run_attention_action(request: Request) -> Res<()> {
+    let mut c = Conn::open()?;
+    match c.request(request)? {
+        Reply::Attention { items, .. } => {
+            println!("Bandeja actualizada: {} avisos restantes.", items.len());
+            Ok(())
+        }
+        Reply::AttentionCleared { keys } => {
+            println!("Avisos descartados: {}.", keys.len());
+            Ok(())
+        }
+        other => Err(unexpected(&other)),
     }
 }
 
@@ -423,6 +463,21 @@ mod tests {
             parse(&a(&["read", "general"])),
             Ok(Action::MarkRead { channel: "general" })
         );
+    }
+
+    #[test]
+    fn parses_attention_dismiss_and_clear() {
+        assert_eq!(
+            parse(&a(&["descartar", "task_failed:abc:123"])),
+            Ok(Action::Dismiss {
+                key: "task_failed:abc:123"
+            })
+        );
+        assert_eq!(parse(&a(&["limpiar"])), Ok(Action::Clear));
+        assert!(parse(&a(&["descartar"])).is_err());
+        assert!(parse(&a(&["limpiar", "extra"])).is_err());
+        assert!(HELP.contains("omabot bandeja descartar ID"));
+        assert!(HELP.contains("omabot bandeja limpiar"));
     }
 
     #[test]

@@ -284,8 +284,12 @@ Una línea JSON por mensaje.
 - Merge: `merge_readiness {task_id}` → `merge_readiness {readiness}` y `approve_merge {task_id,
   head_sha}` → `merge_approved {approval}`; solo desde un cliente humano presentado (ver
   [PR listo y aprobación del merge](#pr-listo-y-aprobación-del-merge-68-82-53)).
-- Bandeja: `attention` → `attention {count, items, unread, snoozes?}`, `dismiss_attention {key}`
-  → `attention {…}` (no desde el puente de los bots ni sin presentarse) y `mark_read {channel, message_id?}` → `unread {unread}` (ver [Bandeja «Te necesita»](#bandeja-te-necesita-83)).
+- Bandeja: `attention` → `attention {count, items, unread, snoozes?}`, `dismiss_attention {key}`,
+  `clear_attention` → `attention_cleared {keys}` (sin PR listos) y `restore_attention {keys}` →
+  `attention {…}`. Los descartes informativos se guardan en el daemon; las preguntas y
+  aprobaciones quedan fuera. Solo clientes de la persona verificados pueden usarlos, nunca el
+  puente MCP. `mark_read {channel, message_id?}` → `unread {unread}` (ver
+  [Bandeja «Te necesita»](#bandeja-te-necesita-83)).
 - Esfuerzo y configuración de las CLI (#370, #372): `send_message {…, effort?}` (solo para ese
   turno); `Bot.effort` y `Bot.personal_config`, editables con `create_bot`/`update_bot`. Ver
   [Motores](#motores).
@@ -3432,7 +3436,7 @@ y que ningún bot fusiona.
 
 ### Diagnóstico e informes de fallo
 
-`omabot doctor [--json]` (#26) da una lista de comprobaciones (`DoctorReport`, formato estable
+`omabot doctor [--json] [--detalle]` (#26) da una lista de comprobaciones (`DoctorReport`, formato estable
 con `schema_version`), cada una con `id`, estado (`ok`, `warning`, `failed`, `unavailable`),
 `critical`, detalle y sugerencia. Si falla alguna crítica, `ok` es `false` y la CLI sale con 1.
 La CLI mira el socket (`daemon`), la versión de protocolo (`protocol`), si daemon y CLI son la
@@ -3467,6 +3471,19 @@ El resto lo hace el daemon con la petición `doctor` (`crates/omabotd/src/doctor
   mantiene despierto el equipo (ver [Mantener despierto el equipo](#mantener-despierto-el-equipo-386)).
 
 Todo texto de fuera pasa por la redacción del hub y el directorio personal sale como `~`.
+
+La salida empieza por una conclusión (#245): «Listo para usar» o «Falta un paso», con el primer
+bloqueo y dónde resolverlo. Mira, por orden, el daemon, los datos y la base, y el motor del bot
+principal. Si ese motor guarda una clave, un fallo del llavero va antes que pedirla o probarla.
+Una sesión o una conexión sin comprobar cuenta como paso pendiente, nunca como lista. Si es lo
+único pendiente y la CLI no permite comprobarla (Grok, Hermes o ACP), el título es «Casi listo»,
+con `ready` a `false`. Los motores que no usa el bot principal, las forjas y `omabot://` no bloquean: se quedan en el
+detalle. La conclusión no cambia `ok` ni el código de salida. Las cuentas de forja sin verificar
+salen en una sola línea; `--detalle` las muestra una a una.
+
+`--json` conserva sus campos y añade dos opcionales: `front_engine` (motor del bot principal,
+según el catálogo ya sondeado, sin direcciones ni claves; falta con un daemon anterior) y
+`conclusion` (`ready`, `title`, `detail` y, si aplican, `next_step`, `guide` y `blocker`).
 
 `omabot bugreport` (#27) pide `bug_report`: versiones, esquema, motor por defecto, las últimas
 `log_lines` del log (archivos o `journalctl`, según el destino abierto; 200 por defecto, 2000

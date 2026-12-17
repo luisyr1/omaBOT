@@ -44,7 +44,7 @@
 {/snippet}
 
 <div class="bar">
-  <span>Árbol del worktree · solo lectura</span>
+  <span>Árbol de la carpeta de trabajo · solo lectura</span>
   <button class="btn" disabled={loading || !store.connected} onclick={() => load(taskId)}>Recargar</button>
 </div>
 {#if error}
@@ -52,10 +52,10 @@
 {:else if loading && !paths.length}
   <p>Cargando los ficheros…</p>
 {:else if !tree.length}
-  <p>Sin ficheros en el worktree.</p>
+  <p>Sin ficheros en la carpeta de trabajo.</p>
 {:else}
   {#if truncated}<p>Lista parcial. Se alcanzó el límite de ficheros.</p>{/if}
-  <div class="tree" aria-label="Ficheros del worktree">{@render branch(tree)}</div>
+  <div class="tree" aria-label="Ficheros de la carpeta de trabajo">{@render branch(tree)}</div>
 {/if}
 
 <style>

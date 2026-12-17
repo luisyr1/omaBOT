@@ -32,7 +32,7 @@ test('Tareas distingue carga, error y vacío, y explica cuándo un PR necesita d
     assert.doesNotMatch(loading, /Todavía no hay tareas/);
 
     const offline = renderState('loading', [], false);
-    assert.match(offline, /Conéctate con el daemon/);
+    assert.match(offline, /Conéctate con el servicio de omaBOT/);
     assert.doesNotMatch(offline, /Cargando las tareas del equipo/);
 
     const error = renderState('error');
@@ -48,7 +48,7 @@ test('Tareas distingue carga, error y vacío, y explica cuándo un PR necesita d
       id: 'tarea-ficticia', title: 'Revisar el PR', state: 'awaiting_merge',
       created_at_ms: 1, updated_at_ms: 1,
     }]);
-    assert.match(pr, /El PR está listo; te toca decidir si se fusiona\./);
+    assert.match(pr, /El PR está listo; te toca decidir si se integra\./);
   } finally {
     await vite.close();
   }

@@ -24,6 +24,7 @@ pub(crate) async fn probe(path: &Path) -> Result<Fs, String> {
             return Err("la ruta no existe".into());
         }
     }
+    #[cfg(target_os = "linux")]
     let out = crate::doctor::run_command(
         Path::new("df"),
         &[
@@ -35,10 +36,56 @@ pub(crate) async fn probe(path: &Path) -> Result<Fs, String> {
     )
     .await
     .map_err(|e| format!("df: {e}"))?;
-    parse_df(&out).ok_or_else(|| "df: salida inesperada".to_owned())
+    #[cfg(target_os = "linux")]
+    let parsed = parse_df(&out);
+    // El `df` de macOS no tiene `--output` ni `-B1`: formato POSIX en KiB.
+    #[cfg(not(target_os = "linux"))]
+    let out = crate::doctor::run_command(
+        Path::new("df"),
+        &[
+            "-P".as_ref(),
+            "-k".as_ref(),
+            "--".as_ref(),
+            path.as_os_str(),
+        ],
+    )
+    .await
+    .map_err(|e| format!("df: {e}"))?;
+    #[cfg(not(target_os = "linux"))]
+    let parsed = parse_df_posix(&out);
+    parsed.ok_or_else(|| "df: salida inesperada".to_owned())
+}
+
+/// `df -P -k`: cabecera y una línea con dispositivo, bloques de 1 KiB, usados,
+/// disponibles, capacidad (`NN%`) y punto de montaje. El dispositivo y el montaje
+/// pueden llevar espacios (`map auto_home`): se cuenta desde la capacidad.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub(crate) fn parse_df_posix(output: &[u8]) -> Option<Fs> {
+    let text = std::str::from_utf8(output).ok()?;
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    lines.next()?;
+    let line = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    let capacity = parts.iter().enumerate().skip(4).find_map(|(i, p)| {
+        let digits = p.strip_suffix('%')?;
+        (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(i)
+    })?;
+    let kib = |s: &str| s.parse::<u64>().ok()?.checked_mul(1024);
+    let total = kib(parts[capacity - 3])?;
+    let free = kib(parts[capacity - 1])?;
+    let mount = &parts[capacity + 1..];
+    Some(Fs {
+        mount: (!mount.is_empty()).then(|| mount.join(" ")),
+        total,
+        free,
+    })
 }
 
 /// `df --output=size,avail,target -B1`: cabecera y una línea.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn parse_df(output: &[u8]) -> Option<Fs> {
     let text = std::str::from_utf8(output).ok()?;
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
@@ -162,6 +209,27 @@ mod tests {
         );
         assert_eq!(parse_df(b"cabecera\n"), None);
         assert_eq!(parse_df(b"cabecera\n1 2 /\n3 4 /\n"), None);
+    }
+
+    #[test]
+    fn parses_posix_df_output() {
+        let out = b"Filesystem 1024-blocks Used Available Capacity Mounted on\n\
+                    map auto_home 100 40 60 40% /System/Volumes/Data/home\n";
+        assert_eq!(
+            parse_df_posix(out),
+            Some(Fs {
+                mount: Some("/System/Volumes/Data/home".into()),
+                total: 102_400,
+                free: 61_440,
+            })
+        );
+        let spaced = b"cabecera\n/dev/disk1 1000 1 999 1% /Volumes/Mi disco\n";
+        assert_eq!(
+            parse_df_posix(spaced).unwrap().mount.as_deref(),
+            Some("/Volumes/Mi disco")
+        );
+        assert_eq!(parse_df_posix(b"cabecera\n"), None);
+        assert_eq!(parse_df_posix(b"cabecera\n/dev/x 1 2 3 /\n"), None);
     }
 
     #[tokio::test]

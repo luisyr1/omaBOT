@@ -57,6 +57,7 @@ impl Tag {
         )
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn parse(value: &str) -> Option<Self> {
         let mut parts = value.trim().splitn(5, ':');
         if parts.next()? != TAG_VERSION {
@@ -131,7 +132,7 @@ pub(crate) fn probe(pid: u32, instance: &str) -> Option<Found> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn wait_for_tagged_sleep(child: &mut std::process::Child, instance: &str) {
     // spawn puede devolver el PID antes de que /proc exponga el entorno del exec.
     // El test necesita observar el sleep etiquetado, no solo el hijo del lanzador.
@@ -210,6 +211,7 @@ fn probe_with(pid: u32, instance: &str, boot_ms: Option<i64>) -> Option<Found> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct Stat {
     state: char,
     ppid: u32,
@@ -219,6 +221,7 @@ struct Stat {
 
 /// `/proc/<pid>/stat`: el nombre va entre paréntesis y puede llevar espacios, así que se
 /// cuenta desde el último `)`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_stat(text: &str) -> Option<Stat> {
     let (_, rest) = text.rsplit_once(')')?;
     let f: Vec<&str> = rest.split_whitespace().collect();

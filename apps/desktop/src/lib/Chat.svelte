@@ -618,6 +618,10 @@
     }
   }
 
+  // Ruta completa: recién instalado, la terminal puede no tener aún ~/.local/bin en PATH.
+  const INSTALL_SERVICE = '"$HOME/.local/bin/omabot" service install';
+  const START_SERVICE = '"$HOME/.local/bin/omabot" service enable --ahora';
+
   async function copyStartCommand(command: string) {
     try {
       await navigator.clipboard.writeText(command);
@@ -1433,14 +1437,14 @@
               <p class="offline-title" role="status">omaBOT no puede responder todavía.</p>
               <p>Inicia el servicio de omaBOT y vuelve a comprobar. Cuando arranque, la conexión se recuperará sola.</p>
               <div class="offline-command">
-                <p>Si aún no instalaste el servicio, copia esta orden:</p>
-                <code>omabot service install</code>
-                <button type="button" class="qlink" aria-label="Copiar orden para instalar el servicio" onclick={() => void copyStartCommand('omabot service install')}>Copiar orden</button>
+                <p>Si aún no instalaste el servicio, copia esta orden y pégala en una terminal:</p>
+                <code>{INSTALL_SERVICE}</code>
+                <button type="button" class="qlink" aria-label="Copiar orden para instalar el servicio" onclick={() => void copyStartCommand(INSTALL_SERVICE)}>Copiar orden</button>
               </div>
               <div class="offline-command">
                 <p>Después, para iniciarlo ahora:</p>
-                <code>omabot service enable --ahora</code>
-                <button type="button" class="qlink" aria-label="Copiar orden para iniciar omaBOT ahora" onclick={() => void copyStartCommand('omabot service enable --ahora')}>Copiar orden</button>
+                <code>{START_SERVICE}</code>
+                <button type="button" class="qlink" aria-label="Copiar orden para iniciar omaBOT ahora" onclick={() => void copyStartCommand(START_SERVICE)}>Copiar orden</button>
               </div>
               <button type="button" class="btn retry-connection" disabled={connectionBusy} onclick={() => void retryConnection()}>
                 {connectionBusy ? 'Comprobando…' : 'Comprobar conexión'}

@@ -84,6 +84,54 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
+/// Tarea local revisada a partir de un acuerdo de un acta.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MinutesTaskDraft {
+    /// Texto citado normalizado y ordinal entre citas idénticas.
+    pub fragment: String,
+    pub excerpt: String,
+    pub location: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub created_by_bot_id: Option<BotId>,
+}
+
+/// Diferencia de una propuesta frente a la última versión importada de la misma fuente.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MinutesTaskChange {
+    pub fragment: String,
+    pub previous_description: Option<String>,
+    pub previous_title: Option<String>,
+    pub description: Option<String>,
+    pub title: String,
+    pub task: Task,
+}
+
+/// Cita y tarea conservadas para una versión concreta de un acta.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MinutesTaskLink {
+    pub fragment: String,
+    pub excerpt: String,
+    pub location: String,
+    pub task_id: TaskId,
+    pub title: String,
+    pub description: Option<String>,
+}
+
+/// Resultado atómico de importar una versión de un acta.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MinutesImportResult {
+    /// Tareas enlazadas a esta versión; los acuerdos idénticos reutilizan la tarea anterior.
+    pub tasks: Vec<Task>,
+    /// Solo las tareas insertadas por esta importación.
+    pub created: Vec<Task>,
+    /// Acuerdos nuevos o corregidos respecto a la versión anterior.
+    pub changes: Vec<MinutesTaskChange>,
+    /// Fragmentos de la versión anterior que ya no están seleccionados en esta versión.
+    pub removed_fragments: Vec<String>,
+    pub already_imported: bool,
+}
+
 impl StoreError {
     /// La operación puede volver a intentarse tras ceder el acceso a SQLite.
     pub fn is_sqlite_contention(&self) -> bool {
@@ -1591,6 +1639,171 @@ impl Store {
 impl Store {
     // ───────────────────────────── Tareas ─────────────────────────────
 
+    /// Importa acuerdos revisados y sus tareas en una sola transacción. La clave única del
+    /// esquema hace idempotente una fuente/versión incluso si dos importaciones concurren.
+    pub fn import_minutes_tasks(
+        &self,
+        source: &str,
+        version: &str,
+        drafts: &[MinutesTaskDraft],
+    ) -> Result<MinutesImportResult> {
+        if source.trim().is_empty() || version.trim().is_empty() {
+            return Err(StoreError::Conflict(
+                "la fuente y la versión son obligatorias".into(),
+            ));
+        }
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let imported: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM minutes_imports WHERE source = ?1 AND version = ?2)",
+            params![source, version],
+            |r| r.get(0),
+        )?;
+        if imported {
+            let tasks = linked_minutes_tasks(&tx, source, version)?;
+            tx.commit()?;
+            return Ok(MinutesImportResult {
+                tasks,
+                created: Vec::new(),
+                changes: Vec::new(),
+                removed_fragments: Vec::new(),
+                already_imported: true,
+            });
+        }
+
+        let previous_version: Option<String> = tx
+            .query_row(
+                "SELECT version FROM minutes_imports WHERE source = ?1 ORDER BY id DESC LIMIT 1",
+                [source],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let previous_version_links = previous_version
+            .as_deref()
+            .map(|v| minutes_link_rows(&tx, source, v))
+            .transpose()?
+            .unwrap_or_default();
+        let historical_links = minutes_latest_links(&tx, source)?;
+        let mut historical = std::collections::HashMap::new();
+        let mut historical_by_excerpt =
+            std::collections::HashMap::<String, Vec<MinutesTaskLink>>::new();
+        for link in historical_links {
+            historical.insert(link.fragment.clone(), link.clone());
+            historical_by_excerpt
+                .entry(normalize_minutes_excerpt(&link.excerpt))
+                .or_default()
+                .push(link);
+        }
+        let drafts = reconcile_minutes_drafts(drafts, &historical_by_excerpt);
+        let mut seen = std::collections::HashSet::new();
+        if drafts
+            .iter()
+            .any(|draft| draft.fragment.trim().is_empty() || !seen.insert(draft.fragment.clone()))
+        {
+            return Err(StoreError::Conflict(
+                "cada acuerdo necesita un fragmento único".into(),
+            ));
+        }
+        tx.execute(
+            "INSERT INTO minutes_imports (source, version, created_at_ms) VALUES (?1, ?2, ?3)",
+            params![source, version, now_ms()],
+        )?;
+
+        let mut tasks = Vec::with_capacity(drafts.len());
+        let mut created = Vec::new();
+        let mut changes = Vec::new();
+        for draft in drafts {
+            let title = draft.title.trim();
+            if title.is_empty() {
+                return Err(StoreError::Conflict("el acuerdo necesita título".into()));
+            }
+            let prior = historical.get(&draft.fragment);
+            let task = if let Some(previous) = prior {
+                self.get_task(previous.task_id)?.ok_or_else(|| {
+                    StoreError::Corrupt("falta la tarea enlazada a un acta".into())
+                })?
+            } else {
+                let at = now_ms();
+                let task = Task {
+                    id: Uuid::now_v7(),
+                    title: title.to_owned(),
+                    description: draft.description.clone(),
+                    state: TaskState::Pending,
+                    repo: None,
+                    issue_number: None,
+                    assigned_bot_id: None,
+                    worktree_path: None,
+                    branch: None,
+                    pr_number: None,
+                    head_sha: None,
+                    created_by_bot_id: draft.created_by_bot_id,
+                    created_at_ms: at,
+                    updated_at_ms: at,
+                    waiting_for_check: None,
+                    note: None,
+                };
+                let mut values = task_params(&task)?;
+                values.truncate(TASK_INSERT_COLUMNS);
+                tx.execute(
+                    &format!("INSERT INTO tasks ({TASK_INSERT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"),
+                    rusqlite::params_from_iter(values),
+                )?;
+                created.push(task.clone());
+                task
+            };
+            if let Some(previous) = prior
+                && (previous.title != title || previous.description != draft.description)
+            {
+                changes.push(MinutesTaskChange {
+                    fragment: draft.fragment.clone(),
+                    previous_description: previous.description.clone(),
+                    previous_title: Some(previous.title.clone()),
+                    description: draft.description.clone(),
+                    title: title.to_owned(),
+                    task: task.clone(),
+                });
+            }
+            tx.execute(
+                "INSERT INTO minutes_task_links
+                 (source, version, fragment, excerpt, location, task_id, title, description)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    source,
+                    version,
+                    draft.fragment,
+                    draft.excerpt,
+                    draft.location,
+                    task.id.to_string(),
+                    title,
+                    draft.description
+                ],
+            )?;
+            tasks.push(task);
+        }
+        let removed_fragments = previous_version_links
+            .keys()
+            .filter(|fragment| !seen.contains(*fragment))
+            .cloned()
+            .collect();
+        tx.commit()?;
+        Ok(MinutesImportResult {
+            tasks,
+            created,
+            changes,
+            removed_fragments,
+            already_imported: false,
+        })
+    }
+
+    /// Devuelve las citas que vincula una versión importada.
+    pub fn minutes_task_links(&self, source: &str, version: &str) -> Result<Vec<MinutesTaskLink>> {
+        Ok(minutes_link_rows(&self.conn, source, version)?
+            .into_values()
+            .collect())
+    }
+
     /// Guarda una tarea nueva tal cual (el llamante valida los datos). La nota de progreso
     /// (#363) no se guarda al crear: llega después con [`Store::update_task`]. Así sirve
     /// también sobre esquemas anteriores a la migración 0040 (tests de migraciones).
@@ -1662,6 +1875,18 @@ impl Store {
             )
             .optional()?
             .transpose()
+    }
+
+    /// Generación persistente del incidente de fallo actual de una tarea.
+    pub fn task_failure_generation(&self, id: TaskId) -> Result<Option<i64>> {
+        self.conn
+            .query_row(
+                "SELECT generation FROM task_failure_incidents WHERE task_id = ?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     /// Tareas de la más reciente a la más antigua, con filtros opcionales.
@@ -3201,6 +3426,19 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Restaura claves descartadas, devolviendo las que sí estaban marcadas.
+    pub fn restore_attention(&self, keys: &[String]) -> Result<Vec<String>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut restored = Vec::new();
+        for key in keys {
+            if tx.execute("DELETE FROM attention_dismissals WHERE key = ?1", [key])? > 0 {
+                restored.push(key.clone());
+            }
+        }
+        tx.commit()?;
+        Ok(restored)
+    }
+
     /// Claves de la bandeja quitadas a mano.
     pub fn attention_dismissals(&self) -> Result<std::collections::HashSet<String>> {
         let mut st = self
@@ -3577,6 +3815,178 @@ const TASK_INSERT_COLS: &str = "id, title, description, state, repo, issue_numbe
                                 assigned_bot_id, worktree_path, branch, pr_number, head_sha, \
                                 created_by_bot_id, created_at_ms, updated_at_ms";
 const TASK_INSERT_COLUMNS: usize = 14;
+
+fn linked_minutes_tasks(conn: &Connection, source: &str, version: &str) -> Result<Vec<Task>> {
+    let mut statement = conn.prepare(
+        "SELECT tasks.id, tasks.title, tasks.description, tasks.state, tasks.repo,
+                tasks.issue_number, tasks.assigned_bot_id, tasks.worktree_path, tasks.branch,
+                tasks.pr_number, tasks.head_sha, tasks.created_by_bot_id, tasks.created_at_ms,
+                tasks.updated_at_ms, tasks.note
+         FROM minutes_task_links AS links
+         JOIN tasks ON tasks.id = links.task_id
+         WHERE links.source = ?1 AND links.version = ?2 ORDER BY links.rowid",
+    )?;
+    let rows = statement.query_map(params![source, version], task_from_row)?;
+    rows.map(|row| row?).collect()
+}
+
+type MinutesLinks = std::collections::HashMap<String, MinutesTaskLink>;
+
+fn minutes_link_from_row(row: &rusqlite::Row<'_>) -> RowResult<MinutesTaskLink> {
+    let task_id: String = row.get(3)?;
+    Ok((|| {
+        Ok(MinutesTaskLink {
+            fragment: row.get(0)?,
+            excerpt: row.get(1)?,
+            location: row.get(2)?,
+            task_id: parse_uuid(&task_id)?,
+            title: row.get(4)?,
+            description: row.get(5)?,
+        })
+    })())
+}
+
+fn minutes_link_rows(conn: &Connection, source: &str, version: &str) -> Result<MinutesLinks> {
+    let mut statement = conn.prepare(
+        "SELECT fragment, excerpt, location, task_id, title, description FROM minutes_task_links
+         WHERE source = ?1 AND version = ?2",
+    )?;
+    let rows = statement.query_map(params![source, version], minutes_link_from_row)?;
+    let mut links = std::collections::HashMap::new();
+    for row in rows {
+        let link = row??;
+        links.insert(link.fragment.clone(), link);
+    }
+    Ok(links)
+}
+
+fn minutes_latest_links(conn: &Connection, source: &str) -> Result<Vec<MinutesTaskLink>> {
+    let mut statement = conn.prepare(
+        "SELECT links.fragment, links.excerpt, links.location, links.task_id,
+                links.title, links.description
+         FROM minutes_task_links AS links
+         JOIN minutes_imports AS imports
+           ON imports.source = links.source AND imports.version = links.version
+         WHERE links.source = ?1 ORDER BY imports.id DESC, links.rowid ASC",
+    )?;
+    let rows = statement.query_map([source], minutes_link_from_row)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut links = Vec::new();
+    for row in rows {
+        let link = row??;
+        if seen.insert(link.fragment.clone()) {
+            links.push(link);
+        }
+    }
+    Ok(links)
+}
+
+fn normalize_minutes_excerpt(excerpt: &str) -> String {
+    excerpt
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn reconcile_minutes_drafts(
+    drafts: &[MinutesTaskDraft],
+    previous_by_excerpt: &std::collections::HashMap<String, Vec<MinutesTaskLink>>,
+) -> Vec<MinutesTaskDraft> {
+    let mut reconciled = drafts.to_vec();
+    let mut groups = std::collections::HashMap::<String, Vec<usize>>::new();
+    for (index, draft) in drafts.iter().enumerate() {
+        groups
+            .entry(normalize_minutes_excerpt(&draft.excerpt))
+            .or_default()
+            .push(index);
+    }
+
+    for (excerpt, current_indices) in groups {
+        let Some(previous) = previous_by_excerpt.get(&excerpt) else {
+            continue;
+        };
+        let mut used_previous = vec![false; previous.len()];
+        let mut paired_current = vec![false; current_indices.len()];
+
+        // Primero mantenemos las identidades cuyo título sigue igual.
+        for (current_position, draft_index) in current_indices.iter().enumerate() {
+            let title = drafts[*draft_index].title.trim();
+            if let Some((previous_index, link)) = previous
+                .iter()
+                .enumerate()
+                .find(|(index, link)| !used_previous[*index] && link.title == title)
+            {
+                reconciled[*draft_index].fragment = link.fragment.clone();
+                used_previous[previous_index] = true;
+                paired_current[current_position] = true;
+            }
+        }
+
+        // Los acuerdos restantes se emparejan por orden, sin reutilizar un vínculo.
+        for (current_position, draft_index) in current_indices.iter().enumerate() {
+            if paired_current[current_position] {
+                continue;
+            }
+            if let Some((previous_index, link)) = previous
+                .iter()
+                .enumerate()
+                .find(|(index, _)| !used_previous[*index])
+            {
+                reconciled[*draft_index].fragment = link.fragment.clone();
+                used_previous[previous_index] = true;
+                paired_current[current_position] = true;
+            }
+        }
+
+        // Los nuevos acuerdos conservan una clave inédita aunque su ordinal de título
+        // coincida con un vínculo histórico que se acaba de reutilizar.
+        let historical_fragments: std::collections::HashSet<_> =
+            previous.iter().map(|link| link.fragment.as_str()).collect();
+        let mut final_fragments = std::collections::HashSet::new();
+        for (position, draft_index) in current_indices.iter().enumerate() {
+            if paired_current[position] {
+                final_fragments.insert(reconciled[*draft_index].fragment.clone());
+            }
+        }
+        let mut next_ordinal = previous
+            .iter()
+            .filter_map(|link| link.fragment.rsplit(':').next()?.parse::<usize>().ok())
+            .chain(current_indices.iter().filter_map(|index| {
+                drafts[*index]
+                    .fragment
+                    .rsplit(':')
+                    .next()?
+                    .parse::<usize>()
+                    .ok()
+            }))
+            .max()
+            .unwrap_or(0)
+            + 1;
+        for (position, draft_index) in current_indices.iter().enumerate() {
+            if paired_current[position] {
+                continue;
+            }
+            let mut fragment = reconciled[*draft_index].fragment.clone();
+            if historical_fragments.contains(fragment.as_str())
+                || final_fragments.contains(&fragment)
+            {
+                loop {
+                    fragment = format!("{}:{excerpt}:{next_ordinal}", excerpt.len());
+                    next_ordinal += 1;
+                    if !historical_fragments.contains(fragment.as_str())
+                        && !final_fragments.contains(&fragment)
+                    {
+                        break;
+                    }
+                }
+                reconciled[*draft_index].fragment = fragment.clone();
+            }
+            final_fragments.insert(fragment);
+        }
+    }
+    reconciled
+}
 
 const DISPATCH_COLS: &str = "id, task_id, bot_id, dispatched_by, attempt, state, summary, next, \
                              turn_id, reminded, started_at_ms, ended_at_ms, kind, \
@@ -5665,6 +6075,18 @@ mod tests {
     }
 
     #[test]
+    fn attention_dismissals_can_be_restored_by_exact_key() {
+        let s = Store::open_in_memory().unwrap();
+        assert!(s.dismiss_attention("task_failed:t:1", 10).unwrap());
+        assert_eq!(
+            s.restore_attention(&["task_failed:t:1".into(), "unknown".into()])
+                .unwrap(),
+            ["task_failed:t:1"]
+        );
+        assert!(s.attention_dismissals().unwrap().is_empty());
+    }
+
+    #[test]
     fn read_marks_count_bot_messages_and_never_go_back() {
         let s = Store::open_in_memory().unwrap();
         let ch = s
@@ -6579,5 +7001,154 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1, "{hits:?}");
         drop(s);
+    }
+
+    fn minutes_draft(fragment: &str, title: &str) -> MinutesTaskDraft {
+        MinutesTaskDraft {
+            fragment: fragment.into(),
+            excerpt: fragment.into(),
+            location: "lineas:1-1".into(),
+            title: title.into(),
+            description: Some(format!("Fuente: reunión ficticia\nFragmento: {fragment}")),
+            created_by_bot_id: None,
+        }
+    }
+
+    #[test]
+    fn minutes_import_is_idempotent_and_new_version_creates_only_changes() {
+        let s = Store::open_in_memory().unwrap();
+        let first = vec![
+            minutes_draft("líneas:4-4:Publicar el informe", "Publicar el informe"),
+            minutes_draft(
+                "líneas:8-8:Revisar el presupuesto",
+                "Revisar el presupuesto",
+            ),
+        ];
+        let imported = s
+            .import_minutes_tasks("reunion-ficticia.txt", "v1", &first)
+            .unwrap();
+        assert_eq!(imported.created.len(), 2);
+        assert_eq!(imported.tasks.len(), 2);
+        assert!(imported.changes.is_empty());
+
+        // Repetir la versión no crea tareas, aunque el borrador local haya cambiado.
+        let repeated = s
+            .import_minutes_tasks(
+                "reunion-ficticia.txt",
+                "v1",
+                &[minutes_draft(
+                    "líneas:4-4:Publicar el informe",
+                    "Texto corregido",
+                )],
+            )
+            .unwrap();
+        assert!(repeated.already_imported);
+        assert_eq!(repeated.created.len(), 0);
+        assert_eq!(repeated.tasks, imported.tasks);
+
+        let second = s
+            .import_minutes_tasks(
+                "reunion-ficticia.txt",
+                "v2",
+                &[
+                    first[0].clone(),
+                    minutes_draft(
+                        "líneas:8-8:Revisar el presupuesto",
+                        "Revisar el presupuesto nuevo",
+                    ),
+                ],
+            )
+            .unwrap();
+        assert!(second.created.is_empty());
+        assert_eq!(second.changes.len(), 1);
+        assert_eq!(
+            second.changes[0].previous_title.as_deref(),
+            Some("Revisar el presupuesto")
+        );
+        assert_eq!(second.changes[0].title, "Revisar el presupuesto nuevo");
+        assert_eq!(second.changes[0].task.title, "Revisar el presupuesto");
+        assert_eq!(second.tasks[0].id, imported.tasks[0].id);
+        assert_eq!(second.tasks[1].id, imported.tasks[1].id);
+        let total: i64 = s
+            .conn
+            .query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))
+            .unwrap();
+        let prior_links: i64 = s
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM minutes_task_links WHERE source = ?1 AND version = 'v1'",
+                ["reunion-ficticia.txt"],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(prior_links, 2);
+    }
+
+    #[test]
+    fn minutes_fragment_returning_after_an_empty_version_reuses_its_task() {
+        let s = Store::open_in_memory().unwrap();
+        let initial = minutes_draft("acuerdo corregido", "Tarea inicial");
+        let v1 = s
+            .import_minutes_tasks("reunion-ficticia.txt", "v1", std::slice::from_ref(&initial))
+            .unwrap();
+        let v2 = s
+            .import_minutes_tasks("reunion-ficticia.txt", "v2", &[])
+            .unwrap();
+        assert_eq!(v2.removed_fragments, vec!["acuerdo corregido"]);
+
+        let v3 = s
+            .import_minutes_tasks(
+                "reunion-ficticia.txt",
+                "v3",
+                &[minutes_draft("acuerdo corregido", "Tarea revisada")],
+            )
+            .unwrap();
+
+        assert!(v3.created.is_empty());
+        assert_eq!(v3.tasks[0].id, v1.tasks[0].id);
+        assert_eq!(v3.changes.len(), 1);
+        assert_eq!(
+            v3.changes[0].previous_title.as_deref(),
+            Some("Tarea inicial")
+        );
+    }
+
+    #[test]
+    fn importing_a_version_with_no_accepted_items_creates_no_task() {
+        let s = Store::open_in_memory().unwrap();
+        let result = s
+            .import_minutes_tasks("reunion-ficticia.txt", "v1", &[])
+            .unwrap();
+        assert!(result.tasks.is_empty());
+        let total: i64 = s
+            .conn
+            .query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total, 0);
+    }
+
+    #[test]
+    fn failed_minutes_import_rolls_back_tasks_and_provenance() {
+        let s = Store::open_in_memory().unwrap();
+        let result = s.import_minutes_tasks(
+            "reunion-ficticia.txt",
+            "v1",
+            &[
+                minutes_draft("líneas:4-4:Acuerdo", "Acuerdo"),
+                minutes_draft("líneas:8-8:Vacío", "  "),
+            ],
+        );
+        assert!(result.is_err());
+        let tasks: i64 = s
+            .conn
+            .query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))
+            .unwrap();
+        let imports: i64 = s
+            .conn
+            .query_row("SELECT COUNT(*) FROM minutes_imports", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tasks, 0);
+        assert_eq!(imports, 0);
     }
 }

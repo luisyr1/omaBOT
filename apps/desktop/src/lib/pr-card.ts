@@ -92,24 +92,24 @@ function ciBox(r: MergeReadiness | null): StatusBox {
   switch (r?.ci) {
     case 'success': {
       const detail = ciDetail(r.jobs, 'trabajos: sin datos');
-      return box('ok', 'CI en verde', detail.sub, detail.more, detail.moreLabel);
+      return box('ok', 'Comprobaciones en verde', detail.sub, detail.more, detail.moreLabel);
     }
     case 'pending': {
       const detail = ciDetail(r.jobs, 'aún no ha terminado');
-      return box('warn', 'CI en curso', detail.sub, detail.more, detail.moreLabel);
+      return box('warn', 'Comprobaciones en curso', detail.sub, detail.more, detail.moreLabel);
     }
     case 'failure': {
-      const detail = ciDetail(r.jobs, 'algún check ha fallado');
-      return box('bad', 'CI en rojo', detail.sub, detail.more, detail.moreLabel);
+      const detail = ciDetail(r.jobs, 'alguna comprobación ha fallado');
+      return box('bad', 'Comprobaciones en rojo', detail.sub, detail.more, detail.moreLabel);
     }
     case 'no_checks':
       {
-        const detail = r ? ciDetail(r.jobs, 'la forja no tiene checks para esta cabecera') : undefined;
-        return box('warn', 'Sin checks', detail?.sub ?? 'la forja no tiene checks para esta cabecera', detail?.more, detail?.moreLabel);
+        const detail = r ? ciDetail(r.jobs, 'el servidor no tiene comprobaciones para esta versión') : undefined;
+        return box('warn', 'Sin comprobaciones', detail?.sub ?? 'el servidor no tiene comprobaciones para esta versión', detail?.more, detail?.moreLabel);
       }
     default: {
       const detail = r ? ciDetail(r.jobs, 'sin datos') : undefined;
-      return box('none', 'CI', detail?.sub ?? NO_DATA, detail?.more, detail?.moreLabel);
+      return box('none', 'Comprobaciones', detail?.sub ?? NO_DATA, detail?.more, detail?.moreLabel);
     }
   }
 }
@@ -198,7 +198,7 @@ export function statusBoxes(r: MergeReadiness | null): StatusBox[] {
  * con su título. */
 export function compactChips(r: MergeReadiness | null): { text: string; tone: BoxTone }[] {
   const OK_TEXT: Record<StatusBox['id'], string> = {
-    ci: 'CI ✓',
+    ci: 'Comprobaciones ✓',
     review: 'Revisión ✓',
     conflicts: 'Sin conflictos ✓',
     limits: 'Sin limitaciones ✓',

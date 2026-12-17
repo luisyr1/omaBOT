@@ -39,6 +39,15 @@ su ruta. Si la nueva versión no arranca, recupera los programas anteriores cuan
 puede comprobar que el esquema no cambió. Si ya migró, la deja parada, indica
 dónde está la copia y cómo recuperarla. Nunca restaura la base automáticamente.
 
+Mientras cambia los programas, el instalador retiene los cerrojos del perfil. Antes de
+soltarlos para que arranque el servicio, deja en la carpeta de datos un recibo,
+`.omabot-install-check`, con la identidad de la instalación y la firma de la base. Si el
+perfil es nuevo, la carpeta se publica de una vez con su marca y ese recibo. Hasta que el
+servicio lo comprueba con el cerrojo tomado y lo retira, cualquier otro `omabotd` que use esa
+carpeta sale con «el perfil está reservado para la instalación acreditada», sin tomar
+cerrojos ni abrir o migrar la base. Si el servicio no llega a arrancar, el recibo se
+conserva: no lo borres y sigue «Si se interrumpe la instalación».
+
 Algunas distribuciones ajustan todos los servicios de usuario desde
 `/usr/lib/systemd/user/service.d/`; Fedora lo hace con `10-timeout-abort.conf`. El instalador admite
 los ficheros `.conf` que estén directamente en esa carpeta. Con cualquier otro ajuste, también los

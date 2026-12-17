@@ -122,6 +122,49 @@ pub(crate) fn git(dir: &Path) -> Command {
     crate::safegit::git(dir)
 }
 
+/// Comprueba que una base solicitada apunta a una rama publicada en `origin`.
+pub(crate) fn validate_origin_base(repo: &Path, base: Option<&str>) -> Result<(), String> {
+    let Some(base) = base.map(str::trim).filter(|base| !base.is_empty()) else {
+        return Ok(());
+    };
+    let mut remotes = git(repo);
+    remotes.arg("remote");
+    let remotes = run(remotes)?;
+    if !remotes.lines().any(|remote| remote == "origin") {
+        return Ok(());
+    }
+    let name = base.strip_prefix("origin/").unwrap_or(base);
+    let mut check_ref = git(repo);
+    check_ref.args(["check-ref-format", "--branch", name]);
+    if !check_ref
+        .output()
+        .map_err(|error| format!("no se pudo validar la base solicitada: {error}"))?
+        .status
+        .success()
+    {
+        return Err("el nombre de la base solicitada no es válido".into());
+    }
+    let reference = format!("refs/remotes/origin/{name}");
+    let mut command = git(repo);
+    command.args(["show-ref", "--verify", "--quiet", &reference]);
+    let output = command
+        .output()
+        .map_err(|error| format!("no se pudo consultar las referencias de origin: {error}"))?;
+    if output.status.success() {
+        Ok(())
+    } else if output.status.code() == Some(1) {
+        Err(
+            "la base solicitada no existe en origin; usa origin/main o publica antes esa rama"
+                .into(),
+        )
+    } else {
+        Err(format!(
+            "no se pudieron consultar las referencias de origin: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
 /// Directorios administrativos canónicos de una copia de Git.
 pub(crate) fn checkout_query_deadline() -> Deadline {
     Deadline::now() + Duration::from_secs(3)
@@ -962,6 +1005,45 @@ pub(crate) mod tests {
         ])
         .args(args);
         run(c).unwrap()
+    }
+
+    #[test]
+    fn validates_requested_base_against_origin_refs() {
+        let repo = Repo::new();
+        let remote = tempfile::tempdir().unwrap();
+        git_in(remote.path(), &["init", "-q", "--bare"]);
+        git_in(
+            repo.path(),
+            &["remote", "add", "origin", remote.path().to_str().unwrap()],
+        );
+        git_in(repo.path(), &["push", "-q", "origin", "main"]);
+        git_in(repo.path(), &["fetch", "-q", "origin", "main"]);
+
+        assert_eq!(validate_origin_base(repo.path(), Some("main")), Ok(()));
+        assert_eq!(
+            validate_origin_base(repo.path(), Some("origin/main")),
+            Ok(())
+        );
+        assert_eq!(
+            validate_origin_base(repo.path(), Some("feature/missing")),
+            Err(
+                "la base solicitada no existe en origin; usa origin/main o publica antes esa rama"
+                    .into()
+            )
+        );
+        assert_eq!(
+            validate_origin_base(repo.path(), Some("feature/bad\n\u{1b}[31m")),
+            Err("el nombre de la base solicitada no es válido".into())
+        );
+    }
+
+    #[test]
+    fn accepts_requested_base_when_origin_is_not_configured() {
+        let repo = Repo::new();
+        assert_eq!(
+            validate_origin_base(repo.path(), Some("feature/local")),
+            Ok(())
+        );
     }
 
     fn reflink_supported(dir: &Path) -> bool {

@@ -81,7 +81,7 @@
     reviewBusy = false;
     api.approvalReview(id)
       .then((status) => { if (alive) review = status; })
-      .catch((err) => { if (alive) reviewError = `No se pudo leer el estado del juez de permisos: ${err}`; });
+      .catch((err) => { if (alive) reviewError = `No se pudo leer el estado de la revisión automática de permisos: ${err}`; });
     return () => { alive = false; };
   });
 
@@ -132,7 +132,7 @@
       const status = await api.setApprovalReview(id, !review.enabled);
       if (id === botId) review = status;
     } catch (err) {
-      if (id === botId) reviewError = `No se pudo cambiar el estado del juez de permisos: ${err}`;
+      if (id === botId) reviewError = `No se pudo cambiar el estado de la revisión automática de permisos: ${err}`;
     } finally {
       if (id === botId) reviewBusy = false;
     }
@@ -282,10 +282,10 @@
       Presupuesto compartido al consultar: {review.used_today} de {review.daily_limit} juicios usados hoy (UTC).
     </p>
     <button class="btn" type="button" disabled={reviewBusy} onclick={toggleReview}>
-      {review.enabled ? 'Desactivar juez de permisos' : 'Activar juez de permisos'}
+      {review.enabled ? 'Desactivar revisión automática de permisos' : 'Activar revisión automática de permisos'}
     </button>
   {:else if !reviewError}
-    <p class="hint">Leyendo el estado del juez de permisos…</p>
+    <p class="hint">Leyendo el estado de la revisión automática de permisos…</p>
   {/if}
   {#if reviewError}<p class="hint" role="alert">{reviewError}</p>{/if}
 </section>
@@ -295,7 +295,7 @@
     <p class="hint">{error ? '' : 'Leyendo sus permisos…'}</p>
   {:else}
     {#if developer}
-      <p class="hint">Añade los permisos de serie que falten. El conjunto se limita al worktree verificado de la tarea.</p>
+      <p class="hint">Añade los permisos de serie que falten. El conjunto se limita a la carpeta de trabajo verificada de la tarea.</p>
       <button type="button" class="btn"
         disabled={dirty || busy || !!draftText.trim() || !store.connected}
         onclick={applyDeveloperRules}>Aplicar reglas de programador</button>
@@ -336,7 +336,7 @@
               <small class="bad-text">Esta regla {bad}.</small>
             {/if}
             {#if typeof bad !== 'string' && bad.scope.startsWith('worktree:')}
-              <small class="hint">Solo en el worktree de la tarea.</small>
+              <small class="hint">Solo en la carpeta de trabajo de la tarea.</small>
             {/if}
             {#if r.note}
               <small class="note">{r.note}</small>

@@ -193,11 +193,18 @@ async fn scripted_tool_call(servers: &[crate::McpServer], call: &str) -> String 
 /// Lo que sigue a `/permiso ` al principio del prompt o, si no, al principio de alguna de sus
 /// líneas (p. ej. la instrucción dentro del aviso de una rutina).
 fn permission_spec(prompt: &str) -> Option<&str> {
+    let prompt = without_task_context(prompt);
     prompt.trim_start().strip_prefix("/permiso ").or_else(|| {
         prompt
             .lines()
             .find_map(|l| l.trim_start().strip_prefix("/permiso "))
     })
+}
+
+fn without_task_context(prompt: &str) -> &str {
+    prompt
+        .split_once("\n\n---\nContexto de tarea (generado por omaBOT):")
+        .map_or(prompt, |(message, _)| message)
 }
 
 async fn scripted_permission(servers: &[crate::McpServer], spec: &str) -> String {
@@ -287,6 +294,10 @@ fn waiting(prompt: &str) -> Option<(u64, bool)> {
         None => (p.strip_prefix("/espera")?, true),
     };
     Some((rest.trim().parse().ok()?, steerable))
+}
+
+fn command_prompt(prompt: &str) -> &str {
+    without_task_context(prompt).trim()
 }
 
 /// Turno de `/espera`: «trabajando», y espera a que pase el tiempo o a que lo dirijan.
@@ -404,6 +415,9 @@ impl Engine for FakeEngine {
         let context = context.map(str::to_owned);
         turn.prompt = message.to_owned();
         Box::pin(async move {
+            // Extrae una sola vez el texto original antes de interpretar cualquier orden.
+            let mut turn = turn;
+            turn.prompt = command_prompt(&turn.prompt).to_owned();
             let (tx, mut stream) = EngineStream::channel();
             let exit = stream.exit_guard();
             let wait = waiting(&turn.prompt);
@@ -421,7 +435,6 @@ impl Engine for FakeEngine {
                     }
                     return;
                 }
-                let mut turn = turn;
                 // La última línea `[fake] …` hace de guion (para guionizar avisos que escribe el
                 // daemon, como el de las rondas, desde RONDA.md).
                 if let Some(script) = turn
@@ -437,8 +450,8 @@ impl Engine for FakeEngine {
                         .session_id
                         .clone()
                         .unwrap_or_else(|| format!("fake-{}", uuid::Uuid::now_v7()));
-                    let fail = turn.prompt.trim_start().starts_with("/fail");
-                    if let Some(secs) = turn.prompt.trim_start().strip_prefix("/limite") {
+                    let fail = turn.prompt.starts_with("/fail");
+                    if let Some(secs) = turn.prompt.strip_prefix("/limite") {
                         let secs: u64 = secs.trim().parse().unwrap_or(0);
                         let events = [
                             EngineEvent::SessionStarted {
@@ -457,7 +470,7 @@ impl Engine for FakeEngine {
                         }
                         return;
                     }
-                    let command = turn.prompt.trim();
+                    let command = turn.prompt.as_str();
                     if let Some(message) = command.strip_prefix("/error-proveedor ") {
                         for event in crate::limits::error_events(message.to_owned()) {
                             if tx.send(event).await.is_err() {
@@ -826,6 +839,67 @@ mod tests {
             }
             other => panic!("esperaba Done, llegó {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn task_context_is_not_part_of_fake_commands_or_replies() {
+        let engine = FakeEngine::new();
+        let contextual = |message: &str| {
+            format!(
+                "{message}\n\n---\nContexto de tarea (generado por omaBOT):\ntask_id: completo\n---"
+            )
+        };
+        let done = |evs: Vec<EngineEvent>| match evs.last() {
+            Some(EngineEvent::Done { text, .. }) => text.clone(),
+            other => panic!("esperaba Done, llegó {other:?}"),
+        };
+
+        assert_eq!(
+            done(collect(&engine, &contextual("/say respuesta original")).await),
+            "respuesta original"
+        );
+        assert_eq!(
+            done(collect(&engine, &contextual("texto original")).await),
+            FakeEngine::reply_for("texto original")
+        );
+        let run = collect(&engine, &contextual("/run echo hola")).await;
+        assert!(run.iter().any(|event| matches!(
+            event,
+            EngineEvent::ToolResult { output, .. } if output == "$ echo hola\nhecho"
+        )));
+        let looped = collect(&engine, &contextual("/bucle 2 false")).await;
+        assert_eq!(
+            looped
+                .iter()
+                .filter(|event| matches!(event, EngineEvent::ToolUse { tool, detail } if tool == "fake_bash" && detail == "false"))
+                .count(),
+            2
+        );
+        assert_eq!(
+            done(collect(&engine, &contextual("/write note.txt original")).await),
+            "No puedo escribir note.txt: el turno no tiene permiso de escritura"
+        );
+        assert_eq!(
+            done(collect(&engine, &contextual("/tool buscar {} ")).await),
+            "Sin servidor MCP en este turno."
+        );
+        assert_eq!(
+            done(collect(&engine, &contextual("/espera-sordo 0")).await),
+            "trabajando. Hecho."
+        );
+        let rejected = collect(&engine, &contextual("/rechazo")).await;
+        assert!(
+            matches!(rejected.last(), Some(EngineEvent::Error(message)) if message == REJECTED_400)
+        );
+        let failed = collect(&engine, &contextual("/fail ya")).await;
+        assert!(matches!(failed.last(), Some(EngineEvent::Error(_))));
+        let limited = collect(&engine, &contextual("/limite 5")).await;
+        assert!(
+            limited
+                .iter()
+                .any(|event| matches!(event, EngineEvent::UsageLimited { .. }))
+        );
+        assert!(engine.permission_bridge(&contextual("/permiso fake_bash {}")));
     }
 
     #[tokio::test]

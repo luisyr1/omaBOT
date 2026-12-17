@@ -1,11 +1,15 @@
 //! Preparación previa a la espera. El destino vive y se limpia con el árbol
 //! exclusivo que devuelve Revision::download.
 
-use rustix::fs::{MemfdFlags, Mode, OFlags, SealFlags};
+#[cfg(target_os = "linux")]
+use rustix::fs::{MemfdFlags, SealFlags};
+use rustix::fs::{Mode, OFlags};
 use std::env;
 use std::ffi::OsStr;
 use std::fs::{DirBuilder, File};
-use std::io::{self, Error, Seek};
+#[cfg(target_os = "linux")]
+use std::io::Seek;
+use std::io::{self, Error};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -189,6 +193,7 @@ fn descriptor_path(file: &File) -> String {
     format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd())
 }
 
+#[cfg(target_os = "linux")]
 fn sealed_copy(source: &mut File) -> io::Result<File> {
     let mut snapshot = File::from(rustix::fs::memfd_create(
         "omabot-version",
@@ -201,6 +206,16 @@ fn sealed_copy(source: &mut File) -> io::Result<File> {
     )?;
     snapshot.rewind()?;
     Ok(snapshot)
+}
+
+/// Sin `memfd` sellado no se puede ejecutar el mismo binario que se verificó: copiarlo a
+/// un fichero normal dejaría un hueco entre la huella y la ejecución. Se rechaza (#636).
+#[cfg(not(target_os = "linux"))]
+fn sealed_copy(_source: &mut File) -> io::Result<File> {
+    Err(Error::new(
+        io::ErrorKind::Unsupported,
+        "Actualizar desde el código necesita Linux: este sistema no tiene memfd sellado",
+    ))
 }
 
 fn open_binary(path: &Path) -> io::Result<File> {

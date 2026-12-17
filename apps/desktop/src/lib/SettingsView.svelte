@@ -269,7 +269,7 @@
       {:else}
         <main class="readable" aria-labelledby="resume-guide-title">
           <h2 id="resume-guide-title">Retomar la guía</h2>
-          <p role="status">{store.connected ? 'El bot principal aún no está disponible.' : 'Conecta con el daemon para revisar tu configuración.'}</p>
+          <p role="status">{store.connected ? 'El bot principal aún no está disponible.' : 'Conecta con el servicio de omaBOT para revisar tu configuración.'}</p>
         </main>
       {/if}
     {:else if store.view.kind === 'team'}

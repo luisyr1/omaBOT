@@ -141,10 +141,8 @@ def authorize_start(identity, files):
         fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                      0o600, dir_fd=fds[2])
     except FileExistsError:
-        if not rollback_schema:
-            raise
-        # Si el nuevo programa no llegó a abrir el perfil, su autorización
-        # puede seguir intacta y es válida también para el programa anterior.
+        # Si el programa autorizado no llegó a abrir el perfil, su autorización puede
+        # seguir intacta: vale al volver al programa anterior y al repetir la instalación.
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fds[2])
         with os.fdopen(fd, "r", encoding="ascii") as receipt:
             meta = os.fstat(receipt.fileno())
@@ -159,6 +157,15 @@ def authorize_start(identity, files):
         receipt.flush()
         os.fsync(receipt.fileno())
     os.fsync(fds[2])
+
+
+def reserve_new_profile(identity):
+    # Sin carpeta no hay inodo que bloquear ni recibo que comprobar: otra instancia
+    # podría crear el perfil antes que el servicio. Se publica ya con marca y recibo.
+    result = subprocess.run([daemon, "installation-profile", str(data), "--reservar", identity],
+                            stdout=subprocess.DEVNULL, timeout=5)
+    if result.returncode:
+        raise backup["ErrorCopia"]("No se pudo reservar el perfil nuevo. No se arrancará el servicio.")
 
 
 try:
@@ -178,9 +185,11 @@ try:
     print(f"listo {original[0]}", flush=True)
     print(f"{migration_backup}\0{schema if schema is not None else ''}\0", end="", flush=True)
     ready = True
-    action = sys.stdin.readline()
-    if action == "arrancar\n":
+    action, _, identity = sys.stdin.readline().removesuffix("\n").partition(" ")
+    if action == "arrancar":
         signal.alarm(10)
+        if not identity or original[0] not in ("nuevo", identity):
+            raise backup["ErrorCopia"]("La identidad del servicio no coincide con la del perfil.")
         backup["comprobar_procesos"](data, admitir_ausente=True)
         verify_sockets()
         if profile() != original:
@@ -188,9 +197,11 @@ try:
                 "Ya existe un perfil distinto o ha cambiado la base durante la instalación. "
                 "No se arrancará el servicio."
             )
-        if original[0] != "nuevo":
-            authorize_start(original[0], original[2])
-    elif action != "fin\n":
+        if original[0] == "nuevo":
+            reserve_new_profile(identity)
+        else:
+            authorize_start(identity, original[2])
+    elif action != "fin":
         sys.exit(1)
 except (backup["ErrorCopia"], DeadlineExceeded, OSError, ValueError, subprocess.TimeoutExpired) as error:
     print(f"No se pudo proteger el perfil: {error}", file=sys.stderr)

@@ -68,24 +68,24 @@
     {:else if error && !settings}
       <p role="alert">{error}</p>
     {:else if loaded && !settings}
-      <p role="status">Este daemon no permite configurar la cola desde Ajustes.</p>
+      <p role="status">Este servicio de omaBOT no permite configurar la cola desde Ajustes.</p>
     {:else if settings}
       <form class="card" novalidate onsubmit={save}>
         {#if settings.environment.length}
-          <p class="hint">Los campos marcados como «Fijado por el entorno» se cambian al arrancar el daemon.</p>
+          <p class="hint">Los campos marcados como «Fijado por el entorno» se cambian al arrancar el servicio de omaBOT.</p>
         {/if}
         <label class="field">
           <span>Dónde se comprueba</span>
           <select class="input" aria-describedby="check-where-help" bind:value={draft.check_where} disabled={saving || locked('check_where') || settings.check_where === undefined}>
             <option value="local">En este equipo</option>
-            <option value="ci" disabled={!settings.ci_available}>En la CI del repositorio</option>
+            <option value="ci" disabled={!settings.ci_available}>En el servidor del repositorio</option>
           </select>
-          <small id="check-where-help">{locked('check_where') ? 'Fijado por el entorno (OMABOT_CHECK_WHERE).' : settings.check_where === undefined ? 'Este daemon todavía no permite cambiar dónde se comprueba.' : !settings.ci_available ? 'Ningún repositorio ha informado de controles de CI.' : 'Los PR ya abiertos conservan dónde se comprueban.'} En modo CI se siguen haciendo comprobaciones ligeras en este equipo.</small>
+          <small id="check-where-help">{locked('check_where') ? 'Fijado por el entorno (OMABOT_CHECK_WHERE).' : settings.check_where === undefined ? 'Este servicio de omaBOT todavía no permite cambiar dónde se comprueba.' : !settings.ci_available ? 'Ningún repositorio ha informado de comprobaciones del servidor.' : 'Los PR ya abiertos conservan dónde se comprueban.'} En modo servidor se siguen haciendo comprobaciones ligeras en este equipo.</small>
         </label>
         <label class="field">
           <span>Controles simultáneos</span>
           <input class="input" type="number" min="1" max={settings.limits.parallel} step="1" required bind:value={draft.parallel} disabled={saving || locked('parallel')} />
-          <small>{locked('parallel') ? 'Fijado por el entorno (OMABOT_CHECK_PARALLEL).' : `De 1 a ${settings.limits.parallel}. Se aplica al reiniciar el daemon.`} En uso: {settings.running_parallel}.</small>
+          <small>{locked('parallel') ? 'Fijado por el entorno (OMABOT_CHECK_PARALLEL).' : `De 1 a ${settings.limits.parallel}. Se aplica al reiniciar el servicio de omaBOT.`} En uso: {settings.running_parallel}.</small>
         </label>
         <label class="field">
           <span>Trabajos de Cargo por control</span>

@@ -64,7 +64,7 @@
 </script>
 
 <h3>Rutinas</h3>
-{#if store.connected && !canToggle}<p>Este daemon no permite activar ni desactivar rutinas desde el panel.</p>{/if}
+{#if store.connected && !canToggle}<p>Este servicio de omaBOT no permite activar ni desactivar rutinas desde el panel.</p>{/if}
 {#if error}<p role="alert">{error}</p>{/if}
 {#if rows === null}<p>Sin datos de rutinas.</p>
 {:else if !rows.length}<p>No hay rutinas para este bot.</p>
