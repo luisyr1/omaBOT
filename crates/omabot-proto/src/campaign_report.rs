@@ -41,7 +41,43 @@ pub struct CampaignMetrics {
     pub sources: Vec<SourceRange>,
     pub incomplete_days: Vec<String>,
     pub duplicate_rows: Vec<usize>,
+    /// Filas con la misma fecha, periodo y métricas (comparadas como números) que una
+    /// anterior del grupo, pero con otro texto: sí se suman. Las idénticas en el texto
+    /// van solo en `duplicate_rows`. Solo es un aviso: no cambia las sumas.
+    #[serde(default)]
+    pub possible_duplicates: Vec<PossibleDuplicate>,
 }
+
+/// Aviso de una fila que repite los datos de otra del mismo archivo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PossibleDuplicate {
+    pub row: usize,
+    /// Primera fila con los mismos datos.
+    pub repeats_row: usize,
+    /// En una comparación, «anterior» o «actual»; nunca la ruta.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    pub notice: String,
+}
+
+/// «posible duplicado: fila N repite la fila M con otro formato y se ha sumado; si es un
+/// error, quítala del archivo».
+pub fn duplicate_notice(row: usize, repeats_row: usize) -> String {
+    format!(
+        "posible duplicado: fila {row} repite la fila {repeats_row} con otro formato y se ha sumado; si es un error, quítala del archivo"
+    )
+}
+
+/// Fecha, periodo y métricas ya interpretadas: «80,0» y «80» valen lo mismo.
+type RowData = (
+    String,
+    String,
+    Option<u64>,
+    Option<u64>,
+    Option<u64>,
+    Option<u64>,
+    Option<u64>,
+);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CsvReportError(pub String);
@@ -186,6 +222,8 @@ pub fn report_from_csv(source: &str, csv: &str) -> Result<Vec<CampaignMetrics>, 
     let mut groups: BTreeMap<CampaignKey, Totals> = BTreeMap::new();
     let mut seen = BTreeSet::new();
     let mut duplicates: BTreeMap<CampaignKey, Vec<usize>> = BTreeMap::new();
+    let mut first_rows: BTreeMap<(CampaignKey, RowData), usize> = BTreeMap::new();
+    let mut possible: BTreeMap<CampaignKey, Vec<PossibleDuplicate>> = BTreeMap::new();
     let mut periods = BTreeSet::new();
     for (offset, row) in rows.iter().enumerate().skip(1) {
         if row.iter().all(|cell| cell.trim().is_empty()) {
@@ -229,10 +267,41 @@ pub fn report_from_csv(source: &str, csv: &str) -> Result<Vec<CampaignMetrics>, 
             .filter(|value| !value.is_empty())
             .map(str::to_string);
         let key = CampaignKey { campaign, currency };
+        let impressions = optional_integer(row, &columns, "impressions", delimiter, row_number)?;
+        let clicks = optional_integer(row, &columns, "clicks", delimiter, row_number)?;
+        let conversions = optional_integer(row, &columns, "conversions", delimiter, row_number)?;
+        let spend = optional_money_cents(row, &columns, "spend", delimiter, row_number)?;
+        let revenue = optional_money_cents(row, &columns, "revenue", delimiter, row_number)?;
+        let data = (
+            date.clone(),
+            cell(row, &columns, "period").trim().to_string(),
+            impressions,
+            clicks,
+            conversions,
+            spend,
+            revenue,
+        );
         // Las filas exactamente repetidas se contabilizan una vez y quedan trazadas.
         if !seen.insert((key.clone(), row.clone())) {
             duplicates.entry(key).or_default().push(row_number);
             continue;
+        }
+        // Mismos datos con otro texto («80,0» frente a «80»): se suma, pero se avisa.
+        match first_rows.entry((key.clone(), data)) {
+            std::collections::btree_map::Entry::Occupied(first) => {
+                possible
+                    .entry(key.clone())
+                    .or_default()
+                    .push(PossibleDuplicate {
+                        row: row_number,
+                        repeats_row: *first.get(),
+                        file: None,
+                        notice: duplicate_notice(row_number, *first.get()),
+                    });
+            }
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(row_number);
+            }
         }
         let totals = groups.entry(key).or_default();
         if totals.date_start.is_empty() || date < totals.date_start {
@@ -242,11 +311,6 @@ pub fn report_from_csv(source: &str, csv: &str) -> Result<Vec<CampaignMetrics>, 
             totals.date_end = date.clone();
         }
         totals.rows.push(row_number);
-        let impressions = optional_integer(row, &columns, "impressions", delimiter, row_number)?;
-        let clicks = optional_integer(row, &columns, "clicks", delimiter, row_number)?;
-        let conversions = optional_integer(row, &columns, "conversions", delimiter, row_number)?;
-        let spend = optional_money_cents(row, &columns, "spend", delimiter, row_number)?;
-        let revenue = optional_money_cents(row, &columns, "revenue", delimiter, row_number)?;
         totals.impressions_missing |= impressions.is_none();
         totals.clicks_missing |= clicks.is_none();
         totals.conversions_missing |= conversions.is_none();
@@ -309,6 +373,7 @@ pub fn report_from_csv(source: &str, csv: &str) -> Result<Vec<CampaignMetrics>, 
             let spend = spend_cents.map(|value| value as f64 / 100.0);
             let revenue = revenue_cents.map(|value| value as f64 / 100.0);
             let duplicate_rows = duplicates.remove(&key).unwrap_or_default();
+            let possible_duplicates = possible.remove(&key).unwrap_or_default();
             CampaignMetrics {
                 campaign_reported: key.campaign.is_some(),
                 campaign: key.campaign,
@@ -335,6 +400,7 @@ pub fn report_from_csv(source: &str, csv: &str) -> Result<Vec<CampaignMetrics>, 
                 sources: ranges(source, &t.rows),
                 incomplete_days: t.missing_days.into_iter().collect(),
                 duplicate_rows,
+                possible_duplicates,
             }
         })
         .collect())
@@ -672,8 +738,8 @@ pub fn compare_periods(
                 campaign: key.campaign,
                 currency: key.currency,
                 changes: changes(previous, current),
-                previous: previous.cloned(),
-                current: current.cloned(),
+                previous: previous.map(|m| with_file(m, "anterior")),
+                current: current.map(|m| with_file(m, "actual")),
             })
             .collect(),
     }
@@ -684,6 +750,19 @@ impl CampaignMetrics {
     pub fn period(&self) -> Option<PeriodSpan> {
         span(&self.date_start, &self.date_end)
     }
+}
+
+/// Marca de qué archivo es cada posible duplicado, sin la ruta.
+fn with_file(metrics: &CampaignMetrics, file: &str) -> CampaignMetrics {
+    let mut metrics = metrics.clone();
+    for duplicate in &mut metrics.possible_duplicates {
+        duplicate.file = Some(file.into());
+        duplicate.notice = format!(
+            "archivo {file}: {}",
+            duplicate_notice(duplicate.row, duplicate.repeats_row)
+        );
+    }
+    metrics
 }
 
 fn report_span(report: &[CampaignMetrics]) -> Option<PeriodSpan> {
@@ -1104,6 +1183,56 @@ mod tests {
         assert_eq!(m.click_conversion_rate, MetricValue::NoBase);
         assert_eq!(m.cpa, MetricValue::NoBase);
         assert_eq!(m.roas, MetricValue::NoBase);
+    }
+
+    #[test]
+    fn avisa_de_posibles_duplicados_sin_cambiar_las_sumas() {
+        // «80,0» y «80» son el mismo gasto; la fila 3 se suma igual que antes.
+        let csv = "fecha;campaña;periodo;impresiones;clics;conversiones;gasto;ingresos;moneda;canal\n\
+                   2026-01-01;A;enero;1000;40;4;80;240;EUR;web\n\
+                   2026-01-01;A;enero;1000;40;4;80,0;240,00;EUR;app\n\
+                   2026-01-01;A;enero;1000;40;4;81;240;EUR;web\n\
+                   2026-01-01;A;enero;1000;40;4;80;240;EUR;web\n";
+        let m = &report_from_csv("fuente.csv", csv).unwrap()[0];
+        let found: Vec<_> = m
+            .possible_duplicates
+            .iter()
+            .map(|d| (d.row, d.repeats_row, d.file.clone()))
+            .collect();
+        // La fila 5 es idéntica en el texto a la 2: solo el aviso de siempre.
+        assert_eq!(found, [(3, 2, None)]);
+        assert_eq!(
+            m.possible_duplicates[0].notice,
+            "posible duplicado: fila 3 repite la fila 2 con otro formato y se ha sumado; si es un error, quítala del archivo"
+        );
+        assert_eq!(m.duplicate_rows, [5]);
+        assert_eq!(m.impressions, Some(3000));
+        assert_eq!(m.spend, Some(241.0));
+
+        let other_period =
+            "date,period,impressions,currency\n2026-01-01,a,1,EUR\n2026-01-01,,1,EUR\n";
+        let m = &report_from_csv("fuente.csv", other_period).unwrap()[0];
+        assert!(m.possible_duplicates.is_empty());
+
+        let comparison = compare(
+            "2026-01-01,A,1,1,1,1,1,EUR\n2026-01-01,A,1,1,1,1,1.0,EUR\n",
+            "",
+        );
+        let previous = comparison.campaigns[0].previous.as_ref().unwrap();
+        assert_eq!(
+            previous.possible_duplicates[0].file.as_deref(),
+            Some("anterior")
+        );
+        assert_eq!(
+            previous.possible_duplicates[0].notice,
+            "archivo anterior: posible duplicado: fila 3 repite la fila 2 con otro formato y se ha sumado; si es un error, quítala del archivo"
+        );
+
+        let identical = "date,impressions,currency\n2026-01-01,1,EUR\n2026-01-01,1,EUR\n";
+        let m = &report_from_csv("fuente.csv", identical).unwrap()[0];
+        assert!(m.possible_duplicates.is_empty());
+        assert_eq!(m.duplicate_rows, [3]);
+        assert_eq!(m.impressions, Some(1));
     }
 
     #[test]

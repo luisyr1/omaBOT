@@ -61,6 +61,10 @@ fn shell_completions_cover_cli_commands_and_subcommands() {
     zsh_commands.dedup();
     assert_eq!(bash_commands, expected, "comandos Bash desactualizados");
     assert_eq!(zsh_commands, expected, "comandos Zsh desactualizados");
+    assert!(
+        bash_commands.iter().any(|command| command == "web"),
+        "falta el comando web en Bash"
+    );
 
     for (script, nested) in [(&bash, "subcommands='"), (&zsh, "subcommands=(")] {
         assert!(script.contains(nested));

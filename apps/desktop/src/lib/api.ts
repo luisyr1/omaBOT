@@ -1,11 +1,10 @@
 import { developerRulesRequest } from './permissionrules';
 import { deleteRoutineRequest, runRoutineNowRequest, updateRoutineRequest } from './routine-editor';
-// Puente con el lado Rust (src-tauri): comandos y eventos.
+// Puente con el lado Rust (src-tauri) o con `omabot web`: comandos y eventos (ver transport.ts).
 
-import { invoke } from '@tauri-apps/api/core';
+import { invoke, listen, type UnlistenFn } from './transport';
 import { ActionGate } from './action-gate';
 import type { BotLibrary, LibraryFileRef } from './library-view';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
   Accepted,
   Attachment,

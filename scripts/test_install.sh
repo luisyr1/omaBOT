@@ -129,9 +129,11 @@ assert_path_entry() {
 # Dos instalaciones conservan el contenido y no fallan, incluso con espacios en las rutas.
 new_case idempotente
 echo "Probando instalación repetida..."
-output=$("$repo_root/scripts/install.sh" "$case_root/origen binarios")
+output=$("$repo_root/scripts/install.sh" "$case_root/origen binarios" 2>&1)
 [[ "$output" != *omabot-desktop* && "$output" != *install-links.sh* ]] ||
   fail "se anunció el escritorio sin instalarlo"
+[[ "$output" == *'no hay una interfaz web compilada'* ]] ||
+  fail "no avisó que la interfaz web no está disponible en el paquete"
 echo "Primera instalación completada."
 first=$(sha256sum "$HOME/.local/bin/omabotd" "$HOME/.local/bin/omabot")
 assert_path_entry omabotd "$HOME/.local/bin/omabotd"
@@ -927,6 +929,11 @@ case "$*" in
     if [[ "${TEST_BUILD_FAIL:-}" == signal ]]; then kill -TERM "$TEST_INSTALLER_PID"; fi
     touch frontend-listo
     ;;
+  'run build:web')
+    [[ -f frontend-listo ]]
+    mkdir -p dist-web
+    printf '<!doctype html>\n' > dist-web/index.html
+    ;;
   *) exit 1 ;;
 esac
 FAKE
@@ -1001,6 +1008,10 @@ chmod +x "$fake_tools/cargo" "$fake_tools/npm"
     done
     assert_eq "$("$CARGO_TARGET_DIR/release/$name")" "señuelo-$name" "se sobrescribió el target configurado"
   done
+  for version in "${staged[@]}"; do
+    assert_eq "$(cat "$version/web/index.html")" '<!doctype html>' "no se preparó la interfaz web"
+  done
+  [[ ! -e "$XDG_DATA_HOME/omabot-web" ]] || fail "la preparación publicó la interfaz fuera del staging"
   "$installer" --uninstall --yes >/dev/null
   [[ -z "$(ls -A -- "$HOME/.local/bin")" ]] || fail "quedaron binarios o registros de la compilación"
   [[ -z "$(ls -A -- "$TMPDIR")" ]] || fail "quedaron artefactos temporales de compilación"

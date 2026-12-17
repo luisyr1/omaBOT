@@ -46,6 +46,7 @@ mod usage;
 mod utility;
 mod vault;
 mod watch_json;
+mod web;
 mod webhooks;
 
 use std::collections::HashMap;
@@ -78,6 +79,8 @@ omabot — habla con tu equipo de bots
 
 Uso:
   omabot status                  Estado del daemon
+  omabot web [--puerto N] [--carpeta DIR] [--abrir]
+                                 Sirve la interfaz web solo en este equipo
   omabot actualizar              Muestra la revisión y pide confirmación en terminal.
   omabot actualizar --comprobar [--json]
                                  Compara la revisión instalada con la del canal de desarrollo.
@@ -533,6 +536,8 @@ omabot — talk to your bot team
 
 Usage:
   omabot status                  Show daemon status
+  omabot web [--puerto N] [--carpeta DIR] [--abrir]
+                                 Serve the web interface on this device only
   omabot actualizar              Show the revision and ask for confirmation
   omabot modelos auxiliares      Manage auxiliary models
   omabot config                  View configuration
@@ -675,6 +680,7 @@ fn main() -> ExitCode {
         Some("run") => return ci::exit(ci::run(&args[1..])),
         Some("team") => return ci::exit(ci::team(&args[1..])),
         Some("status") => cmd_status(),
+        Some("web") => return ci::exit(web::run(&args[1..]).map(|()| 0)),
         Some("actualizar") => return update::run(&args[1..]),
         Some("config") => cmd_config(&args[1..]),
         Some("doctor") => doctor::run(&args[1..]),

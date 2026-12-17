@@ -11,6 +11,7 @@
   import { mount, onMount, tick, unmount, untrack } from 'svelte';
   import { innerWidth } from 'svelte/reactivity/window';
   import { api } from './api';
+  import { isWeb } from './transport';
   import Attachments from './Attachments.svelte';
   import BotMention from './BotMention.svelte';
   import ChannelPages from './ChannelPages.svelte';
@@ -715,6 +716,8 @@
     }
     // WebKitGTK puede no entregar la imagen del portapapeles de Wayland (una captura de grim
     // o hyprshot): si el pegado no trae texto, se le pide a omabotd por `wl-paste`.
+    // En la versión web no hay `wl-paste`: el navegador ya entrega lo que tiene.
+    if (isWeb()) return;
     const types = Array.from(e.clipboardData?.types ?? []);
     if (types.includes('text/plain') || types.includes('text/html')) return;
     e.preventDefault();
@@ -1144,7 +1147,7 @@
         </button>
         {@render snoozeMenu()}
       {/if}
-      {#if isCoordView && coord}
+      {#if isCoordView && coord && !isWeb()}
         <button class="hicon" type="button" aria-label="Abrir la sesión de {nameOf(coord)} en la terminal" onclick={openTerminal}>
           {@render icon('M4 5h16v14H4zM8 9.5l3 2.5-3 2.5M13 15h3')}
           {@render tip('Abrir en la terminal', 'Sigue allí con el mismo contexto. Aquí sus mensajes esperan.')}

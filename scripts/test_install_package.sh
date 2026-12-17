@@ -485,9 +485,18 @@ if [[ ${1:-} == --build ]]; then
   cd "$tmp/staging/scripts"
   simulate_root "$PWD"
   if ((EUID == 0)); then sed -i 's/((EUID != 0))/((1))/' install.sh; fi
-  for tool in "$manager" rustc npm; do
+  for tool in "$manager" rustc; do
     printf '#!/bin/sh\nexit 0\n' > "$tmp/tools/$tool"
   done
+  cat > "$tmp/tools/npm" <<'EOF'
+#!/bin/sh
+if [ "$1" = run ] && [ "$2" = build:web ]; then
+  [ "${TEST_WEB_BUILD_FAIL:-0}" != 1 ] || exit 1
+  mkdir -p dist-web
+  printf '%s\n' "${TEST_WEB_BUILD_CONTENT:-<!doctype html>}" > dist-web/index.html
+fi
+exit 0
+EOF
   # El doble de Cargo apenas ocupa espacio, incluso en un /tmp pequeño.
   printf '#!/bin/sh\necho "fs 0 0 9000000 0%% /"\n' > "$tmp/tools/df"
   printf '#!/bin/sh\necho v22.12.0\n' > "$tmp/tools/node"
@@ -584,6 +593,9 @@ EOF
   else
     phase instalacion-fuentes
     ./install.sh --build --yes
+    [[ -s "$XDG_DATA_HOME/omabot-web/index.html" ]] || { echo "No publicó la interfaz web compilada." >&2; exit 1; }
+    mkdir -p "$XDG_DATA_HOME/ajeno"
+    printf 'conservar\n' > "$XDG_DATA_HOME/ajeno/nota.txt"
     python3 -c 'import sqlite3,sys; sqlite3.connect(sys.argv[1]).execute("PRAGMA user_version=51")' "$data/omabot.sqlite"
     echo 'nota de prueba' > "$data/nota.txt"
     chmod 600 "$data/omabot.sqlite" "$data/nota.txt"
@@ -604,11 +616,19 @@ EOF
     sha256sum "${files[@]}"
   }
   phase repeticion-fuentes
-  build_snapshot > "$tmp/before"
-  ./install.sh --build </dev/null > "$tmp/repeat"
-  grep -q 'ya está al día' "$tmp/repeat"
-  build_snapshot > "$tmp/after"
-  diff -u "$tmp/before" "$tmp/after"
+  sha256sum "$data"/{omabot.sqlite,nota.txt,.sim-installation} > "$tmp/data-before"
+  if [[ -s "$XDG_DATA_HOME/omabot-web/index.html" ]]; then
+    previous_web=$(cat "$XDG_DATA_HOME/omabot-web/index.html")
+    if TEST_WEB_BUILD_FAIL=1 ./install.sh --build --yes > "$tmp/web-failed" 2>&1; then
+      echo "La prueba esperaba el fallo de compilación web." >&2; exit 1
+    fi
+    [[ $(cat "$XDG_DATA_HOME/omabot-web/index.html") == "$previous_web" ]]
+  fi
+  TEST_WEB_BUILD_CONTENT='<!doctype html> actualizada' ./install.sh --build --yes > "$tmp/repeat"
+  [[ $(cat "$XDG_DATA_HOME/omabot-web/index.html") == '<!doctype html> actualizada' ]]
+  sha256sum "$data"/{omabot.sqlite,nota.txt,.sim-installation} > "$tmp/data-after"
+  diff -u "$tmp/data-before" "$tmp/data-after"
+  pid=$(cat "$SIM_STATE")
   echo "OK $2 simulado: requisito ausente, arranque y segunda instalación desde código"
 
   if [[ $2 == omarchy && -z ${3:-} ]]; then
@@ -640,6 +660,7 @@ PY
     systemctl --user stop omabotd.service
     phase desinstalacion-fuentes
     ./install.sh --uninstall --yes
+    [[ ! -e "$XDG_DATA_HOME/omabot-web" && $(cat "$XDG_DATA_HOME/ajeno/nota.txt") == conservar ]]
     for file in "$SIM_UNIT" "$SIM_ENABLED" "$SIM_STATE" "$launcher" "${icons[@]}" \
       "$HOME"/.local/bin/{omabot,omabotd,omabot-desktop}; do
       [[ ! -e "$file" && ! -L "$file" ]]

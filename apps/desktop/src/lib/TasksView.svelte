@@ -17,6 +17,7 @@
   import Mascot from './Mascot.svelte';
   import TaskCi from './TaskCi.svelte';
   import { api } from './api';
+  import { isWeb } from './transport';
   import { lookFor, nameOf } from './look';
   import { STATE_COLORS, STATE_SHORT } from './mascot';
   import { store } from './store.svelte';
@@ -266,7 +267,7 @@
   const panel = $derived(
     (tab === 'files' || tab === 'diff' || tab === 'checkpoints') && !selectedTask?.worktree_path ? 'activity' :
     tab === 'merge' && !selectedTask?.pr_number ? 'activity' :
-    tab === 'terminal' && !(selectedTask?.worktree_path || selectedBot) ? 'activity' : tab,
+    tab === 'terminal' && (isWeb() || !(selectedTask?.worktree_path || selectedBot)) ? 'activity' : tab,
   );
   const titles: Record<Tab, string> = {
     activity: 'Actividad de la tarea', files: 'Ficheros de la tarea', diff: 'Cambios de la tarea', checkpoints: 'Puntos de control de la tarea',
@@ -530,7 +531,7 @@
             <button role="tab" aria-selected={panel === 'diff'} onclick={() => (tab = 'diff')}>Cambios</button>
             <button role="tab" aria-selected={panel === 'checkpoints'} onclick={() => (tab = 'checkpoints')}>Puntos de control</button>
           {/if}
-          {#if selectedTask?.worktree_path || selectedBot}
+          {#if (selectedTask?.worktree_path || selectedBot) && !isWeb()}
             <button role="tab" aria-selected={panel === 'terminal'} onclick={() => (tab = 'terminal')}>Terminal</button>
           {/if}
           {#if selectedTask?.pr_number}

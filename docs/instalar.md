@@ -94,6 +94,13 @@ responde el inicio automático de la sesión, abre una terminal dentro de tu
 sesión gráfica y repite la orden sin `sudo` ni `su`. Si aparece otro error,
 consulta [Si algo no va](#si-algo-no-va).
 
+Al compilar desde una revisión que incluye la interfaz web local, el instalador
+también genera `dist-web` y publica sus archivos en
+`${XDG_DATA_HOME:-~/.local/share}/omabot-web`. Prepara la nueva carpeta completa
+antes de sustituir la anterior; una interrupción de la copia no deja archivos
+parciales publicados. Si `build:web` no existe en esa revisión, muestra un aviso
+y omite la instalación web.
+
 ### Si usaste `--build --sin-servicio`
 
 `scripts/install.sh --build --sin-servicio` solo prepara los binarios en una
@@ -508,7 +515,7 @@ La segunda orden debe imprimir `inactive` o `failed`; ese texto confirma la para
 scripts/install.sh --uninstall
 ```
 
-Revisa el resumen de lo que se retirará y confirma. Si termina correctamente, se quitan los componentes de omaBOT que el instalador reconoce como propios. Se conservan los datos, la configuración, los registros y las credenciales del llavero.
+Revisa el resumen de lo que se retirará y confirma. Si termina correctamente, se quitan los componentes de omaBOT que el instalador reconoce como propios y la carpeta de interfaz `omabot-web`. Se conservan los datos, la configuración, los registros, el resto de `XDG_DATA_HOME` y las credenciales del llavero.
 
 Si también quieres retirar los datos, quita primero el lanzador: su registro está dentro de la carpeta de datos. En una terminal Bash, crea un directorio temporal privado y copia la CLI instalada. Mantén abierta esta misma terminal para los pasos siguientes:
 

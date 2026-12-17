@@ -16,7 +16,7 @@
   import { responseAnnouncementState } from './quick-announcements';
   import { quickChatAnnouncementConnection } from './quick-chat-connection';
   import { createLiveAnnouncementQueue } from './live-announcement';
-  import { getCurrentWindow } from '@tauri-apps/api/window';
+  import { onWindowFocusChanged } from './transport';
   import Mascot from './Mascot.svelte';
   import { api, onConnection, onDaemonEvent, onQuickShown } from './api';
   import { setRunning } from './anim';
@@ -410,7 +410,7 @@
       // Perder el foco la esconde (con un respiro: al mapearse, Hyprland puede quitárselo y
       // devolvérselo en el mismo instante).
       cleanups.push(
-        await getCurrentWindow().onFocusChanged(({ payload: focused }) => {
+        await onWindowFocusChanged((focused) => {
           if (blurTimer) clearTimeout(blurTimer);
           if (focused) {
             everFocused = true;

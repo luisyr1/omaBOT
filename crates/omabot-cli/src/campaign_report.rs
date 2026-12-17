@@ -9,11 +9,11 @@ use std::path::Path;
 
 use omabot_proto::campaign_report::{
     CampaignMetrics, ComparedMetric, MetricUnit, MetricValue, PeriodComparison, PeriodSpan,
-    SourceRange, compare_periods, report_from_csv,
+    SourceRange, compare_periods, duplicate_notice, report_from_csv,
 };
 
 use crate::Res;
-use crate::local_csv::{plain, read_csv, shown, unsafe_char};
+use crate::local_csv::{plain, read_csv_quiet, unsafe_char};
 
 const HELP: &str = "uso: omabot informe-campana [--json] ARCHIVO.csv
      omabot informe-campana [--json] --comparar ANTERIOR.csv ACTUAL.csv";
@@ -96,7 +96,7 @@ fn parse(args: &[String]) -> Res<(Input<'_>, bool)> {
 }
 
 fn build(path: &Path, json: bool) -> Res<String> {
-    let report = load(path)?;
+    let report = load(path, "el archivo")?;
     if json {
         report.iter().map(json_line).collect()
     } else {
@@ -105,7 +105,10 @@ fn build(path: &Path, json: bool) -> Res<String> {
 }
 
 fn build_comparison(previous: &Path, current: &Path, json: bool) -> Res<String> {
-    let comparison = compare_periods(&load(previous)?, &load(current)?);
+    let comparison = compare_periods(
+        &load(previous, "el archivo anterior")?,
+        &load(current, "el archivo actual")?,
+    );
     if json {
         json_line(&comparison)
     } else {
@@ -113,14 +116,14 @@ fn build_comparison(previous: &Path, current: &Path, json: bool) -> Res<String> 
     }
 }
 
-fn load(path: &Path) -> Res<Vec<CampaignMetrics>> {
-    let csv = read_csv(path)?;
+fn load(path: &Path, label: &str) -> Res<Vec<CampaignMetrics>> {
+    let csv = read_csv_quiet(path).map_err(|error| error.describe(label))?;
     // Solo el nombre: el informe se comparte y la ruta puede identificar a la persona.
     let source = path.file_name().unwrap_or_default().to_string_lossy();
     let report = report_from_csv(&source, &csv)
-        .map_err(|e| format!("no se pudo interpretar {}: {}", shown(path), plain(&e.0)))?;
+        .map_err(|e| format!("no se pudo interpretar {label}: {}", plain(&e.0)))?;
     if report.is_empty() {
-        return Err(format!("{} no tiene filas de datos", shown(path)));
+        return Err(format!("{label} no tiene filas de datos"));
     }
     Ok(report)
 }
@@ -176,6 +179,12 @@ fn render_markdown(report: &[CampaignMetrics]) -> String {
             notices.push_str(&format!(
                 "- Campaña {campaign} ({currency}): filas repetidas que no se han sumado: {}.\n",
                 rows.join(", ")
+            ));
+        }
+        for d in &m.possible_duplicates {
+            notices.push_str(&format!(
+                "- Campaña {campaign} ({currency}): {}.\n",
+                duplicate_notice(d.row, d.repeats_row)
             ));
         }
     }
@@ -241,6 +250,12 @@ fn render_comparison(comparison: &PeriodComparison) -> String {
                 notices.push_str(&format!(
                     "- Campaña {title}, periodo {label}: filas repetidas que no se han sumado: {}.\n",
                     rows.join(", ")
+                ));
+            }
+            for d in &m.possible_duplicates {
+                notices.push_str(&format!(
+                    "- Campaña {title}, archivo {label}: {}.\n",
+                    duplicate_notice(d.row, d.repeats_row)
                 ));
             }
         }
@@ -531,9 +546,11 @@ mod tests {
     fn explains_unusable_files() {
         let dir = tempfile::tempdir().unwrap();
         let error = |path: &Path| build(path, false).unwrap_err();
-        assert!(error(&dir.path().join("no\u{1b}.csv")).starts_with("no existe el archivo «"));
-        assert!(!error(&dir.path().join("no\u{1b}.csv")).contains('\u{1b}'));
-        assert!(error(dir.path()).contains("no es un archivo normal"));
+        assert_eq!(
+            error(&dir.path().join("no\u{1b}.csv")),
+            "no existe el archivo"
+        );
+        assert_eq!(error(dir.path()), "el archivo no es un archivo normal");
 
         let path = dir.path().join("datos.csv");
         fs::write(&path, b"date,currency\n\xff").unwrap();
@@ -559,6 +576,71 @@ mod tests {
             let message = report(csv, false).unwrap_err();
             assert!(message.contains(expected), "{message}");
         }
+    }
+
+    #[test]
+    fn interpretation_errors_do_not_show_input_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let distinctive = dir.path().join("ruta-identificable-917");
+        fs::create_dir(&distinctive).unwrap();
+        let invalid = distinctive.join("nombre-distintivo.csv");
+        fs::write(&invalid, "date,clicks\n2026-01-01,1\n").unwrap();
+
+        let single_error = build(&invalid, false).unwrap_err();
+        assert!(
+            single_error.starts_with("no se pudo interpretar el archivo:"),
+            "{single_error}"
+        );
+        assert!(
+            !single_error.contains("ruta-identificable-917"),
+            "{single_error}"
+        );
+        assert!(
+            !single_error.contains("nombre-distintivo.csv"),
+            "{single_error}"
+        );
+
+        let previous_error = build_comparison(&invalid, &invalid, false).unwrap_err();
+        assert!(
+            previous_error.starts_with("no se pudo interpretar el archivo anterior:"),
+            "{previous_error}"
+        );
+        assert!(
+            !previous_error.contains("ruta-identificable-917"),
+            "{previous_error}"
+        );
+        assert!(
+            !previous_error.contains("nombre-distintivo.csv"),
+            "{previous_error}"
+        );
+
+        let valid = distinctive.join("otro-nombre-distintivo.csv");
+        fs::write(&valid, format!("{HEADER}2026-01-01,A,1,1,1,1,1,EUR\n")).unwrap();
+        let current_error = build_comparison(&valid, &invalid, false).unwrap_err();
+        assert!(
+            current_error.starts_with("no se pudo interpretar el archivo actual:"),
+            "{current_error}"
+        );
+        assert!(
+            !current_error.contains("ruta-identificable-917"),
+            "{current_error}"
+        );
+        assert!(
+            !current_error.contains("nombre-distintivo.csv"),
+            "{current_error}"
+        );
+    }
+
+    #[test]
+    fn read_errors_do_not_show_input_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir
+            .path()
+            .join("ruta-identificable-lectura/ausente-distintivo.csv");
+        let missing_error = build(&missing, false).unwrap_err();
+        assert_eq!(missing_error, "no existe el archivo");
+        assert!(!missing_error.contains("ruta-identificable-lectura"));
+        assert!(!missing_error.contains("ausente-distintivo.csv"));
     }
 
     #[cfg(unix)]
@@ -674,6 +756,114 @@ mod tests {
             parsed.campaigns[0].campaign.as_deref(),
             Some("a\u{1b}\u{202e}")
         );
+    }
+
+    const DUPLICATE: &str = "posible duplicado: fila 3 repite la fila 2 con otro formato y se ha sumado; si es un error, quítala del archivo";
+
+    #[test]
+    fn identical_text_rows_keep_only_the_old_notice() {
+        let row = "2026-01-01,A,1000,40,4,80,240,EUR\n";
+        let out = rows(&format!("{row}{row}"));
+        assert!(
+            out.contains("- Campaña A (EUR): filas repetidas que no se han sumado: 3.\n"),
+            "{out}"
+        );
+        assert!(!out.contains("posible duplicado"), "{out}");
+
+        let json = report(&format!("{HEADER}{row}{row}"), true).unwrap();
+        let parsed: CampaignMetrics = serde_json::from_str(json.trim()).unwrap();
+        assert_eq!(parsed.duplicate_rows, [3]);
+        assert!(parsed.possible_duplicates.is_empty());
+        assert_eq!(parsed.impressions, Some(1000));
+    }
+
+    #[test]
+    fn warns_about_exact_repeats_without_changing_totals() {
+        // «80,0» y «80» son el mismo gasto: aviso, pero la fila se sigue sumando.
+        let csv = "fecha;campaña;impresiones;clics;conversiones;gasto;ingresos;moneda\n\
+                   2026-01-01;Invierno;1000;40;4;80;240;EUR\n\
+                   2026-01-01;Invierno;1000;40;4;80,0;240;EUR\n";
+        let out = report(csv, false).unwrap();
+        assert!(
+            out.contains(&format!("- Campaña Invierno (EUR): {DUPLICATE}.\n")),
+            "{out}"
+        );
+        assert!(
+            out.contains("| 20,00 EUR | 3,00 | ventas.csv, filas 2-3 |"),
+            "{out}"
+        );
+        assert!(!out.contains("/"), "{out}");
+
+        let json = report(csv, true).unwrap();
+        let parsed: CampaignMetrics = serde_json::from_str(json.trim()).unwrap();
+        assert_eq!(parsed.impressions, Some(2000));
+        assert_eq!(parsed.possible_duplicates[0].notice, DUPLICATE);
+        assert_eq!(parsed.possible_duplicates[0].file, None);
+    }
+
+    #[test]
+    fn rows_that_differ_only_in_spend_are_not_repeats() {
+        let out = rows("2026-01-01,A,1000,40,4,80,240,EUR\n2026-01-01,A,1000,40,4,81,240,EUR\n");
+        assert!(!out.contains("posible duplicado"), "{out}");
+        assert!(!out.contains("## Avisos"), "{out}");
+        let json = report(
+            &format!(
+                "{HEADER}2026-01-01,A,1000,40,4,80,240,EUR\n2026-01-01,A,1000,40,4,81,240,EUR\n"
+            ),
+            true,
+        )
+        .unwrap();
+        assert!(json.contains("\"possible_duplicates\":[]"), "{json}");
+    }
+
+    #[test]
+    fn comparison_names_the_file_of_each_repeat_without_paths() {
+        let rows = "2026-01-01,A,1000,40,4,80,240,EUR\n2026-01-01,A,1000,40,4,80.0,240,EUR\n";
+        let out = comparison(rows, rows, false);
+        for side in ["anterior", "actual"] {
+            let line = format!("- Campaña A (EUR), archivo {side}: {DUPLICATE}.");
+            assert!(out.lines().any(|l| l == line), "{line}\n{out}");
+        }
+        assert!(!out.contains('/'), "{out}");
+        assert!(out.contains("| Impresiones | 2000 | 2000 | 0 |"), "{out}");
+
+        let json = comparison(rows, rows, true);
+        assert!(!json.contains('/'), "{json}");
+        let parsed: PeriodComparison = serde_json::from_str(&json).unwrap();
+        let campaign = &parsed.campaigns[0];
+        for (side, metrics) in [
+            ("anterior", &campaign.previous),
+            ("actual", &campaign.current),
+        ] {
+            let duplicate = &metrics.as_ref().unwrap().possible_duplicates[0];
+            assert_eq!(duplicate.file.as_deref(), Some(side));
+            assert_eq!(duplicate.notice, format!("archivo {side}: {DUPLICATE}"));
+        }
+    }
+
+    #[test]
+    fn comparison_keeps_only_the_old_notice_for_identical_text_rows() {
+        let row = "2026-01-01,A,1000,40,4,80,240,EUR\n";
+        let rows = format!("{row}{row}");
+        let out = comparison(&rows, &rows, false);
+        for side in ["anterior", "actual"] {
+            let line = format!(
+                "- Campaña A (EUR), periodo {side}: filas repetidas que no se han sumado: 3."
+            );
+            assert!(out.lines().any(|l| l == line), "{line}\n{out}");
+        }
+        assert!(!out.contains("posible duplicado"), "{out}");
+        assert!(out.contains("| Impresiones | 1000 | 1000 | 0 |"), "{out}");
+
+        let json = comparison(&rows, &rows, true);
+        let parsed: PeriodComparison = serde_json::from_str(&json).unwrap();
+        let campaign = &parsed.campaigns[0];
+        for metrics in [&campaign.previous, &campaign.current] {
+            let metrics = metrics.as_ref().unwrap();
+            assert_eq!(metrics.duplicate_rows, [3]);
+            assert!(metrics.possible_duplicates.is_empty());
+            assert_eq!(metrics.impressions, Some(1000));
+        }
     }
 
     #[test]

@@ -1,5 +1,4 @@
-import { invoke, isTauri } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+import { invoke, isTauri, listen } from './transport';
 import { omarchySession } from './omarchySession';
 import { omarchyTheme } from './omarchyTheme';
 import { skinState, updateOmarchyTheme } from './skin';

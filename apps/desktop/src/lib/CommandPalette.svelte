@@ -3,6 +3,7 @@
   // y, debajo, buscar en las conversaciones, la memoria y las tareas (FTS5 en omabotd, #129).
   import { onDestroy, onMount, tick } from 'svelte';
   import { api } from './api';
+  import { isWeb } from './transport';
   import Mascot from './Mascot.svelte';
   import ChannelCluster from './ChannelCluster.svelte';
   import { channelLabel } from './sidebar';
@@ -111,7 +112,7 @@
         hint: 'Lo que tocaba durante la pausa no se recupera',
       });
     }
-    if (active && !active.is_front) {
+    if (active && !active.is_front && !isWeb()) {
       action(
         'terminal',
         `Abrir la terminal de ${nameOf(active)}`,

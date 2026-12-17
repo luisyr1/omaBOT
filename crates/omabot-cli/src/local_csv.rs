@@ -6,8 +6,6 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 
-use crate::Res;
-
 const MAX_MIB: u64 = 5;
 pub(super) const MAX_BYTES: u64 = MAX_MIB * 1024 * 1024;
 
@@ -26,7 +24,7 @@ impl ReadError {
     /// Mensaje en español; `name` es como se nombra el archivo, ya neutralizado.
     pub(super) fn describe(&self, name: &str) -> String {
         match self {
-            Self::NotFound => format!("no existe el archivo {name}"),
+            Self::NotFound => format!("no existe {name}"),
             Self::PermissionDenied => format!("no tienes permiso para leer {name}"),
             Self::Io(e) => format!("no se pudo leer {name}: {e}"),
             Self::NotAFile => format!("{name} no es un archivo normal"),
@@ -34,11 +32,6 @@ impl ReadError {
             Self::NotUtf8 => format!("{name} no está en UTF-8; guárdalo con esa codificación"),
         }
     }
-}
-
-/// Lee el archivo y nombra la ruta en los errores.
-pub(super) fn read_csv(path: &Path) -> Res<String> {
-    read_csv_quiet(path).map_err(|e| e.describe(&shown(path)))
 }
 
 pub(super) fn read_csv_quiet(path: &Path) -> Result<String, ReadError> {
@@ -61,10 +54,6 @@ pub(super) fn read_csv_quiet(path: &Path) -> Result<String, ReadError> {
         return Err(ReadError::TooLarge);
     }
     String::from_utf8(bytes).map_err(|_| ReadError::NotUtf8)
-}
-
-pub(super) fn shown(path: &Path) -> String {
-    format!("«{}»", plain(&path.to_string_lossy()))
 }
 
 /// Controles de terminal y caracteres invisibles que cambian el orden o el aspecto del texto.

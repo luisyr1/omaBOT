@@ -48,6 +48,9 @@ compilar. Ejecuta todo desde una terminal de esa sesión, en la raíz de la copi
 
    Debe terminar con «El servicio de omaBOT está activo y responde». Si no, no repitas
    `--build`: sigue [Si falla el primer arranque](instalar.md#si-falla-el-primer-arranque).
+   Si esta revisión incluye `build:web`, el instalador también compila y publica la interfaz
+   en `${XDG_DATA_HOME:-~/.local/share}/omabot-web`. Si no está disponible, lo indica y continúa
+   sin la interfaz web.
 
 4. Comprueba el resultado.
 
@@ -66,7 +69,8 @@ compilar. Ejecuta todo desde una terminal de esa sesión, en la raíz de la copi
   1. Guarda antes una copia manual: [guardar una copia](instalar.md#guardar-una-copia).
   2. Actualiza: [consulta y elige la revisión](instalar.md#actualizar). Compila de nuevo en el equipo.
   3. Comprueba el resultado con `"$HOME/.local/bin/omabot" doctor`.
-- Desinstalar: `scripts/install.sh --uninstall`. Conserva los datos y la configuración.
+- Desinstalar: `scripts/install.sh --uninstall`. Retira la carpeta de interfaz `omabot-web` y
+  conserva los datos y la configuración de omaBOT y las demás carpetas del usuario.
   Lee antes [qué se queda](instalar.md#desinstalar).
 
 ## Si algo falla

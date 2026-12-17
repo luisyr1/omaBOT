@@ -5,14 +5,29 @@ import '@fontsource/nunito/latin-900.css';
 import '@fontsource/jetbrains-mono/latin-500.css';
 import '@fontsource/jetbrains-mono/latin-700.css';
 import './startup.css';
-import { invoke } from '@tauri-apps/api/core';
-import { getCurrentWindow } from '@tauri-apps/api/window';
+import {
+  createWebTransport,
+  invoke,
+  isWeb,
+  setTransport,
+  takeWebToken,
+  webSocketUrl,
+  windowLabel,
+} from './lib/transport';
 import { initSkin } from './lib/skin';
 import { connectOmarchy } from './lib/omarchyBridge';
 import { afterStartupFrame, renderStartup } from './lib/startup';
 
+// Versión web local (#1232): el token llega en el fragmento y no se queda en la barra.
+const web = isWeb();
+const webAuth = web
+  ? takeWebToken(location, sessionStorage, (url) => history.replaceState(null, '', url))
+  : null;
+if (web && webAuth) setTransport(createWebTransport({ url: webSocketUrl(location), auth: webAuth }));
+document.documentElement.classList.toggle('web', web);
+
 // La misma página sirve a la ventana principal y al chat rápido (#94), que es otra ventana.
-const quick = getCurrentWindow().label === 'rapido';
+const quick = windowLabel() === 'rapido';
 initSkin();
 connectOmarchy();
 document.documentElement.classList.toggle('quick', quick);
@@ -22,7 +37,9 @@ const cached = renderStartup(target, quick);
 void afterStartupFrame().then(async (reason) => {
   const frame = reason === 'frame' && !document.hidden;
   performance.mark(frame ? 'omabot:startup-frame' : 'omabot:startup-without-frame');
-  await invoke('startup_frame', { cached, frame });
+  if (web && !webAuth) throw new Error('sin token');
+  // El primer fotograma solo lo mide la ventana de escritorio.
+  if (!web) await invoke('startup_frame', { cached, frame });
   const [{ mount }, { default: View }, { api }, { installLinkHandler, installCodeCopyHandler }] = await Promise.all([
     import('svelte'),
     quick ? import('./lib/QuickChat.svelte') : import('./App.svelte'),
@@ -36,5 +53,9 @@ void afterStartupFrame().then(async (reason) => {
   mount(View, { target });
 }).catch(() => {
   const status = target.querySelector('[role="status"]');
-  if (status) status.textContent = 'No se pudo abrir omaBOT. Cierra la ventana y vuelve a intentarlo.';
+  if (status) {
+    status.textContent = web
+      ? 'No se pudo abrir omaBOT. Abre de nuevo el enlace que muestra «omabot web».'
+      : 'No se pudo abrir omaBOT. Cierra la ventana y vuelve a intentarlo.';
+  }
 });

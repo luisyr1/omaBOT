@@ -19,6 +19,13 @@ jiff.workspace = true
 rustix = { version = "1.1", features = ["fs"] }
 toml = "1.2.3"
 semver = "1"
+tokio.workspace = true
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", features = ["sink"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+omabot-transport = { path = "../omabot-transport" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 dirs.workspace = true
@@ -27,7 +34,6 @@ dirs.workspace = true
 rusqlite.workspace = true
 omabotd = { path = "../omabotd" }
 tempfile.workspace = true
-tokio.workspace = true
 
 [[bin]]
 name = "omabot"

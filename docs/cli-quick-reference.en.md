@@ -272,6 +272,12 @@ Fecha;Campaña;Impresiones;Clics;Conversiones;Gasto;Ingresos;Moneda
 - With `,` as the separator, decimals use a point. With `;`, they use a comma.
 - Totals are added up before dividing. Currencies are never converted or mixed,
   and exact duplicate rows are counted once and listed.
+- A row with the same date, campaign, currency, period and metrics as an earlier
+  one, but written differently (metrics are compared as numbers, so `80,0` equals
+  `80`), is added up and gets a `posible duplicado` (possible duplicate) notice
+  naming both rows. If the row is a mistake, remove it from the file. With
+  `--comparar`, it says whether the row is in the previous (`anterior`) or the
+  current (`actual`) file, without its path.
 - The file must be a regular UTF-8 file of up to 5 MiB, with at most one value in
   the optional period column.
 - `--json` prints one JSON object per line instead, with the totals and the

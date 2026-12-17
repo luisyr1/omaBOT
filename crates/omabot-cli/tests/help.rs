@@ -207,9 +207,21 @@ fn campaign_report_reads_a_local_csv_without_daemon() {
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["cpa"]["valor"], 20.0);
 
-    let out = sock.run(&["informe-campana", "no-existe.csv"]);
+    let missing = sock.dir.path().join("no-existe.csv");
+    let missing = missing.to_str().unwrap();
+    let out = sock.run(&["informe-campana", missing]);
     assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("no existe el archivo"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("no existe el archivo"), "{stderr}");
+    assert!(!stderr.contains("no-existe.csv"), "{stderr}");
+
+    let directory = sock.dir.path().to_str().unwrap();
+    let out = sock.run(&["informe-campana", directory]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr, "omabot: el archivo no es un archivo normal\n");
+    assert!(!stderr.contains(directory), "{stderr}");
 
     assert_eq!(std::fs::read_to_string(&path).unwrap(), csv);
     assert!(
@@ -254,13 +266,29 @@ fn campaign_comparison_reads_two_local_csv_without_daemon() {
     assert_eq!(campaign["previous"]["sources"][0]["source"], "antes.csv");
     assert_eq!(campaign["current"]["sources"][0]["first_row"], 2);
 
-    for (first, second) in [("no-existe.csv", &*current), (&*previous, "no-existe.csv")] {
+    for (first, second, label) in [
+        ("no-existe.csv", &*current, "el archivo anterior"),
+        (&*previous, "no-existe.csv", "el archivo actual"),
+    ] {
         let out = sock.run(&["informe-campana", "--comparar", first, second]);
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         assert!(out.stdout.is_empty(), "{out:?}");
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("no existe el archivo «no-existe.csv»")
-        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(&format!("no existe {label}")), "{stderr}");
+        assert!(!stderr.contains("no-existe.csv"), "{stderr}");
+    }
+
+    let directory = sock.dir.path().to_str().unwrap();
+    for (first, second, label) in [
+        (directory, &*current, "el archivo anterior"),
+        (&*previous, directory, "el archivo actual"),
+    ] {
+        let out = sock.run(&["informe-campana", "--comparar", first, second]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(stderr, format!("omabot: {label} no es un archivo normal\n"));
+        assert!(!stderr.contains(directory), "{stderr}");
     }
     assert!(
         !sock.was_contacted(),
@@ -354,6 +382,104 @@ fn search_report_compares_local_exports_without_daemon() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("opción desconocida"), "{stderr}");
     assert!(!stderr.contains(identifiable_option), "{stderr}");
+}
+
+#[test]
+fn search_report_reports_export_rows_and_possible_limit_in_markdown_and_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let previous = dir.path().join("cliente-ficticio-anterior.csv");
+    let current = dir.path().join("cliente-ficticio-actual.csv");
+    let mut before = String::from("consulta,página,clics,impresiones\n");
+    for n in 0..1000 {
+        before.push_str(&format!("q{n},/p,1,10\n"));
+    }
+    std::fs::write(&previous, before).unwrap();
+    std::fs::write(
+        &current,
+        "consulta,página,clics,impresiones\nq0,/p,1,10\nnueva,/p,1,10\n",
+    )
+    .unwrap();
+    let previous = previous.to_str().unwrap();
+    let current = current.to_str().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_omabot"))
+            .args(args)
+            .env("OMABOT_SOCKET", dir.path().join("sin-daemon.sock"))
+            .output()
+            .unwrap()
+    };
+
+    let out = run(&["informe-busquedas", previous, current]);
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Filas de datos: 1000 (anterior) y 2 (actual)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout
+            .contains("Combinaciones presentes solo en un periodo: 1000 (999 anterior, 1 actual)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Aviso: el archivo anterior tiene 1000 filas de datos; parece cortado por un límite de exportación y faltan filas."), "{stdout}");
+    assert!(
+        !stdout.contains("cliente-ficticio-anterior.csv")
+            && !stdout.contains("cliente-ficticio-actual.csv")
+            && !stdout.contains(dir.path().to_str().unwrap()),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Las sumas de este informe cubren solo las filas exportadas, no todo el tráfico del sitio"), "{stdout}");
+
+    let out = run(&["informe-busquedas", previous, current, "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let json_text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !json_text.contains("cliente-ficticio-anterior.csv")
+            && !json_text.contains("cliente-ficticio-actual.csv")
+            && !json_text.contains(dir.path().to_str().unwrap()),
+        "{json_text}"
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let summary = &json["export_summary"];
+    let comparisons = json["comparisons"].as_array().unwrap();
+    assert!(comparisons.iter().all(|comparison| {
+        comparison["previous"]["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|source| source["source"] == "anterior")
+            && comparison["current"]["sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|source| source["source"] == "actual")
+    }));
+    assert_eq!(summary["previous_rows"], 1000);
+    assert_eq!(summary["current_rows"], 2);
+    assert_eq!(summary["previous_only_combinations"], 999);
+    assert_eq!(summary["current_only_combinations"], 1);
+    assert_eq!(summary["combinations_in_only_one_period"], 1000);
+    assert_eq!(summary["possibly_truncated_files"][0]["file"], "previous");
+    assert_eq!(summary["possibly_truncated_files"][0]["rows"], 1000);
+    assert!(
+        summary["possibly_truncated_files"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("faltan filas")
+    );
+    assert!(
+        summary["possibly_truncated_files"][0]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("el archivo anterior")
+    );
+    let summary_text = summary.to_string();
+    assert!(!summary_text.contains("cliente-ficticio-anterior.csv"));
+    assert!(!summary_text.contains("cliente-ficticio-actual.csv"));
+    assert_eq!(
+        summary["coverage_note"],
+        "Las sumas de este informe cubren solo las filas exportadas, no todo el tráfico del sitio"
+    );
 }
 
 #[test]

@@ -25,6 +25,9 @@ pub(super) struct Options<'a> {
 }
 
 const DEFAULT_VOLUME: u64 = 1000;
+const EXPORT_ROW_LIMITS: [usize; 4] = [1000, 5000, 10000, 50000];
+const COVERAGE_NOTE: &str =
+    "Las sumas de este informe cubren solo las filas exportadas, no todo el tráfico del sitio";
 const HELP: &str = "uso: omabot informe-busquedas ANTERIOR.csv ACTUAL.csv [--json] [--umbral N] [--volumen N] [--exportar-tareas SALIDA.csv] [--revision AAAA-MM-DD]\nMuestra pequeña: menos de N impresiones (por defecto, 100; --umbral 0 lo desactiva).\nVolumen alto: al menos N impresiones (por defecto, 1000); --volumen 0 desactiva esta marca.\n--exportar-tareas crea una tarea por comparación marcada; --revision fija la próxima revisión (por defecto, hoy + 28 días).";
 
 pub(super) fn run(args: &[String]) -> crate::Res<()> {
@@ -33,29 +36,22 @@ pub(super) fn run(args: &[String]) -> crate::Res<()> {
     let current_path = std::path::Path::new(options.current);
     let previous_csv = read_csv(previous_path)?;
     let current_csv = read_csv(current_path)?;
-    let previous_name = previous_path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy();
-    let current_name = current_path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy();
     let report = omabot_proto::search_report::compare_csv(
-        &previous_name,
+        "anterior",
         &previous_csv,
-        &current_name,
+        "actual",
         &current_csv,
         options.threshold,
     )
     .map_err(|error| format!("no se pudo comparar el CSV: {}", error.0))?;
+    let summary = export_summary(&report);
     let output = if let Some(path) = options.export_tasks {
         let revision = revision_date(options.revision)?;
         export_tasks(&report, options.volume, Path::new(path), &revision)?
     } else if options.json {
-        super::campaign_report::json_line(&json_report(&report, options.volume))?
+        super::campaign_report::json_line(&json_report(&report, options.volume, &summary))?
     } else {
-        render_markdown(&report, options.threshold, options.volume)
+        render_markdown(&report, options.threshold, options.volume, &summary)
     };
     print!("{output}");
     Ok(())
@@ -284,6 +280,71 @@ struct JsonReport<'a> {
     comparisons: Vec<JsonComparison<'a>>,
     possible_internal_competition: &'a [omabot_proto::search_report::QueryCompetition],
     unevaluated_segments: Vec<Segment>,
+    export_summary: ExportSummary,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct ExportSummary {
+    previous_rows: usize,
+    current_rows: usize,
+    previous_only_combinations: usize,
+    current_only_combinations: usize,
+    combinations_in_only_one_period: usize,
+    possibly_truncated_files: Vec<PossiblyTruncatedFile>,
+    coverage_note: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PossiblyTruncatedFile {
+    file: &'static str,
+    rows: usize,
+    message: String,
+}
+
+fn export_summary(report: &SearchReport) -> ExportSummary {
+    use std::collections::BTreeSet;
+
+    let mut previous_rows = BTreeSet::new();
+    let mut current_rows = BTreeSet::new();
+    let mut previous_only_combinations = 0;
+    let mut current_only_combinations = 0;
+    for comparison in &report.comparisons {
+        for source in &comparison.previous.sources {
+            previous_rows.extend(source.rows.iter().copied());
+        }
+        for source in &comparison.current.sources {
+            current_rows.extend(source.rows.iter().copied());
+        }
+        let in_previous = !comparison.previous.sources.is_empty();
+        let in_current = !comparison.current.sources.is_empty();
+        match (in_previous, in_current) {
+            (true, false) => previous_only_combinations += 1,
+            (false, true) => current_only_combinations += 1,
+            _ => {}
+        }
+    }
+    let mut possibly_truncated_files = Vec::new();
+    for (file, label, rows) in [
+        ("previous", "anterior", previous_rows.len()),
+        ("current", "actual", current_rows.len()),
+    ] {
+        if EXPORT_ROW_LIMITS.contains(&rows) {
+            possibly_truncated_files.push(PossiblyTruncatedFile {
+                file,
+                rows,
+                message: format!("el archivo {label} tiene {rows} filas de datos; parece cortado por un límite de exportación y faltan filas."),
+            });
+        }
+    }
+    ExportSummary {
+        previous_rows: previous_rows.len(),
+        current_rows: current_rows.len(),
+        previous_only_combinations,
+        current_only_combinations,
+        combinations_in_only_one_period: previous_only_combinations + current_only_combinations,
+        possibly_truncated_files,
+        coverage_note: COVERAGE_NOTE,
+    }
 }
 
 fn evaluation(report: &SearchReport, volume: u64) -> (SegmentMedians, Vec<Segment>) {
@@ -337,7 +398,11 @@ fn is_high_volume_low_ctr(row: &SearchComparison, volume: u64, medians: &Segment
             )
 }
 
-fn json_report(report: &SearchReport, volume: u64) -> JsonReport<'_> {
+fn json_report<'a>(
+    report: &'a SearchReport,
+    volume: u64,
+    summary: &ExportSummary,
+) -> JsonReport<'a> {
     let (medians, unevaluated_segments) = evaluation(report, volume);
     JsonReport {
         comparisons: report
@@ -350,10 +415,16 @@ fn json_report(report: &SearchReport, volume: u64) -> JsonReport<'_> {
             .collect(),
         possible_internal_competition: &report.possible_internal_competition,
         unevaluated_segments,
+        export_summary: summary.clone(),
     }
 }
 
-pub(super) fn render_markdown(report: &SearchReport, threshold: u64, volume: u64) -> String {
+pub(super) fn render_markdown(
+    report: &SearchReport,
+    threshold: u64,
+    volume: u64,
+    summary: &ExportSummary,
+) -> String {
     let (medians, unevaluated_segments) = evaluation(report, volume);
     let mut rows: Vec<_> = report.comparisons.iter().collect();
     rows.sort_by(|a, b| {
@@ -364,9 +435,12 @@ pub(super) fn render_markdown(report: &SearchReport, threshold: u64, volume: u64
     let omitted = rows.len().saturating_sub(MAX_ROWS);
     rows.truncate(MAX_ROWS);
 
-    let mut out = String::from(
-        "# Comparación de búsquedas\n\n| Consulta | Página | Dispositivo | País | Clics anterior | Clics actual | Impresiones anterior | Impresiones actual | CTR anterior | CTR actual | Diferencia CTR (p. p.) | Cambio de clics | Aviso |\n| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n",
-    );
+    let mut out = String::from("# Comparación de búsquedas\n\n");
+    out.push_str(&format!("Filas de datos: {} (anterior) y {} (actual). Combinaciones presentes solo en un periodo: {} ({} anterior, {} actual).\n", summary.previous_rows, summary.current_rows, summary.combinations_in_only_one_period, summary.previous_only_combinations, summary.current_only_combinations));
+    for file in &summary.possibly_truncated_files {
+        out.push_str(&format!("Aviso: el archivo {} tiene {} filas de datos; parece cortado por un límite de exportación y faltan filas.\n", if file.file == "previous" { "anterior" } else { "actual" }, file.rows));
+    }
+    out.push_str(&format!("{COVERAGE_NOTE}.\n\n| Consulta | Página | Dispositivo | País | Clics anterior | Clics actual | Impresiones anterior | Impresiones actual | CTR anterior | CTR actual | Diferencia CTR (p. p.) | Cambio de clics | Aviso |\n| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n"));
     for row in rows {
         out.push_str(&format!(
             "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
@@ -541,7 +615,8 @@ mod tests {
         let report =
             omabot_proto::search_report::compare_csv("antes", previous, "ahora", current, 30)
                 .unwrap();
-        let out = render_markdown(&report, 30, DEFAULT_VOLUME);
+        let summary = export_summary(&report);
+        let out = render_markdown(&report, 30, DEFAULT_VOLUME, &summary);
         assert!(out.contains("sin datos"), "{out}");
         assert!(out.contains("sin base"), "{out}");
         assert!(out.contains("muestra pequeña"), "{out}");
@@ -569,7 +644,8 @@ mod tests {
         let report =
             omabot_proto::search_report::compare_csv("antes", &previous, "ahora", &current, 0)
                 .unwrap();
-        let out = render_markdown(&report, 0, DEFAULT_VOLUME);
+        let summary = export_summary(&report);
+        let out = render_markdown(&report, 0, DEFAULT_VOLUME, &summary);
         assert!(out.contains("Se omiten 1 filas"), "{out}");
         assert!(out.contains("| q200 |"), "{out}");
         assert!(!out.contains("| q0 |"));
@@ -582,7 +658,8 @@ mod tests {
         let report =
             omabot_proto::search_report::compare_csv("antes", previous, "ahora", current, 0)
                 .unwrap();
-        let out = render_markdown(&report, 0, DEFAULT_VOLUME);
+        let summary = export_summary(&report);
+        let out = render_markdown(&report, 0, DEFAULT_VOLUME, &summary);
 
         assert!(!out.contains("muestra pequeña"), "{out}");
         assert!(!out.contains("Muestra pequeña:"), "{out}");
@@ -594,7 +671,8 @@ mod tests {
         let report =
             omabot_proto::search_report::compare_csv("antes", current, "ahora", current, 0)
                 .unwrap();
-        let out = render_markdown(&report, 0, 1000);
+        let summary = export_summary(&report);
+        let out = render_markdown(&report, 0, 1000, &summary);
         assert!(out.contains("| /d |"));
         let low_ctr_row = out.lines().find(|line| line.contains("| /d |")).unwrap();
         assert!(
@@ -616,7 +694,7 @@ mod tests {
         assert!(out.contains("Dispositivo: mobile; país: FR"));
         assert!(out.contains("menor que la mitad de la mediana de CTR"));
 
-        let json = serde_json::to_value(json_report(&report, 1000)).unwrap();
+        let json = serde_json::to_value(json_report(&report, 1000, &summary)).unwrap();
         let low_ctr = json["comparisons"]
             .as_array()
             .unwrap()

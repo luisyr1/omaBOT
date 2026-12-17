@@ -2,6 +2,7 @@
   import { onMount, tick } from 'svelte';
   import UpdateNotice from './lib/UpdateNotice.svelte';
   import { desktopUpdateNotice } from './lib/updateTauri';
+  import { isWeb } from './lib/transport';
   import Sidebar from './lib/Sidebar.svelte';
   import Chat from './lib/Chat.svelte';
   import CommandPalette from './lib/CommandPalette.svelte';
@@ -16,7 +17,8 @@
 
   // El aviso vive en App para conservar la operación mientras se reinicia el daemon.
   let updates = $state<Awaited<ReturnType<typeof desktopUpdateNotice>>>();
-  void desktopUpdateNotice().then(notice => { updates = notice; });
+  // Actualizar es cosa del escritorio: la versión web no lo ofrece.
+  if (!isWeb()) void desktopUpdateNotice().then(notice => { updates = notice; });
   let panelOpen = $state(false);
   let narrow = $state(false);
   let compact = $state(false);
