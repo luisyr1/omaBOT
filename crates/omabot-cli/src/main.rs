@@ -151,6 +151,9 @@ Uso:
                                  Valor anterior, actual, diferencia y cambio por campaña y
                                  moneda (--json: un solo objeto). Avisa si los periodos se
                                  solapan, duran distinto o tienen días incompletos
+  omabot informe-ventas-netas [--json] VENTAS.csv GASTO.csv
+                                 Venta neta (ingresos menos devoluciones) y ROAS para campaña,
+                                 moneda y periodos alineados. Lee dos CSV locales sin red
   omabot informe-busquedas ANTERIOR.csv ACTUAL.csv [--json] [--umbral N] [--volumen N (por defecto 1000; 0 desactiva)] [--exportar-tareas SALIDA.csv] [--revision AAAA-MM-DD]
                                  Compara CSV locales de Search Console: clics, impresiones, CTR,
                                  diferencia de CTR en puntos y cambio relativo de clics por
@@ -545,6 +548,7 @@ Usage:
   omabot bugreport               Save a local diagnostic report
   omabot revisar-contactos       Review or cross local CSV contact lists without showing personal data
   omabot informe-campana         Report campaign metrics from a local CSV
+  omabot informe-ventas-netas    Report net sales and ad spend from two local CSV files
   omabot informe-busquedas ANTERIOR.csv ACTUAL.csv [--json] [--umbral N] [--volumen N (default 1000; 0 disables)] [--exportar-tareas OUTPUT.csv] [--revision YYYY-MM-DD]
                                  Compare Search Console clicks, impressions and CTR by query,
                                  page, device and country. Mark samples below 100 impressions
@@ -687,6 +691,7 @@ fn main() -> ExitCode {
         Some("bugreport") => bugreport::cmd_bugreport(&args[1..]),
         Some("revisar-contactos") => contacts_report::cmd_contacts_report(&args[1..]),
         Some("informe-campana") => campaign_report::cmd_campaign_report(&args[1..]),
+        Some("informe-ventas-netas") => campaign_report::cmd_net_sales(&args[1..]),
         Some("informe-busquedas") => search_report::run(&args[1..]),
         Some("bots") => bots::run(&args[1..]),
         Some("bot") if args.get(1).is_some_and(|a| a == "borrar") => cmd_delete_bot(&args[2..]),

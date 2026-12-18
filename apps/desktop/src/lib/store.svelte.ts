@@ -66,6 +66,7 @@ import type { SettingsPage } from './settings';
 import { ChatReplySnapshots, missingActiveReplies, rememberChatDispatch } from './chat-layout';
 import { newTurnFailure, requestTurnRetry, turnFailureAnnouncement, type TurnRetry } from './turn-retry';
 import type { Dispatch } from './types';
+import type { MinutesDraft } from './minutes';
 
 /** Qué ocupa la zona principal: el chat, Ajustes o una vista de trabajo. */
 export type View =
@@ -78,6 +79,7 @@ export type View =
   | { kind: 'settings' | SettingsPage }
   /** Tablero de tareas; `taskId` o `botId`: cuya actividad se ve en el panel. */
   | { kind: 'tasks'; taskId?: string | null; botId?: string | null; tab?: 'merge' | null; focus?: 'result' | null }
+  | { kind: 'minutes' }
   /** Bandeja «Te necesita»; `key`: el elemento seleccionado. */
   | { kind: 'inbox'; key?: string | null }
   /** Una skill de la biblioteca (#412), desde la búsqueda. */
@@ -277,6 +279,8 @@ class OmabotStore {
   queues = $state<Record<string, QueuedMessage[]>>({});
   /** Tablero de tareas, de la más reciente a la más antigua. */
   tasks = $state<Task[]>([]);
+  /** Acta local pendiente de revisión; sobrevive al cambio temporal de vista. */
+  minutesDraft = $state<MinutesDraft | null>(null);
   /** Estado de la última lectura del tablero; distingue el vacío de una carga fallida. */
   taskLoadState = $state<'idle' | 'loading' | 'ready' | 'error'>('idle');
   #taskLoadRequest = 0;

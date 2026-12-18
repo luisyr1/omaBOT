@@ -1,4 +1,4 @@
-//! `omabot informe-campana ARCHIVO.csv`: métricas de campaña desde un CSV local (#917).
+//! `omabot informe-campana ARCHIVO.csv` y `omabot informe-ventas-netas`: métricas locales de campaña (#917).
 //! Con `--comparar ANTERIOR.csv ACTUAL.csv`, diferencias entre dos periodos.
 //!
 //! Solo lee los ficheros: no conecta con el daemon ni usa la red. El cálculo es de
@@ -9,7 +9,7 @@ use std::path::Path;
 
 use omabot_proto::campaign_report::{
     CampaignMetrics, ComparedMetric, MetricUnit, MetricValue, PeriodComparison, PeriodSpan,
-    SourceRange, compare_periods, duplicate_notice, report_from_csv,
+    SourceRange, compare_periods, duplicate_notice, net_sales_from_csv, report_from_csv,
 };
 
 use crate::Res;
@@ -17,6 +17,9 @@ use crate::local_csv::{plain, read_csv_quiet, unsafe_char};
 
 const HELP: &str = "uso: omabot informe-campana [--json] ARCHIVO.csv
      omabot informe-campana [--json] --comparar ANTERIOR.csv ACTUAL.csv";
+const NET_SALES_HELP: &str = "uso: omabot informe-ventas-netas [--json] VENTAS.csv GASTO.csv
+     ventas: fecha, campaña, ingresos (bruto), devoluciones, moneda
+     gasto: fecha, campaña, gasto, moneda";
 
 const COMPARISON_FOOTER: &str = "
 ## Cómo leer la comparación
@@ -59,6 +62,78 @@ pub(super) fn cmd_campaign_report(args: &[String]) -> Res<()> {
         }
     };
     print!("{out}");
+    Ok(())
+}
+
+/// Compara ventas brutas/devoluciones con gasto comprobado desde dos CSV locales.
+pub(super) fn cmd_net_sales(args: &[String]) -> Res<()> {
+    let (json, paths): (bool, Vec<_>) =
+        args.iter()
+            .fold((false, Vec::new()), |(json, mut paths), arg| {
+                if arg == "--json" {
+                    (true, paths)
+                } else {
+                    paths.push(arg.as_str());
+                    (json, paths)
+                }
+            });
+    if paths.len() != 2 {
+        return Err(NET_SALES_HELP.into());
+    }
+    let read = |path: &str, label: &str| -> Res<(String, String)> {
+        let text = read_csv_quiet(Path::new(path)).map_err(|error| error.describe(label))?;
+        let source = Path::new(path)
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        Ok((source, text))
+    };
+    let (sales_name, sales_csv) = read(paths[0], "el archivo de ventas")?;
+    let (spend_name, spend_csv) = read(paths[1], "el archivo de gasto")?;
+    let report = net_sales_from_csv(&sales_name, &sales_csv, &spend_name, &spend_csv)
+        .map_err(|error| format!("no se pudo interpretar el CSV: {}", plain(&error.0)))?;
+    if json {
+        print!("{}", json_line(&report)?);
+    } else {
+        println!(
+            "# Ventas netas y gasto de campaña\n\n| Campaña | Moneda | Periodo ventas | Periodo gasto | Bruto | Devoluciones | Neto | Gasto | ROAS neto | Motivo | Fuentes |\n| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |"
+        );
+        for item in report {
+            let amount = |value: MetricValue| metric(value, 1.0, &format!(" {}", item.currency));
+            let ratio = metric(item.net_roas, 1.0, "");
+            let sales_period = format!(
+                "{} a {}",
+                item.sales_period.date_start, item.sales_period.date_end
+            );
+            let spend_period = item
+                .spend_period
+                .as_ref()
+                .map(|period| format!("{} a {}", period.date_start, period.date_end))
+                .unwrap_or_else(|| "—".into());
+            let sales_source = sources(&item.sales_sources);
+            let spend_source = if item.spend_sources.is_empty() {
+                "—".into()
+            } else {
+                sources(&item.spend_sources)
+            };
+            println!(
+                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | ventas: {}; gasto: {} |",
+                campaign_name(item.campaign.as_deref()),
+                markdown(&item.currency),
+                sales_period,
+                spend_period,
+                amount(item.gross_sales),
+                amount(item.returns),
+                amount(item.net_sales),
+                amount(item.ad_spend),
+                ratio,
+                item.unavailable_reason.as_deref().unwrap_or("—"),
+                sales_source,
+                spend_source
+            );
+        }
+    }
     Ok(())
 }
 
@@ -174,6 +249,15 @@ fn render_markdown(report: &[CampaignMetrics]) -> String {
                 m.incomplete_days.join(", ")
             ));
         }
+        if !m.missing_dates.is_empty() {
+            notices.push_str(&format!(
+                "- Campaña {campaign} ({currency}): periodo diario incompleto; sin filas para {}.\n",
+                m.missing_dates.join(", ")
+            ));
+        }
+        if m.missing_dates_truncated {
+            notices.push_str("- Aviso: periodo demasiado largo para listar los días sin datos.\n");
+        }
         if !m.duplicate_rows.is_empty() {
             let rows: Vec<_> = m.duplicate_rows.iter().map(usize::to_string).collect();
             notices.push_str(&format!(
@@ -244,6 +328,16 @@ fn render_comparison(comparison: &PeriodComparison) -> String {
                     "- Campaña {title}, periodo {label}: días incompletos: {}.\n",
                     m.incomplete_days.join(", ")
                 ));
+            }
+            if !m.missing_dates.is_empty() {
+                notices.push_str(&format!(
+                    "- Campaña {title}, periodo {label}: periodo diario incompleto; sin filas para {}.\n",
+                    m.missing_dates.join(", ")
+                ));
+            }
+            if m.missing_dates_truncated {
+                notices
+                    .push_str("- Aviso: periodo demasiado largo para listar los días sin datos.\n");
             }
             if !m.duplicate_rows.is_empty() {
                 let rows: Vec<_> = m.duplicate_rows.iter().map(usize::to_string).collect();

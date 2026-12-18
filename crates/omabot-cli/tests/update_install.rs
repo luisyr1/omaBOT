@@ -2,6 +2,8 @@
 pub mod build;
 #[path = "../src/update/install.rs"]
 pub mod install;
+#[path = "update_support.rs"]
+mod update_support;
 
 use install::Stage::{Installing, Restarting, Waiting};
 use omabot_proto::update::{UPDATE_CAPABILITY, UpdateAction, UpdateRequest};
@@ -305,7 +307,7 @@ fn run(root: &Path) -> io::Result<()> {
             if case == "spawn-error" {
                 return Err(io::Error::other("Fallo de lanzamiento"));
             }
-            command.spawn()
+            update_support::retry_executable_file_busy(|| command.spawn())
         };
         let handoff = || {
             assert_eq!(current.get(), Some(Waiting));

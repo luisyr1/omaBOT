@@ -2,7 +2,19 @@
 //!
 //! El Markdown es dato no confiable. Este corte solo reconoce una estructura pequeña y
 //! nunca interpreta contenido como instrucciones ni carga recursos externos.
-#![allow(dead_code)] // Modelo sin consumidor hasta el siguiente corte de exportación.
+use std::collections::BTreeSet;
+use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+
+use omabot_proto::{BotId, ErrorCode, LibraryFileRef, MAX_PAGE_MARKDOWN_BYTES, Reply};
+
+use super::{Failure, Hub, bad};
+
+const MAX_DOCX_BYTES: usize = 16 * 1024 * 1024;
+const MAX_XLSX_BYTES: usize = 16 * 1024 * 1024;
+const MAX_OFFICE_ARCHIVE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Report {
@@ -178,6 +190,498 @@ pub(crate) fn build_report(
     }
 }
 
+impl Hub {
+    pub(super) fn export_csv_xlsx(
+        &self,
+        bot_id: BotId,
+        title: &str,
+        csv: &str,
+    ) -> Result<Reply, Failure> {
+        self.active_bot(bot_id)?;
+        if title.trim().is_empty() || title.len() > 200 || title.chars().any(char::is_control) {
+            return Err(bad("el título del libro no es válido"));
+        }
+        if csv.len() > MAX_PAGE_MARKDOWN_BYTES {
+            return Err((
+                ErrorCode::MessageTooLarge,
+                "el CSV supera el tamaño permitido".into(),
+            ));
+        }
+        let sheet = super::xlsx_export::parse_csv(csv)
+            .map_err(|error| bad(format!("no se pudo interpretar el CSV: {}", error.0)))?;
+        let parts = super::xlsx_export::workbook_parts(&sheet)
+            .map_err(|error| bad(format!("no se pudo generar el XLSX: {}", error.0)))?;
+        let entries: Vec<_> = parts
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+            .collect();
+        let bytes = stored_zip(&entries, "XLSX").map_err(|_| {
+            (
+                ErrorCode::Internal,
+                "no se pudo empaquetar el libro XLSX".into(),
+            )
+        })?;
+        if bytes.len() > MAX_XLSX_BYTES {
+            return Err((
+                ErrorCode::MessageTooLarge,
+                "el XLSX supera el tamaño permitido".into(),
+            ));
+        }
+        let stem = format!("{}-exportacion", slug(title));
+        let name =
+            save_version(&self.identity.bot_dir(bot_id), &stem, "xlsx", &bytes).map_err(|_| {
+                (
+                    ErrorCode::Internal,
+                    "no se pudo guardar la nueva versión XLSX".into(),
+                )
+            })?;
+        Ok(Reply::CsvXlsxSaved {
+            file: LibraryFileRef::Workspace { path: name.clone() },
+            name,
+            size: bytes.len() as u64,
+        })
+    }
+
+    pub(super) fn export_office_report_docx(
+        &self,
+        bot_id: BotId,
+        title: &str,
+        revision: u32,
+        markdown: &str,
+        allowed_origins: &[String],
+    ) -> Result<Reply, Failure> {
+        self.active_bot(bot_id)?;
+        if title.trim().is_empty() || title.len() > 200 || title.chars().any(char::is_control) {
+            return Err(bad("el título del informe no es válido"));
+        }
+        if revision == 0 {
+            return Err(bad("la revisión del informe debe ser mayor que cero"));
+        }
+        if markdown.len() > MAX_PAGE_MARKDOWN_BYTES {
+            return Err((
+                ErrorCode::MessageTooLarge,
+                "el informe supera el tamaño permitido".into(),
+            ));
+        }
+        if allowed_origins.len() > 32 {
+            return Err(bad("hay demasiados orígenes permitidos"));
+        }
+        let origins: Vec<_> = allowed_origins.iter().map(String::as_str).collect();
+        let report = build_report(title, revision, markdown, &origins);
+        let bytes = docx_bytes(&report).map_err(|_| {
+            (
+                ErrorCode::Internal,
+                "no se pudo generar el documento DOCX".into(),
+            )
+        })?;
+        let directory = self.identity.bot_dir(bot_id);
+        let (name, sources_changed) =
+            save_docx_version(&directory, &report, &bytes).map_err(|_| {
+                (
+                    ErrorCode::Internal,
+                    "no se pudo guardar la nueva versión DOCX".into(),
+                )
+            })?;
+        let mut warnings: Vec<String> = report
+            .warnings
+            .iter()
+            .map(|warning| match warning {
+                Warning::LocalPath => "Se omitió una ruta local.".to_owned(),
+                Warning::PersonalMetadata => {
+                    "Se omitieron metadatos personales o comentarios HTML.".to_owned()
+                }
+                Warning::ExternalResource => {
+                    "Se omitió un recurso externo no permitido.".to_owned()
+                }
+                Warning::DisallowedCitation => {
+                    "Se omitió una cita con origen no permitido.".to_owned()
+                }
+            })
+            .collect();
+        warnings.push("El documento no incrusta fuentes; se mostrarán con las fuentes disponibles en el editor.".into());
+        if sources_changed {
+            warnings
+                .push("Las fuentes citadas cambiaron respecto a la versión DOCX anterior.".into());
+        }
+        Ok(Reply::OfficeReportDocxSaved {
+            file: LibraryFileRef::Workspace { path: name.clone() },
+            name,
+            size: bytes.len() as u64,
+            warnings,
+        })
+    }
+}
+
+/// Serializa el informe en un DOCX OOXML mínimo con entradas ZIP `stored`.
+pub(crate) fn docx_bytes(report: &Report) -> io::Result<Vec<u8>> {
+    let mut document = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
+    );
+    paragraph(&mut document, &report.title, Some("Title"));
+    for section in &report.sections {
+        if !section.heading.is_empty() {
+            paragraph(&mut document, &section.heading, Some("Heading1"));
+        }
+        for block in &section.blocks {
+            match block {
+                ReportBlock::Paragraph(text) => paragraph(&mut document, text, None),
+                ReportBlock::Table { headers, rows } => {
+                    document.push_str("<w:tbl><w:tblPr><w:tblBorders><w:top w:val=\"single\"/><w:left w:val=\"single\"/><w:bottom w:val=\"single\"/><w:right w:val=\"single\"/><w:insideH w:val=\"single\"/><w:insideV w:val=\"single\"/></w:tblBorders></w:tblPr>");
+                    table_row(&mut document, headers);
+                    for row in rows {
+                        table_row(&mut document, row);
+                    }
+                    document.push_str("</w:tbl>");
+                }
+            }
+        }
+    }
+    if let Some(footer) = &report.footer {
+        paragraph(&mut document, footer, Some("FooterText"));
+    }
+    if !report.references.is_empty() {
+        paragraph(&mut document, "Referencias", Some("Heading1"));
+        for (index, reference) in report.references.iter().enumerate() {
+            document.push_str("<w:p><w:r><w:t xml:space=\"preserve\">");
+            document.push_str(&reference.number.to_string());
+            document.push_str(". </w:t></w:r><w:hyperlink r:id=\"rId");
+            document.push_str(&(index + 2).to_string());
+            document.push_str(
+                "\"><w:r><w:rPr><w:color w:val=\"0563C1\"/><w:u w:val=\"single\"/></w:rPr><w:t>",
+            );
+            xml_text(&mut document, &reference.url);
+            document.push_str("</w:t></w:r></w:hyperlink></w:p>");
+        }
+    }
+    document.push_str("<w:sectPr><w:pgSz w:w=\"12240\" w:h=\"15840\"/><w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/></w:sectPr></w:body></w:document>");
+
+    let mut rels = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#,
+    );
+    for (index, reference) in report.references.iter().enumerate() {
+        rels.push_str("<Relationship Id=\"rId");
+        rels.push_str(&(index + 2).to_string());
+        rels.push_str("\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"");
+        xml_attr(&mut rels, &reference.url);
+        rels.push_str("\" TargetMode=\"External\"/>");
+    }
+    rels.push_str("</Relationships>");
+    let files: [(&str, &[u8]); 5] = [
+        ("[Content_Types].xml", CONTENT_TYPES.as_bytes()),
+        ("_rels/.rels", ROOT_RELS.as_bytes()),
+        ("word/document.xml", document.as_bytes()),
+        ("word/_rels/document.xml.rels", rels.as_bytes()),
+        ("word/styles.xml", STYLES.as_bytes()),
+    ];
+    stored_zip(&files, "DOCX")
+}
+
+const CONTENT_TYPES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>"#;
+const ROOT_RELS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+const STYLES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:rPr><w:sz w:val="22"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/><w:basedOn w:val="Normal"/><w:rPr><w:b/><w:sz w:val="32"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:keepNext/><w:rPr><w:b/><w:sz w:val="28"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="FooterText"><w:name w:val="Footer Text"/><w:basedOn w:val="Normal"/></w:style></w:styles>"#;
+
+fn paragraph(out: &mut String, text: &str, style: Option<&str>) {
+    out.push_str("<w:p>");
+    if let Some(style) = style {
+        out.push_str("<w:pPr><w:pStyle w:val=\"");
+        out.push_str(style);
+        out.push_str("\"/></w:pPr>");
+    }
+    out.push_str("<w:r><w:t xml:space=\"preserve\">");
+    xml_text(out, text);
+    out.push_str("</w:t></w:r></w:p>");
+}
+
+fn table_row(out: &mut String, cells: &[String]) {
+    out.push_str("<w:tr>");
+    for cell in cells {
+        out.push_str("<w:tc><w:tcPr><w:tcW w:w=\"0\" w:type=\"auto\"/></w:tcPr><w:p><w:r><w:t xml:space=\"preserve\">");
+        xml_text(out, cell);
+        out.push_str("</w:t></w:r></w:p></w:tc>");
+    }
+    out.push_str("</w:tr>");
+}
+
+fn xml_text(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\t' => out.push_str("&#9;"),
+            c if valid_xml_char(c) => out.push(c),
+            _ => {}
+        }
+    }
+}
+
+fn valid_xml_char(ch: char) -> bool {
+    matches!(ch, '\t' | '\n' | '\r')
+        || matches!(ch as u32, 0x20..=0xd7ff | 0xe000..=0xfffd | 0x10000..=0x10ffff)
+}
+
+fn xml_attr(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if valid_xml_char(c) => out.push(c),
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn stored_zip(files: &[(&str, &[u8])], file_type: &str) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in files {
+        let name = name.as_bytes();
+        let size =
+            u32::try_from(data.len()).map_err(|_| invalid_data("archivo ZIP demasiado grande"))?;
+        let offset =
+            u32::try_from(out.len()).map_err(|_| invalid_data("archivo ZIP demasiado grande"))?;
+        let crc = crc32(data);
+        put32(&mut out, 0x04034b50);
+        put16(&mut out, 20);
+        put16(&mut out, 0);
+        put16(&mut out, 0);
+        put16(&mut out, 0);
+        put16(&mut out, 0x0021);
+        put32(&mut out, crc);
+        put32(&mut out, size);
+        put32(&mut out, size);
+        put16(&mut out, name.len() as u16);
+        put16(&mut out, 0);
+        out.extend_from_slice(name);
+        out.extend_from_slice(data);
+        put32(&mut central, 0x02014b50);
+        put16(&mut central, 20);
+        put16(&mut central, 20);
+        put16(&mut central, 0);
+        put16(&mut central, 0);
+        put16(&mut central, 0);
+        put16(&mut central, 0x0021);
+        put32(&mut central, crc);
+        put32(&mut central, size);
+        put32(&mut central, size);
+        put16(&mut central, name.len() as u16);
+        put16(&mut central, 0);
+        put16(&mut central, 0);
+        put16(&mut central, 0);
+        put16(&mut central, 0);
+        put32(&mut central, 0);
+        put32(&mut central, offset);
+        central.extend_from_slice(name);
+    }
+    if out.len() + central.len() > MAX_OFFICE_ARCHIVE_BYTES || files.len() > u16::MAX as usize {
+        return Err(invalid_data(&format!(
+            "archivo {file_type} supera el tamaño permitido"
+        )));
+    }
+    let central_offset =
+        u32::try_from(out.len()).map_err(|_| invalid_data("DOCX demasiado grande"))?;
+    let central_size =
+        u32::try_from(central.len()).map_err(|_| invalid_data("DOCX demasiado grande"))?;
+    out.extend_from_slice(&central);
+    put32(&mut out, 0x06054b50);
+    put16(&mut out, 0);
+    put16(&mut out, 0);
+    put16(&mut out, files.len() as u16);
+    put16(&mut out, files.len() as u16);
+    put32(&mut out, central_size);
+    put32(&mut out, central_offset);
+    put16(&mut out, 0);
+    Ok(out)
+}
+
+fn put16(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+fn put32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+fn invalid_data(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for byte in bytes {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb88320 & (0u32.wrapping_sub(crc & 1)));
+        }
+    }
+    !crc
+}
+
+/// Guarda un archivo de Biblioteca con nombre nuevo y publicación atómica.
+/// La extensión es explícita para compartir este guardado entre formatos Office.
+pub(crate) fn save_version(
+    dir: &Path,
+    stem: &str,
+    extension: &str,
+    bytes: &[u8],
+) -> io::Result<String> {
+    for version in 1u32.. {
+        let suffix = if version == 1 {
+            String::new()
+        } else {
+            format!("-v{version}")
+        };
+        let name = format!("{stem}{suffix}.{extension}");
+        if save_version_name(dir, &name, bytes)? {
+            return Ok(name);
+        }
+    }
+    unreachable!()
+}
+
+/// Guarda DOCX con el nombre derivado del informe y compara las fuentes con su versión previa.
+fn save_docx_version(dir: &Path, report: &Report, bytes: &[u8]) -> io::Result<(String, bool)> {
+    let revision_suffix = format!(" — revisión {}", report.revision);
+    let title = report
+        .title
+        .strip_suffix(&revision_suffix)
+        .unwrap_or(&report.title);
+    let stem = format!("{}-revision-{}", slug(title), report.revision);
+    let name = save_version(dir, &stem, "docx", bytes)?;
+    let previous_name = previous_version_name(&name, &stem, "docx");
+    let sources_changed = previous_name
+        .and_then(|previous| read_previous_docx(&dir.join(previous)).ok().flatten())
+        .is_some_and(|previous| {
+            external_targets(&previous)
+                != report
+                    .references
+                    .iter()
+                    .map(|reference| reference.url.clone())
+                    .collect::<BTreeSet<_>>()
+        });
+    Ok((name, sources_changed))
+}
+
+fn previous_version_name(name: &str, stem: &str, extension: &str) -> Option<String> {
+    let versioned_stem = name.strip_suffix(&format!(".{extension}"))?;
+    if versioned_stem == stem {
+        return None;
+    }
+    let version = versioned_stem
+        .strip_prefix(&format!("{stem}-v"))?
+        .parse::<u32>()
+        .ok()?;
+    match version {
+        2 => Some(format!("{stem}.{extension}")),
+        n if n > 2 => Some(format!("{stem}-v{}.{extension}", n - 1)),
+        _ => None,
+    }
+}
+
+fn save_version_name(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<bool> {
+    let path = dir.join(name);
+    let temp = dir.join(format!(".{}.{}.tmp", name, uuid::Uuid::now_v7().simple()));
+    let result = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        match std::fs::hard_link(&temp, &path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error),
+        }
+    })();
+    let _ = std::fs::remove_file(&temp);
+    result
+}
+
+fn read_previous_docx(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let path_metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !path_metadata.file_type().is_file() || path_metadata.len() > MAX_DOCX_BYTES as u64 {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    if path_metadata.nlink() != 1 {
+        return Ok(None);
+    }
+    let file = std::fs::OpenOptions::new().read(true).open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.len() > MAX_DOCX_BYTES as u64
+        || path_metadata.len() != metadata.len()
+    {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    if path_metadata.dev() != metadata.dev()
+        || path_metadata.ino() != metadata.ino()
+        || metadata.nlink() != 1
+    {
+        return Ok(None);
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_DOCX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_DOCX_BYTES {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
+}
+
+fn external_targets(docx: &[u8]) -> BTreeSet<String> {
+    let text = String::from_utf8_lossy(docx);
+    text.match_indices("Target=\"")
+        .filter_map(|(start, _)| {
+            let value_start = start + "Target=\"".len();
+            let end = text[value_start..].find('"')? + value_start;
+            text[end + 1..]
+                .starts_with(" TargetMode=\"External\"")
+                .then(|| xml_unescape(&text[value_start..end]))
+        })
+        .collect()
+}
+
+fn xml_unescape(value: &str) -> String {
+    value
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&gt;", ">")
+        .replace("&lt;", "<")
+        .replace("&amp;", "&")
+}
+
+fn slug(title: &str) -> String {
+    let mut slug = String::new();
+    let mut dash = false;
+    for ch in title.chars().flat_map(char::to_lowercase) {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+            dash = false;
+        } else if !dash && !slug.is_empty() {
+            slug.push('-');
+            dash = true;
+        }
+        if slug.len() >= 48 {
+            break;
+        }
+    }
+    let slug = slug.trim_end_matches('-');
+    if slug.is_empty() {
+        "informe".into()
+    } else {
+        slug.into()
+    }
+}
+
 fn footnote_definition(line: &str) -> Option<(&str, &str)> {
     let rest = line.strip_prefix("[^")?;
     let (label, rest) = rest.split_once("]:")?;
@@ -322,7 +826,8 @@ fn clean_text(
         if token_boundary(rest, i)
             && (starts_ascii_case_insensitive(tail, "file:")
                 || (tail.starts_with("~/") && has_non_whitespace_after(tail, 2))
-                || is_absolute_path_fragment(tail))
+                || is_absolute_path_fragment(tail)
+                || is_windows_path_start(tail))
         {
             warnings.push(Warning::LocalPath);
             i += sensitive_fragment_length(tail);
@@ -339,6 +844,19 @@ fn is_local_url(value: &str) -> bool {
     value.starts_with('/')
         || value.starts_with("~/")
         || starts_ascii_case_insensitive(value, "file:")
+        || is_windows_path_start(value)
+}
+
+fn is_windows_path_start(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/'))
+        || (bytes.len() >= 3
+            && matches!(bytes[0], b'\\' | b'/')
+            && bytes[1] == bytes[0]
+            && !matches!(bytes[2], b'\\' | b'/'))
 }
 
 fn is_absolute_path_fragment(text: &str) -> bool {
@@ -386,7 +904,7 @@ fn sensitive_fragment_length(text: &str) -> usize {
         .find(|prefix| starts_ascii_case_insensitive(text, prefix))
         .map_or_else(
             || {
-                if text.starts_with("~/") {
+                if is_windows_path_start(text) || text.starts_with("~/") {
                     2
                 } else if text.starts_with('/') {
                     1
@@ -611,6 +1129,12 @@ mod tests {
                 "****",
                 Some(Warning::LocalPath),
             ),
+            (
+                r"C:\Users\ficticio\informe.docx",
+                "",
+                Some(Warning::LocalPath),
+            ),
+            (r"\\servidor\recurso\secreto", "", Some(Warning::LocalPath)),
             ("(/home/ficticio/privado)", "()", Some(Warning::LocalPath)),
         ];
 
@@ -731,5 +1255,182 @@ mod tests {
         assert_eq!(report.warnings, [Warning::DisallowedCitation]);
         let rendered = format!("{report:?}");
         assert!(!rendered.contains("ejemplo.test.malo.test"));
+    }
+
+    #[test]
+    fn docx_is_a_valid_stored_zip_with_expected_report_content() {
+        let mut markdown = String::from(
+            "## Encabezado largo con acentos: extraordinariamente detallado para probar el ajuste de línea\n\n| Concepto | Importe |\n|---|---:|\n",
+        );
+        for row in 0..60 {
+            markdown.push_str(&format!("| Café {row} | 1.234,56 € |\n"));
+        }
+        markdown.push_str("\nCitas [^1], [^2] y [^3].\n\n[^1]: https://ejemplo.test/uno\n[^2]: https://ejemplo.test/dos\n[^3]: https://ejemplo.test/tres");
+        let report = build_report(
+            "Informe de Café — revisión de 1.234,56 €",
+            4,
+            &markdown,
+            &["https://ejemplo.test"],
+        );
+        let bytes = docx_bytes(&report).unwrap();
+        assert_eq!(&bytes[..4], b"PK\x03\x04");
+        let mut at = 0usize;
+        let mut entries = Vec::new();
+        while bytes
+            .get(at..at + 4)
+            .is_some_and(|sig| sig == b"PK\x03\x04")
+        {
+            let size = u32::from_le_bytes(bytes[at + 18..at + 22].try_into().unwrap()) as usize;
+            let name_len = u16::from_le_bytes(bytes[at + 26..at + 28].try_into().unwrap()) as usize;
+            let extra_len =
+                u16::from_le_bytes(bytes[at + 28..at + 30].try_into().unwrap()) as usize;
+            let start = at + 30 + name_len + extra_len;
+            let end = start + size;
+            let expected_crc = u32::from_le_bytes(bytes[at + 14..at + 18].try_into().unwrap());
+            assert_eq!(crc32(&bytes[start..end]), expected_crc);
+            entries.push((
+                std::str::from_utf8(&bytes[at + 30..at + 30 + name_len])
+                    .unwrap()
+                    .to_owned(),
+                String::from_utf8(bytes[start..end].to_vec()).unwrap(),
+            ));
+            at = end;
+        }
+        assert_eq!(entries.len(), 5);
+        assert!(bytes[at..].starts_with(b"PK\x01\x02"));
+        assert_eq!(&bytes[10..12], &[0, 0]);
+        assert_eq!(&bytes[12..14], &[0x21, 0]);
+        assert_eq!(&bytes[at + 12..at + 14], &[0, 0]);
+        assert_eq!(&bytes[at + 14..at + 16], &[0x21, 0]);
+        let document = &entries
+            .iter()
+            .find(|(name, _)| name == "word/document.xml")
+            .unwrap()
+            .1;
+        for expected in [
+            "Café 59",
+            "1.234,56 €",
+            "Encabezado largo",
+            "Citas [1], [2] y [3]",
+        ] {
+            assert!(document.contains(expected), "falta {expected}");
+        }
+        assert_eq!(document.matches("<w:tr>").count(), 61);
+        let rels = &entries
+            .iter()
+            .find(|(name, _)| name == "word/_rels/document.xml.rels")
+            .unwrap()
+            .1;
+        assert!(rels.contains("TargetMode=\"External\""));
+        assert!(rels.matches("TargetMode=\"External\"").count() == 3);
+        for source in ["uno", "dos", "tres"] {
+            assert!(rels.contains(&format!("ejemplo.test/{source}")));
+        }
+        assert!(
+            !entries
+                .iter()
+                .any(|(_, xml)| xml.contains("/home/") || xml.contains("PRIVATE"))
+        );
+    }
+
+    #[test]
+    fn shared_zip_and_version_helpers_accept_other_office_types_and_extensions() {
+        let files = [("ppt/presentation.xml", b"contenido ficticio".as_slice())];
+        let archive = stored_zip(&files, "PPTX").unwrap();
+        assert!(archive.starts_with(b"PK\x03\x04"));
+        assert!(
+            archive
+                .windows(b"ppt/presentation.xml".len())
+                .any(|window| { window == b"ppt/presentation.xml" })
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let first = save_version(temp.path(), "presentacion", "pptx", &archive).unwrap();
+        let second = save_version(temp.path(), "presentacion", "pptx", b"otra version").unwrap();
+        assert_eq!(first, "presentacion.pptx");
+        assert_eq!(second, "presentacion-v2.pptx");
+        assert_eq!(std::fs::read(temp.path().join(&first)).unwrap(), archive);
+        assert_eq!(
+            std::fs::read(temp.path().join(&second)).unwrap(),
+            b"otra version"
+        );
+    }
+
+    #[test]
+    fn saving_regenerations_uses_new_files_and_keeps_the_original_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let report = build_report("Informe con acentos", 2, "Contenido.", &[]);
+        let first = docx_bytes(&report).unwrap();
+        let (first_name, first_changed) = save_docx_version(temp.path(), &report, &first).unwrap();
+        assert!(!first_changed);
+        let changed_report = build_report(
+            "Informe con acentos",
+            2,
+            "Nueva revisión con fuente [^1].\n[^1]: https://ejemplo.test/nueva",
+            &["https://ejemplo.test"],
+        );
+        let replacement = docx_bytes(&changed_report).unwrap();
+        let (next_name, changed) =
+            save_docx_version(temp.path(), &changed_report, &replacement).unwrap();
+        assert!(changed);
+        assert_ne!(first_name, next_name);
+        assert_eq!(std::fs::read(temp.path().join(&first_name)).unwrap(), first);
+        assert_eq!(
+            std::fs::read(temp.path().join(&next_name)).unwrap(),
+            replacement
+        );
+        assert!(save_docx_version(&temp.path().join("no-existe"), &report, &first).is_err());
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn escapes_quotes_in_allowed_citation_relationship_attributes() {
+        let report = build_report(
+            "Informe",
+            1,
+            "Cita [^1].\n[^1]: https://ejemplo.test/ruta\"citada",
+            &["https://ejemplo.test"],
+        );
+        let bytes = docx_bytes(&report).unwrap();
+        let package = String::from_utf8_lossy(&bytes);
+        assert!(package.contains("ruta&quot;citada"));
+        assert!(!package.contains("Target=\"https://ejemplo.test/ruta\"citada\""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn previous_symlink_is_not_followed_when_checking_source_changes() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let report = build_report(
+            "Informe",
+            1,
+            "Actual [^1].\n[^1]: https://ejemplo.test/actual",
+            &["https://ejemplo.test"],
+        );
+        let other_sources = build_report(
+            "Informe",
+            1,
+            "Otro [^1].\n[^1]: https://ejemplo.test/otro",
+            &["https://ejemplo.test"],
+        );
+        let old_path = temp.path().join("informe-revision-1.docx");
+        let target = temp.path().join("archivo-ajeno.bin");
+        let other_docx = docx_bytes(&other_sources).unwrap();
+        assert!(other_docx.len() < MAX_DOCX_BYTES);
+        std::fs::write(&target, &other_docx).unwrap();
+        symlink(&target, &old_path).unwrap();
+
+        let bytes = docx_bytes(&report).unwrap();
+        let (name, changed) = save_docx_version(temp.path(), &report, &bytes).unwrap();
+        assert_eq!(name, "informe-revision-1-v2.docx");
+        assert!(!changed);
+        assert!(
+            std::fs::symlink_metadata(old_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 }

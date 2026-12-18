@@ -15,14 +15,14 @@ use serde::Serialize;
 
 use crate::Res;
 use crate::contacts_report::{
-    CAUSES, ELIGIBLE, JsonPossibleMatch, MAX_FULL_TABLE, SAME_PERSON, cause_id, cause_label,
-    class_pair, json_possible_matches, missing_effect, read_unnamed, render_possible_matches,
-    render_ranking,
+    COMBINED_CAUSES, ELIGIBLE, JsonPossibleMatch, MAX_FULL_TABLE, SAME_PERSON, cause_id,
+    cause_label, class_pair, json_possible_matches, missing_effect, read_unnamed,
+    render_possible_matches, render_ranking,
 };
 use crate::local_csv::plain;
 
 const PRIVACY: &str = "Por privacidad no se muestran correos, nombres, empresas ni nombres de archivo: cada fila se identifica como «lista N, fila M». Las listas se numeran en el orden en que se indican y la cabecera de cada CSV es su fila 1.";
-const PRECEDENCE: &str = "Las listas se cruzan por correo. Si cualquier lista indica baja, o un permiso denegado o desconocido, el contacto queda excluido aunque otra lista dé permiso.";
+const PRECEDENCE: &str = "Las listas se cruzan por correo. Si discrepan sobre la baja, hay que aclararlo antes de contactar; si cualquiera indica baja o un permiso denegado o desconocido, el contacto queda excluido aunque otra lista dé permiso.";
 
 /// Cuántos orígenes de la causa se citan en cada fila de la tabla.
 const MAX_CITED: usize = 3;
@@ -56,7 +56,7 @@ pub(super) fn build(paths: &[&Path], json: bool) -> Res<String> {
 struct Totals {
     uncertain_rows: usize,
     eligible_rows: usize,
-    excluded: [(ExclusionCause, usize); 5],
+    excluded: [(ExclusionCause, usize); 6],
 }
 
 fn totals(report: &CombinedReport) -> Totals {
@@ -65,7 +65,8 @@ fn totals(report: &CombinedReport) -> Totals {
     Totals {
         uncertain_rows: count(&|r| r.class == ContactClass::UncertainMatch),
         eligible_rows: count(&|r| r.eligible),
-        excluded: CAUSES.map(|cause| (cause, count(&|r| r.exclusion_cause == Some(cause)))),
+        excluded: COMBINED_CAUSES
+            .map(|cause| (cause, count(&|r| r.exclusion_cause == Some(cause)))),
     }
 }
 
@@ -307,6 +308,9 @@ fn origin_id(origin: CauseOrigin) -> &'static str {
 fn verb(cause: ExclusionCause) -> (&'static str, &'static str) {
     match cause {
         ExclusionCause::InvalidEmail => ("tiene un correo vacío o no válido", ""),
+        ExclusionCause::UnsubscribeConflict => {
+            ("discrepa sobre la baja", "discrepan sobre la baja")
+        }
         ExclusionCause::Unsubscribed => ("indica baja", "indican baja"),
         ExclusionCause::PermissionUnknown => {
             ("no indica si hay permiso", "no indican si hay permiso")
@@ -334,6 +338,19 @@ fn cite(origins: &[ListOrigin]) -> String {
 
 /// Explicación en español, sin datos del CSV: solo listas y filas.
 pub(super) fn reason(row: &CombinedRow) -> String {
+    if row.exclusion_cause == Some(ExclusionCause::UnsubscribeConflict) {
+        let mut text = String::from("Bajas discrepantes: aclarar antes de contactar.");
+        match row.class {
+            ContactClass::Unique => {}
+            ContactClass::ExactDuplicate => {
+                text.push_str(" Repite una fila anterior: es el mismo contacto.");
+            }
+            ContactClass::UncertainMatch => {
+                text.push_str(" Otra fila tiene el mismo correo y datos distintos: revísalas.");
+            }
+        }
+        return text;
+    }
     let mut text = match (row.exclusion_cause, row.cause_origin) {
         (None, _) | (Some(_), None) => {
             "Todas las filas con este correo indican permiso y ninguna indica baja.".to_string()
@@ -477,8 +494,8 @@ mod tests {
         let out = report(&[&granted, other, third], false).unwrap();
         for line in [
             "- Contactos aptos: 1 (filas aptas, contando repetidas: 2)",
-            "| lista 1, fila 2 | 1 | Coincidencia dudosa | no | Otra lista indica baja (lista 2, fila 2). Otra fila tiene el mismo correo y datos distintos: revísalas. |",
-            "| lista 2, fila 2 | 1 | Coincidencia dudosa | no | Esta fila indica baja. Otra fila tiene el mismo correo y datos distintos: revísalas. |",
+            "| lista 1, fila 2 | 1 | Coincidencia dudosa | no | Bajas discrepantes: aclarar antes de contactar. Otra fila tiene el mismo correo y datos distintos: revísalas. |",
+            "| lista 2, fila 2 | 1 | Coincidencia dudosa | no | Bajas discrepantes: aclarar antes de contactar. Otra fila tiene el mismo correo y datos distintos: revísalas. |",
             "| lista 1, fila 3 | 2 | Coincidencia dudosa | no | Otra lista no indica si hay permiso (lista 3, fila 2). Otra fila tiene el mismo correo y datos distintos: revísalas. |",
             "| lista 2, fila 3 | 2 | Coincidencia dudosa | no | Otra lista no indica si hay permiso (lista 3, fila 2). Otra fila tiene el mismo correo y datos distintos: revísalas. |",
             "- Lista 2, nombre: no se compara; filas que solo se distinguen en ese dato salen como duplicado exacto.",
@@ -500,10 +517,10 @@ mod tests {
                 "contact": 1,
                 "class": "uncertain_match",
                 "eligible": false,
-                "exclusion_cause": "unsubscribed",
-                "cause_origin": "other_list",
-                "cause_rows": [{"list": 2, "row": 2}],
-                "reason": "Otra lista indica baja (lista 2, fila 2). Otra fila tiene el mismo correo y datos distintos: revísalas.",
+                "exclusion_cause": "unsubscribe_conflict",
+                "cause_origin": "this_row",
+                "cause_rows": [{"list": 1, "row": 2}, {"list": 2, "row": 2}],
+                "reason": "Bajas discrepantes: aclarar antes de contactar. Otra fila tiene el mismo correo y datos distintos: revísalas.",
                 "position": null,
             })
         );
@@ -558,29 +575,30 @@ mod tests {
     }
 
     #[test]
-    fn reasons_cover_same_list_and_several_lists() {
+    fn reason_explains_disagreement_without_personal_data() {
         let base = "correo,baja,permiso\nana@example.com,no,si\nana@example.com,si,si\n";
         let other = "correo,baja,permiso\nana@example.com,si,si\n";
-        // La fila 2 dice «no» a la baja y las demás «sí»: discrepan, así que son dudosas.
+        // La fila 2 dice «no» a la baja y otras listas dicen «sí»: queda excluida.
         let first_row = "| lista 1, fila 2 | 1 | Coincidencia dudosa | no | ";
         let out = report(&[base, other, other], false).unwrap();
+        let text = format!(
+            "{first_row}Bajas discrepantes: aclarar antes de contactar. Otra fila tiene el mismo correo y datos distintos: revísalas."
+        );
         for text in [
-            format!(
-                "{first_row}Otras filas con el mismo correo indican baja (lista 1, fila 3; lista 2, fila 2; lista 3, fila 2)."
-            ),
-            "| lista 1, fila 3 | 1 | Coincidencia dudosa | no | Esta fila indica baja.".into(),
+            text,
+            "Bajas discrepantes: aclarar antes de contactar.".into(),
         ] {
             assert!(out.contains(&text), "{text}\n{out}");
         }
         let out = report(&[base, other], false).unwrap();
         let text = format!(
-            "{first_row}Otras filas con el mismo correo indican baja (lista 1, fila 3; lista 2, fila 2)."
+            "{first_row}Bajas discrepantes: aclarar antes de contactar. Otra fila tiene el mismo correo y datos distintos: revísalas."
         );
         assert!(out.contains(&text), "{text}\n{out}");
         let eva = "correo,baja,permiso\neva@example.com,no,si\n";
         let out = report(&[base, eva], false).unwrap();
         let text = format!(
-            "{first_row}Otra fila de esta lista con el mismo correo indica baja (lista 1, fila 3)."
+            "{first_row}Otra fila de esta lista con el mismo correo indica baja (lista 1, fila 3). Otra fila tiene el mismo correo y datos distintos: revísalas."
         );
         assert!(out.contains(&text), "{text}\n{out}");
         let unknown = "correo,baja,permiso\nana@example.com,,si\n";

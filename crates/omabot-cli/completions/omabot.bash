@@ -4,7 +4,7 @@ _omabot_completions() {
     local cur prev words commands subcommands subcommand_index
     cur=${COMP_WORDS[COMP_CWORD]}
     prev=${COMP_WORDS[COMP_CWORD-1]}
-    commands='status actualizar modelos config doctor bugreport revisar-contactos informe-campana informe-busquedas bots bot permisos run team plantillas say enviar cola queue watch buscar search tasks objetivo goal dispatches audit paginas recibos puntos notas merge worktrees disco disk procesos processes bandeja inbox questions answer cancel nueva new-chat parar stop retomar resume aparte btw reanudar front proposals accept reject history revert logs service uninstall rutinas ronda sugerencias borradores memoria memory skills boveda bóveda secretos api webhooks web pasarela pasarelas parte terminal rapido rápido abrir open uso usage inyeccion inyección respaldo merge help --help --version'
+    commands='status actualizar modelos config doctor bugreport revisar-contactos informe-campana informe-ventas-netas informe-busquedas bots bot permisos run team plantillas say enviar cola queue watch buscar search tasks objetivo goal dispatches audit paginas recibos puntos notas merge worktrees disco disk procesos processes bandeja inbox questions answer cancel nueva new-chat parar stop retomar resume aparte btw reanudar front proposals accept reject history revert logs service uninstall rutinas ronda sugerencias borradores memoria memory skills boveda bóveda secretos api webhooks web pasarela pasarelas parte terminal rapido rápido abrir open uso usage inyeccion inyección respaldo merge help --help --version'
     if [[ ${COMP_CWORD} -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
         return

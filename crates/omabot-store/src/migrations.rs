@@ -66,6 +66,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0053_derived_mascots.sql"),
     include_str!("../migrations/0054_minutes_task_links.sql"),
     include_str!("../migrations/0055_task_failure_incidents.sql"),
+    include_str!("../migrations/0056_minutes_source_text.sql"),
 ];
 
 /// Versión que deja aplicada la migración que contiene `fragment` (tests de una migración

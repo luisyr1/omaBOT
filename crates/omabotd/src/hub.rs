@@ -55,6 +55,8 @@ mod pages;
 pub(crate) mod permissions;
 #[cfg(test)]
 mod plugin_tests;
+mod pptx;
+mod pptx_export;
 mod procs;
 mod profile;
 mod prsync;
@@ -82,6 +84,7 @@ mod utility;
 mod webhooks;
 mod welcome;
 mod worktrees;
+mod xlsx_export;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -435,6 +438,8 @@ fn accredit_landlock_root(
 }
 
 pub struct Hub {
+    /// Propuestas de importación creadas y validadas por el daemon, pendientes de confirmación.
+    minutes_proposals: Mutex<HashMap<Uuid, MinutesProposal>>,
     #[cfg(target_os = "linux")]
     pub(crate) landlock_tools_socket: std::sync::OnceLock<omabot_engines::LandlockPath>,
     live_limits: Mutex<LiveLimits>,
@@ -591,6 +596,35 @@ pub struct Hub {
     test_dirs: Mutex<Vec<tempfile::TempDir>>,
 }
 
+const MAX_PENDING_MINUTES_PROPOSALS: usize = 16;
+const MAX_PENDING_MINUTES_SOURCE_BYTES: usize = 4_000_000;
+const MINUTES_PROPOSAL_TTL: Duration = Duration::from_secs(10 * 60);
+
+struct MinutesProposal {
+    input: crate::hub::minutes::MinutesInput,
+    created_at: Instant,
+}
+
+fn clean_expired_minutes_proposals(proposals: &mut HashMap<Uuid, MinutesProposal>, now: Instant) {
+    proposals.retain(|_, proposal| now.duration_since(proposal.created_at) < MINUTES_PROPOSAL_TTL);
+}
+
+fn pending_minutes_source_bytes(proposals: &HashMap<Uuid, MinutesProposal>) -> usize {
+    proposals
+        .values()
+        .map(|proposal| proposal.input.source_text.len())
+        .sum()
+}
+
+fn can_store_minutes_proposal(
+    proposals: &HashMap<Uuid, MinutesProposal>,
+    source_bytes: usize,
+) -> bool {
+    proposals.len() < MAX_PENDING_MINUTES_PROPOSALS
+        && pending_minutes_source_bytes(proposals).saturating_add(source_bytes)
+            <= MAX_PENDING_MINUTES_SOURCE_BYTES
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -702,6 +736,7 @@ impl Hub {
         })?;
         let receipts = receipts::Receipts::start(Arc::clone(&store))?;
         let hub = Hub {
+            minutes_proposals: Mutex::new(HashMap::new()),
             live_limits: Mutex::new(LiveLimits {
                 replay: config.replay_limit,
                 history: config.history_limit,
@@ -2625,6 +2660,137 @@ impl Hub {
 
     async fn try_handle(&self, req: Request) -> Result<(Reply, After), Failure> {
         let reply = match req {
+            Request::ImportMinutes {
+                source,
+                version: _,
+                source_text,
+                partial_transcript,
+                entries,
+            } => {
+                if source.trim().is_empty()
+                    || source.len() > 255
+                    || source_text.is_empty()
+                    || source_text.len() > 1_000_000
+                    || entries.len() > 1000
+                    || entries.iter().any(|entry| {
+                        entry.line_start == 0
+                            || entry.line_end < entry.line_start
+                            || entry.excerpt.len() > 4096
+                            || (entry.status == omabot_proto::MinutesEntryStatus::Accepted
+                                && entry.text.trim().is_empty())
+                    })
+                {
+                    return Err((
+                        ErrorCode::BadRequest,
+                        "la revisión del acta contiene campos inválidos".into(),
+                    ));
+                }
+                let entries = entries
+                    .into_iter()
+                    .map(|entry| crate::hub::minutes::MinutesEntry {
+                        status: match entry.status {
+                            omabot_proto::MinutesEntryStatus::Accepted => {
+                                crate::hub::minutes::EntryStatus::Accepted
+                            }
+                            omabot_proto::MinutesEntryStatus::Pending => {
+                                crate::hub::minutes::EntryStatus::Pending
+                            }
+                            omabot_proto::MinutesEntryStatus::Rejected => {
+                                crate::hub::minutes::EntryStatus::Rejected
+                            }
+                        },
+                        text: entry.text,
+                        owner: entry.owner,
+                        due_date: entry.due_date,
+                        citation: crate::hub::minutes::Citation {
+                            location: crate::hub::minutes::FragmentLocation::Lines {
+                                start: entry.line_start,
+                                end: entry.line_end,
+                            },
+                            excerpt: entry.excerpt,
+                        },
+                    })
+                    .collect();
+                use sha2::Digest;
+                let digest = sha2::Sha256::digest(source_text.as_bytes());
+                let version = digest
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
+                let input = crate::hub::minutes::MinutesInput {
+                    source,
+                    version: format!("sha256:{version}"),
+                    source_text,
+                    partial_transcript,
+                    entries,
+                };
+                if !crate::hub::minutes::citations_match_source(&input.source_text, &input) {
+                    return Err((
+                        ErrorCode::BadRequest,
+                        "una cita del acta no coincide con sus líneas de origen".into(),
+                    ));
+                }
+                let proposal_id = Uuid::now_v7();
+                let mut proposals = self.minutes_proposals.lock().map_err(|_| {
+                    (
+                        ErrorCode::Internal,
+                        "no se pudo guardar la propuesta".into(),
+                    )
+                })?;
+                clean_expired_minutes_proposals(&mut proposals, Instant::now());
+                if !can_store_minutes_proposal(&proposals, input.source_text.len()) {
+                    return Err((
+                        ErrorCode::Conflict,
+                        "hay demasiadas propuestas de acta pendientes; confirma o espera a que caduquen".into(),
+                    ));
+                }
+                proposals.insert(
+                    proposal_id,
+                    MinutesProposal {
+                        input,
+                        created_at: Instant::now(),
+                    },
+                );
+                Reply::MinutesPrepared { proposal_id }
+            }
+            Request::ConfirmMinutesImport { proposal_id } => {
+                let mut proposals = self
+                    .minutes_proposals
+                    .lock()
+                    .map_err(|_| (ErrorCode::Internal, "no se pudo leer la propuesta".into()))?;
+                clean_expired_minutes_proposals(&mut proposals, Instant::now());
+                let input = proposals
+                    .get(&proposal_id)
+                    .map(|proposal| proposal.input.clone())
+                    .ok_or_else(|| {
+                        (
+                            ErrorCode::NotFound,
+                            "la propuesta de acta ya no existe".into(),
+                        )
+                    })?;
+                drop(proposals);
+                let result = self.import_minutes(&input, None)?;
+                self.minutes_proposals
+                    .lock()
+                    .map_err(|_| (ErrorCode::Internal, "no se pudo cerrar la propuesta".into()))?
+                    .remove(&proposal_id);
+                Reply::MinutesImported {
+                    tasks: result.tasks,
+                    created: result.created,
+                    changes: result
+                        .changes
+                        .into_iter()
+                        .map(|change| omabot_proto::MinutesTaskChange {
+                            task: change.task,
+                            title: change.title,
+                            previous_title: change.previous_title,
+                            description: change.description,
+                            previous_description: change.previous_description,
+                        })
+                        .collect(),
+                    already_imported: result.already_imported,
+                }
+            }
             Request::ListReceipts {
                 before,
                 after,
@@ -3552,6 +3718,27 @@ impl Hub {
                 file,
                 offset,
             } => self.read_bot_library_file(bot_id, file, offset).await?,
+            Request::ExportOfficeReportDocx {
+                bot_id,
+                title,
+                revision,
+                markdown,
+                allowed_origins,
+            } => self.export_office_report_docx(
+                bot_id,
+                &title,
+                revision,
+                &markdown,
+                &allowed_origins,
+            )?,
+            Request::ExportCsvXlsx { bot_id, title, csv } => {
+                self.export_csv_xlsx(bot_id, &title, &csv)?
+            }
+            Request::ExportPptx {
+                bot_id,
+                presentation,
+                order,
+            } => self.export_pptx(bot_id, presentation, &order)?,
             Request::UploadAttachment {
                 upload_id,
                 name,
@@ -7909,6 +8096,57 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn minutes_proposal(created_at: Instant, source_bytes: usize) -> MinutesProposal {
+        MinutesProposal {
+            input: crate::hub::minutes::MinutesInput {
+                source: "prueba".into(),
+                version: "v1".into(),
+                source_text: "x".repeat(source_bytes),
+                partial_transcript: false,
+                entries: Vec::new(),
+            },
+            created_at,
+        }
+    }
+
+    #[test]
+    fn pending_minutes_proposals_are_bounded_by_count_and_source_bytes() {
+        let now = Instant::now();
+        let proposals = (0..MAX_PENDING_MINUTES_PROPOSALS)
+            .map(|_| (Uuid::now_v7(), minutes_proposal(now, 1)))
+            .collect::<HashMap<_, _>>();
+
+        assert_eq!(proposals.len(), MAX_PENDING_MINUTES_PROPOSALS);
+        assert_eq!(
+            pending_minutes_source_bytes(&proposals),
+            MAX_PENDING_MINUTES_PROPOSALS
+        );
+        assert!(!can_store_minutes_proposal(&proposals, 1));
+
+        let oversized = HashMap::from([(
+            Uuid::now_v7(),
+            minutes_proposal(now, MAX_PENDING_MINUTES_SOURCE_BYTES),
+        )]);
+        assert!(!can_store_minutes_proposal(&oversized, 1));
+    }
+
+    #[test]
+    fn expired_minutes_proposals_are_removed_before_new_proposals_are_counted() {
+        let now = Instant::now();
+        let mut proposals = HashMap::from([
+            (
+                Uuid::now_v7(),
+                minutes_proposal(now - MINUTES_PROPOSAL_TTL, 1024),
+            ),
+            (Uuid::now_v7(), minutes_proposal(now, 32)),
+        ]);
+
+        clean_expired_minutes_proposals(&mut proposals, now);
+
+        assert_eq!(proposals.len(), 1);
+        assert_eq!(pending_minutes_source_bytes(&proposals), 32);
+    }
 
     fn git_task_worktree(hub: &Hub, task: TaskId) -> (crate::worktrees::tests::Repo, PathBuf) {
         let repo = crate::worktrees::tests::Repo::new();

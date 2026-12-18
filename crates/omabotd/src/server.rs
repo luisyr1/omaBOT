@@ -1912,6 +1912,147 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn minutes_review_roundtrips_over_the_client_socket_and_reuses_identical_versions() {
+        use omabot_proto::{MinutesEntryInput, MinutesEntryStatus};
+
+        let store = omabot_store::Store::open_in_memory().unwrap();
+        let channel = store.create_channel("general").unwrap();
+        store
+            .seed_coordinator(
+                &omabot_proto::BotSpec {
+                    template: Some("coordinator".into()),
+                    is_front: true,
+                    ..omabot_proto::BotSpec::new("Coordi")
+                },
+                channel.id,
+            )
+            .unwrap();
+        let hub = Hub::for_tests_owned_with(store, |_| {});
+        let peer = Peer {
+            uid: 1000,
+            pid: Some(41),
+            process: None,
+        };
+        let reader = crate::peer_process::fixture::FakeProcess::app();
+        let process = PeerProcess::capture_fake(41, &reader);
+        let (client, server) = tokio::io::duplex(65536);
+        let serving = tokio::spawn(handle_conn(
+            hub,
+            tokio::io::split(server),
+            peer,
+            process,
+            reader,
+        ));
+        let (read_half, mut writer) = tokio::io::split(client);
+        let mut client = BufReader::new(read_half);
+        let mut id = 0;
+        socket_request(
+            &mut client,
+            &mut writer,
+            &mut id,
+            Request::Hello {
+                protocol_version: omabot_proto::PROTOCOL_VERSION,
+                client: "omabot-desktop".into(),
+                client_version: None,
+            },
+        )
+        .await;
+        let request =
+            |version: &str, title: &str, line_start: usize, excerpt: &str| Request::ImportMinutes {
+                source: "acta-ficticia.txt".into(),
+                version: version.into(),
+                source_text: format!("Reunión de prueba\nACUERDO: Enviar el resumen\n{version}"),
+                partial_transcript: false,
+                entries: vec![MinutesEntryInput {
+                    status: MinutesEntryStatus::Accepted,
+                    text: title.into(),
+                    owner: None,
+                    due_date: None,
+                    line_start,
+                    line_end: line_start,
+                    excerpt: excerpt.into(),
+                }],
+            };
+        assert!(matches!(
+            socket_request(
+                &mut client,
+                &mut writer,
+                &mut id,
+                request("v-falsa", "Tarea falsa", 2, "ACUERDO: Cita inventada"),
+            )
+            .await,
+            Reply::Error {
+                code: ErrorCode::BadRequest,
+                ..
+            }
+        ));
+        assert!(matches!(
+            socket_request(
+                &mut client,
+                &mut writer,
+                &mut id,
+                request("v-fuera", "Tarea fuera", 3, "ACUERDO: Enviar el resumen"),
+            )
+            .await,
+            Reply::Error {
+                code: ErrorCode::BadRequest,
+                ..
+            }
+        ));
+        let Reply::MinutesImported {
+            created,
+            already_imported,
+            ..
+        } = prepare_and_confirm_minutes(
+            &mut client,
+            &mut writer,
+            &mut id,
+            request("v1", "Enviar resumen", 2, "ACUERDO: Enviar el resumen"),
+        )
+        .await
+        else {
+            panic!("falta la respuesta de importación");
+        };
+        assert_eq!(created.len(), 1);
+        assert!(!already_imported);
+        let Reply::MinutesImported {
+            created,
+            already_imported,
+            ..
+        } = prepare_and_confirm_minutes(
+            &mut client,
+            &mut writer,
+            &mut id,
+            request("v1", "Enviar resumen", 2, "ACUERDO: Enviar el resumen"),
+        )
+        .await
+        else {
+            panic!("falta la respuesta idempotente");
+        };
+        assert!(created.is_empty());
+        assert!(already_imported);
+        let Reply::MinutesImported { changes, .. } = prepare_and_confirm_minutes(
+            &mut client,
+            &mut writer,
+            &mut id,
+            request("v2", "Enviar informe", 2, "ACUERDO: Enviar el resumen"),
+        )
+        .await
+        else {
+            panic!("falta la respuesta con diferencias");
+        };
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].previous_title.as_deref(), Some("Enviar resumen"));
+        drop(writer);
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(3), serving)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
     async fn socket_request(
         client: &mut (impl AsyncBufRead + Unpin),
         writer: &mut (impl AsyncWrite + Unpin),
@@ -1940,6 +2081,26 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    async fn prepare_and_confirm_minutes(
+        client: &mut (impl AsyncBufRead + Unpin),
+        writer: &mut (impl AsyncWrite + Unpin),
+        id: &mut u64,
+        request: Request,
+    ) -> Reply {
+        let Reply::MinutesPrepared { proposal_id } =
+            socket_request(client, writer, id, request).await
+        else {
+            panic!("falta la propuesta validada por el daemon");
+        };
+        socket_request(
+            client,
+            writer,
+            id,
+            Request::ConfirmMinutesImport { proposal_id },
+        )
+        .await
     }
 
     #[tokio::test]

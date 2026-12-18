@@ -20,6 +20,8 @@ pub(super) struct Options<'a> {
     pub json: bool,
     pub threshold: u64,
     pub volume: u64,
+    pub device: Option<&'a str>,
+    pub country: Option<&'a str>,
     pub export_tasks: Option<&'a str>,
     pub revision: Option<&'a str>,
 }
@@ -28,7 +30,7 @@ const DEFAULT_VOLUME: u64 = 1000;
 const EXPORT_ROW_LIMITS: [usize; 4] = [1000, 5000, 10000, 50000];
 const COVERAGE_NOTE: &str =
     "Las sumas de este informe cubren solo las filas exportadas, no todo el tráfico del sitio";
-const HELP: &str = "uso: omabot informe-busquedas ANTERIOR.csv ACTUAL.csv [--json] [--umbral N] [--volumen N] [--exportar-tareas SALIDA.csv] [--revision AAAA-MM-DD]\nMuestra pequeña: menos de N impresiones (por defecto, 100; --umbral 0 lo desactiva).\nVolumen alto: al menos N impresiones (por defecto, 1000); --volumen 0 desactiva esta marca.\n--exportar-tareas crea una tarea por comparación marcada; --revision fija la próxima revisión (por defecto, hoy + 28 días).";
+const HELP: &str = "uso: omabot informe-busquedas ANTERIOR.csv ACTUAL.csv [--json] [--pais PAIS] [--dispositivo DISPOSITIVO] [--umbral N] [--volumen N] [--exportar-tareas SALIDA.csv] [--revision AAAA-MM-DD]\n--pais y --dispositivo filtran ambos periodos antes de calcular medianas y competencia.\nMuestra pequeña: menos de N impresiones (por defecto, 100; --umbral 0 lo desactiva).\nVolumen alto: al menos N impresiones (por defecto, 1000); --volumen 0 desactiva esta marca.\n--exportar-tareas crea una tarea por comparación marcada; --revision fija la próxima revisión (por defecto, hoy + 28 días).";
 
 pub(super) fn run(args: &[String]) -> crate::Res<()> {
     let options = parse_options(args)?;
@@ -36,7 +38,7 @@ pub(super) fn run(args: &[String]) -> crate::Res<()> {
     let current_path = std::path::Path::new(options.current);
     let previous_csv = read_csv(previous_path)?;
     let current_csv = read_csv(current_path)?;
-    let report = omabot_proto::search_report::compare_csv(
+    let mut report = omabot_proto::search_report::compare_csv(
         "anterior",
         &previous_csv,
         "actual",
@@ -44,6 +46,7 @@ pub(super) fn run(args: &[String]) -> crate::Res<()> {
         options.threshold,
     )
     .map_err(|error| format!("no se pudo comparar el CSV: {}", error.0))?;
+    filter_report(&mut report, options.device, options.country)?;
     let summary = export_summary(&report);
     let output = if let Some(path) = options.export_tasks {
         let revision = revision_date(options.revision)?;
@@ -69,12 +72,32 @@ pub(super) fn parse_options(args: &[String]) -> Result<Options<'_>, String> {
     let mut json = false;
     let mut threshold = DEFAULT_THRESHOLD;
     let mut volume = DEFAULT_VOLUME;
+    let mut device = None;
+    let mut country = None;
     let mut export_tasks = None;
     let mut revision = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--json" => json = true,
+            "--dispositivo" => {
+                i += 1;
+                device = Some(
+                    args.get(i)
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| "--dispositivo necesita un valor".to_owned())?
+                        .as_str(),
+                );
+            }
+            "--pais" => {
+                i += 1;
+                country = Some(
+                    args.get(i)
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| "--pais necesita un valor".to_owned())?
+                        .as_str(),
+                );
+            }
             "--umbral" => {
                 i += 1;
                 let Some(value) = args.get(i) else {
@@ -128,12 +151,62 @@ pub(super) fn parse_options(args: &[String]) -> Result<Options<'_>, String> {
                 json,
                 threshold,
                 volume,
+                device,
+                country,
                 export_tasks,
                 revision,
             })
         }
         _ => Err(HELP.into()),
     }
+}
+
+fn filter_report(
+    report: &mut SearchReport,
+    device: Option<&str>,
+    country: Option<&str>,
+) -> crate::Res<()> {
+    if device.is_some()
+        && !report
+            .comparisons
+            .iter()
+            .any(|row| row.key.device.is_some())
+    {
+        return Err("no se puede filtrar por dispositivo: el CSV no incluye ese dato".into());
+    }
+    if country.is_some()
+        && !report
+            .comparisons
+            .iter()
+            .any(|row| row.key.country.is_some())
+    {
+        return Err("no se puede filtrar por país: el CSV no incluye ese dato".into());
+    }
+    report.comparisons.retain(|row| {
+        device.is_none_or(|value| {
+            row.key
+                .device
+                .as_deref()
+                .is_some_and(|v| v.eq_ignore_ascii_case(value))
+        }) && country.is_none_or(|value| {
+            row.key
+                .country
+                .as_deref()
+                .is_some_and(|v| v.eq_ignore_ascii_case(value))
+        })
+    });
+    report.possible_internal_competition.retain(|row| {
+        device.is_none_or(|value| {
+            row.device
+                .as_deref()
+                .is_some_and(|v| v.eq_ignore_ascii_case(value))
+        }) && country.is_none_or(|value| {
+            row.country
+                .as_deref()
+                .is_some_and(|v| v.eq_ignore_ascii_case(value))
+        })
+    });
+    Ok(())
 }
 
 fn revision_date(value: Option<&str>) -> crate::Res<String> {
@@ -578,6 +651,8 @@ mod tests {
         assert_eq!(options.current, "ahora.csv");
         assert_eq!(options.threshold, 25);
         assert_eq!(options.volume, 1500);
+        assert_eq!(options.device, None);
+        assert_eq!(options.country, None);
         assert!(options.json);
         assert!(parse_options(&["antes.csv".into()]).is_err());
         assert!(parse_options(&["a".into(), "b".into(), "--umbral".into(), "-1".into()]).is_err());
@@ -606,6 +681,11 @@ mod tests {
             "0".into(),
         ];
         assert_eq!(parse_options(&volume_disabled_args).unwrap().volume, 0);
+        let filtered = ["a", "b", "--pais", "ES", "--dispositivo", "mobile"].map(str::to_owned);
+        let filtered = parse_options(&filtered).unwrap();
+        assert_eq!(filtered.country, Some("ES"));
+        assert_eq!(filtered.device, Some("mobile"));
+        assert!(parse_options(&["a", "b", "--pais"].map(str::to_owned)).is_err());
     }
 
     #[test]

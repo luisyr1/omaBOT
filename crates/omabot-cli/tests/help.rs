@@ -2,6 +2,9 @@
 
 use std::os::unix::{net::UnixListener, process::ExitStatusExt};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static SOCKET_ID: AtomicUsize = AtomicUsize::new(0);
 
 /// Socket de mentira que escucha pero nunca contesta: si la CLI conecta, se nota.
 /// Los campos se sueltan en orden: primero se cierra el socket y después se borra el
@@ -9,6 +12,7 @@ use std::process::{Command, Output, Stdio};
 struct FakeSocket {
     listener: UnixListener,
     dir: tempfile::TempDir,
+    socket_path: String,
 }
 
 impl FakeSocket {
@@ -17,21 +21,37 @@ impl FakeSocket {
             .prefix(&format!("omabot-cli-{name}-"))
             .tempdir()
             .unwrap();
-        let listener = UnixListener::bind(dir.path().join("omabotd.sock")).unwrap();
+        // La ruta relativa corta evita superar SUN_LEN cuando el worktree tiene una ruta larga.
+        let socket_path = format!(
+            "omabot-{}-{}.sock",
+            std::process::id(),
+            SOCKET_ID.fetch_add(1, Ordering::Relaxed)
+        );
+        let listener = UnixListener::bind(&socket_path).unwrap();
         listener.set_nonblocking(true).unwrap();
-        Self { listener, dir }
+        Self {
+            listener,
+            dir,
+            socket_path,
+        }
     }
 
     fn run(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_omabot"))
             .args(args)
-            .env("OMABOT_SOCKET", self.dir.path().join("omabotd.sock"))
+            .env("OMABOT_SOCKET", &self.socket_path)
             .output()
             .unwrap()
     }
 
     fn was_contacted(&self) -> bool {
         self.listener.accept().is_ok()
+    }
+}
+
+impl Drop for FakeSocket {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.socket_path);
     }
 }
 
@@ -231,6 +251,127 @@ fn campaign_report_reads_a_local_csv_without_daemon() {
 }
 
 #[test]
+fn net_sales_report_links_csvs_and_recalculates_spend_without_daemon() {
+    let dir = tempfile::Builder::new()
+        .prefix("omabot-net-sales-")
+        .tempdir()
+        .unwrap();
+    let sales = dir.path().join("ventas.csv");
+    let spend = dir.path().join("gasto.csv");
+    std::fs::write(
+        &sales,
+        "date,campaign,revenue,returns,currency\n2026-01-01,Invierno,100,15,EUR\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &spend,
+        "date,campaign,spend,currency\n2026-01-01,Invierno,25,EUR\n",
+    )
+    .unwrap();
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_omabot"))
+            .args(["informe-ventas-netas", "--json"])
+            .arg(&sales)
+            .arg(&spend)
+            .env("OMABOT_SOCKET", dir.path().join("socket-inexistente"))
+            .output()
+            .unwrap()
+    };
+    let first = run();
+    assert!(first.status.success(), "{first:?}");
+    let first: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(first[0]["net_sales"]["valor"], 85.0);
+    assert_eq!(first[0]["net_roas"]["valor"], 3.4);
+    assert_eq!(first[0]["sales_period"]["date_start"], "2026-01-01");
+    assert_eq!(first[0]["spend_period"]["date_end"], "2026-01-01");
+    assert_eq!(first[0]["sales_sources"][0]["first_row"], 2);
+    assert_eq!(first[0]["spend_sources"][0]["first_row"], 2);
+    std::fs::write(
+        &spend,
+        "date,campaign,spend,currency\n2026-01-01,Invierno,50,EUR\n",
+    )
+    .unwrap();
+    let second = run();
+    assert!(second.status.success(), "{second:?}");
+    let second: serde_json::Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(second[0]["net_roas"]["valor"], 1.7);
+}
+
+#[test]
+fn campaign_report_marks_missing_daily_rows_without_changing_totals() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_omabot"))
+            .args(args)
+            .env("OMABOT_SOCKET", dir.path().join("socket-inexistente"))
+            .output()
+            .unwrap()
+    };
+    let path = dir.path().join("campana.csv");
+    let csv = "date,campaign,impressions,clicks,conversions,spend,revenue,currency\n2026-02-01,Invierno,1000,40,4,80,240,EUR\n2026-02-03,Invierno,2000,100,20,200,400,EUR\n";
+    std::fs::write(&path, csv).unwrap();
+    let file = path.to_str().unwrap();
+
+    let out = run(&["informe-campana", file]);
+    let markdown = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(markdown.contains("periodo diario incompleto; sin filas para 2026-02-02"));
+    assert!(markdown.contains("| 4,67 % | 17,14 % | 11,67 EUR | 2,29 |"));
+
+    let out = run(&["informe-campana", "--json", file]);
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["missing_dates"], serde_json::json!(["2026-02-02"]));
+    assert_eq!(json["impressions"], 3000);
+    assert_eq!(json["clicks"], 140);
+    assert_eq!(json["conversions"], 24);
+    assert_eq!(json["incomplete_days"], serde_json::json!([]));
+
+    let complete = dir.path().join("completa.csv");
+    std::fs::write(
+        &complete,
+        "date,campaign,impressions,clicks,conversions,spend,revenue,currency\n2026-02-01,Invierno,1000,40,4,80,240,EUR\n2026-02-02,Invierno,1000,50,5,100,200,EUR\n2026-02-03,Invierno,2000,100,20,200,400,EUR\n",
+    )
+    .unwrap();
+    let complete = complete.to_str().unwrap();
+    let out = run(&["informe-campana", "--json", complete]);
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(json.get("missing_dates").is_none());
+
+    let out = run(&["informe-campana", complete]);
+    let markdown = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        !markdown.contains("periodo diario incompleto"),
+        "{markdown}"
+    );
+
+    let mut old_json = json.as_object().unwrap().clone();
+    old_json.remove("missing_dates");
+    let old: omabot_proto::campaign_report::CampaignMetrics =
+        serde_json::from_value(old_json.into()).unwrap();
+    assert!(old.missing_dates.is_empty());
+
+    let extreme = dir.path().join("extremo.csv");
+    std::fs::write(
+        &extreme,
+        "date,campaign,impressions,clicks,conversions,spend,revenue,currency\n0000-01-01,Invierno,1,1,1,1,1,EUR\n9999-12-31,Invierno,1,1,1,1,1,EUR\n",
+    )
+    .unwrap();
+    let extreme = extreme.to_str().unwrap();
+    let out = run(&["informe-campana", extreme]);
+    let markdown = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        markdown.contains("periodo demasiado largo para listar los días sin datos"),
+        "{markdown}"
+    );
+    let out = run(&["informe-campana", "--json", extreme]);
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(json.get("missing_dates").is_none());
+    assert_eq!(json["missing_dates_truncated"], true);
+}
+
+#[test]
 fn campaign_comparison_reads_two_local_csv_without_daemon() {
     let sock = FakeSocket::new("compare");
     let header = "date,campaign,impressions,clicks,conversions,spend,revenue,currency\n";
@@ -382,6 +523,68 @@ fn search_report_compares_local_exports_without_daemon() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("opción desconocida"), "{stderr}");
     assert!(!stderr.contains(identifiable_option), "{stderr}");
+}
+
+#[test]
+fn search_report_filters_country_and_device_without_mixing_ctr_or_competition() {
+    let dir = tempfile::tempdir().unwrap();
+    let previous = dir.path().join("antes.csv");
+    let current = dir.path().join("ahora.csv");
+    let before = "query,page,device,country,clicks,impressions\nshared,/a,desktop,ES,20,500\nshared,/b,desktop,ES,5,100\nshared,/mobile,mobile,ES,90,100\nshared,/fr,desktop,FR,99,100\n";
+    let after = "query,page,device,country,clicks,impressions\nshared,/a,desktop,ES,10,500\nshared,/b,desktop,ES,5,100\nshared,/mobile,mobile,ES,90,100\nshared,/fr,desktop,FR,99,100\n";
+    std::fs::write(&previous, before).unwrap();
+    std::fs::write(&current, after).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_omabot"))
+        .args([
+            "informe-busquedas",
+            previous.to_str().unwrap(),
+            current.to_str().unwrap(),
+            "--dispositivo",
+            "DESKTOP",
+            "--pais",
+            "es",
+            "--json",
+        ])
+        .env("OMABOT_SOCKET", dir.path().join("sin-daemon.sock"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let comparisons = json["comparisons"].as_array().unwrap();
+    assert_eq!(comparisons.len(), 2);
+    let a = comparisons
+        .iter()
+        .find(|row| row["key"]["page"] == "/a")
+        .unwrap();
+    assert_eq!(a["previous"]["ctr"]["valor"], 0.04);
+    assert_eq!(a["current"]["ctr"]["valor"], 0.02);
+    assert_eq!(a["ctr_change_points"]["valor"], -2.0);
+    assert_eq!(a["previous"]["sources"][0]["source"], "anterior");
+    assert_eq!(a["current"]["sources"][0]["source"], "actual");
+    assert_eq!(comparisons[0]["key"]["country"], "ES");
+    assert_eq!(comparisons[0]["key"]["device"], "desktop");
+    let competition = json["possible_internal_competition"].as_array().unwrap();
+    assert_eq!(competition.len(), 1);
+    assert_eq!(competition[0]["pages"].as_array().unwrap().len(), 2);
+
+    let previous_without_dimensions = dir.path().join("sin-dimensiones.csv");
+    std::fs::write(
+        &previous_without_dimensions,
+        "query,page,clicks,impressions\nq,/a,1,10\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_omabot"))
+        .args([
+            "informe-busquedas",
+            previous_without_dimensions.to_str().unwrap(),
+            previous_without_dimensions.to_str().unwrap(),
+            "--pais",
+            "ES",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("el CSV no incluye ese dato"));
 }
 
 #[test]
@@ -644,7 +847,7 @@ fn text_starting_with_dash_needs_double_dash() {
     // Con `--`, el texto sí se envía: la CLI intenta hablar con el daemon.
     let mut child = Command::new(env!("CARGO_BIN_EXE_omabot"))
         .args(["say", "--", "-texto", "--help"])
-        .env("OMABOT_SOCKET", sock.dir.path().join("omabotd.sock"))
+        .env("OMABOT_SOCKET", &sock.socket_path)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -673,7 +876,7 @@ fn logs_reads_rotated_files_without_daemon() {
     std::fs::write(logs.join("omabotd-2026-12-05-000.log"), "tres\n").unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_omabot"))
         .args(["logs", "--file", "-n", "2"])
-        .env("OMABOT_SOCKET", sock.dir.path().join("omabotd.sock"))
+        .env("OMABOT_SOCKET", &sock.socket_path)
         .env("XDG_STATE_HOME", &state)
         .output()
         .unwrap();

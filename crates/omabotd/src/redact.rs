@@ -283,14 +283,21 @@ pub fn model_json(value: serde_json::Value, known: &[String]) -> serde_json::Val
             let mut renamed = Vec::new();
             // Reserva primero todos los nombres inocuos, incluso los que parecen marcas.
             for (key, value) in map {
-                let value = if matches!(value, Value::String(_) | Value::Number(_))
-                    && sensitive_json_field(&key, &value)
-                {
+                let sensitive_name = sensitive_json_name(&key);
+                let sensitive_field = matches!(value, Value::String(_) | Value::Number(_))
+                    && sensitive_json_field(&key, &value);
+                let value = if sensitive_field {
                     Value::String(MARK.into())
                 } else {
                     model_json(value, known)
                 };
-                match redact(&key, known) {
+                let redacted_key = redact(&key, known);
+                let redacted_key = if redacted_key == key && sensitive_name {
+                    Cow::Owned(MARK.to_owned())
+                } else {
+                    redacted_key
+                };
+                match redacted_key {
                     Cow::Borrowed(_) => {
                         safe.insert(key, value);
                     }
@@ -315,7 +322,7 @@ pub fn model_json(value: serde_json::Value, known: &[String]) -> serde_json::Val
 
 /// Si un patrón empieza en la clave y abarca el separador, el valor entero se tapa.
 /// Si solo coincide dentro del valor, se conserva su contexto como en cualquier texto.
-fn sensitive_json_field(key: &str, value: &serde_json::Value) -> bool {
+pub(crate) fn sensitive_json_field(key: &str, value: &serde_json::Value) -> bool {
     use std::fmt::Write as _;
     let mut field = serde_json::Value::String(key.to_owned()).to_string();
     let separator = field.len();
@@ -328,6 +335,15 @@ fn sensitive_json_field(key: &str, value: &serde_json::Value) -> bool {
                     .is_some_and(|m| m.start() < separator && m.end() > separator + 1)
         })
     })
+}
+
+/// Indica si el nombre de una propiedad es en sí mismo sensible. Los nombres genéricos
+/// `password` y `passwd` describen el campo, pero no identifican un secreto concreto.
+pub(crate) fn sensitive_json_name(key: &str) -> bool {
+    if matches!(key.to_ascii_lowercase().as_str(), "password" | "passwd") {
+        return false;
+    }
+    sensitive_json_field(key, &serde_json::Value::String("FICTICIO".to_owned()))
 }
 
 /// Algo que conoce secretos vivos (el `Hub`: secretos leídos del llavero y tokens de

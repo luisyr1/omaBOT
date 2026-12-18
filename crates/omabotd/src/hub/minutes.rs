@@ -47,8 +47,81 @@ pub(crate) struct MinutesEntry {
 pub(crate) struct MinutesInput {
     pub(crate) source: String,
     pub(crate) version: String,
+    pub(crate) source_text: String,
     pub(crate) partial_transcript: bool,
     pub(crate) entries: Vec<MinutesEntry>,
+}
+
+/// Comprueba que cada cita por línea corresponde exactamente al texto fuente recibido.
+/// Las entradas estructuradas por otras vías (p. ej. marcas temporales) no son válidas en esta
+/// ruta de importación de texto.
+pub(crate) fn citations_match_source(source_text: &str, input: &MinutesInput) -> bool {
+    let lines = source_text.lines().collect::<Vec<_>>();
+    input.entries.iter().all(|entry| {
+        let FragmentLocation::Lines { start, end } = &entry.citation.location else {
+            return false;
+        };
+        if *start == 0
+            || end < start
+            || *end > lines.len()
+            || entry.citation.excerpt.trim().is_empty()
+        {
+            return false;
+        }
+        lines[start - 1..*end].join("\n") == entry.citation.excerpt
+    })
+}
+
+/// Lee el formato de texto local que entiende este corte. Solo convierte líneas marcadas de
+/// forma explícita; el resto queda como fuente para revisión y nunca se interpreta como orden.
+/// Se aceptan `ACUERDO:` y `PENDIENTE:` al inicio de una línea, con cita a su número de línea.
+#[cfg(test)]
+pub(crate) fn parse_text_minutes(source: &str, text: &str) -> MinutesInput {
+    let lines = text.lines().collect::<Vec<_>>();
+    let entries = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let trimmed = line.trim();
+            let (status, body) = if let Some(body) = trimmed.strip_prefix("ACUERDO:") {
+                (EntryStatus::Accepted, body)
+            } else {
+                (EntryStatus::Pending, trimmed.strip_prefix("PENDIENTE:")?)
+            };
+            let body = body.trim();
+            if body.is_empty() {
+                return None;
+            }
+            Some(MinutesEntry {
+                status,
+                text: body.to_owned(),
+                owner: None,
+                due_date: None,
+                citation: Citation {
+                    location: FragmentLocation::Lines {
+                        start: index + 1,
+                        end: index + 1,
+                    },
+                    excerpt: (*line).to_owned(),
+                },
+            })
+        })
+        .collect();
+    MinutesInput {
+        source: source.to_owned(),
+        version: format!("texto:{}", text.len()),
+        source_text: text.to_owned(),
+        partial_transcript: text.trim().is_empty()
+            || lines.iter().any(|line| {
+                let trimmed = line.trim();
+                !trimmed.is_empty()
+                    && !(trimmed.starts_with("ACUERDO:")
+                        && !trimmed["ACUERDO:".len()..].trim().is_empty())
+                    && !(trimmed.starts_with("PENDIENTE:")
+                        && !trimmed["PENDIENTE:".len()..].trim().is_empty())
+            }),
+        entries,
+    }
 }
 
 /// Compromiso retenido con procedencia y cita conservadas.
@@ -167,7 +240,12 @@ pub(crate) fn import_reviewed_minutes(
             }
         })
         .collect::<Vec<_>>();
-    store.import_minutes_tasks(&input.source, &input.version, &drafts)
+    store.import_minutes_tasks_with_source(
+        &input.source,
+        &input.version,
+        &input.source_text,
+        &drafts,
+    )
 }
 
 impl Hub {
@@ -253,6 +331,7 @@ mod tests {
         MinutesInput {
             source: "reunión-ficticia.txt".to_owned(),
             version: "v1".to_owned(),
+            source_text: String::new(),
             partial_transcript: false,
             entries,
         }
@@ -315,6 +394,42 @@ mod tests {
         assert!(result.executable_commitments.is_empty());
         assert!(result.pending.is_empty());
         assert!(!result.partial_transcript);
+    }
+
+    #[test]
+    fn parses_only_explicit_text_lines_and_keeps_citations_and_unknown_fields() {
+        let parsed = parse_text_minutes(
+            "acta-ficticia.txt",
+            "ACUERDO: Enviar el resumen\nPENDIENTE: Confirmar fecha\n",
+        );
+
+        assert_eq!(parsed.entries.len(), 2);
+        assert_eq!(parsed.entries[0].status, EntryStatus::Accepted);
+        assert_eq!(parsed.entries[0].text, "Enviar el resumen");
+        assert_eq!(parsed.entries[0].owner, None);
+        assert_eq!(parsed.entries[0].due_date, None);
+        assert_eq!(
+            parsed.entries[0].citation.excerpt,
+            "ACUERDO: Enviar el resumen"
+        );
+        assert_eq!(
+            parsed.entries[0].citation.location,
+            FragmentLocation::Lines { start: 1, end: 1 }
+        );
+        assert_eq!(parsed.entries[1].status, EntryStatus::Pending);
+        assert_eq!(parsed.entries[1].text, "Confirmar fecha");
+        assert!(!parsed.partial_transcript);
+    }
+
+    #[test]
+    fn empty_or_incomplete_text_is_marked_partial_and_never_invents_entries() {
+        let empty = parse_text_minutes("vacía.txt", "  \n");
+        assert!(empty.entries.is_empty());
+        assert!(empty.partial_transcript);
+
+        let incomplete = parse_text_minutes("parcial.txt", "ACUERDO: \nTexto sin etiqueta");
+        assert!(incomplete.entries.is_empty());
+        assert!(incomplete.partial_transcript);
     }
 
     #[test]

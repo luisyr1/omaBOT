@@ -40,12 +40,35 @@ pub struct CampaignMetrics {
     pub roas: MetricValue,
     pub sources: Vec<SourceRange>,
     pub incomplete_days: Vec<String>,
+    /// Días del intervalo sin filas, solo cuando los datos son diarios.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_dates: Vec<String>,
+    /// Indica que no se enumeraron fechas porque el intervalo supera el límite.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub missing_dates_truncated: bool,
     pub duplicate_rows: Vec<usize>,
     /// Filas con la misma fecha, periodo y métricas (comparadas como números) que una
     /// anterior del grupo, pero con otro texto: sí se suman. Las idénticas en el texto
     /// van solo en `duplicate_rows`. Solo es un aviso: no cambia las sumas.
     #[serde(default)]
     pub possible_duplicates: Vec<PossibleDuplicate>,
+}
+
+/// Venta bruta, devoluciones y ROAS neto enlazados con gasto CSV comprobado.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NetSalesCampaign {
+    pub campaign: Option<String>,
+    pub currency: String,
+    pub sales_period: PeriodSpan,
+    pub spend_period: Option<PeriodSpan>,
+    pub gross_sales: MetricValue,
+    pub returns: MetricValue,
+    pub net_sales: MetricValue,
+    pub ad_spend: MetricValue,
+    pub net_roas: MetricValue,
+    pub sales_sources: Vec<SourceRange>,
+    pub spend_sources: Vec<SourceRange>,
+    pub unavailable_reason: Option<String>,
 }
 
 /// Aviso de una fila que repite los datos de otra del mismo archivo.
@@ -101,6 +124,8 @@ struct Totals {
     revenue_missing: bool,
     rows: Vec<usize>,
     missing_days: BTreeSet<String>,
+    observed_days: BTreeSet<String>,
+    non_daily: bool,
     date_start: String,
     date_end: String,
 }
@@ -112,7 +137,7 @@ struct CampaignKey {
 }
 
 /// Campos reconocidos: clave interna y cabeceras admitidas, ya normalizadas.
-const FIELDS: [(&str, &[&str]); 9] = [
+const FIELDS: [(&str, &[&str]); 10] = [
     ("date", &["fecha", "date"]),
     ("currency", &["moneda", "currency"]),
     ("campaign", &["campana", "campaign"]),
@@ -121,8 +146,16 @@ const FIELDS: [(&str, &[&str]); 9] = [
     ("conversions", &["conversiones", "conversions"]),
     ("spend", &["gasto", "coste", "spend"]),
     ("revenue", &["ingresos", "revenue"]),
+    ("returns", &["devoluciones", "returns"]),
     ("period", &["periodo", "period"]),
 ];
+
+// Incluye las fechas de ambos extremos del intervalo.
+const MAX_DAILY_INTERVAL_DAYS: i64 = 366;
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
 const REQUIRED: [&str; 2] = ["date", "currency"];
 
 /// Columna reconocida, con la cabecera tal como aparece en el CSV para los errores.
@@ -304,6 +337,8 @@ pub fn report_from_csv(source: &str, csv: &str) -> Result<Vec<CampaignMetrics>, 
             }
         }
         let totals = groups.entry(key).or_default();
+        totals.observed_days.insert(date.clone());
+        totals.non_daily |= !cell(row, &columns, "period").trim().is_empty();
         if totals.date_start.is_empty() || date < totals.date_start {
             totals.date_start = date.clone();
         }
@@ -360,9 +395,9 @@ pub fn report_from_csv(source: &str, csv: &str) -> Result<Vec<CampaignMetrics>, 
             totals.missing_days.insert(date);
         }
     }
-    Ok(groups
+    groups
         .into_iter()
-        .map(|(key, t)| {
+        .map(|(key, t)| -> Result<CampaignMetrics, CsvReportError> {
             let impressions =
                 (t.impressions_seen && !t.impressions_missing).then_some(t.impressions);
             let clicks = (t.clicks_seen && !t.clicks_missing).then_some(t.clicks);
@@ -374,7 +409,12 @@ pub fn report_from_csv(source: &str, csv: &str) -> Result<Vec<CampaignMetrics>, 
             let revenue = revenue_cents.map(|value| value as f64 / 100.0);
             let duplicate_rows = duplicates.remove(&key).unwrap_or_default();
             let possible_duplicates = possible.remove(&key).unwrap_or_default();
-            CampaignMetrics {
+            let (missing_dates, missing_dates_truncated) = if t.non_daily {
+                (Vec::new(), false)
+            } else {
+                missing_dates(&t.date_start, &t.date_end, &t.observed_days)
+            };
+            Ok(CampaignMetrics {
                 campaign_reported: key.campaign.is_some(),
                 campaign: key.campaign,
                 date_start: t.date_start,
@@ -388,22 +428,174 @@ pub fn report_from_csv(source: &str, csv: &str) -> Result<Vec<CampaignMetrics>, 
                 ctr: ratio(clicks, impressions),
                 click_conversion_rate: ratio(conversions, clicks),
                 cpa: match (spend, conversions) {
-                    (Some(_), Some(0)) => MetricValue::NoBase,
+                    (_, Some(0)) => MetricValue::NoBase,
                     (Some(a), Some(b)) => MetricValue::Value(a / b as f64),
                     _ => MetricValue::Missing,
                 },
                 roas: match (revenue, spend) {
-                    (Some(_), Some(0.0)) => MetricValue::NoBase,
+                    (_, Some(0.0)) => MetricValue::NoBase,
                     (Some(a), Some(b)) => MetricValue::Value(a / b),
                     _ => MetricValue::Missing,
                 },
                 sources: ranges(source, &t.rows),
                 incomplete_days: t.missing_days.into_iter().collect(),
+                missing_dates,
+                missing_dates_truncated,
                 duplicate_rows,
                 possible_duplicates,
-            }
+            })
         })
-        .collect())
+        .collect()
+}
+
+/// Calcula venta neta y retorno publicitario desde dos CSV locales.
+/// El CSV de ventas usa `revenue` como pedidos brutos y `returns` como devoluciones;
+/// ambos se agregan por campaña y moneda antes de dividir. El CSV de gasto usa el
+/// esquema habitual de `report_from_csv` y su campo `spend`.
+pub fn net_sales_from_csv(
+    sales_source: &str,
+    sales_csv: &str,
+    spend_source: &str,
+    spend_csv: &str,
+) -> Result<Vec<NetSalesCampaign>, CsvReportError> {
+    let gross = report_from_csv(sales_source, sales_csv)?;
+    let spend = report_from_csv(spend_source, spend_csv)?;
+    let csv = sales_csv.strip_prefix('\u{feff}').unwrap_or(sales_csv);
+    let delimiter = detect_delimiter(csv);
+    let rows = parse_csv(csv, delimiter)?;
+    let columns = recognize_columns(
+        rows.first()
+            .ok_or_else(|| CsvReportError("CSV vacío".into()))?,
+    )?;
+    if !columns.contains_key("returns") {
+        return Err(CsvReportError(
+            "Falta la columna «devoluciones» (returns)".into(),
+        ));
+    }
+    let mut seen_sales_rows = BTreeSet::new();
+    let mut return_totals: BTreeMap<CampaignKey, (u64, bool, bool, Vec<usize>)> = BTreeMap::new();
+    for (offset, row) in rows.iter().enumerate().skip(1) {
+        if row.iter().all(|cell| cell.trim().is_empty()) {
+            continue;
+        }
+        let row_number = offset + 1;
+        let key = CampaignKey {
+            campaign: Some(cell(row, &columns, "campaign").trim())
+                .filter(|v| !v.is_empty())
+                .map(str::to_string),
+            currency: cell(row, &columns, "currency").trim().to_ascii_uppercase(),
+        };
+        // Igual que report_from_csv, una fila idéntica no vuelve a sumar sus importes.
+        if !seen_sales_rows.insert((key.clone(), row.clone())) {
+            continue;
+        }
+        let value = optional_money_cents(row, &columns, "returns", delimiter, row_number)?;
+        let entry = return_totals.entry(key).or_default();
+        match value {
+            Some(value) => {
+                entry.0 = entry.0.checked_add(value).ok_or_else(|| {
+                    CsvReportError(format!("Fila {row_number}: devoluciones demasiado grandes"))
+                })?;
+                entry.1 = true;
+            }
+            None => entry.2 = true,
+        }
+        entry.3.push(row_number);
+    }
+    let mut result = Vec::new();
+    for sales in gross {
+        let key = CampaignKey {
+            campaign: sales.campaign.clone(),
+            currency: sales.currency.clone(),
+        };
+        let (returns_cents, returns_seen, returns_missing, return_rows) =
+            return_totals.get(&key).cloned().unwrap_or_default();
+        let returns_complete = returns_seen && !returns_missing;
+        let gross_value = sales
+            .revenue
+            .map(MetricValue::Value)
+            .unwrap_or(MetricValue::Missing);
+        let returns_value = if !returns_complete {
+            MetricValue::Missing
+        } else {
+            MetricValue::Value(returns_cents as f64 / 100.0)
+        };
+        let net = match (sales.revenue, returns_complete) {
+            (Some(g), true) => Some(g - returns_cents as f64 / 100.0),
+            _ => None,
+        };
+        let linked: Vec<_> = spend
+            .iter()
+            .filter(|item| sales.campaign.is_some() && item.campaign == sales.campaign)
+            .collect();
+        let matching = linked.iter().find(|item| item.currency == sales.currency);
+        let sales_period = sales
+            .period()
+            .ok_or_else(|| CsvReportError("no se pudo determinar el periodo de ventas".into()))?;
+        let (ad_spend, net_roas, spend_sources, spend_period, reason) = if let Some(item) = matching
+        {
+            let value = item
+                .spend
+                .map(MetricValue::Value)
+                .unwrap_or(MetricValue::Missing);
+            let item_period = item.period().ok_or_else(|| {
+                CsvReportError("no se pudo determinar el periodo del gasto".into())
+            })?;
+            let periods_match = sales_period.date_start == item_period.date_start
+                && sales_period.date_end == item_period.date_end;
+            let roas = match (periods_match, net, item.spend) {
+                (false, _, _) => MetricValue::Missing,
+                (true, Some(_), Some(0.0)) => MetricValue::NoBase,
+                (true, Some(net), Some(cost)) => MetricValue::Value(net / cost),
+                _ => MetricValue::Missing,
+            };
+            let reason = match (periods_match, item.spend, net) {
+                (false, _, _) => Some("el periodo de ventas no coincide con el del gasto".into()),
+                (true, Some(0.0), _) => Some("el gasto comprobado es cero".into()),
+                (true, None, _) => Some("falta el gasto comprobado".into()),
+                (true, _, None) => Some("faltan importes de ventas o devoluciones".into()),
+                _ => None,
+            };
+            (value, roas, item.sources.clone(), Some(item_period), reason)
+        } else {
+            (
+                MetricValue::Missing,
+                MetricValue::Missing,
+                Vec::new(),
+                None,
+                Some(if linked.is_empty() {
+                    "no hay vínculo de campaña con el gasto".into()
+                } else {
+                    "la moneda del gasto no coincide".into()
+                }),
+            )
+        };
+        result.push(NetSalesCampaign {
+            campaign: sales.campaign,
+            currency: sales.currency,
+            sales_period,
+            spend_period,
+            gross_sales: gross_value,
+            returns: returns_value,
+            net_sales: net.map(MetricValue::Value).unwrap_or(MetricValue::Missing),
+            ad_spend,
+            net_roas,
+            sales_sources: {
+                let rows = sales
+                    .sources
+                    .iter()
+                    .flat_map(|source| source.first_row..=source.last_row)
+                    .chain(return_rows)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                ranges(sales_source, &rows)
+            },
+            spend_sources,
+            unavailable_reason: reason,
+        });
+    }
+    Ok(result)
 }
 
 fn add_integer_total(
@@ -525,7 +717,7 @@ fn valid_iso_date(value: &str) -> bool {
 
 fn ratio(numerator: Option<u64>, denominator: Option<u64>) -> MetricValue {
     match (numerator, denominator) {
-        (Some(_), Some(0)) => MetricValue::NoBase,
+        (_, Some(0)) => MetricValue::NoBase,
         (Some(a), Some(b)) => MetricValue::Value(a as f64 / b as f64),
         _ => MetricValue::Missing,
     }
@@ -780,6 +972,48 @@ fn span(start: &str, end: &str) -> Option<PeriodSpan> {
     })
 }
 
+fn missing_dates(start: &str, end: &str, observed: &BTreeSet<String>) -> (Vec<String>, bool) {
+    let (Some(end_day), Some(start_day)) = (day_number(end), day_number(start)) else {
+        return (Vec::new(), false);
+    };
+    let interval_days = end_day - start_day;
+    if interval_days + 1 > MAX_DAILY_INTERVAL_DAYS {
+        return (Vec::new(), true);
+    }
+    let mut missing = Vec::new();
+    let mut date = start.to_string();
+    while date.as_str() < end {
+        if !observed.contains(&date) {
+            missing.push(date.clone());
+        }
+        date = next_date(&date);
+    }
+    if start < end && !observed.contains(end) {
+        missing.push(end.to_string());
+    }
+    (missing, false)
+}
+
+fn next_date(date: &str) -> String {
+    let year = date[0..4].parse::<u32>().unwrap_or_default();
+    let month = date[5..7].parse::<u32>().unwrap_or_default();
+    let day = date[8..10].parse::<u32>().unwrap_or_default();
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if day < days_in_month {
+        format!("{year:04}-{month:02}-{:02}", day + 1)
+    } else if month < 12 {
+        format!("{year:04}-{:02}-01", month + 1)
+    } else {
+        format!("{:04}-01-01", year + 1)
+    }
+}
+
 /// Días desde una fecha fija del calendario gregoriano; solo sirve para restar.
 fn day_number(date: &str) -> Option<i64> {
     if !valid_iso_date(date) {
@@ -910,6 +1144,33 @@ mod tests {
             .iter()
             .find(|change| change.metric == metric)
             .unwrap()
+    }
+
+    #[test]
+    fn cuenta_ausencias_sin_expandir_intervalos_diarios_extremos() {
+        let csv =
+            format!("{COMPARE_HEADER}0000-01-01,A,1,1,1,1,1,EUR\n9999-12-31,A,1,1,1,1,1,EUR\n");
+        let report = report_from_csv("amplio.csv", &csv).unwrap();
+        assert!(report[0].missing_dates.is_empty());
+        assert!(report[0].missing_dates_truncated);
+    }
+
+    #[test]
+    fn trunca_un_intervalo_de_367_dias() {
+        let csv =
+            format!("{COMPARE_HEADER}2020-01-01,A,1,1,1,1,1,EUR\n2021-01-01,A,1,1,1,1,1,EUR\n");
+        let report = report_from_csv("limite.csv", &csv).unwrap();
+        assert!(report[0].missing_dates.is_empty());
+        assert!(report[0].missing_dates_truncated);
+    }
+
+    #[test]
+    fn enumera_un_intervalo_de_366_dias_inclusivos() {
+        let csv =
+            format!("{COMPARE_HEADER}2020-01-01,A,1,1,1,1,1,EUR\n2020-12-31,A,1,1,1,1,1,EUR\n");
+        let report = report_from_csv("limite.csv", &csv).unwrap();
+        assert_eq!(report[0].missing_dates.len(), 364);
+        assert!(!report[0].missing_dates_truncated);
     }
 
     #[test]
@@ -1183,6 +1444,45 @@ mod tests {
         assert_eq!(m.click_conversion_rate, MetricValue::NoBase);
         assert_eq!(m.cpa, MetricValue::NoBase);
         assert_eq!(m.roas, MetricValue::NoBase);
+    }
+
+    #[test]
+    fn denominador_cero_no_genera_valores_enganosos_en_json() {
+        let csv =
+            "date,impressions,clicks,conversions,spend,revenue,currency\n2026-01-01,0,0,0,0,,EUR\n";
+        let m = &report_from_csv("ficticio.csv", csv).unwrap()[0];
+
+        assert_eq!(m.impressions, Some(0));
+        assert_eq!(m.clicks, Some(0));
+        assert_eq!(m.conversions, Some(0));
+        assert_eq!(m.spend, Some(0.0));
+        assert_eq!(m.revenue, None);
+        assert_eq!(m.ctr, MetricValue::NoBase);
+        assert_eq!(m.click_conversion_rate, MetricValue::NoBase);
+        assert_eq!(m.cpa, MetricValue::NoBase);
+        assert_eq!(m.roas, MetricValue::NoBase);
+
+        let json = serde_json::to_string(m).unwrap();
+        assert!(json.contains("\"estado\":\"no_base\""));
+        assert!(!json.contains("NaN"));
+        assert!(!json.contains("Infinity"));
+        assert!(!json.contains("\"valor\":0"));
+    }
+
+    #[test]
+    fn conserva_metricas_y_totales_con_denominadores_positivos() {
+        let csv = "date,impressions,clicks,conversions,spend,revenue,currency\n2026-01-01,1000,40,4,80,240,EUR\n";
+        let m = &report_from_csv("ficticio.csv", csv).unwrap()[0];
+
+        assert_eq!(m.impressions, Some(1000));
+        assert_eq!(m.clicks, Some(40));
+        assert_eq!(m.conversions, Some(4));
+        assert_eq!(m.spend, Some(80.0));
+        assert_eq!(m.revenue, Some(240.0));
+        assert_eq!(m.ctr, MetricValue::Value(0.04));
+        assert_eq!(m.click_conversion_rate, MetricValue::Value(0.1));
+        assert_eq!(m.cpa, MetricValue::Value(20.0));
+        assert_eq!(m.roas, MetricValue::Value(3.0));
     }
 
     #[test]
@@ -1506,5 +1806,107 @@ mod tests {
         assert_eq!(metric(report[0].click_conversion_rate), 0.10);
         assert_eq!(metric(report[0].cpa), 20.0);
         assert_eq!(metric(report[0].roas), 3.0);
+    }
+
+    #[test]
+    fn calcula_ventas_netos_y_conserva_origenes_separados() {
+        let sales = "date,campaign,revenue,returns,currency\n2026-01-01,Invierno,100,15,EUR\n";
+        let spend = "date,campaign,spend,currency\n2026-01-01,Invierno,25,EUR\n";
+        let report = net_sales_from_csv("ventas.csv", sales, "gasto.csv", spend).unwrap();
+        assert_eq!(report[0].gross_sales, MetricValue::Value(100.0));
+        assert_eq!(report[0].returns, MetricValue::Value(15.0));
+        assert_eq!(report[0].net_sales, MetricValue::Value(85.0));
+        assert_eq!(report[0].ad_spend, MetricValue::Value(25.0));
+        assert_eq!(report[0].net_roas, MetricValue::Value(3.4));
+        assert_eq!(report[0].sales_period.date_start, "2026-01-01");
+        assert_eq!(
+            report[0].spend_period.as_ref().unwrap().date_end,
+            "2026-01-01"
+        );
+        assert_eq!(report[0].sales_sources[0].source, "ventas.csv");
+        assert_eq!(report[0].sales_sources[0].first_row, 2);
+        assert_eq!(report[0].sales_sources[0].last_row, 2);
+        assert_eq!(report[0].sales_sources.len(), 1);
+        assert_eq!(report[0].spend_sources[0].source, "gasto.csv");
+        let changed_spend = spend.replace(",25,", ",50,");
+        let recalculated =
+            net_sales_from_csv("ventas.csv", sales, "gasto.csv", &changed_spend).unwrap();
+        assert_eq!(recalculated[0].net_roas, MetricValue::Value(1.7));
+    }
+
+    #[test]
+    fn no_inventa_roas_sin_vinculo_gasto_o_moneda_compatible() {
+        let sales = "date,campaign,revenue,returns,currency\n2026-01-01,A,100,0,EUR\n";
+        let unmatched = "date,campaign,spend,currency\n2026-01-01,B,25,EUR\n";
+        let report = net_sales_from_csv("ventas.csv", sales, "gasto.csv", unmatched).unwrap();
+        assert_eq!(report[0].net_roas, MetricValue::Missing);
+        assert!(
+            report[0]
+                .unavailable_reason
+                .as_deref()
+                .unwrap()
+                .contains("vínculo")
+        );
+        let zero = "date,campaign,spend,currency\n2026-01-01,A,0,EUR\n";
+        let report = net_sales_from_csv("ventas.csv", sales, "gasto.csv", zero).unwrap();
+        assert_eq!(report[0].net_roas, MetricValue::NoBase);
+        let foreign = "date,campaign,spend,currency\n2026-01-01,A,25,USD\n";
+        let report = net_sales_from_csv("ventas.csv", sales, "gasto.csv", foreign).unwrap();
+        assert!(
+            report[0]
+                .unavailable_reason
+                .as_deref()
+                .unwrap()
+                .contains("moneda")
+        );
+    }
+
+    #[test]
+    fn las_devoluciones_ausentes_son_incompletas_en_cualquier_orden() {
+        let spend = "date,campaign,spend,currency\n2026-01-01,A,25,EUR\n2026-01-02,A,25,EUR\n";
+        for rows in [
+            "2026-01-01,A,100,,EUR\n2026-01-02,A,50,5,EUR\n",
+            "2026-01-01,A,50,5,EUR\n2026-01-02,A,100,,EUR\n",
+        ] {
+            let sales = format!("date,campaign,revenue,returns,currency\n{rows}");
+            let report = net_sales_from_csv("ventas.csv", &sales, "gasto.csv", spend).unwrap();
+            assert_eq!(report[0].returns, MetricValue::Missing);
+            assert_eq!(report[0].net_sales, MetricValue::Missing);
+            assert_eq!(report[0].net_roas, MetricValue::Missing);
+        }
+    }
+
+    #[test]
+    fn una_fila_duplicada_no_resta_devoluciones_dos_veces() {
+        let sales = "date,campaign,revenue,returns,currency\n2026-01-01,A,100,15,EUR\n2026-01-01,A,100,15,EUR\n";
+        let spend = "date,campaign,spend,currency\n2026-01-01,A,25,EUR\n";
+        let report = net_sales_from_csv("ventas.csv", sales, "gasto.csv", spend).unwrap();
+        assert_eq!(report[0].gross_sales, MetricValue::Value(100.0));
+        assert_eq!(report[0].returns, MetricValue::Value(15.0));
+        assert_eq!(report[0].net_sales, MetricValue::Value(85.0));
+        assert_eq!(report[0].sales_sources.len(), 1);
+        assert_eq!(report[0].sales_sources[0].first_row, 2);
+        assert_eq!(report[0].sales_sources[0].last_row, 2);
+    }
+
+    #[test]
+    fn no_calcula_roas_si_los_periodos_no_coinciden() {
+        let sales = "date,campaign,revenue,returns,currency\n2026-01-01,A,100,15,EUR\n";
+        let spend = "date,campaign,spend,currency\n2026-01-02,A,25,EUR\n";
+        let report = net_sales_from_csv("ventas.csv", sales, "gasto.csv", spend).unwrap();
+        assert_eq!(report[0].net_roas, MetricValue::Missing);
+        assert_eq!(report[0].ad_spend, MetricValue::Value(25.0));
+        assert_eq!(report[0].sales_period.date_start, "2026-01-01");
+        assert_eq!(
+            report[0].spend_period.as_ref().unwrap().date_start,
+            "2026-01-02"
+        );
+        assert!(
+            report[0]
+                .unavailable_reason
+                .as_deref()
+                .unwrap()
+                .contains("periodo")
+        );
     }
 }

@@ -6763,6 +6763,92 @@
       ],
       "type": "object"
     },
+    "MinutesEntryInput": {
+      "description": "Compromiso revisado de un acta de texto, con cita a líneas de la fuente.",
+      "properties": {
+        "due_date": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "excerpt": {
+          "type": "string"
+        },
+        "line_end": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "line_start": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "owner": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/definitions/MinutesEntryStatus"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "excerpt",
+        "line_end",
+        "line_start",
+        "status",
+        "text"
+      ],
+      "type": "object"
+    },
+    "MinutesEntryStatus": {
+      "enum": [
+        "accepted",
+        "pending",
+        "rejected"
+      ],
+      "type": "string"
+    },
+    "MinutesTaskChange": {
+      "description": "Diferencia de una tarea vinculada al acta respecto a su versión anterior.",
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "previous_description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "previous_title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "task": {
+          "$ref": "#/definitions/Task"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "task",
+        "title"
+      ],
+      "type": "object"
+    },
     "ModelEntry": {
       "properties": {
         "display_name": {
@@ -6950,6 +7036,92 @@
       "enum": [
         "github",
         "gitea"
+      ],
+      "type": "string"
+    },
+    "PptxPresentation": {
+      "description": "Contenido de una presentación PPTX generada por el daemon.",
+      "properties": {
+        "assumptions": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "decision": {
+          "type": "string"
+        },
+        "explanation": {
+          "type": "string"
+        },
+        "objective": {
+          "type": "string"
+        },
+        "proposals": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "results": {
+          "items": {
+            "$ref": "#/definitions/PptxResultValue"
+          },
+          "type": "array"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "decision",
+        "explanation",
+        "objective",
+        "proposals",
+        "results",
+        "title"
+      ],
+      "type": "object"
+    },
+    "PptxResultValue": {
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "period": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "unit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "value": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "label",
+        "period",
+        "source"
+      ],
+      "type": "object"
+    },
+    "PptxSlideKind": {
+      "enum": [
+        "objective",
+        "results",
+        "explanation",
+        "proposals",
+        "decision"
       ],
       "type": "string"
     },
@@ -7691,6 +7863,64 @@
       "oneOf": [
         {
           "properties": {
+            "proposal_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "minutes_prepared"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "proposal_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "already_imported": {
+              "default": false,
+              "type": "boolean"
+            },
+            "changes": {
+              "default": [],
+              "items": {
+                "$ref": "#/definitions/MinutesTaskChange"
+              },
+              "type": "array"
+            },
+            "created": {
+              "default": [],
+              "items": {
+                "$ref": "#/definitions/Task"
+              },
+              "type": "array"
+            },
+            "tasks": {
+              "default": [],
+              "items": {
+                "$ref": "#/definitions/Task"
+              },
+              "type": "array"
+            },
+            "type": {
+              "enum": [
+                "minutes_imported"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "head": {
               "$ref": "#/definitions/ReceiptHead"
             },
@@ -7873,6 +8103,97 @@
             "eof",
             "name",
             "revision",
+            "size",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "file": {
+              "$ref": "#/definitions/LibraryFileRef"
+            },
+            "name": {
+              "type": "string"
+            },
+            "size": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "office_report_docx_saved"
+              ],
+              "type": "string"
+            },
+            "warnings": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "file",
+            "name",
+            "size",
+            "type",
+            "warnings"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "file": {
+              "$ref": "#/definitions/LibraryFileRef"
+            },
+            "name": {
+              "type": "string"
+            },
+            "size": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "csv_xlsx_saved"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "file",
+            "name",
+            "size",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "file": {
+              "$ref": "#/definitions/LibraryFileRef"
+            },
+            "name": {
+              "type": "string"
+            },
+            "size": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "pptx_saved"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "file",
+            "name",
             "size",
             "type"
           ],
@@ -10978,6 +11299,65 @@
     "Request": {
       "oneOf": [
         {
+          "description": "Guarda únicamente acuerdos aceptados de una revisión local de acta.",
+          "properties": {
+            "entries": {
+              "default": [],
+              "items": {
+                "$ref": "#/definitions/MinutesEntryInput"
+              },
+              "type": "array"
+            },
+            "partial_transcript": {
+              "default": false,
+              "type": "boolean"
+            },
+            "source": {
+              "type": "string"
+            },
+            "source_text": {
+              "default": "",
+              "description": "Texto original necesario para verificar las citas antes de crear tareas.",
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "import_minutes"
+              ],
+              "type": "string"
+            },
+            "version": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "type",
+            "version"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Confirma una propuesta de acta creada por el daemon.",
+          "properties": {
+            "proposal_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "confirm_minutes_import"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "proposal_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Página reciente (por defecto) o ascendente desde `after`, para exportar.",
           "properties": {
             "after": {
@@ -11120,6 +11500,106 @@
           "required": [
             "bot_id",
             "file",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Genera un DOCX local de una revisión y lo guarda como una nueva entrada de Biblioteca.",
+          "properties": {
+            "allowed_origins": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "bot_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "markdown": {
+              "type": "string"
+            },
+            "revision": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "title": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "export_office_report_docx"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "bot_id",
+            "markdown",
+            "revision",
+            "title",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Genera un XLSX nuevo desde CSV y lo guarda como versión de Biblioteca.",
+          "properties": {
+            "bot_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "csv": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "export_csv_xlsx"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "bot_id",
+            "csv",
+            "title",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Genera una presentación editable y la guarda como nueva versión de Biblioteca.",
+          "properties": {
+            "bot_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "order": {
+              "default": [],
+              "items": {
+                "$ref": "#/definitions/PptxSlideKind"
+              },
+              "type": "array"
+            },
+            "presentation": {
+              "$ref": "#/definitions/PptxPresentation"
+            },
+            "type": {
+              "enum": [
+                "export_pptx"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "bot_id",
+            "presentation",
             "type"
           ],
           "type": "object"

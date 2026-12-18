@@ -8,8 +8,6 @@ use std::path::{Path, PathBuf};
 const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 fn script(path: &Path, body: &str) {
-    // Si otro test hace fork mientras se escribe el doble, puede heredar el
-    // descriptor de escritura e impedir su ejecución (ETXTBSY). Solo el hijo lo abre.
     let status = std::process::Command::new("/bin/sh")
         .args(["-c", r#"printf '%s' "$1" > "$2""#, "sh"])
         .arg(format!("#!/bin/sh\nset -eu\n{body}\n"))

@@ -12,6 +12,7 @@ pub enum ContactClass {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExclusionCause {
     InvalidEmail,
+    UnsubscribeConflict,
     Unsubscribed,
     PermissionUnknown,
     PermissionDenied,
@@ -356,7 +357,8 @@ fn parse_list(csv: &str) -> Result<ParsedList, ContactsReportError> {
 }
 
 /// Causas de un grupo con el mismo correo, de la que más pesa a la que menos.
-const GROUP_CAUSES: [ExclusionCause; 4] = [
+const GROUP_CAUSES: [ExclusionCause; 5] = [
+    ExclusionCause::UnsubscribeConflict,
     ExclusionCause::Unsubscribed,
     ExclusionCause::PermissionUnknown,
     ExclusionCause::PermissionDenied,
@@ -367,6 +369,7 @@ const GROUP_CAUSES: [ExclusionCause; 4] = [
 fn shows_cause(contact: &Contact, cause: ExclusionCause) -> bool {
     match cause {
         ExclusionCause::InvalidEmail => !contact.valid_email,
+        ExclusionCause::UnsubscribeConflict => contact.unsubscribe.is_some(),
         ExclusionCause::Unsubscribed => contact.unsubscribe == Some(true),
         ExclusionCause::PermissionUnknown => contact.permission.is_none(),
         ExclusionCause::PermissionDenied => contact.permission == Some(false),
@@ -384,7 +387,7 @@ struct Grouping {
     eligible_contacts: usize,
 }
 
-fn classify(contacts: &[&Contact]) -> Grouping {
+fn classify(contacts: &[&Contact], source_ids: Option<&[usize]>) -> Grouping {
     let mut by_email: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (index, contact) in contacts.iter().enumerate() {
         if contact.valid_email {
@@ -413,11 +416,25 @@ fn classify(contacts: &[&Contact]) -> Grouping {
             classes[indexes[0]] = ContactClass::UncertainMatch;
         }
         // Basta una fila para excluir a todo el grupo, aunque otras den permiso.
-        let cause = GROUP_CAUSES.into_iter().find(|cause| {
-            indexes
-                .iter()
-                .any(|index| shows_cause(contacts[*index], *cause))
+        let unsubscribe_conflict = source_ids.is_some_and(|source_ids| {
+            indexes.iter().enumerate().any(|(i, first)| {
+                indexes.iter().skip(i + 1).any(|second| {
+                    source_ids[*first] != source_ids[*second]
+                        && contacts[*first].unsubscribe.is_some()
+                        && contacts[*second].unsubscribe.is_some()
+                        && contacts[*first].unsubscribe != contacts[*second].unsubscribe
+                })
+            })
         });
+        let cause = unsubscribe_conflict
+            .then_some(ExclusionCause::UnsubscribeConflict)
+            .or_else(|| {
+                GROUP_CAUSES.into_iter().skip(1).find(|cause| {
+                    indexes
+                        .iter()
+                        .any(|index| shows_cause(contacts[*index], *cause))
+                })
+            });
         if cause.is_none() {
             eligible_contacts += 1;
         }
@@ -549,7 +566,7 @@ fn possible_matches(contacts: &[&Contact]) -> (Vec<(usize, usize)>, bool) {
 pub fn report_from_csv(source: &str, csv: &str) -> Result<ContactsReport, ContactsReportError> {
     let list = parse_list(csv)?;
     let contacts: Vec<&Contact> = list.contacts.iter().collect();
-    let grouping = classify(&contacts);
+    let grouping = classify(&contacts, None);
     let positions = positions(&grouping, &list.ranks);
     let rows = (0..contacts.len())
         .map(|index| ContactRow {
@@ -629,7 +646,7 @@ pub fn export_eligible_csv(csv: &str) -> Result<EligibleExport, ContactsReportEr
     let delimiter = delimiter(body);
     let raw = parse_csv(body, delimiter)?;
     let contacts: Vec<&Contact> = list.contacts.iter().collect();
-    let grouping = classify(&contacts);
+    let grouping = classify(&contacts, None);
     let positions = positions(&grouping, &list.ranks);
     // La primera fila de cada contacto apto, por puesto.
     let mut first: BTreeMap<usize, usize> = BTreeMap::new();
@@ -778,8 +795,8 @@ impl std::fmt::Display for CombineError {
 
 /// Combina varias listas por correo normalizado, como si fueran una sola.
 ///
-/// Si cualquier fila con ese correo, de cualquier lista, indica baja o un permiso denegado o
-/// desconocido, el contacto queda excluido aunque otra lo permita. Repetir una lista no añade
+/// Si las fuentes con ese correo discrepan sobre la baja, o cualquiera indica baja o un permiso
+/// denegado o desconocido, el contacto queda excluido aunque otra lo permita. Repetir una lista no añade
 /// contactos: sus filas salen como duplicados. Sin clave, las filas no llevan
 /// [`CombinedRow::stable_id`]; ver [`combine_csv_lists_with_ids`].
 pub fn combine_csv_lists(csvs: &[&str]) -> Result<CombinedReport, CombineError> {
@@ -799,6 +816,7 @@ pub fn combine_csv_lists_with_ids(
     }
     let mut contacts = Vec::new();
     let mut origins = Vec::new();
+    let mut source_ids = Vec::new();
     let mut ranks = Vec::new();
     let mut ranking = RankingRule::default();
     for (index, parsed) in lists.iter().enumerate() {
@@ -807,13 +825,14 @@ pub fn combine_csv_lists_with_ids(
         ranks.extend_from_slice(&parsed.ranks);
         for (contact, row) in parsed.contacts.iter().zip(&parsed.row_numbers) {
             contacts.push(contact);
+            source_ids.push(index + 1);
             origins.push(ListOrigin {
                 list: index + 1,
                 row: *row,
             });
         }
     }
-    let grouping = classify(&contacts);
+    let grouping = classify(&contacts, Some(&source_ids));
     let positions = positions(&grouping, &ranks);
     let (pairs, possible_matches_truncated) = possible_matches(&contacts);
 
@@ -1110,14 +1129,63 @@ mod tests {
         assert_eq!(combined.contacts_in_several_lists, 1);
         let ana = &combined.rows[0];
         assert!(!ana.eligible);
-        assert_eq!(ana.exclusion_cause, Some(ExclusionCause::Unsubscribed));
-        assert_eq!(ana.cause_origin, Some(CauseOrigin::OtherList));
-        assert_eq!(ana.cause_rows, [at(2, 3)]);
+        assert_eq!(
+            ana.exclusion_cause,
+            Some(ExclusionCause::UnsubscribeConflict)
+        );
+        assert_eq!(ana.cause_origin, Some(CauseOrigin::ThisRow));
+        assert_eq!(ana.cause_rows, [at(1, 2), at(2, 3)]);
         assert_eq!(combined.rows[2].origin, at(2, 3));
         assert_eq!(combined.rows[2].cause_origin, Some(CauseOrigin::ThisRow));
         assert_eq!(combined.rows[2].contact, Some(1));
         assert!(combined.rows[1].eligible);
         assert_eq!(combined.rows[1].cause_origin, None);
+    }
+
+    #[test]
+    fn discrepancia_de_baja_excluye_con_causa_neutral_y_conserva_las_demas_filas() {
+        let first = "correo,nombre,baja,permiso\nana@example.com,Ana,no,si\neva@example.com,Eva,no,si\nleo@example.com,Leo,no,si\n";
+        let second = "correo,nombre,baja,permiso\nana@example.com,Ana,si,si\neva@example.com,Eva,no,si\nleo@example.com,Leo,no,si\n";
+        let combined = combine_csv_lists(&[first, second]).unwrap();
+
+        assert_eq!(combined.unique_contacts, 3);
+        assert_eq!(combined.eligible_contacts, 2);
+        assert_eq!(combined.exact_duplicates, 2);
+        assert_eq!(combined.rows.len(), 6);
+        assert!([&combined.rows[0], &combined.rows[3]].iter().all(|row| {
+            !row.eligible
+                && row.exclusion_cause == Some(ExclusionCause::UnsubscribeConflict)
+                && row.cause_rows == [at(1, 2), at(2, 2)]
+        }));
+        assert!(
+            [
+                &combined.rows[1],
+                &combined.rows[2],
+                &combined.rows[4],
+                &combined.rows[5]
+            ]
+            .iter()
+            .all(|row| { row.eligible && row.exclusion_cause.is_none() && row.position.is_some() })
+        );
+    }
+
+    #[test]
+    fn estados_de_baja_de_acuerdo_conservan_elegibilidad_y_causa_existente() {
+        let first = "correo,baja,permiso\neva@example.com,no,si\nana@example.com,si,si\n";
+        let second = "correo,baja,permiso\neva@example.com,no,si\nana@example.com,si,si\n";
+        let combined = combine_csv_lists(&[first, second]).unwrap();
+
+        assert_eq!(combined.unique_contacts, 2);
+        assert_eq!(combined.eligible_contacts, 1);
+        assert_eq!(combined.exact_duplicates, 2);
+        assert!(
+            [&combined.rows[0], &combined.rows[2]]
+                .iter()
+                .all(|row| row.eligible)
+        );
+        assert!([&combined.rows[1], &combined.rows[3]].iter().all(|row| {
+            !row.eligible && row.exclusion_cause == Some(ExclusionCause::Unsubscribed)
+        }));
     }
 
     #[test]
@@ -1156,8 +1224,7 @@ mod tests {
     #[test]
     fn causa_en_otra_fila_de_la_misma_lista() {
         let csv = "correo,baja,permiso\nana@example.com,no,si\nana@example.com,si,si\n";
-        let combined =
-            combine_csv_lists(&[csv, "correo,baja,permiso\nana@example.com,no,si\n"]).unwrap();
+        let combined = combine_csv_lists(&[csv, "correo,permiso\nana@example.com,si\n"]).unwrap();
         assert_eq!(combined.rows[0].cause_origin, Some(CauseOrigin::SameList));
         assert_eq!(combined.rows[2].cause_origin, Some(CauseOrigin::OtherList));
         assert_eq!(combined.rows[2].cause_rows, [at(1, 3)]);

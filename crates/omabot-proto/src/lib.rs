@@ -1504,10 +1504,96 @@ pub struct ClientMessage {
     pub req: Request,
 }
 
+/// Contenido de una presentación PPTX generada por el daemon.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PptxPresentation {
+    pub title: String,
+    pub objective: String,
+    pub results: Vec<PptxResultValue>,
+    pub explanation: String,
+    pub proposals: Vec<String>,
+    pub decision: String,
+    #[serde(default)]
+    pub assumptions: Vec<String>,
+}
+
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PptxResultValue {
+    pub label: String,
+    pub value: Option<String>,
+    pub unit: Option<String>,
+    pub source: String,
+    pub period: String,
+}
+
+/// Compromiso revisado de un acta de texto, con cita a líneas de la fuente.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MinutesEntryInput {
+    pub status: MinutesEntryStatus,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_date: Option<String>,
+    pub line_start: usize,
+    pub line_end: usize,
+    pub excerpt: String,
+}
+
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PptxSlideKind {
+    Objective,
+    Results,
+    Explanation,
+    Proposals,
+    Decision,
+}
+
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MinutesEntryStatus {
+    Accepted,
+    Pending,
+    Rejected,
+}
+
+/// Diferencia de una tarea vinculada al acta respecto a su versión anterior.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MinutesTaskChange {
+    pub task: Task,
+    pub title: String,
+    pub previous_title: Option<String>,
+    pub description: Option<String>,
+    pub previous_description: Option<String>,
+}
+
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
+    /// Guarda únicamente acuerdos aceptados de una revisión local de acta.
+    ImportMinutes {
+        source: String,
+        version: String,
+        /// Texto original necesario para verificar las citas antes de crear tareas.
+        #[serde(default)]
+        source_text: String,
+        #[serde(default)]
+        partial_transcript: bool,
+        #[serde(default)]
+        entries: Vec<MinutesEntryInput>,
+    },
+    /// Confirma una propuesta de acta creada por el daemon.
+    ConfirmMinutesImport {
+        proposal_id: Uuid,
+    },
     /// Página reciente (por defecto) o ascendente desde `after`, para exportar.
     ListReceipts {
         #[serde(default)]
@@ -1537,6 +1623,28 @@ pub enum Request {
         file: LibraryFileRef,
         #[serde(default)]
         offset: u64,
+    },
+    /// Genera un DOCX local de una revisión y lo guarda como una nueva entrada de Biblioteca.
+    ExportOfficeReportDocx {
+        bot_id: BotId,
+        title: String,
+        revision: u32,
+        markdown: String,
+        #[serde(default)]
+        allowed_origins: Vec<String>,
+    },
+    /// Genera un XLSX nuevo desde CSV y lo guarda como versión de Biblioteca.
+    ExportCsvXlsx {
+        bot_id: BotId,
+        title: String,
+        csv: String,
+    },
+    /// Genera una presentación editable y la guarda como nueva versión de Biblioteca.
+    ExportPptx {
+        bot_id: BotId,
+        presentation: PptxPresentation,
+        #[serde(default)]
+        order: Vec<PptxSlideKind>,
     },
     /// Saludo y negociación de versión. Debería ser lo primero que envía un cliente.
     Hello {
@@ -2981,6 +3089,19 @@ pub enum ServerMessage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Reply {
+    MinutesPrepared {
+        proposal_id: Uuid,
+    },
+    MinutesImported {
+        #[serde(default)]
+        tasks: Vec<Task>,
+        #[serde(default)]
+        created: Vec<Task>,
+        #[serde(default)]
+        changes: Vec<MinutesTaskChange>,
+        #[serde(default)]
+        already_imported: bool,
+    },
     Receipts {
         receipts: Vec<Receipt>,
         head: ReceiptHead,
@@ -3011,6 +3132,22 @@ pub enum Reply {
         revision: String,
         data: String,
         eof: bool,
+    },
+    OfficeReportDocxSaved {
+        file: LibraryFileRef,
+        name: String,
+        size: u64,
+        warnings: Vec<String>,
+    },
+    CsvXlsxSaved {
+        file: LibraryFileRef,
+        name: String,
+        size: u64,
+    },
+    PptxSaved {
+        file: LibraryFileRef,
+        name: String,
+        size: u64,
     },
     Hello {
         protocol_version: u32,
@@ -6108,5 +6245,42 @@ mod tests {
         assert_eq!(code, "message_too_large");
         let code = serde_json::to_value(ErrorCode::AttachmentTooLarge).unwrap();
         assert_eq!(code, "attachment_too_large");
+    }
+
+    #[test]
+    fn minutes_import_wire_format_is_additive_and_keeps_citations() {
+        let request: Request = serde_json::from_str(
+            r#"{"type":"import_minutes","source":"acta-ficticia.txt","version":"v1","source_text":"ACUERDO: Enviar resumen","entries":[{"status":"accepted","text":"Enviar resumen","line_start":1,"line_end":1,"excerpt":"ACUERDO: Enviar resumen"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            request,
+            Request::ImportMinutes {
+                source: "acta-ficticia.txt".into(),
+                version: "v1".into(),
+                source_text: "ACUERDO: Enviar resumen".into(),
+                partial_transcript: false,
+                entries: vec![MinutesEntryInput {
+                    status: MinutesEntryStatus::Accepted,
+                    text: "Enviar resumen".into(),
+                    owner: None,
+                    due_date: None,
+                    line_start: 1,
+                    line_end: 1,
+                    excerpt: "ACUERDO: Enviar resumen".into(),
+                }],
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(request).unwrap()["type"],
+            "import_minutes"
+        );
+        let confirm = Request::ConfirmMinutesImport {
+            proposal_id: Uuid::nil(),
+        };
+        assert_eq!(
+            serde_json::to_value(confirm).unwrap(),
+            serde_json::json!({"type":"confirm_minutes_import","proposal_id":Uuid::nil()})
+        );
     }
 }

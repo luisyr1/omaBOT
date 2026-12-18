@@ -32,7 +32,7 @@
   const counts = $derived(store.taskCounts);
   const openTasks = $derived(counts.open + counts.results.length);
   /** Ajustes (o una de sus páginas, o el editor de un bot) ocupa la zona principal. */
-  const settingsOpen = $derived(!['chat', 'inbox', 'tasks', 'skill', 'routines'].includes(store.view.kind));
+  const settingsOpen = $derived(!['chat', 'inbox', 'tasks', 'minutes', 'skill', 'routines'].includes(store.view.kind));
   const settingsWarn = $derived(
     store.profileProposals.length > 0 ||
       store.attention.some((i) => i.kind === 'disk_low') ||

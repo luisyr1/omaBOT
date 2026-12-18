@@ -47,6 +47,14 @@ pub(super) const CAUSES: [ExclusionCause; 5] = [
     ExclusionCause::PermissionDenied,
     ExclusionCause::UnsubscribeUnknown,
 ];
+pub(super) const COMBINED_CAUSES: [ExclusionCause; 6] = [
+    ExclusionCause::InvalidEmail,
+    ExclusionCause::UnsubscribeConflict,
+    ExclusionCause::Unsubscribed,
+    ExclusionCause::PermissionUnknown,
+    ExclusionCause::PermissionDenied,
+    ExclusionCause::UnsubscribeUnknown,
+];
 
 pub(super) fn cmd_contacts_report(args: &[String]) -> Res<()> {
     let (paths, json, export) = parse(args)?;
@@ -590,6 +598,7 @@ pub(super) fn class_pair(
 pub(super) fn cause_id(cause: ExclusionCause) -> &'static str {
     match cause {
         ExclusionCause::InvalidEmail => "invalid_email",
+        ExclusionCause::UnsubscribeConflict => "unsubscribe_conflict",
         ExclusionCause::Unsubscribed => "unsubscribed",
         ExclusionCause::PermissionUnknown => "permission_unknown",
         ExclusionCause::PermissionDenied => "permission_denied",
@@ -600,6 +609,7 @@ pub(super) fn cause_id(cause: ExclusionCause) -> &'static str {
 pub(super) fn cause_label(cause: ExclusionCause) -> &'static str {
     match cause {
         ExclusionCause::InvalidEmail => "Correo vacío o no válido",
+        ExclusionCause::UnsubscribeConflict => "Bajas discrepantes: aclarar antes de contactar",
         ExclusionCause::Unsubscribed => "Consta una baja",
         ExclusionCause::PermissionUnknown => "Permiso desconocido",
         ExclusionCause::PermissionDenied => "Sin permiso",
@@ -611,6 +621,9 @@ fn reason(row: &ContactRow) -> String {
     let mut text = String::from(match row.exclusion_cause {
         None => "El archivo indica permiso y no consta baja.",
         Some(ExclusionCause::InvalidEmail) => "El correo está vacío o no es válido.",
+        Some(ExclusionCause::UnsubscribeConflict) => {
+            "Bajas discrepantes: aclarar antes de contactar."
+        }
         Some(ExclusionCause::Unsubscribed) => {
             "Consta una baja en esta fila o en otra con el mismo correo."
         }
@@ -1296,11 +1309,11 @@ pub(crate) mod tests {
             written,
             format!(
                 "\u{feff}lista,fila,id_contacto,clase,apto,causa_exclusion\r\n\
-                 1,2,{ana},Coincidencia dudosa,no,Consta una baja\r\n\
-                 1,3,{ana},Coincidencia dudosa,no,Consta una baja\r\n\
+                 1,2,{ana},Coincidencia dudosa,no,Bajas discrepantes: aclarar antes de contactar\r\n\
+                 1,3,{ana},Coincidencia dudosa,no,Bajas discrepantes: aclarar antes de contactar\r\n\
                  1,4,,Sin comparar,no,Correo vacío o no válido\r\n\
                  1,5,{luis},Única o primera aparición,no,Sin permiso\r\n\
-                 2,2,{ana},Coincidencia dudosa,no,Consta una baja\r\n\
+                 2,2,{ana},Coincidencia dudosa,no,Bajas discrepantes: aclarar antes de contactar\r\n\
                  2,3,{leo},Única o primera aparición,sí,\r\n"
             )
         );

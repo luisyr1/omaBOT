@@ -63,6 +63,13 @@ test('lo pendiente nunca figura como conectado ni con acciones', () => {
   for (const item of COMPLEMENTS.filter(({ target }) => target.type === 'pending')) {
     assert.deepEqual(situationOf(item, known, nameOf), { availability: 'pending', connections: [] }, item.id);
     assert.deepEqual(item.actions, [], item.id);
+    assert.match(item.requirements, /Todavía no se puede configurar/);
+    assert.match(item.account, /Ninguna/);
+    assert.match(item.requested, /Ninguno/);
+    assert.match(item.dataOut, /Nada/);
+    assert.match(item.revoke, /descarta/);
+    assert.ok(item.target.type === 'pending' && item.target.demo.material.length > 0);
+    assert.ok(item.target.type === 'pending' && item.target.demo.result.length > 0);
   }
 });
 

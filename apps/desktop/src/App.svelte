@@ -301,6 +301,12 @@
     {:catch}
       <p role="alert">No se pudo cargar Tareas.</p>
     {/await}
+  {:else if store.view.kind === 'minutes'}
+    {#await import('./lib/MinutesReview.svelte') then { default: MinutesReview }}
+      <MinutesReview />
+    {:catch}
+      <p role="alert">No se pudo cargar la revisión de actas.</p>
+    {/await}
   {:else}
     {#await import('./lib/SettingsView.svelte') then { default: SettingsView }}
       <SettingsView onOpenGuideChat={(bot) => void openGuidedChat(bot)} />

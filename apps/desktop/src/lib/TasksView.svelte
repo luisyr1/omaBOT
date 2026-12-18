@@ -306,9 +306,12 @@
         <h1>Tareas</h1>
         <p class="lede">Lo que tiene entre manos el equipo. Pulsa una tarea o un bot para ver su actividad.</p>
       </div>
-      <button class="btn" onclick={() => store.loadTasks()} disabled={!store.connected || store.taskLoadState === 'loading'}>
-        {store.taskLoadState === 'loading' ? 'Actualizando…' : 'Recargar'}
-      </button>
+      <div class="actions">
+        <button class="btn" onclick={() => store.loadTasks()} disabled={!store.connected || store.taskLoadState === 'loading'}>
+          {store.taskLoadState === 'loading' ? 'Actualizando…' : 'Recargar'}
+        </button>
+        <button class="btn" type="button" onclick={() => { store.view = { kind: 'minutes' }; }}>Revisar acta</button>
+      </div>
     </header>
 
     <div class="team" aria-label="Actividad por bot">

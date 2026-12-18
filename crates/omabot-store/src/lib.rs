@@ -1647,6 +1647,17 @@ impl Store {
         version: &str,
         drafts: &[MinutesTaskDraft],
     ) -> Result<MinutesImportResult> {
+        self.import_minutes_tasks_with_source(source, version, "", drafts)
+    }
+
+    /// Persiste también la fuente exacta asociada a esta versión y sus citas.
+    pub fn import_minutes_tasks_with_source(
+        &self,
+        source: &str,
+        version: &str,
+        source_text: &str,
+        drafts: &[MinutesTaskDraft],
+    ) -> Result<MinutesImportResult> {
         if source.trim().is_empty() || version.trim().is_empty() {
             return Err(StoreError::Conflict(
                 "la fuente y la versión son obligatorias".into(),
@@ -1707,8 +1718,8 @@ impl Store {
             ));
         }
         tx.execute(
-            "INSERT INTO minutes_imports (source, version, created_at_ms) VALUES (?1, ?2, ?3)",
-            params![source, version, now_ms()],
+            "INSERT INTO minutes_imports (source, version, created_at_ms, source_text) VALUES (?1, ?2, ?3, ?4)",
+            params![source, version, now_ms(), source_text],
         )?;
 
         let mut tasks = Vec::with_capacity(drafts.len());
@@ -7012,6 +7023,28 @@ mod tests {
             description: Some(format!("Fuente: reunión ficticia\nFragmento: {fragment}")),
             created_by_bot_id: None,
         }
+    }
+
+    #[test]
+    fn minutes_import_keeps_the_exact_source_snapshot() {
+        let s = Store::open_in_memory().unwrap();
+        let source = "ACUERDO: Enviar el resumen\nPENDIENTE: Confirmar fecha";
+        s.import_minutes_tasks_with_source(
+            "acta-ficticia.txt",
+            "sha256:contenido-ficticio",
+            source,
+            &[],
+        )
+        .unwrap();
+        let saved: String = s
+            .conn
+            .query_row(
+                "SELECT source_text FROM minutes_imports WHERE source = ?1",
+                ["acta-ficticia.txt"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved, source);
     }
 
     #[test]

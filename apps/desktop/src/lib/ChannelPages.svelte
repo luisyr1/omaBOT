@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api } from './api';
+  import DocumentDraft from './DocumentDraft.svelte';
   import { renderPageMarkdown } from './markdown';
   import type { ChannelPage, ChannelPageSummary } from './types';
 
@@ -10,6 +11,7 @@
   let page = $state<ChannelPage | null>(null);
   let busy = $state(false);
   let error = $state('');
+  let reviewing = $state(false);
 
   async function load(operation: () => Promise<void>) {
     if (busy) return;
@@ -35,11 +37,13 @@
   function open(id: string) {
     return load(async () => {
       page = await api.getChannelPage(channelId, id);
+      reviewing = false;
     });
   }
 
   function back() {
     page = null;
+    reviewing = false;
     void list();
   }
 
@@ -51,14 +55,23 @@
     <h2 id="channel-pages-heading">Páginas del canal</h2>
     {#if page}
       <button class="btn" type="button" onclick={back} disabled={busy}>Volver a la lista</button>
+      {#if !reviewing}
+        <button class="btn" type="button" onclick={() => (reviewing = true)} disabled={busy}>Revisar</button>
+      {/if}
     {/if}
-    <button class="btn" type="button" disabled={busy}
-      onclick={() => page ? open(page.id) : list()}>Actualizar</button>
+    {#if !reviewing}
+      <button class="btn" type="button" disabled={busy}
+        onclick={() => page ? open(page.id) : list()}>Actualizar</button>
+    {/if}
   </div>
 
   {#if busy}<p role="status">Cargando páginas…</p>{/if}
   {#if error}<p role="alert">{error}</p>{/if}
-  {#if page}
+  {#if page && reviewing}
+    {#key page.id}
+      <DocumentDraft {page} {channelId} onclose={() => (reviewing = false)} />
+    {/key}
+  {:else if page}
     <article>
       <h3>{page.title}</h3>
       <p class="version">Versión {page.version}</p>

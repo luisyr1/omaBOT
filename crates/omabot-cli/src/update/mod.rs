@@ -670,6 +670,10 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
 }
 
 #[cfg(test)]
+#[path = "../../tests/update_support.rs"]
+mod test_support;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -768,12 +772,14 @@ exit 0
         fs::rename(&git_tmp, &git).unwrap();
         let start = Instant::now();
         let lookup = || {
-            let result = source::query_with(
-                &candidate().target.origin,
-                root.path(),
-                &git,
-                Duration::from_secs(1),
-            );
+            let result = test_support::retry_executable_file_busy(|| {
+                source::query_with(
+                    &candidate().target.origin,
+                    root.path(),
+                    &git,
+                    Duration::from_secs(1),
+                )
+            });
             assert_eq!(
                 result.as_ref().unwrap_err().kind(),
                 std::io::ErrorKind::TimedOut

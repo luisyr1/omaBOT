@@ -214,6 +214,7 @@
 
     {#if !guide}
       <ComplementFinder bind:this={finderView} pluginsKnown={!loading && !listError} onForge={showForge} />
+      <p class="hint demo-limit">Las fichas pendientes son propuestas, no conexiones. Sus ejemplos usan datos ficticios locales y no crean cuentas, instalan software, conceden herramientas ni activan rutinas.</p>
       <div class="connections-head">
         <h2 tabindex="-1" bind:this={connectionsTitle}>Conexiones de GitHub y Gitea</h2>
         <button type="button" class="btn" onclick={() => finderView?.focusLast()}>Volver a la búsqueda</button>
@@ -351,6 +352,7 @@
 
 <style>
   .connections-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+  .demo-limit { margin: 0; }
   h2 { margin: 0; font-size: 20px; color: var(--text-strong); }
   .cards {
     display: grid;

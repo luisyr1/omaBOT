@@ -32,6 +32,7 @@ use omabot_proto::{
     DispatchKind, DispatchState, ErrorCode, Event, Question, QuestionAudience, QuestionState,
     ReportStatus, Task, TaskId, TaskState, now_ms,
 };
+use serde_json::Value;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -255,6 +256,11 @@ impl Hub {
             // El esquema se persiste y se comparte. Redactarlo cambiaría sus reglas.
             if self.redact_json(schema.clone()) != *schema {
                 return Err(bad("report_schema contiene datos sensibles".to_owned()));
+            }
+            if !self.report_sensitive_names(schema, &Value::Null).is_empty() {
+                return Err(bad(
+                    "report_schema contiene nombres de propiedades sensibles".to_owned(),
+                ));
             }
             crate::schema::check_schema(schema).map_err(bad)?;
         }
@@ -537,10 +543,18 @@ impl Hub {
             (Some(_), None) => vec![
                 "falta result: este intento pide un informe estructurado con un esquema".to_owned(),
             ],
-            (Some(schema), Some(r)) => crate::schema::validate(schema, r)
-                .into_iter()
-                .map(|error| self.redact(&error))
-                .collect(),
+            (Some(schema), Some(r)) => {
+                let sensitive_names = self.report_sensitive_names(schema, r);
+                crate::schema::validate(schema, r)
+                    .into_iter()
+                    .map(|error| {
+                        let error = sensitive_names.iter().fold(error, |error, name| {
+                            error.replace(name, crate::redact::MARK)
+                        });
+                        self.redact(&error)
+                    })
+                    .collect()
+            }
         };
         let result = result.map(|r| self.redact_json(r));
         if result.is_none() && errors.is_empty() {
@@ -567,6 +581,41 @@ impl Hub {
              marcado con sus errores).",
             errors.join("; ")
         )))
+    }
+
+    /// Nombres de propiedades que podrían aparecer literalmente en un error de validación.
+    /// El validador necesita el esquema y el resultado originales, pero sus errores no deben
+    /// revelar nombres de propiedades que parezcan secretos.
+    fn report_sensitive_names(&self, schema: &Value, result: &Value) -> Vec<String> {
+        fn names(value: &Value, out: &mut Vec<String>) {
+            match value {
+                Value::Object(object) => {
+                    for (key, value) in object {
+                        out.push(key.clone());
+                        names(value, out);
+                    }
+                }
+                Value::Array(values) => {
+                    for value in values {
+                        if let Some(name) = value.as_str() {
+                            out.push(name.to_owned());
+                        }
+                        names(value, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut candidates = Vec::new();
+        names(schema, &mut candidates);
+        names(result, &mut candidates);
+        candidates.sort_by_key(|name| std::cmp::Reverse(name.len()));
+        candidates.dedup();
+        candidates.retain(|name| {
+            self.redact(name) != name.as_str() || crate::redact::sensitive_json_name(name)
+        });
+        candidates
     }
 
     /// Cierra `d` si sigue abierto: guarda, anuncia (`dispatch_updated`) y lo apunta en la
@@ -1703,6 +1752,7 @@ mod tests {
         let mut events = hub.events_for_tests();
         for schema in [
             json!({"properties": {(marker): {"type": "string"}}}),
+            json!({"properties": {"FICTICIO_API_TOKEN": {"type": "string"}}}),
             json!({"const": marker}),
             json!({"enum": ["otro", marker]}),
         ] {
@@ -1827,6 +1877,92 @@ mod tests {
                 assert!(data["dispatch"]["result"][mark] == mark);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn structured_report_errors_redact_sensitive_property_names() {
+        let (hub, coordi, worker, task) = setup();
+        let _held = hold_turns(&hub, &worker).await;
+        let extra_name = "FICTICIO_CLIENT_SECRET";
+        let schema = json!({
+            "type": "object",
+            "properties": {"pr": {"type": "string"}},
+            "required": ["pr"],
+            "additionalProperties": false
+        });
+        ok_result(
+            call(
+                &hub,
+                &coordi,
+                "bot_send",
+                json!({"bot": "Pixel", "task_id": task.id, "prompt": "Informa.",
+                       "report_schema": schema}),
+            )
+            .await,
+        );
+        let reply = call(
+            &hub,
+            &worker,
+            "task_report",
+            json!({"status": "done", "summary": "Listo.",
+                   "result": {extra_name: "FICTICIO-DATO"}}),
+        )
+        .await;
+        let error = err_result(reply);
+        assert!(error.contains(crate::redact::MARK), "{error}");
+        assert!(!error.contains(extra_name), "{error}");
+
+        let dispatch = hub.open_dispatch(worker.id).unwrap();
+        assert_eq!(dispatch.schema_errors.len(), 2);
+        let persisted = dispatch.schema_errors.join(" ");
+        assert!(!persisted.contains(extra_name), "{persisted}");
+        let persisted_result = dispatch.result.unwrap().to_string();
+        assert!(!persisted_result.contains(extra_name), "{persisted_result}");
+        assert!(persisted_result.contains(crate::redact::MARK));
+
+        let corrected = call(
+            &hub,
+            &worker,
+            "task_report",
+            json!({"status": "done", "summary": "Corregido.",
+                   "result": {"pr": "FICTICIO-VALOR"}}),
+        )
+        .await;
+        let corrected_text = serde_json::to_string(&corrected).unwrap();
+        assert!(corrected_text.contains("\"pr\":\"FICTICIO-VALOR\""));
+
+        send(&hub, &coordi, &task, "Informa sin esquema.").await;
+        let valid = call(
+            &hub,
+            &worker,
+            "task_report",
+            json!({"status": "done", "summary": "Listo.",
+                   "result": {extra_name: {"anidado": "FICTICIO-VALOR"}}}),
+        )
+        .await;
+        let valid_text = serde_json::to_string(&valid).unwrap();
+        assert!(!valid_text.contains(extra_name), "{valid_text}");
+        assert!(valid_text.contains(crate::redact::MARK));
+    }
+
+    #[tokio::test]
+    async fn sensitive_required_names_are_rejected_without_persistence() {
+        let (hub, coordi, worker, task) = setup();
+        let _held = hold_turns(&hub, &worker).await;
+        let required_name = "FICTICIO_CLIENT_SECRET";
+        let schema = json!({"type": "object", "required": [required_name]});
+        let reply = call(
+            &hub,
+            &coordi,
+            "bot_send",
+            json!({"bot": "Pixel", "task_id": task.id, "prompt": "Informa.",
+                   "report_schema": schema}),
+        )
+        .await;
+        assert!(matches!(reply, Reply::ToolResult { is_error: true, .. }));
+        let error = err_result(reply);
+        assert!(!error.contains(required_name), "{error}");
+        assert!(dispatches(&hub, &task).is_empty());
     }
 
     #[tokio::test]

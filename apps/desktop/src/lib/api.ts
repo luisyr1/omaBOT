@@ -5,6 +5,7 @@ import { deleteRoutineRequest, runRoutineNowRequest, updateRoutineRequest } from
 import { invoke, listen, type UnlistenFn } from './transport';
 import { ActionGate } from './action-gate';
 import type { BotLibrary, LibraryFileRef } from './library-view';
+import type { MinutesDraft } from './minutes';
 import type {
   Accepted,
   Attachment,
@@ -261,6 +262,15 @@ export const api = {
   pasteClipboardImage: () => invoke<Attachment | null>('paste_clipboard_image'),
 
   createBot: async (spec: BotSpec) => (await request<{ bot: Bot }>({ type: 'create_bot', ...spec })).bot,
+  /** Valida y conserva en el daemon una propuesta pendiente de confirmación. */
+  prepareMinutes: (draft: MinutesDraft) => request<{ proposal_id: string }>({ type: 'import_minutes', ...draft }),
+  /** Confirma una propuesta que el daemon ya guardó y validó. */
+  confirmMinutes: (proposalId: string) => request<{
+    tasks: Task[];
+    created: Task[];
+    changes: { task: Task; title: string; previous_title?: string; description?: string; previous_description?: string }[];
+    already_imported: boolean;
+  }>({ type: 'confirm_minutes_import', proposal_id: proposalId }),
   updateBot: async (id: string, spec: BotSpec) =>
     (await request<{ bot: Bot }>({ type: 'update_bot', id, ...spec })).bot,
   dismissOnboarding: (botId: string) => request({ type: 'dismiss_onboarding', bot_id: botId }),
