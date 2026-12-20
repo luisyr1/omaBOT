@@ -2230,6 +2230,11 @@ llamado con `spawn_blocking`).
   porque cambia la ruta); en frío, sin cachés, **2 min 46 s** (25 min de CPU).
 - **Rama base**: `task_start` la apunta en `branch.<rama>.omabotbase` (la `base` pedida si
   es una rama, o la rama actual del repositorio) para que `pr_create` sepa contra qué abrir.
+- **Base reciente** (#1320): con `origin/main` presente, una rama nueva no sale de un commit
+  sin historia común con `origin/main` ni de uno que se separe de ella más de
+  `MAX_BASE_BEHIND` (500) commits atrás. Vale para la `base` pedida y para el `HEAD` de la
+  copia principal; `task_start` falla con el motivo y no crea el worktree ni la rama. Una
+  rama que ya existía se retoma sin comprobarlo.
 - **Preparación por repositorio** (#312): `.omabot/worktree.toml` en la copia principal, ver
   abajo.
 - **Limpieza** al cerrar la tarea (`merged`, `cancelled`), solo sin trabajo sin empujar, y
@@ -5401,6 +5406,13 @@ un mensaje. Hay que comprobar estas cosas:
   panel. Envía `/fail` para ver la reacción de fallo. Captura los resultados ocultando
   cuentas, nombres de chat, códigos y cualquier dato real.
 
+**Evidencia visual de #216.** La captura pendiente corresponde a la conversación privada de
+Telegram con el bot de pruebas: debe mostrar el mensaje ficticio enviado, su reacción 👀/🤔 y el
+resultado con 👍, 👎 o 😴; para aprobar, una tarjeta de permiso de bajo riesgo con los botones
+«Aprobar» y «Denegar». No se genera aquí porque requiere una sesión de navegador de Telegram.
+Los tests con pasarela falsa cubren las transiciones y las acciones; para obtener la captura, usa
+los pasos manuales anteriores con datos ficticios y sin mostrar cuentas ni códigos.
+
 **Variables.** `OMABOT_GATEWAYS=off` no arranca ninguna pasarela aunque estén configuradas.
 `OMABOT_TELEGRAM_API` cambia la URL de la Bot API (solo `http(s)`), y la usan los tests con un
 servidor falso. Los tests no tocan la red: un adaptador en memoria
@@ -5431,6 +5443,7 @@ vive en memoria: reiniciar el daemon lo anula.
 | `OMABOT_ENGINE_LANDLOCK` | Apagado. Con `1`, aplica Landlock a los motores de proceso en cada arranque |
 | `OMABOT_DATA_DIR` | `$XDG_DATA_HOME/omabot` (vía `dirs`) |
 | `OMABOT_ENGINE` | `fake` (motor de los bots con `engine = "default"`); `claude` para Claude Code |
+| `OMABOT_DISABLE_STARTUP_ENGINE_DETECTION` | Sin efecto por defecto; `1` omite las sondas iniciales de motores |
 | `OMABOT_TURN_CPU_WEIGHT` | Sin ajuste (o `off`). Peso relativo de CPU del scope, entero de `1` a `10000`; el peso habitual de systemd es `100` |
 | `OMABOT_BOTS_CPU_WEIGHT` | `10`. Peso relativo del slice de todos los bots, de `1` a `10000` |
 | `OMABOT_BOTS_CPU_PERCENT` | `75` % de las CPU disponibles para omaBOT; `off` o vacío quita el tope. Entero de `1` a `100` |
@@ -5525,8 +5538,14 @@ fragmentos de texto y un evento final `Done` o `Error`.
 
 `detect_engines().await` devuelve fichas `EngineInfo` serializables para la UI con
 identificador, nombre, tipo `cli` o `api`, disponibilidad, estado, versión, modelos y
-detalle. Sondea las tres CLI y `GET /api/tags` de Ollama en paralelo, con 750 ms de
-plazo por sondeo. Claude Code y Codex comprueban también el login local cuando pueden.
+detalle. Al arrancar el servicio (salvo con `OMABOT_ENGINE=fake`) y al detectar o refrescar
+el catálogo consulta en paralelo las CLI y `GET http://127.0.0.1:11434/api/tags` de Ollama,
+con 750 ms de plazo. La primera detección se ejecuta en segundo plano y no retrasa la escucha
+del daemon. `OMABOT_DISABLE_STARTUP_ENGINE_DETECTION=1` la omite, por ejemplo, en tests. Si
+Ollama está apagado, ocupado o no responde dentro del plazo, aparece como no disponible.
+Los modelos detectados se ofrecen en la ficha del motor Ollama y este usa la API compatible
+con OpenAI en `http://localhost:11434/v1`. La detección solo refleja la respuesta de ese
+momento: no vigila cambios en segundo plano ni detecta otra dirección o puerto. Claude Code y Codex comprueban también el login local cuando pueden.
 Los estados son `Ready`, `NotInstalled`, `NeedsLogin`, `Broken { detail }` y
 `NeedsApiKey`. Los proveedores alojados se anuncian con `NeedsApiKey`.
 Las listas de modelos se rellenan desde Ollama. Para los demás motores, el usuario

@@ -51,6 +51,45 @@ export interface DocumentDraft {
   nextVersionId: number;
 }
 
+/** Orígenes citados explícitamente en las definiciones Markdown de la página. */
+export function citationOrigins(markdown: string): string[] {
+  const origins = new Set<string>();
+  const visibleMarkdown = markdown.replace(/<!--[\s\S]*?(?:-->|$)/g, (comment) => comment.replace(/[^\n]/g, ''));
+  for (const line of visibleMarkdown.split(/\r?\n/)) {
+    const match = line.match(/^\s*\[\^(\d+)\]:\s*(https?:\/\/[^\s]+)\s*$/i);
+    if (!match) continue;
+    try {
+      const url = new URL(match[2]);
+      if (!url.username && !url.password) origins.add(url.origin);
+    } catch { /* Definición mal formada: el exportador la omitirá. */ }
+  }
+  return [...origins];
+}
+
+/** Peticiones de exportación: el DOCX conserva comentarios; el PDF solo recibe el informe. */
+export function reportExportInputs(input: {
+  botId: string;
+  title: string;
+  revision: number;
+  markdown: string;
+  comments: DraftComment[];
+}) {
+  const report = {
+    botId: input.botId,
+    title: input.title,
+    revision: input.revision,
+    markdown: input.markdown,
+    allowedOrigins: citationOrigins(input.markdown),
+  };
+  return {
+    docx: {
+      ...report,
+      comments: input.comments.map(({ quote, occurrence, note, stale }) => ({ quote, occurrence, note, stale })),
+    },
+    pdf: report,
+  };
+}
+
 /**
  * Instantánea local del estado revisable: texto, comentarios (con su ancla, aparición,
  * desplazamiento y desfase tal cual) y propuesta del bot. No incluye lo enviado al chat,
@@ -81,6 +120,25 @@ export function createDraft(page: DraftSource, at: number = Date.now()): Documen
     sentMarkdown: null, proposal: null, history: [], nextVersionId: 1,
   };
   return saveVersion(draft, `Versión ${page.version} de la página`, at);
+}
+
+/** Clave aislada por conversación y documento para recuperar el trabajo local. */
+export function draftStorageKey(channelId: string, pageId: string): string {
+  return `omabot.document-draft.v1:${channelId}:${pageId}`;
+}
+
+/** Recupera un borrador de la misma página/revisión; datos corruptos se ignoran. */
+export function restoreDraft(raw: string | null, page: DraftSource): DocumentDraft {
+  if (!raw) return createDraft(page);
+  try {
+    const value = JSON.parse(raw) as DocumentDraft;
+    if (value.pageId !== page.id || value.baseVersion !== page.version || typeof value.markdown !== 'string'
+      || !Array.isArray(value.comments) || !Array.isArray(value.history)
+      || !Number.isSafeInteger(value.nextId) || !Number.isSafeInteger(value.nextVersionId)) return createDraft(page);
+    return value;
+  } catch {
+    return createDraft(page);
+  }
 }
 
 // --- Historial local y vuelta atrás (corte 4) ---
@@ -369,7 +427,19 @@ export function markSent(draft: DocumentDraft, markdown: string): DocumentDraft 
  */
 export function extractProposal(text: string): string {
   const open = /^(`{3,}|~{3,})[ \t]*(?:markdown|md)[ \t]*\n/im.exec(text);
-  if (!open) return text;
+  if (!open) {
+    const json = /^```json[ \t]*\n([\s\S]*?)\n```/im.exec(text)?.[1] ?? text.trim();
+    if (json) {
+      try {
+        const payload = JSON.parse(json) as { format?: string; version?: number; edited_text?: unknown };
+        if (payload.format === 'omabot.document-review' && (payload.version === 1 || payload.version === 2)
+          && typeof payload.edited_text === 'string') return payload.edited_text;
+      } catch {
+        // Una respuesta que no sea JSON de revisión se trata como Markdown libre.
+      }
+    }
+    return text;
+  }
   const fence = open[1];
   const body = text.slice(open.index + open[0].length);
   const close = new RegExp(`^${fence[0] === '`' ? '`' : '~'}{${fence.length},}[ \\t]*$`, 'm').exec(body);
@@ -420,55 +490,94 @@ export interface ReviewContext {
   pageTitle: string;
 }
 
-/** Valla de código más larga que cualquier racha de acentos graves del texto. */
-function fenceFor(text: string): string {
-  const longest = Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length));
-  return '`'.repeat(Math.max(3, longest + 1));
+/** Contenido versionado de una revisión que se envía en un único mensaje de chat. */
+export interface ReviewPayload {
+  format: 'omabot.document-review';
+  /** v2 usa JSON plano; el extractor conserva compatibilidad con las respuestas v1 cercadas. */
+  version: 2;
+  response_instruction: string;
+  channel_id: string;
+  document_id: string;
+  page: { id: string; title: string; base_version: number };
+  base_text: string;
+  edited_text: string;
+  unified_diff: string;
+  comments: DraftComment[];
 }
 
-function quoted(text: string): string {
-  return text.split('\n').map((line) => `> ${line}`).join('\n');
+function lineCount(text: string): number {
+  if (!text) return 0;
+  return (text.match(/\n/g)?.length ?? 0) + (text.endsWith('\n') ? 0 : 1);
 }
 
-/**
- * Texto del mensaje con la revisión: empieza siempre por «Revisión de documento» (nunca
- * por `/`, para que no se lea como una orden) e incluye canal, página, el Markdown
- * revisado completo y los comentarios con su cita.
- */
-export function reviewMessage(draft: DocumentDraft, context: ReviewContext): string {
-  const fence = fenceFor(draft.markdown);
-  const lines = [
-    `Revisión de documento: «${context.pageTitle}»`,
-    '',
-    `- Canal: ${context.channelId}`,
-    `- Página: ${draft.pageId} (revisión sobre la versión ${draft.baseVersion})`,
-    '- Es un borrador local: la página no se ha publicado ni modificado.',
-    '- Responde con la versión completa propuesta en un único bloque ```markdown.',
-    '',
-    '## Texto revisado',
-    '',
-    `${fence}markdown`,
-    draft.markdown,
-    fence,
-    '',
-    `## Comentarios (${draft.comments.length})`,
-    '',
-  ];
-  if (!draft.comments.length) lines.push('Sin comentarios.');
-  draft.comments.forEach((comment, index) => {
-    const where = comment.stale ? 'desfasado: el texto comentado ya no está' : `aparición ${comment.occurrence + 1}`;
-    lines.push(`${index + 1}. Sobre (${where}):`, '', quoted(comment.quote), '', `   ${comment.note}`, '');
+function lineAt(text: string, offset: number): number {
+  return (text.slice(0, offset).match(/\n/g)?.length ?? 0) + 1;
+}
+
+function patchLines(prefix: string, text: string): string {
+  const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+  return lines.map((line, index) => {
+    const patchLine = `${prefix}${line}`;
+    return index === lines.length - 1 && !line.endsWith('\n')
+      ? `${patchLine}\n\\ No newline at end of file\n`
+      : patchLine;
+  }).join('');
+}
+
+/** Unified diff compacto con cabeceras de línea y sin contexto adicional. */
+function unifiedDiff(before: string, after: string): string {
+  const hunks = diffLines(before, after);
+  if (!hunks.length) return '';
+  const patches = hunks.map((hunk) => {
+    const oldLines = lineCount(hunk.removed);
+    const newLines = lineCount(hunk.inserted);
+    const oldStart = oldLines ? lineAt(before, hunk.start) : lineAt(before, hunk.start) - 1;
+    const afterStart = hunk.start + hunks
+      .filter((previous) => previous.start < hunk.start)
+      .reduce((delta, previous) => delta + previous.inserted.length - previous.removed.length, 0);
+    const newStart = newLines ? lineAt(after, Math.max(0, afterStart)) : lineAt(after, Math.max(0, afterStart)) - 1;
+    const patch = `@@ -${oldStart},${oldLines} +${newStart},${newLines} @@\n`
+      + patchLines('-', hunk.removed)
+      + patchLines('+', hunk.inserted);
+    return patch;
   });
-  return lines.join('\n').trimEnd() + '\n';
+  return `--- base_text\n+++ edited_text\n${patches.join('')}`;
+}
+
+/** Construye el contrato versionado que recibe el bot como un único mensaje de chat. */
+export function reviewPayload(draft: DocumentDraft, context: ReviewContext): ReviewPayload {
+  const base = draft.history[0]?.markdown ?? draft.markdown;
+  return {
+    format: 'omabot.document-review',
+    version: 2,
+    response_instruction: 'Propón una versión completa en un único bloque Markdown; no modifiques la página publicada.',
+    channel_id: context.channelId,
+    document_id: draft.pageId,
+    page: { id: draft.pageId, title: context.pageTitle, base_version: draft.baseVersion },
+    base_text: base,
+    edited_text: draft.markdown,
+    unified_diff: unifiedDiff(base, draft.markdown),
+    comments: draft.comments,
+  };
+}
+
+/** Envía solo el envelope JSON versionado; empieza por `{` y no se interpreta como una orden. */
+export function reviewMessage(draft: DocumentDraft, context: ReviewContext): string {
+  return `${JSON.stringify(reviewPayload(draft, context), null, 2)}\n`;
 }
 
 /** Error comprensible si el mensaje no cabe; `null` si se puede enviar. */
-export function reviewTooLarge(text: string): string | null {
-  const bytes = new TextEncoder().encode(text).length;
+export function reviewTooLarge(text: string, payloadBytes?: number): string | null {
+  const bytes = Math.max(new TextEncoder().encode(text).length, payloadBytes ?? 0);
   if (bytes <= MAX_MESSAGE_TEXT) return null;
   const kib = (n: number) => Math.ceil(n / 1024);
   return `La revisión ocupa ${kib(bytes)} KiB y el chat admite como máximo ${kib(MAX_MESSAGE_TEXT)} KiB. `
     + 'Acorta el texto o los comentarios y vuelve a intentarlo; no se ha enviado nada.';
+}
+
+/** Bytes UTF-8 del envelope JSON exacto que se enviará, con sus claves, formato y escapes. */
+export function reviewPayloadBytes(draft: DocumentDraft, context: ReviewContext): number {
+  return new TextEncoder().encode(reviewMessage(draft, context)).length;
 }
 
 /** La firma de `api.sendMessage` que usa el envío de la revisión. */
@@ -488,11 +597,11 @@ export type ReviewSendResult<T> = { ok: true; accepted: T } | { ok: false; error
  * solo si falla y se reintenta el mismo texto al mismo canal se conserva, para que omabotd
  * no lo duplique si la primera vez sí llegó.
  */
-export function createReviewSender<T>(send: ReviewSend<T>, newId: () => string) {
+export function createReviewSender<T>(send: ReviewSend<T>, channel: string, newId: () => string) {
   let inFlight: Promise<ReviewSendResult<T>> | null = null;
   let lastTry: { channel: string; text: string; id: string } | null = null;
 
-  async function run(channel: string, text: string): Promise<ReviewSendResult<T>> {
+  async function run(text: string): Promise<ReviewSendResult<T>> {
     const tooLarge = reviewTooLarge(text);
     if (tooLarge) return { ok: false, error: tooLarge };
     const id = lastTry && lastTry.channel === channel && lastTry.text === text ? lastTry.id : newId();
@@ -510,8 +619,13 @@ export function createReviewSender<T>(send: ReviewSend<T>, newId: () => string) 
     get sending() {
       return inFlight !== null;
     },
-    send(channel: string, text: string): Promise<ReviewSendResult<T>> {
-      if (!inFlight) inFlight = run(channel, text).finally(() => (inFlight = null));
+    send(text: string, payloadBytes?: number): Promise<ReviewSendResult<T>> {
+      if (!inFlight) {
+        const tooLarge = reviewTooLarge(text, payloadBytes);
+        inFlight = (tooLarge
+          ? Promise.resolve({ ok: false as const, error: tooLarge })
+          : run(text)).finally(() => (inFlight = null));
+      }
       return inFlight;
     },
   };

@@ -16,7 +16,7 @@ use crate::{
     GrokConfig, GrokEngine, OpenAiCompatEngine, Secret,
 };
 
-const OLLAMA_URL: &str = "http://localhost:11434";
+const OLLAMA_URL: &str = "http://127.0.0.1:11434";
 const PROBE_TIMEOUT: Duration = Duration::from_millis(750);
 const MAX_PROBE_OUTPUT: u64 = 16 * 1024;
 static PROBE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
@@ -304,7 +304,18 @@ async fn cli_output(
     args: &[&str],
     deadline: Instant,
 ) -> io::Result<std::process::Output> {
-    let slot = before_probe_deadline(deadline, PROBE_SLOTS.acquire())
+    cli_output_with_slots(search, id, program, args, deadline, &PROBE_SLOTS).await
+}
+
+async fn cli_output_with_slots(
+    search: &Search,
+    id: &str,
+    program: &Path,
+    args: &[&str],
+    deadline: Instant,
+    slots: &'static tokio::sync::Semaphore,
+) -> io::Result<std::process::Output> {
+    let slot = before_probe_deadline(deadline, slots.acquire())
         .await?
         .map_err(io::Error::other)?;
     let mut command = probe_command(search, program, id);
@@ -317,7 +328,7 @@ async fn cli_output(
         .stderr(Stdio::piped());
     crate::process::isolate(&mut command);
     // Si se cancela la petición, la sonda conserva su plaza hasta limpiar el hijo.
-    let worker = tokio::spawn(async move {
+    let mut worker = tokio::spawn(async move {
         let _slot = slot;
         if Instant::now() >= deadline {
             return Err(probe_timeout());
@@ -359,7 +370,9 @@ async fn cli_output(
             if result.is_err() {
                 let _ = child.kill().await;
             }
-            result?
+            let status = child.wait().await?;
+            let (stdout, stderr) = result?;
+            (stdout, stderr, status)
         };
         Ok(std::process::Output {
             status,
@@ -367,9 +380,15 @@ async fn cli_output(
             stderr,
         })
     });
-    before_probe_deadline(deadline, worker)
-        .await?
-        .map_err(io::Error::other)?
+    match timeout_at(deadline, &mut worker).await {
+        Ok(result) => result.map_err(io::Error::other)?,
+        Err(_) => {
+            // El worker es dueño del hijo y del grupo. Al vencer el plazo conserva la
+            // responsabilidad de matarlos y recoger al líder antes de devolver el timeout.
+            let _ = worker.await;
+            Err(probe_timeout())
+        }
+    }
 }
 
 fn probe_timeout() -> io::Error {
@@ -697,6 +716,10 @@ struct OllamaModel {
 }
 
 async fn probe_ollama(base_url: &str) -> EngineInfo {
+    probe_ollama_with_timeout(base_url, PROBE_TIMEOUT).await
+}
+
+async fn probe_ollama_with_timeout(base_url: &str, probe_timeout: Duration) -> EngineInfo {
     let probe = async {
         let client = reqwest::Client::builder()
             .no_proxy()
@@ -710,7 +733,7 @@ async fn probe_ollama(base_url: &str) -> EngineInfo {
             .json::<OllamaTags>()
             .await
     };
-    match timeout(PROBE_TIMEOUT, probe).await {
+    match timeout(probe_timeout, probe).await {
         Err(_) => ollama_unavailable(
             "Ollama no respondió en 750 ms; puede que el servicio esté iniciándose o bloqueado.",
             "Inicia el servicio con `ollama serve` y vuelve a comprobar. Si ya está activo, revisa `systemctl --user status ollama`.",
@@ -811,6 +834,7 @@ async fn probe_lm_studio(base_url: &str) -> EngineInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{method, path},
@@ -853,6 +877,45 @@ mod tests {
         for error in [result.0, result.1, result.2] {
             assert_eq!(error.unwrap_err().kind(), io::ErrorKind::TimedOut);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn probe_timeout_waits_until_its_child_group_is_cleaned() {
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let dir = tempfile::tempdir().unwrap();
+        let wrapper = dir.path().join("wrapper");
+        let pid_file = dir.path().join("child-pid");
+        crate::process::tests::write_script(
+            &wrapper,
+            &format!(
+                "#!/bin/sh\n/bin/sleep 30 >/dev/null 2>&1 &\necho $! > '{}'\nwait\n",
+                pid_file.display()
+            ),
+        );
+
+        let result = cli_output_with_slots(
+            &Search::default(),
+            ENGINE_CLAUDE,
+            &wrapper,
+            &[],
+            Instant::now() + Duration::from_millis(100),
+            &SLOTS,
+        )
+        .await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let pid: u32 = std::fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let stopped = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat
+                .rsplit_once(") ")
+                .is_some_and(|(_, tail)| tail.starts_with("Z ") || tail.starts_with("X ")),
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        };
+        assert!(stopped, "la sonda devolvió timeout con el hijo {pid} vivo");
     }
 
     #[cfg(target_os = "linux")]
@@ -1173,5 +1236,53 @@ mod tests {
         assert!(matches!(info.status, EngineStatus::Broken { .. }));
         assert!(info.detail.unwrap().contains("/api/tags"));
         assert!(info.next_step.unwrap().contains("ollama list"));
+    }
+
+    #[tokio::test]
+    async fn ollama_timeout_is_reported_as_unavailable_without_waiting_for_server() {
+        const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+        const SERVER_DELAY: Duration = Duration::from_secs(5);
+
+        // El servidor anota cuándo recibe la petición, antes de aplicar el
+        // retardo de la respuesta.
+        let arrived_at = Arc::new(Mutex::new(None::<Instant>));
+        let server = MockServer::start().await;
+        let recorder = Arc::clone(&arrived_at);
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(move |_: &wiremock::Request| {
+                recorder.lock().unwrap().get_or_insert_with(Instant::now);
+                ResponseTemplate::new(200).set_delay(SERVER_DELAY)
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // El plazo deja margen de sobra para conectar y enviar la petición aunque
+        // la máquina esté cargada; la respuesta llega mucho después de la cota.
+        let started = Instant::now();
+        let info = probe_ollama_with_timeout(&server.uri(), PROBE_TIMEOUT).await;
+        let elapsed = started.elapsed();
+
+        // La llegada se lee justo al acabar la sonda, sin esperar más: una
+        // petición tardía no cuenta. Tuvo que llegar antes de que venciera el
+        // plazo, es decir, con la sonda esperando una respuesta que descartó.
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            1,
+            "el servidor tiene que haber recibido justo una petición al acabar la sonda"
+        );
+        let arrived_at = arrived_at
+            .lock()
+            .unwrap()
+            .expect("la petición de la sonda no llegó al servidor antes de que acabara");
+        assert!(
+            arrived_at.duration_since(started) < PROBE_TIMEOUT,
+            "la petición llegó después de que venciera el plazo de la sonda"
+        );
+        assert!(elapsed < Duration::from_secs(2));
+        assert!(elapsed < SERVER_DELAY);
+        assert!(matches!(info.status, EngineStatus::Broken { .. }));
+        assert!(info.detail.unwrap().contains("no respondió"));
     }
 }

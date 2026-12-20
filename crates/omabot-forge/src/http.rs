@@ -19,6 +19,7 @@ use crate::{
 pub(crate) struct Http {
     pub kind: ForgeKind,
     base: Url,
+    auth_header: header::HeaderName,
     authorization: HeaderValue,
     client: Client,
     /// Caché de respuestas condicionales (#390), compartida por todas las forjas del
@@ -51,6 +52,12 @@ impl Http {
             return Err(ForgeError::InvalidBaseUrl);
         }
 
+        if kind == ForgeKind::GitLab && !base.path().trim_end_matches('/').ends_with("/api/v4") {
+            base.path_segments_mut()
+                .map_err(|_| ForgeError::InvalidBaseUrl)?
+                .pop_if_empty()
+                .extend(["api", "v4"]);
+        }
         if kind == ForgeKind::Gitea && !base.path().trim_end_matches('/').ends_with("/api/v1") {
             base.path_segments_mut()
                 .map_err(|_| ForgeError::InvalidBaseUrl)?
@@ -58,21 +65,25 @@ impl Http {
                 .extend(["api", "v1"]);
         }
 
-        let scheme = match kind {
-            ForgeKind::GitHub => "Bearer",
-            ForgeKind::Gitea => "token",
-        };
         if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
             return Err(ForgeError::InvalidToken);
         }
-        let mut authorization = HeaderValue::from_str(&format!("{scheme} {token}"))
-            .map_err(|_| ForgeError::InvalidToken)?;
+        let (auth_header, auth_value) = match kind {
+            ForgeKind::GitHub => (header::AUTHORIZATION, format!("Bearer {token}")),
+            ForgeKind::Gitea => (header::AUTHORIZATION, format!("token {token}")),
+            ForgeKind::GitLab => (
+                header::HeaderName::from_static("private-token"),
+                token.into(),
+            ),
+        };
+        let mut authorization =
+            HeaderValue::from_str(&auth_value).map_err(|_| ForgeError::InvalidToken)?;
         authorization.set_sensitive(true);
 
         let mut headers = HeaderMap::new();
         let accept = match kind {
             ForgeKind::GitHub => "application/vnd.github+json",
-            ForgeKind::Gitea => "application/json",
+            ForgeKind::Gitea | ForgeKind::GitLab => "application/json",
         };
         headers.insert(header::ACCEPT, HeaderValue::from_static(accept));
         if kind == ForgeKind::GitHub {
@@ -92,6 +103,7 @@ impl Http {
         Ok(Self {
             kind,
             base,
+            auth_header,
             token_key: ResponseCache::hasher().hash_one(token),
             authorization,
             client,
@@ -101,20 +113,42 @@ impl Http {
 
     pub fn request(&self, method: Method, repo: Option<&RepoRef>, path: &[&str]) -> RequestBuilder {
         let mut url = self.base.clone();
+        let mut path = path.to_vec();
+        if self.kind == ForgeKind::GitLab {
+            if path.first() == Some(&"pulls") {
+                path[0] = "merge_requests";
+            }
+            if path.len() >= 3 && path[0] == "issues" && path[2] == "comments" {
+                path[2] = "notes";
+            }
+            if path.len() >= 3 && path[0] == "merge_requests" && path[2] == "comments" {
+                path[2] = "notes";
+            }
+            if path.len() == 3 && path[0] == "merge_requests" && path[2] == "reviews" {
+                path[2] = "approvals";
+            }
+        }
         {
             let mut segments = url
                 .path_segments_mut()
                 .expect("la URL base HTTP(S) admite segmentos");
             segments.pop_if_empty();
             if let Some(repo) = repo {
-                segments.extend(["repos", repo.owner(), repo.name()]);
+                match self.kind {
+                    ForgeKind::GitLab => {
+                        segments.extend(["projects", &format!("{}/{}", repo.owner(), repo.name())]);
+                    }
+                    ForgeKind::GitHub | ForgeKind::Gitea => {
+                        segments.extend(["repos", repo.owner(), repo.name()]);
+                    }
+                }
             }
             segments.extend(path.iter().copied());
         }
 
         self.client
             .request(method, url)
-            .header(header::AUTHORIZATION, self.authorization.clone())
+            .header(self.auth_header.clone(), self.authorization.clone())
     }
 
     /// Petición a la API GraphQL de GitHub: `<raíz>/graphql` en github.com y
@@ -378,7 +412,7 @@ impl Http {
         query: &[(&str, &str)],
     ) -> Result<Vec<T>> {
         let size_key = match self.kind {
-            ForgeKind::GitHub => "per_page",
+            ForgeKind::GitHub | ForgeKind::GitLab => "per_page",
             ForgeKind::Gitea => "limit",
         };
         let mut items = Vec::new();

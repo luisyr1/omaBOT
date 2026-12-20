@@ -22,7 +22,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::forge::{Items, create_labeled_issue, issue_body, repo_for};
-use super::registry::{Tool, ToolCtx, ToolOutput, parse_args};
+use super::{
+    forge::with_timeout,
+    registry::{Tool, ToolCtx, ToolOutput, parse_args},
+};
 use crate::assign::{LABEL_NEEDS_HUMAN, LABEL_READY};
 use crate::hub::{AskOptions, AskOutcome};
 
@@ -88,7 +91,310 @@ impl PlanConfig {
 }
 
 pub fn tools() -> Vec<Tool> {
-    vec![plan_issues()]
+    vec![plan_issues(), issue_update()]
+}
+
+const UPDATE_START: &str = "<!-- omabot-planner:start -->";
+const UPDATE_END: &str = "<!-- omabot-planner:end -->";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateArgs {
+    number: u64,
+    body: String,
+    #[serde(default)]
+    labels: Vec<String>,
+    /// False (por defecto) solo presenta propuesta; requiere true explícito para escribir.
+    #[serde(default)]
+    apply: bool,
+    repo: Option<String>,
+    plugin: Option<String>,
+}
+
+fn merge_planner_body(original: &str, proposal: &str) -> String {
+    let block = format!("{UPDATE_START}\n{}\n{UPDATE_END}", proposal.trim());
+    if let Some(start) = original.find(UPDATE_START)
+        && let Some(relative_end) = original[start..].find(UPDATE_END)
+    {
+        let end = start + relative_end + UPDATE_END.len();
+        return format!("{}{}{}", &original[..start], block, &original[end..]);
+    }
+    if original.trim().is_empty() {
+        block
+    } else {
+        format!("{original}\n\n{block}")
+    }
+}
+
+fn safe_add_labels(current: &omabot_forge::Issue, proposed: Vec<String>) -> Vec<String> {
+    let decision_open = current.has_label("necesita-humano");
+    proposed
+        .into_iter()
+        .map(|label| label.trim().to_owned())
+        .filter(|label| !label.is_empty())
+        // `en-curso` lo gestiona el flujo que inicia el trabajo, nunca el planificador.
+        .filter(|label| !label.eq_ignore_ascii_case("en-curso"))
+        .filter(|label| {
+            !(decision_open && label.eq_ignore_ascii_case(LABEL_READY))
+                && !current
+                    .labels
+                    .iter()
+                    .any(|old| old.eq_ignore_ascii_case(label))
+        })
+        .collect()
+}
+
+fn issue_revision_equal(a: &omabot_forge::Issue, b: &omabot_forge::Issue) -> bool {
+    a.revision == b.revision
+        && a.title == b.title
+        && a.body == b.body
+        && a.state == b.state
+        && a.labels == b.labels
+}
+
+#[async_trait::async_trait]
+trait IssueUpdateForge: Send + Sync {
+    fn kind(&self) -> omabot_forge::ForgeKind {
+        omabot_forge::ForgeKind::GitHub
+    }
+    async fn get(
+        &self,
+        repo: &omabot_forge::RepoRef,
+        number: u64,
+    ) -> omabot_forge::Result<omabot_forge::Issue>;
+    async fn update_body_if_version(
+        &self,
+        repo: &omabot_forge::RepoRef,
+        number: u64,
+        body: &str,
+        content_version: i64,
+    ) -> omabot_forge::Result<()>;
+    async fn update_body(
+        &self,
+        repo: &omabot_forge::RepoRef,
+        number: u64,
+        body: &str,
+    ) -> omabot_forge::Result<()>;
+    async fn add_labels(
+        &self,
+        repo: &omabot_forge::RepoRef,
+        number: u64,
+        labels: &[String],
+    ) -> omabot_forge::Result<()>;
+}
+
+#[async_trait::async_trait]
+impl<F: omabot_forge::Forge + ?Sized> IssueUpdateForge for F {
+    fn kind(&self) -> omabot_forge::ForgeKind {
+        omabot_forge::Forge::kind(self)
+    }
+    async fn get(
+        &self,
+        repo: &omabot_forge::RepoRef,
+        number: u64,
+    ) -> omabot_forge::Result<omabot_forge::Issue> {
+        self.get_issue(repo, number).await
+    }
+    async fn update_body_if_version(
+        &self,
+        repo: &omabot_forge::RepoRef,
+        number: u64,
+        body: &str,
+        content_version: i64,
+    ) -> omabot_forge::Result<()> {
+        omabot_forge::Forge::update_issue_body_if_version(self, repo, number, body, content_version)
+            .await
+            .map(|_| ())
+    }
+    async fn update_body(
+        &self,
+        repo: &omabot_forge::RepoRef,
+        number: u64,
+        body: &str,
+    ) -> omabot_forge::Result<()> {
+        omabot_forge::Forge::update_issue(self, repo, number, Some(body))
+            .await
+            .map(|_| ())
+    }
+    async fn add_labels(
+        &self,
+        repo: &omabot_forge::RepoRef,
+        number: u64,
+        labels: &[String],
+    ) -> omabot_forge::Result<()> {
+        omabot_forge::Forge::add_labels(self, repo, number, labels)
+            .await
+            .map(|_| ())
+    }
+}
+
+async fn update_issue_safely<F: IssueUpdateForge + ?Sized>(
+    forge: &F,
+    repo: &omabot_forge::RepoRef,
+    number: u64,
+    proposal: &str,
+    requested_labels: Vec<String>,
+    apply: bool,
+) -> Result<ToolOutput, String> {
+    if requested_labels
+        .iter()
+        .any(|label| label.trim().eq_ignore_ascii_case("en-curso"))
+    {
+        return Err(format!(
+            "La etiqueta en-curso la gestiona el flujo que inicia el trabajo; no se modificó la issue #{number}."
+        ));
+    }
+    let current = with_timeout("no se pudo leer la issue", forge.get(repo, number)).await?;
+    if current.state != omabot_forge::ResourceState::Open
+        || current.has_label("en-curso")
+        || current.has_label("necesita-humano")
+    {
+        return Err(format!(
+            "La issue #{number} está cerrada, en-curso o necesita-humano; no se ha propuesto ningún cambio."
+        ));
+    }
+    let desired_body = merge_planner_body(current.body.as_deref().unwrap_or(""), proposal);
+    let labels = safe_add_labels(&current, requested_labels);
+    let body_changed = desired_body != current.body.as_deref().unwrap_or("");
+    if !apply {
+        let diff = proposal
+            .lines()
+            .map(|line| format!("+ {line}\n"))
+            .collect::<String>();
+        return Ok(ToolOutput::text(format!(
+            "Propuesta para #{number}:\n```diff\n{diff}```\nAñadir etiquetas: {}.",
+            labels.join(", ")
+        ))
+        .with_data(
+            json!({"status":"proposed","number":number,"body":desired_body,"labels":labels}),
+        ));
+    }
+    let latest = with_timeout("no se pudo verificar la revisión", forge.get(repo, number)).await?;
+    if latest.state != omabot_forge::ResourceState::Open
+        || latest.has_label("en-curso")
+        || latest.has_label("necesita-humano")
+    {
+        return Err(format!(
+            "La issue #{number} pasó a en-curso o dejó de estar abierta; se detuvo la actualización."
+        ));
+    }
+    if !issue_revision_equal(&current, &latest) {
+        return Err(format!(
+            "Conflicto al actualizar #{number}: cambió updated_at o el contenido desde la lectura. Se volvió a leer; prepara una nueva propuesta."
+        ));
+    }
+    if body_changed {
+        let before_body = with_timeout(
+            "no se pudo revalidar antes de actualizar el cuerpo",
+            forge.get(repo, number),
+        )
+        .await?;
+        if before_body.state != omabot_forge::ResourceState::Open
+            || before_body.has_label("en-curso")
+            || before_body.has_label("necesita-humano")
+            || !issue_revision_equal(&current, &before_body)
+        {
+            return Err(format!(
+                "Conflicto al actualizar #{number}: la issue cambió antes de escribir el cuerpo; no se modificó."
+            ));
+        }
+        if let Some(content_version) = current.content_version {
+            // Gitea aplica atómicamente content_version en el PATCH.
+            with_timeout(
+                "no se pudo actualizar el cuerpo",
+                forge.update_body_if_version(repo, number, &desired_body, content_version),
+            )
+            .await?;
+        } else if forge.kind() == omabot_forge::ForgeKind::GitHub {
+            // GitHub no documenta una precondición condicional para este PATCH. La relectura
+            // reduce la ventana de carrera; la escritura aún puede solaparse con otra edición.
+            with_timeout(
+                "no se pudo actualizar el cuerpo",
+                forge.update_body(repo, number, &desired_body),
+            )
+            .await?;
+        } else {
+            return Err("La forja Gitea no devolvió content_version; se detuvo la actualización condicional.".into());
+        }
+    }
+    let after_write = with_timeout(
+        "no se pudo verificar la actualización",
+        forge.get(repo, number),
+    )
+    .await?;
+    let concurrent_edit = after_write.body.as_deref() != Some(desired_body.as_str())
+        || after_write.title != current.title
+        || after_write.state != omabot_forge::ResourceState::Open
+        || after_write.labels != current.labels;
+    if concurrent_edit {
+        return Ok(ToolOutput::text(format!("Actualización de #{number} aplicada, pero la relectura detectó una posible edición ajena. Revisa la issue antes de reintentar."))
+            .with_data(json!({"status":"possible_concurrent_edit","number":number})));
+    }
+    if !labels.is_empty() {
+        let before_labels = with_timeout(
+            "no se pudo revalidar antes de actualizar etiquetas",
+            forge.get(repo, number),
+        )
+        .await?;
+        if before_labels.state != omabot_forge::ResourceState::Open
+            || before_labels.has_label("en-curso")
+            || before_labels.has_label("necesita-humano")
+            || before_labels.title != current.title
+            || before_labels.labels != current.labels
+            || before_labels.body.as_deref() != Some(desired_body.as_str())
+        {
+            return Err(format!(
+                "Conflicto al actualizar #{number}: la issue cambió antes de añadir etiquetas; se detuvo la actualización."
+            ));
+        }
+    }
+    if !labels.is_empty()
+        && let Err(error) = with_timeout(
+            "no se pudieron actualizar las etiquetas",
+            forge.add_labels(repo, number, &labels),
+        )
+        .await
+    {
+        let verified = with_timeout(
+            "no se pudo verificar el resultado parcial",
+            forge.get(repo, number),
+        )
+        .await?;
+        return Ok(ToolOutput::text(format!("Actualización parcial de #{number}: el cuerpo {}. Falló la actualización de etiquetas ({error}). Se releyó la issue; etiquetas actuales: {}. Verifica antes de reintentar.", if body_changed { "se guardó" } else { "ya coincidía" }, verified.labels.join(", ")))
+            .with_data(json!({"status":"partial","number":number,"labels":verified.labels})));
+    }
+    Ok(ToolOutput::text(format!("Propuesta aplicada a #{number}; se conservaron las etiquetas preexistentes y el resto del cuerpo."))
+        .with_data(json!({"status":"applied","number":number})))
+}
+
+fn issue_update() -> Tool {
+    Tool::new(
+        "issue_update",
+        "Prepara una propuesta para completar una issue abierta. Muestra el cambio de cuerpo y etiquetas; solo escribe con apply=true explícito. Conserva el cuerpo existente y añade/reemplaza un bloque propio. Nunca modifica issues en-curso ni necesita-humano. Gitea usa PATCH condicional con content_version; GitHub se relee justo antes y después, pero su PATCH no ofrece precondición documentada y conserva un riesgo residual de carrera. Si la relectura detecta una edición ajena, lo avisa.",
+        json!({
+            "type": "object",
+            "properties": {
+                "number": {"type": "integer", "minimum": 1},
+                "body": {"type": "string", "description": "Texto propuesto para el bloque del planificador; no reemplaza el cuerpo original."},
+                "labels": {"type": "array", "items": {"type": "string"}, "description": "Etiquetas que se añadirán; nunca se quitan las existentes."},
+                "apply": {"type": "boolean", "default": false, "description": "Solo true explícito permite aplicar la propuesta."},
+                "repo": {"type": "string"},
+                "plugin": {"type": "string"}
+            },
+            "required": ["number", "body"],
+            "additionalProperties": false
+        }),
+        |ctx: ToolCtx, args: Value| async move {
+            let a: UpdateArgs = parse_args(args)?;
+            let (forge, plugin) = ctx
+                .hub
+                .forge_for(&ctx.bot, a.plugin.as_deref())
+                .await
+                .map_err(|(_, m)| m)?;
+            let repo = repo_for(a.repo, &plugin)?;
+            update_issue_safely(forge.as_ref(), &repo, a.number, &a.body, a.labels, a.apply).await
+        },
+    )
 }
 
 // ───────────────────────────── Validación ─────────────────────────────
@@ -707,6 +1013,417 @@ fn plan_issues() -> Tool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    struct FakeIssueForge {
+        issue: Mutex<omabot_forge::Issue>,
+        reads: Mutex<VecDeque<omabot_forge::Issue>>,
+        fail_labels: bool,
+        change_before_body: bool,
+        writes: Mutex<Vec<&'static str>>,
+    }
+
+    impl FakeIssueForge {
+        fn new(issue: omabot_forge::Issue) -> Self {
+            Self {
+                issue: Mutex::new(issue),
+                reads: Mutex::new(VecDeque::new()),
+                fail_labels: false,
+                change_before_body: false,
+                writes: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn with_reads(mut self, reads: Vec<omabot_forge::Issue>) -> Self {
+            self.reads = Mutex::new(reads.into());
+            self
+        }
+
+        fn failing_labels(mut self) -> Self {
+            self.fail_labels = true;
+            self
+        }
+
+        fn changing_before_body(mut self) -> Self {
+            self.change_before_body = true;
+            self
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl IssueUpdateForge for FakeIssueForge {
+        async fn get(
+            &self,
+            _: &omabot_forge::RepoRef,
+            _: u64,
+        ) -> omabot_forge::Result<omabot_forge::Issue> {
+            if let Some(issue) = self.reads.lock().unwrap().pop_front() {
+                return Ok(issue);
+            }
+            Ok(self.issue.lock().unwrap().clone())
+        }
+
+        async fn update_body_if_version(
+            &self,
+            _: &omabot_forge::RepoRef,
+            _: u64,
+            body: &str,
+            content_version: i64,
+        ) -> omabot_forge::Result<()> {
+            self.writes.lock().unwrap().push("body");
+            let mut issue = self.issue.lock().unwrap();
+            if self.change_before_body {
+                issue.body = Some("edición concurrente".into());
+                issue.content_version = Some(content_version + 1);
+            }
+            if issue.content_version != Some(content_version) {
+                return Err(omabot_forge::ForgeError::Conflict(
+                    "versión de contenido obsoleta".into(),
+                ));
+            }
+            issue.body = Some(body.to_owned());
+            issue.content_version = Some(content_version + 1);
+            Ok(())
+        }
+
+        async fn update_body(
+            &self,
+            _: &omabot_forge::RepoRef,
+            _: u64,
+            body: &str,
+        ) -> omabot_forge::Result<()> {
+            self.writes.lock().unwrap().push("body");
+            self.issue.lock().unwrap().body = Some(body.to_owned());
+            Ok(())
+        }
+
+        async fn add_labels(
+            &self,
+            _: &omabot_forge::RepoRef,
+            _: u64,
+            labels: &[String],
+        ) -> omabot_forge::Result<()> {
+            self.writes.lock().unwrap().push("labels");
+            if self.fail_labels {
+                return Err(omabot_forge::ForgeError::Api {
+                    status: 503,
+                    message: "fallo simulado".into(),
+                });
+            }
+            let mut issue = self.issue.lock().unwrap();
+            for label in labels {
+                if !issue
+                    .labels
+                    .iter()
+                    .any(|old| old.eq_ignore_ascii_case(label))
+                {
+                    issue.labels.push(label.clone());
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn test_repo() -> omabot_forge::RepoRef {
+        "equipo/proyecto".parse().unwrap()
+    }
+
+    fn existing_issue(body: &str, labels: &[&str], revision: &str) -> omabot_forge::Issue {
+        omabot_forge::Issue {
+            number: 7,
+            revision: Some(revision.into()),
+            content_version: Some(1),
+            title: "Issue incompleta".into(),
+            body: Some(body.into()),
+            state: omabot_forge::ResourceState::Open,
+            author: None,
+            assignees: vec![],
+            labels: labels.iter().map(|label| (*label).into()).collect(),
+            url: "https://forja.example/equipo/proyecto/issues/7".into(),
+        }
+    }
+
+    #[test]
+    fn issue_update_proposal_preserves_source_and_is_idempotent() {
+        let body = "## Contexto\nTexto original\n- [x] ya hecho\n\nDepende de #44\n\n<!-- omabot-backlog-key: co-planner -->\n";
+        let merged = merge_planner_body(body, "## Criterios\n- [ ] comprobar");
+        assert!(merged.starts_with(body), "{merged}");
+        assert!(merged.contains("#44") && merged.contains("- [x] ya hecho"));
+        assert!(merged.contains("<!-- omabot-backlog-key: co-planner -->"));
+        assert_eq!(
+            merge_planner_body(&merged, "## Criterios\n- [ ] comprobar"),
+            merged
+        );
+
+        let issue = existing_issue(&merged, &["area:api", "necesita-humano"], "v1");
+        assert_eq!(
+            safe_add_labels(&issue, vec!["bot-ready".into(), "prio:p2".into()]),
+            ["prio:p2"]
+        );
+        assert_eq!(
+            safe_add_labels(&issue, vec!["necesita-humano".into()]),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            safe_add_labels(&issue, vec!["en-curso".into()]),
+            Vec::<String>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn fake_forge_stops_on_revision_conflict_or_in_course() {
+        let original = existing_issue("cuerpo", &["area:api"], "v1");
+        let concurrent = existing_issue("cuerpo", &["area:api"], "v2");
+        let forge =
+            FakeIssueForge::new(original.clone()).with_reads(vec![original.clone(), concurrent]);
+        let error = update_issue_safely(
+            &forge,
+            &test_repo(),
+            7,
+            "criterios",
+            vec!["bot-ready".into()],
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("Conflicto"), "{error}");
+        assert!(forge.writes.lock().unwrap().is_empty());
+
+        let in_course = existing_issue("cuerpo", &["area:api", "en-curso"], "v2");
+        let forge = FakeIssueForge::new(original.clone()).with_reads(vec![original, in_course]);
+        let error = update_issue_safely(
+            &forge,
+            &test_repo(),
+            7,
+            "criterios",
+            vec!["bot-ready".into()],
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("en-curso"), "{error}");
+        assert!(forge.writes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn fake_forge_rejects_proposed_in_course_without_writes() {
+        let forge = FakeIssueForge::new(existing_issue("cuerpo", &["area:api"], "v1"));
+        let error = update_issue_safely(
+            &forge,
+            &test_repo(),
+            7,
+            "criterios",
+            vec!["en-curso".into()],
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("la gestiona el flujo"), "{error}");
+        assert!(forge.writes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn fake_forge_conditional_patch_preserves_edit_at_write_time() {
+        let original = existing_issue("cuerpo original", &["area:api"], "v1");
+        let forge = FakeIssueForge::new(original.clone()).changing_before_body();
+        let error = update_issue_safely(
+            &forge,
+            &test_repo(),
+            7,
+            "criterios",
+            vec!["bot-ready".into()],
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("no se pudo actualizar el cuerpo"), "{error}");
+        assert_eq!(
+            forge.issue.lock().unwrap().body.as_deref(),
+            Some("edición concurrente")
+        );
+        assert_eq!(*forge.writes.lock().unwrap(), ["body"]);
+    }
+
+    #[tokio::test]
+    async fn github_rechecks_before_write_and_reports_race_after_write() {
+        let mut original = existing_issue("cuerpo", &["area:api"], "v1");
+        original.content_version = None;
+        let mut changed = original.clone();
+        changed.body = Some("edición ajena".into());
+        changed.revision = Some("v2".into());
+        let forge = FakeIssueForge::new(original.clone()).with_reads(vec![
+            original.clone(),
+            original.clone(),
+            original.clone(),
+            changed,
+        ]);
+        let output = update_issue_safely(&forge, &test_repo(), 7, "criterios", vec![], true)
+            .await
+            .unwrap();
+        assert_eq!(
+            output.data.as_ref().unwrap()["status"],
+            "possible_concurrent_edit"
+        );
+        assert!(output.text.contains("edición ajena"));
+        assert_eq!(*forge.writes.lock().unwrap(), ["body"]);
+
+        let mut changed_before_write = original.clone();
+        changed_before_write.revision = Some("v2".into());
+        let forge = FakeIssueForge::new(original.clone()).with_reads(vec![
+            original.clone(),
+            original,
+            changed_before_write,
+        ]);
+        let error = update_issue_safely(&forge, &test_repo(), 7, "criterios", vec![], true)
+            .await
+            .unwrap_err();
+        assert!(error.contains("antes de escribir el cuerpo"));
+        assert!(forge.writes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn detects_foreign_header_changes_after_body_patch() {
+        let mut original = existing_issue("cuerpo", &["area:api"], "v1");
+        original.content_version = None;
+        let mut changed_title = original.clone();
+        changed_title.title = "Título editado por otra persona".into();
+        let mut changed_state = original.clone();
+        changed_state.state = omabot_forge::ResourceState::Closed;
+        let mut changed_labels = original.clone();
+        changed_labels.labels.push("prioridad-alta".into());
+
+        for mut changed_after_write in [changed_title, changed_state, changed_labels] {
+            changed_after_write.body = Some(merge_planner_body("cuerpo", "criterios"));
+            let forge = FakeIssueForge::new(original.clone()).with_reads(vec![
+                original.clone(),
+                original.clone(),
+                original.clone(),
+                changed_after_write,
+            ]);
+
+            let output = update_issue_safely(&forge, &test_repo(), 7, "criterios", vec![], true)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                output.data.as_ref().unwrap()["status"],
+                "possible_concurrent_edit"
+            );
+            assert!(output.text.contains("posible edición ajena"));
+        }
+    }
+
+    #[tokio::test]
+    async fn fake_forge_revalidates_before_each_write() {
+        let original = existing_issue("cuerpo", &["area:api"], "v1");
+        let latest = existing_issue("cuerpo", &["area:api"], "v1");
+        let mut changed = existing_issue("cuerpo editado", &["area:api"], "v2");
+        changed.labels.push("necesita-humano".into());
+        let forge = FakeIssueForge::new(original.clone()).with_reads(vec![
+            original.clone(),
+            latest,
+            changed,
+        ]);
+        let error = update_issue_safely(
+            &forge,
+            &test_repo(),
+            7,
+            "criterios",
+            vec!["bot-ready".into()],
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("antes de escribir el cuerpo"), "{error}");
+        assert!(forge.writes.lock().unwrap().is_empty());
+
+        let mut decision = existing_issue("contexto", &["area:api"], "v2");
+        decision.labels.push("necesita-humano".into());
+        let forge = FakeIssueForge::new(original.clone()).with_reads(vec![
+            original.clone(),
+            original.clone(),
+            original,
+            {
+                let mut after_body = existing_issue("cuerpo", &["area:api"], "v1");
+                after_body.body = Some(merge_planner_body("cuerpo", "criterios"));
+                after_body
+            },
+            {
+                decision.body = Some(merge_planner_body("cuerpo", "criterios"));
+                decision
+            },
+        ]);
+        let error = update_issue_safely(
+            &forge,
+            &test_repo(),
+            7,
+            "criterios",
+            vec!["prio:p2".into()],
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("antes de añadir etiquetas"), "{error}");
+        assert_eq!(*forge.writes.lock().unwrap(), ["body"]);
+    }
+
+    #[tokio::test]
+    async fn fake_forge_reports_partial_label_failure_and_preserves_foreign_labels() {
+        let original = existing_issue(
+            "texto origen\n- [x] terminado\nDepende de #44",
+            &["area:ajena"],
+            "v1",
+        );
+        let forge = FakeIssueForge::new(original).failing_labels();
+        let result = update_issue_safely(
+            &forge,
+            &test_repo(),
+            7,
+            "## Criterios\n- [ ] listo",
+            vec!["prio:p2".into()],
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.data.as_ref().unwrap()["status"], "partial");
+        assert!(
+            result.text.contains("Actualización parcial")
+                && result.text.contains("Verifica antes de reintentar")
+        );
+        let saved = forge.issue.lock().unwrap();
+        assert!(saved.body.as_deref().unwrap().contains("Depende de #44"));
+        assert!(saved.body.as_deref().unwrap().contains("- [x] terminado"));
+        assert_eq!(saved.labels, ["area:ajena"]);
+        assert_eq!(*forge.writes.lock().unwrap(), ["body", "labels"]);
+    }
+
+    #[tokio::test]
+    async fn fake_forge_never_updates_issue_with_human_decision() {
+        let original = existing_issue("contexto", &["necesita-humano", "tipo:api"], "v1");
+        let forge = FakeIssueForge::new(original.clone());
+        let proposal = "## Criterios\n- [ ] validar";
+        let proposed = update_issue_safely(
+            &forge,
+            &test_repo(),
+            7,
+            proposal,
+            vec!["bot-ready".into()],
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(proposed.contains("necesita-humano"));
+        assert!(forge.writes.lock().unwrap().is_empty());
+        let saved = forge.issue.lock().unwrap();
+        assert_eq!(saved.body.as_deref(), Some("contexto"));
+        assert!(saved.has_label("necesita-humano"));
+        assert!(!saved.has_label("bot-ready"));
+        assert!(issue_revision_equal(
+            &original,
+            &existing_issue("contexto", &["necesita-humano", "tipo:api"], "v1")
+        ));
+    }
 
     fn item(key: &str, deps: &[&str]) -> ItemArgs {
         ItemArgs {

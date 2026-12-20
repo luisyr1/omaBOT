@@ -21,6 +21,32 @@ latencia de un proveedor no contamine la referencia.
 Los tamaños usan 1 MB = 1 000 000 bytes; su revisión y su entorno están en
 [su sección](#tamaño-de-los-binarios-108).
 
+### Calibración de los umbrales de benchmarks CI
+
+El job 17383 del run 14658 (revisión `a323837a`, runner compartido) no tenía
+Hyperfine y usó el temporizador Python. Fue una ejecución del job: midió 18
+arranques del daemon y descartó los 3 primeros, y midió 35 consultas CLI y
+descartó las 5 primeras. Por tanto, las medianas disponibles proceden de 15
+muestras de arranque y 30 de CLI. El log de ese run conservó las medianas,
+pero no mostró los vectores individuales; el evaluador los imprime ahora en
+el log para facilitar las calibraciones siguientes.
+
+| Métrica | Mediana observada | Límite base | Límite efectivo (factor 1,25) |
+| --- | ---: | ---: | ---: |
+| `daemon_start_ms` | 65,80 ms | 150 ms | 187,50 ms |
+| `cli_status_ms` | 16,71 ms | 40 ms | 50 ms |
+| `daemon_rss_mb` | 23,82 MB | 50 MB | 62,50 MB |
+| `omabotd_bytes` | 35 934 960 bytes | 45 000 000 bytes | 56 250 000 bytes |
+| `omabot_bytes` | 9 406 320 bytes | 12 000 000 bytes | 15 000 000 bytes |
+
+Los límites de arranque y CLI son más de dos veces las medianas de ese job
+(2,28× y 2,39× antes del factor adicional de ruido). También se amplió el
+límite de la CLI, que había superado su presupuesto anterior. Estos valores
+son una referencia inicial de un solo job, no una caracterización de la
+variación entre días o máquinas. El JSON versionado conserva las medianas,
+fuente y método junto a los límites. Cada ejecución del fallback usa 15
+muestras de arranque y 30 de CLI después del calentamiento.
+
 La receta del núcleo con el release de `dc907f9` se detuvo con `EPERM` al conectar al
 socket Unix. Tampoco había sesión gráfica de pruebas. No se consultó el
 daemon en uso. Para una referencia comparable, registra la

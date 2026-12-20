@@ -42,6 +42,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 regex.workspace = true
 uuid.workspace = true
+printpdf = { version = "=0.13.1", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 # `fs` y `libc` también fuera de Linux: aperturas ancladas y señales en macOS (#636).

@@ -52,6 +52,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
             "task_start",
             "task_note",
             "issue_create",
+            "issue_update",
             "issue_next",
             "issue_assign",
             "plan_issues",
@@ -203,6 +204,7 @@ mod tests {
             "bot_await_turn",
             "task_create",
             "issue_create",
+            "issue_update",
             "issue_next",
             "issue_assign",
             "plan_issues",
@@ -251,6 +253,9 @@ mod tests {
         for t in ["task_commit_push", "task_check", "pr_create", "issue_read"] {
             assert!(!allows(&c, t), "{t}");
             assert!(allows(&caps(&[CAP_DEV]), t), "{t}");
+        }
+        for cap in [CAP_DEV, CAP_WORKER, CAP_REVIEW, CAP_MEMORY] {
+            assert!(!allows(&caps(&[cap]), "issue_update"), "{cap}");
         }
         assert!(!allows(&caps(&[CAP_DEV]), "task_update"));
         assert!(!allows(&caps(&[CAP_DEV]), "merge_pull_request"));

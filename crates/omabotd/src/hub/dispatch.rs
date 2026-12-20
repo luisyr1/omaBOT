@@ -1023,7 +1023,13 @@ impl Hub {
         turn.is_none_or(|turn| {
             dispatch.turn_id.is_none_or(|start| turn >= start)
                 && match dispatch.kind {
-                    DispatchKind::Work => task == Some(dispatch.task_id),
+                    DispatchKind::Work => {
+                        task.or_else(|| self.bound_turn_task(turn).flatten())
+                            .or_else(|| {
+                                (dispatch.turn_id == Some(turn)).then_some(dispatch.task_id)
+                            })
+                            == Some(dispatch.task_id)
+                    }
                     DispatchKind::Review => task.is_none(),
                 }
         })
@@ -1247,6 +1253,13 @@ mod tests {
                         None,
                     )
                     .unwrap();
+                // Una traza puede perder el task_id al retomar el turno. El ámbito ligado
+                // o el dispatch del mismo turno mantienen la tarea exacta.
+                hub.set_current_task_for_tests(dev.id, None);
+                hub.bind_turn_task(turn, None);
+                assert_eq!(hub.task_for_dev_tool(dev.id).unwrap().id, task.id);
+                hub.set_current_task_for_tests(dev.id, Some(task.id));
+                hub.bind_turn_task(turn, Some(task.id));
                 // Cambiar la otra tarea mientras el encargo espera no cambia su raíz.
                 hub.update_task(work[1 - index].0.id, |other| {
                     other.title = "Actualizada mientras espera el turno".into();
@@ -1269,6 +1282,24 @@ mod tests {
                 let current = session();
                 assert_ne!(last.as_ref(), Some(&current));
                 if hub.open_dispatch(dev.id).is_some() {
+                    hub.set_current_task_for_tests(dev.id, Some(work[1 - index].0.id));
+                    hub.bind_turn_task(turn, None);
+                    assert!(matches!(
+                        hub.report_dispatch(
+                            &dev,
+                            Some(dispatch.id),
+                            ReportStatus::Done,
+                            "Tarea discordante",
+                            None,
+                            None,
+                        ),
+                        Err((omabot_proto::ErrorCode::BadRequest, message))
+                            if message.contains("no corresponde a la tarea de este turno")
+                    ));
+
+                    // Sin task_id en la traza ni en el ámbito, solo el dispatch ligado a
+                    // este turno permite informar de su tarea.
+                    hub.set_current_task_for_tests(dev.id, None);
                     hub.report_dispatch(
                         &dev,
                         Some(dispatch.id),

@@ -40,6 +40,8 @@ async fn notes_on_the_task_diff_reach_the_dev_bot_in_one_notice() {
     std::fs::write(repo.join("lib.rs"), "fn uno() {}\nfn dos() {}\n").unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-qm", "lib"]);
+    // El diff se calcula contra origin/main: la base remota debe tener ya este commit.
+    git(&repo, &["push", "-q", "origin", "main"]);
     let daemon = TestDaemon::start(&dir.0, &FakeForges::default(), |_| {});
     let mut c = Client::connect(&daemon.cfg).await;
     assert!(matches!(
@@ -76,7 +78,7 @@ async fn notes_on_the_task_diff_reach_the_dev_bot_in_one_notice() {
     };
     let paths: Vec<&str> = diff.files.iter().map(|f| f.path.as_str()).collect();
     assert_eq!(paths, ["README.md", "lib.rs", "logo.bin"]);
-    assert_eq!(diff.base_ref, "main");
+    assert_eq!(diff.base_ref, "origin/main");
     assert_eq!(diff.uncommitted, 2);
     assert!(diff.files[2].binary && diff.files[2].hunks.is_empty());
 

@@ -74,11 +74,24 @@ const entry = `
     };
     await until(() => document.querySelector('.guide h1')?.textContent.trim() === '¿Con qué IA quieres trabajar?', 'No se abrió la bienvenida');
     if (document.activeElement !== document.querySelector('.guide h1')) throw Error('El foco inicial no está en el título de la bienvenida');
-    await until(() => !store.enginesLoading, 'La lectura inicial del catálogo no terminó');
-    const catalog = { engines: [], default_engine: 'claude', checked_at_ms: 2 };
-    store.engines = catalog;
-    store.enginesError = null;
-    store.enginesLoading = false;
+    await until(() => !store.enginesLoading && store.engines &&
+      window.__journey.requests.includes('list_engines'), 'La lectura inicial del catálogo por el puente no terminó');
+    const catalog = store.engines;
+    if (catalog.engines.length !== 0) {
+      throw Error('El catálogo vacío debe llegar por list_engines del puente ficticio: ' + JSON.stringify(catalog));
+    }
+    const guide = await until(() => {
+      const current = document.querySelector('.guide');
+      return current?.textContent.includes('Si no tienes ningún motor instalado') ? current : undefined;
+    }, 'No se mostró la explicación para instalar un motor tras recibir el catálogo vacío');
+    const guideText = guide.textContent ?? '';
+    if (!guideText.includes('instrucciones de instalación de su proveedor')
+        || !guideText.includes('omaBOT no instala motores por su cuenta')) {
+      throw Error('Faltan instrucciones de instalación tras recibir el catálogo vacío: ' + guideText);
+    }
+    const recheck = [...guide.querySelectorAll('button')]
+      .find(button => button.textContent.trim() === 'Volver a comprobar');
+    if (!recheck || recheck.disabled) throw Error('Falta la acción «Volver a comprobar» con el catálogo vacío');
     return { store, catalog, until };
   }
 
@@ -88,7 +101,6 @@ const entry = `
       .find(button => button.textContent.trim() === 'Volver a comprobar'), 'Falta «Volver a comprobar»');
     recheck.focus();
     await until(() => !store.enginesLoading, 'La recarga iniciada al enfocar no terminó');
-    store.engines = catalog;
     const login = { id: 'claude', display_name: 'Claude Code', kind: 'cli', available: true,
       status: { state: 'needs_login' }, models: [], has_api_key: false, needs_api_key: false };
     const ready = { ...login, status: { state: 'ready' } };
@@ -100,6 +112,10 @@ const entry = `
     if (document.activeElement !== recheck) throw Error('El foco no se conservó tras comprobar el catálogo vacío');
     const emptyText = document.querySelector('.guide')?.textContent ?? '';
     if (!emptyText.includes('Esto no significa que falte iniciar sesión')
+        || !emptyText.includes('Si no tienes ningún motor instalado')
+        || !emptyText.includes('instrucciones de instalación de su proveedor')
+        || !emptyText.includes('omaBOT no instala motores por su cuenta')
+        || !emptyText.includes('pulsa «Volver a comprobar»')
         || !emptyText.includes('Saltar') || !emptyText.includes('Ajustes → Motores → Modelos')
         || !emptyText.includes('Ajustes → Bots y permisos → Preparar el equipo'))
       throw Error('Faltan instrucciones para distinguir el catálogo vacío y continuar: ' + emptyText);
@@ -128,7 +144,6 @@ const entry = `
       .find(button => button.textContent.trim() === 'Volver a comprobar'), 'Falta «Volver a comprobar»');
     recheck.focus();
     await until(() => !store.enginesLoading, 'La recarga iniciada al enfocar no terminó');
-    store.engines = catalog;
     recheck.click();
     await until(() => !store.enginesLoading && document.querySelector('.guide')?.textContent.includes('Ajustes → General → Retomar la guía'), 'No se explicaron las rutas para continuar');
     const skip = [...document.querySelectorAll('.guide button')].find(button => button.textContent.trim() === 'Saltar');
@@ -196,8 +211,8 @@ const script = output.find(item => item.type === 'chunk')!.code;
 const css = output.find(item => item.fileName.endsWith('.css'))!.source;
 
 for (const width of [480, 1280]) {
+  const body = '<!doctype html><meta charset="utf-8"><body><div id="app"></div>';
   test(`Bienvenida de la app hasta el chat con Coordi a ${width} px`, async t => {
-    const body = '<!doctype html><meta charset="utf-8"><body><div id="app"></div>';
     if (process.env.JSDOM === '1') {
       const { JSDOM } = createRequire(import.meta.url)('jsdom');
       const dom = new JSDOM(body, { url: 'https://app.invalid/?start=guide', runScripts: 'outside-only', pretendToBeVisual: true });
@@ -239,23 +254,46 @@ for (const width of [480, 1280]) {
 
   for (const [name, check] of [['recuperación del catálogo y foco', 'recoveryCheck'], ['Saltar y rutas para continuar', 'skipRoutesCheck']]) {
     test(`Bienvenida: ${name} a ${width} px con dobles`, async t => {
-      if (process.env.JSDOM !== '1') return t.skip('Este recorrido requiere JSDOM y sus dobles; se ejecuta con JSDOM=1');
-      const { JSDOM } = createRequire(import.meta.url)('jsdom');
-      const dom = new JSDOM('<!doctype html><meta charset="utf-8"><body><div id="app"></div>', {
-        url: 'https://app.invalid/?start=guide', runScripts: 'outside-only', pretendToBeVisual: true,
-      });
-      t.after(() => dom.window.close());
-      Object.assign(dom.window, {
-        innerWidth: width, structuredClone,
-        matchMedia: (query: string) => ({
-          matches: width <= Number(query.match(/max-width: (\d+)px/)?.[1]),
-          addEventListener() {}, removeEventListener() {},
-        }),
-      });
-      dom.window.Element.prototype.getAnimations = () => [];
-      dom.window.Element.prototype.scrollTo = () => {};
-      await dom.window.eval(script + `\nWelcome.${check}()`);
-      await new Promise(resolve => setTimeout(resolve, 50));
+      if (process.env.JSDOM === '1') {
+        const { JSDOM } = createRequire(import.meta.url)('jsdom');
+        const dom = new JSDOM('<!doctype html><meta charset="utf-8"><body><div id="app"></div>', {
+          url: 'https://app.invalid/?start=guide&motores=ninguno', runScripts: 'outside-only', pretendToBeVisual: true,
+        });
+        t.after(() => dom.window.close());
+        Object.assign(dom.window, {
+          innerWidth: width, structuredClone,
+          matchMedia: (query: string) => ({
+            matches: width <= Number(query.match(/max-width: (\d+)px/)?.[1]),
+            addEventListener() {}, removeEventListener() {},
+          }),
+        });
+        dom.window.Element.prototype.getAnimations = () => [];
+        dom.window.Element.prototype.scrollTo = () => {};
+        await dom.window.eval(script + `\nWelcome.${check}()`);
+        await new Promise(resolve => setTimeout(resolve, 50));
+        return;
+      }
+      const dir = await mkdtemp(join(tmpdir(), 'omabot-welcome-empty-'));
+      t.after(() => rm(dir, { recursive: true, force: true }));
+      await writeFile(join(dir, 'app.js'), script);
+      await writeFile(join(dir, 'app.css'), css);
+      await writeFile(join(dir, 'guide.html'), `${body}<link rel="stylesheet" href="app.css">
+        <script src="app.js"></script><script>
+          Welcome.${check}().then(() => parent.postMessage('ok ' + innerWidth, '*'),
+            error => parent.postMessage(String(error), '*'));
+        </script>`);
+      const page = join(dir, 'index.html');
+      await writeFile(page, `<!doctype html><script>onmessage = event => document.title = event.data;</script>
+        <iframe width="${width}" height="800" src="guide.html?start=guide&amp;motores=ninguno"></iframe>`);
+      const run = spawnSync('chromium', [
+        '--headless', '--no-sandbox', '--disable-background-networking', '--dump-dom',
+        '--virtual-time-budget=5000', `--user-data-dir=${dir}/profile`, pathToFileURL(page).href,
+      ], { encoding: 'utf8', timeout: 30000 });
+      if (run.error?.code === 'ENOENT' || (run.status === null && run.stderr?.includes('setsockopt: Operation not permitted'))) {
+        return t.skip('Chromium no está disponible o el entorno bloquea su arranque');
+      }
+      assert.equal(run.status, 0, run.stderr);
+      assert.equal(run.stdout.match(/<title>(.*?)<\/title>/)?.[1], 'ok ' + width);
     });
   }
 }

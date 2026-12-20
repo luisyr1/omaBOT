@@ -19,12 +19,31 @@ temporal y la abre con `file://`. Chromium conserva el sandbox y usa un perfil t
 La ventana Tauri compilada se prueba aparte con `e2e/streaming.py`: abre por defecto
 `target/debug/omabot-desktop` (o el de `--bin-dir`) con WebKitGTK, el puente Tauri y un
 `omabotd` real con motor falso, perfil y datos temporales. No valida el paquete instalado:
-«ventana instalada» queda reservado para una ejecución identificada del binario instalado. El escenario `streaming` recorre
-la guía desde un perfil limpio hasta la primera respuesta de Coordi y guarda una captura por
-paso en `target/desktop-e2e-artifacts/streaming-*.png`: `paso-1-elige-ia`,
-`ajustes-retomar-guia`, `paso-2-prepara-acceso` (el motor falso no pide clave: «Motor de
-pruebas ya tiene acceso» y «Siguiente»), `paso-3-prepara-coordi`, `chat-coordi`, `forja-opcional`, `equipo-opcional` y `primera-respuesta-coordi`.
+«ventana instalada» queda reservado para una ejecución identificada del binario instalado.
+El escenario aislado `onboarding` ejecuta solo el primer arranque:
+
+```sh
+xvfb-run -a python3 e2e/streaming.py --scenario onboarding
+```
+
 Necesita `tauri-driver`, `WebKitWebDriver` y `xvfb-run`; sin ellos devuelve 77 (omitido).
+Guarda capturas `onboarding-*.png` y `onboarding.png` en `target/desktop-e2e-artifacts/` de cada pantalla y
+transición: `paso-1-elige-ia`, `ajustes-retomar-guia`, `paso-2-prepara-acceso`
+(el motor falso no pide clave: «Motor de pruebas ya tiene acceso» y «Siguiente»),
+`paso-3-prepara-coordi`, `chat-coordi`, `forja-opcional` y `equipo-opcional`.
+El escenario largo `streaming` ejecuta el mismo recorrido y continúa hasta la primera
+respuesta de Coordi:
+
+```sh
+xvfb-run -a python3 e2e/streaming.py --scenario streaming
+```
+
+Ambos escenarios usan un perfil aislado y `OMABOT_ENGINE=fake`; no necesitan cuentas,
+credenciales ni acceso a una forja. La CI ejecuta también el escenario aislado y publica sus
+capturas en el artefacto descargable `capturas-onboarding`. La prueba de puente ficticio
+`tests/first-use-welcome.test.ts` comprueba que `list_engines` devuelve el catálogo vacío,
+muestra cómo instalar un motor y ofrece «Volver a comprobar». El escenario largo guarda además
+`primera-respuesta-coordi`.
 
 ## Primer encargo de principio a fin
 

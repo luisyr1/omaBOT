@@ -1009,6 +1009,7 @@ const COORDINATION_TOOLS: &[&str] = &[
     "issue_assign",
     "issue_create",
     "issue_next",
+    "issue_update",
     "plan_issues",
     "pr_status",
     "question_answer",

@@ -25,3 +25,27 @@ test('la página solo genera etiquetas de presentación del renderizador Markdow
     assert.match(tag, /^(<\/?(?:p|strong|ul|li|pre|code)>|<p class="h">)$/, tag);
   }
 });
+
+test('la página muestra tablas de campaña accesibles sin dejar pasar HTML', () => {
+  const markup = renderPageMarkdown([
+    '# Campaña de ejemplo',
+    'Fuente: CSV sintético de #917, filas 1–2. Fecha: 2026-01-01. Unidad: impresiones y clics.',
+    '',
+    '| Métrica | Valor | Unidad |',
+    '| --- | ---: | --- |',
+    '| Impresiones | 1.000 | impresiones |',
+    '| Clics | 50 | clics |',
+    '| Tasa de clics | 5 | % |',
+    '| Dato hostil | <img src=x onerror=alert(1)> | texto |',
+    '',
+    '<script>alert(1)</script>',
+  ].join('\n'));
+
+  assert.match(markup, /Fuente: CSV sintético de #917, filas 1–2/);
+  assert.match(markup, /role="region" aria-label="Tabla de la página" tabindex="0"/);
+  assert.match(markup, /<th scope="col">Unidad<\/th>/);
+  assert.match(markup, /<td>1\.000<\/td>/);
+  assert.match(markup, /&lt;img src=x onerror=alert\(1\)&gt;/);
+  assert.match(markup, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  assert.doesNotMatch(markup, /<img|<script/);
+});

@@ -13,6 +13,7 @@
 
 mod library;
 pub use library::{BotLibrary, LibraryFile, LibraryFileRef, LibraryLink};
+pub mod airtable;
 pub mod goals;
 pub use goals::{GoalSpec, GoalState, TaskGoal};
 pub mod approval_stats;
@@ -34,9 +35,14 @@ pub const MAX_BULK_ANSWERS: usize = 100;
 pub mod gateways;
 pub mod groups;
 pub mod handoff;
+pub mod hubspot;
+pub mod jira_service_management;
 pub mod links;
 pub mod memory;
 pub mod merge;
+pub mod nextcloud;
+pub mod notion;
+pub mod onedrive;
 pub mod ownership;
 pub mod paths;
 pub mod profile;
@@ -45,6 +51,7 @@ pub mod queue;
 pub mod receipts;
 pub mod rounds;
 pub mod routines;
+pub mod salesforce;
 #[cfg(test)]
 mod schema;
 pub mod search;
@@ -53,6 +60,7 @@ pub mod secrets;
 pub mod sharing;
 pub mod skills;
 pub mod system;
+pub mod task_managers;
 pub mod tasks;
 pub mod timeline;
 pub mod tools;
@@ -61,6 +69,7 @@ pub mod update;
 pub mod usage;
 pub mod vault;
 pub mod worktrees;
+pub mod zendesk;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -124,7 +133,8 @@ pub use memory::{
 };
 pub use merge::{
     MergeApproval, MergeApprovalId, MergeCi, MergeJobs, MergeOutcomeKind, MergeReadiness,
-    MergeRequest, MergeRequestState, MergeReview, MergeReviewAction, short_sha,
+    MergeRequest, MergeRequestState, MergeReview, MergeReviewAction, OmittedCase, TestArtifact,
+    TestArtifactState, TestReport, TestRunState, short_sha,
 };
 pub use profile::{
     MAX_PENDING_PROFILE_PROPOSALS, MAX_PROFILE_PROPOSAL_CHARS, MAX_PROFILE_REASON_CHARS,
@@ -1632,6 +1642,19 @@ pub enum Request {
         markdown: String,
         #[serde(default)]
         allowed_origins: Vec<String>,
+        #[serde(default)]
+        comments: Vec<OfficeReportComment>,
+    },
+    /// Genera un PDF local de una revisión y lo guarda como una nueva entrada de Biblioteca.
+    ExportOfficeReportPdf {
+        bot_id: BotId,
+        title: String,
+        revision: u32,
+        markdown: String,
+        #[serde(default)]
+        allowed_origins: Vec<String>,
+        #[serde(default)]
+        comments: Vec<OfficeReportComment>,
     },
     /// Genera un XLSX nuevo desde CSV y lo guarda como versión de Biblioteca.
     ExportCsvXlsx {
@@ -2933,6 +2956,17 @@ pub enum Request {
     },
 }
 
+/// Comentario de revisión ligado a una aparición exacta del fragmento del documento.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfficeReportComment {
+    pub quote: String,
+    pub occurrence: usize,
+    pub note: String,
+    #[serde(default)]
+    pub stale: bool,
+}
+
 /// Tipo de almacenamiento del punto de control de un worktree (#223).
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -3134,6 +3168,12 @@ pub enum Reply {
         eof: bool,
     },
     OfficeReportDocxSaved {
+        file: LibraryFileRef,
+        name: String,
+        size: u64,
+        warnings: Vec<String>,
+    },
+    OfficeReportPdfSaved {
         file: LibraryFileRef,
         name: String,
         size: u64,

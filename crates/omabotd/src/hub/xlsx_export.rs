@@ -617,6 +617,23 @@ mod tests {
     }
 
     #[test]
+    fn synthetic_campaign_formulas_reference_source_ranges_and_match_examples() {
+        for (spend, cpa, roas) in [(80.0, 20.0, 3.0), (100.0, 25.0, 2.4)] {
+            let csv =
+                format!("Impresiones,Clics,Conversiones,Gasto,Ingresos\n1000,40,4,{spend},240\n");
+            let source = parse_csv(&csv).unwrap();
+            let calcs = calculations(&source);
+            assert!(calcs.contains("SUM('Origen'!A2:A2)"));
+            assert!(calcs.contains("SUM('Origen'!B2:B2)/SUM('Origen'!A2:A2)"));
+            assert!(calcs.contains("SUM('Origen'!D2:D2)/SUM('Origen'!C2:C2)"));
+            assert!(calcs.contains("SUM('Origen'!E2:E2)/SUM('Origen'!D2:D2)"));
+            let observed = [40.0 / 1000.0, spend / 4.0, 240.0 / spend];
+            assert_eq!(observed, [0.04, cpa, roas]);
+            assert!(source.rows[0].contains(&Cell::Number(spend)));
+        }
+    }
+
+    #[test]
     fn zero_denominators_are_blank_and_bad_rows_fail_without_mutation() {
         let data = parse_csv("Impresiones,Clics\n0,2\n").unwrap();
         assert!(calculations(&data).contains("=0,\"\""));

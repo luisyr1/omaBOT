@@ -285,6 +285,12 @@
     {:catch}
       <p role="alert">No se pudo cargar «Te necesita».</p>
     {/await}
+  {:else if store.view.kind === 'work-inbox'}
+    {#await import('./lib/WorkInboxView.svelte') then { default: WorkInboxView }}
+      <WorkInboxView />
+    {:catch}
+      <p role="alert">No se pudo cargar la bandeja de trabajo.</p>
+    {/await}
   {:else if store.view.kind === 'skill'}
     {#key store.view.name}
       <SkillView name={store.view.name} />

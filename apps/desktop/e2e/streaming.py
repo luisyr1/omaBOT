@@ -831,7 +831,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, default=Path("target/debug"))
     parser.add_argument("--port", type=int, default=4444)
-    parser.add_argument("--scenario", choices=("streaming", "states", "merge", "a11y", "routine-schedule"),
+    parser.add_argument("--scenario", choices=("onboarding", "streaming", "states", "merge", "a11y", "routine-schedule"),
                         default="streaming")
     parser.add_argument("--artifacts", type=Path, default=Path("target/desktop-e2e-artifacts"))
     args = parser.parse_args()
@@ -893,15 +893,18 @@ def main():
                 result = driver.request("POST", "/session", {"capabilities": {"alwaysMatch": capabilities}})
                 session = "/session/" + result["sessionId"]
                 failed = False
-                # Solo el escenario completo guarda una captura por paso del primer arranque.
+                # El recorrido aislado y el escenario completo guardan una captura por paso.
                 capture = None
-                if args.scenario == "streaming":
+                if args.scenario in ("onboarding", "streaming"):
+                    capture_prefix = args.scenario
                     def capture(step):
-                        screenshot(driver, session, artifact_dir, f"streaming-{step}")
+                        screenshot(driver, session, artifact_dir, f"{capture_prefix}-{step}")
                 try:
                     onboarding(driver, session, child, daemon_socket,
                                scan_a11y=args.scenario == "a11y", capture=capture)
-                    if args.scenario == "streaming":
+                    if args.scenario == "onboarding":
+                        print("Primer arranque: recorrido aislado con motor falso y capturas por pantalla.")
+                    elif args.scenario == "streaming":
                         streaming(driver, session, child, capture=capture)
                         routine_editor(driver, session, child)
                         seed_existing_forge(daemon_socket)

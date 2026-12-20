@@ -193,6 +193,63 @@ pub struct MergeJobs {
     pub skipped_names_truncated: Option<bool>,
 }
 
+/// Informe estructurado de pruebas para una cabecera concreta. Es informativo y nunca afecta a
+/// `ready` ni a las reglas de aprobación.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestReport {
+    pub head_sha: String,
+    pub attempt: u32,
+    pub state: TestRunState,
+    pub passed: u32,
+    pub failed: u32,
+    pub omitted: u32,
+    /// Ausente cuando el informe no permite contar las pruebas desconocidas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<u32>,
+    /// Controles verdes cuyo detalle de pruebas no se publicó.
+    #[serde(default)]
+    pub unreported_jobs: Vec<String>,
+    #[serde(default)]
+    pub omitted_cases: Vec<OmittedCase>,
+    #[serde(default)]
+    pub artifacts: Vec<TestArtifact>,
+}
+
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestRunState {
+    Pending,
+    Passed,
+    Failed,
+}
+
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OmittedCase {
+    pub name: String,
+    pub reason: String,
+}
+
+/// Metadatos de un artefacto. El protocolo no lleva URLs firmadas ni rutas privadas.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestArtifact {
+    pub name: String,
+    pub provenance: String,
+    pub state: TestArtifactState,
+}
+
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestArtifactState {
+    Available,
+    Expired,
+    Forbidden,
+}
+
 /// Qué dijo una revisión.
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,6 +313,9 @@ pub struct MergeReadiness {
     /// Trabajos de CI de la cabecera.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jobs: Option<MergeJobs>,
+    /// Informe de pruebas de la cabecera consultada, si existe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_report: Option<TestReport>,
     /// Cuántas revisiones tiene el PR, de cualquier versión (0: nadie lo ha revisado).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_count: Option<u32>,

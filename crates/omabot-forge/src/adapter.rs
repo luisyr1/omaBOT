@@ -9,7 +9,7 @@ use crate::{
     Account, Check, CheckCounts, CheckState, CiEvidence, CiStatus, DraftChange, Forge, ForgeError,
     ForgeKind, Issue, IssueComment, IssueFilter, MergeMethod, MergeOutcome, Mergeability,
     NewPullRequest, NewReview, PullRequest, RepoRef, ResourceState, Result, Review, ReviewAction,
-    ReviewComment, domain::log_tail, http::Http,
+    ReviewComment, TestReport, domain::log_tail, http::Http,
 };
 
 /// Lo que se lee, como mucho, del final de un log de CI antes de quedarse con sus líneas.
@@ -46,6 +46,22 @@ impl Gitea {
     }
 }
 
+/// Adaptador REST para GitLab (API v4).
+pub struct GitLab(Http);
+
+impl GitLab {
+    /// Acepta la URL de la instancia o la raíz de la API `/api/v4`.
+    pub fn new(base_url: &str, token: &str) -> Result<Self> {
+        Http::new(ForgeKind::GitLab, base_url, token).map(Self)
+    }
+}
+
+impl fmt::Debug for GitLab {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("GitLab").field(&self.0).finish()
+    }
+}
+
 impl fmt::Debug for Gitea {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("Gitea").field(&self.0).finish()
@@ -63,6 +79,12 @@ impl Backend for GitHub {
 }
 
 impl Backend for Gitea {
+    fn http(&self) -> &Http {
+        &self.0
+    }
+}
+
+impl Backend for GitLab {
     fn http(&self) -> &Http {
         &self.0
     }
@@ -120,10 +142,17 @@ impl<T: Backend> Forge for T {
 
     async fn create_issue(&self, repo: &RepoRef, title: &str, body: &str) -> Result<Issue> {
         let http = self.http();
+        let body_key = if http.kind == ForgeKind::GitLab {
+            "description"
+        } else {
+            "body"
+        };
+        let mut payload = json!({ "title": title });
+        payload[body_key] = json!(body);
         let data: IssueData = http
             .json(
                 http.request(Method::POST, Some(repo), &["issues"])
-                    .json(&json!({ "title": title, "body": body })),
+                    .json(&payload),
             )
             .await?;
         Ok(data.into())
@@ -140,11 +169,59 @@ impl<T: Backend> Forge for T {
         Ok(data.into())
     }
 
+    async fn update_issue(&self, repo: &RepoRef, number: u64, body: Option<&str>) -> Result<Issue> {
+        let http = self.http();
+        let mut patch = serde_json::Map::new();
+        if let Some(body) = body {
+            patch.insert("body".into(), Value::String(body.to_owned()));
+        }
+        let data: IssueData = http
+            .json(
+                http.request(Method::PATCH, Some(repo), &["issues", &number.to_string()])
+                    .json(&Value::Object(patch)),
+            )
+            .await?;
+        if data.pull_request.is_some() {
+            return Err(ForgeError::NotFound);
+        }
+        Ok(data.into())
+    }
+
+    async fn update_issue_body_if_version(
+        &self,
+        repo: &RepoRef,
+        number: u64,
+        body: &str,
+        content_version: i64,
+    ) -> Result<Issue> {
+        let http = self.http();
+        if http.kind != ForgeKind::Gitea {
+            return Err(ForgeError::Api {
+                status: 501,
+                message: "esta forja no admite editar issues con bloqueo optimista".into(),
+            });
+        }
+        let data: IssueData = http
+            .json(
+                http.request(Method::PATCH, Some(repo), &["issues", &number.to_string()])
+                    .json(&json!({"body": body, "content_version": content_version})),
+            )
+            .await?;
+        if data.pull_request.is_some() {
+            return Err(ForgeError::NotFound);
+        }
+        Ok(data.into())
+    }
+
     async fn list_issues(&self, repo: &RepoRef, filter: &IssueFilter) -> Result<Vec<Issue>> {
         let http = self.http();
-        let mut query = vec![("state", ResourceState::query(filter.state))];
+        let state = match (http.kind, filter.state) {
+            (ForgeKind::GitLab, Some(ResourceState::Open)) => "opened",
+            (_, state) => ResourceState::query(state),
+        };
+        let mut query = vec![("state", state)];
         let assignee_key = match http.kind {
-            ForgeKind::GitHub => "assignee",
+            ForgeKind::GitHub | ForgeKind::GitLab => "assignee",
             ForgeKind::Gitea => {
                 query.push(("type", "issues"));
                 "assigned_by"
@@ -236,7 +313,7 @@ impl<T: Backend> Forge for T {
         // GitHub acepta nombres. En Gitea y Forgejo se mandan ids: los nombres solo los
         // aceptan las versiones recientes.
         let payload = match http.kind {
-            ForgeKind::GitHub => json!({ "labels": labels }),
+            ForgeKind::GitHub | ForgeKind::GitLab => json!({ "labels": labels }),
             ForgeKind::Gitea => {
                 let known = gitea_labels(http, repo).await?;
                 let mut ids = Vec::new();
@@ -270,7 +347,7 @@ impl<T: Backend> Forge for T {
         let http = self.http();
         let number = number.to_string();
         let segment = match http.kind {
-            ForgeKind::GitHub => label.to_owned(),
+            ForgeKind::GitHub | ForgeKind::GitLab => label.to_owned(),
             ForgeKind::Gitea => match find_label(&gitea_labels(http, repo).await?, label) {
                 Some(found) => found.id.to_string(),
                 // Si no existe en el repositorio, la issue tampoco la tiene.
@@ -294,7 +371,7 @@ impl<T: Backend> Forge for T {
     async fn assign_issue(&self, repo: &RepoRef, number: u64, logins: &[String]) -> Result<Issue> {
         let http = self.http();
         match http.kind {
-            ForgeKind::GitHub => {
+            ForgeKind::GitHub | ForgeKind::GitLab => {
                 let data: IssueData = http
                     .json(
                         http.request(
@@ -328,7 +405,7 @@ impl<T: Backend> Forge for T {
     ) -> Result<Issue> {
         let http = self.http();
         match http.kind {
-            ForgeKind::GitHub => {
+            ForgeKind::GitHub | ForgeKind::GitLab => {
                 let data: IssueData = http
                     .json(
                         http.request(
@@ -357,6 +434,13 @@ impl<T: Backend> Forge for T {
         let http = self.http();
         let payload = match http.kind {
             ForgeKind::GitHub => json!(request),
+            ForgeKind::GitLab => json!({
+                "source_branch": request.head,
+                "target_branch": request.base,
+                "title": request.title,
+                "description": request.body,
+                "draft": request.draft
+            }),
             ForgeKind::Gitea => {
                 let title = if request.draft && !is_wip_title(&request.title) {
                     format!("WIP: {}", request.title)
@@ -417,7 +501,18 @@ impl<T: Backend> Forge for T {
             payload.insert("title".into(), json!(title));
         }
         if let Some(body) = body {
-            payload.insert("body".into(), json!(body));
+            payload.insert(
+                if http.kind == ForgeKind::GitLab {
+                    "description"
+                } else {
+                    "body"
+                }
+                .into(),
+                json!(body),
+            );
+        }
+        if http.kind == ForgeKind::GitLab {
+            payload.insert("draft".into(), json!(draft));
         }
         let data: PullData = http
             .json(
@@ -473,7 +568,13 @@ impl<T: Backend> Forge for T {
             .pages(
                 Some(repo),
                 &["pulls"],
-                &[("state", ResourceState::query(state))],
+                &[(
+                    "state",
+                    match (http.kind, state) {
+                        (ForgeKind::GitLab, Some(ResourceState::Open)) => "opened",
+                        (_, state) => ResourceState::query(state),
+                    },
+                )],
             )
             .await?;
         Ok(items
@@ -485,7 +586,18 @@ impl<T: Backend> Forge for T {
     async fn open_pull_candidates(&self, repo: &RepoRef) -> Result<Vec<crate::PullCandidate>> {
         let http = self.http();
         let items: Vec<PullData> = http
-            .pages(Some(repo), &["pulls"], &[("state", "open")])
+            .pages(
+                Some(repo),
+                &["pulls"],
+                &[(
+                    "state",
+                    if http.kind == ForgeKind::GitLab {
+                        "opened"
+                    } else {
+                        "open"
+                    },
+                )],
+            )
             .await?;
         Ok(items
             .into_iter()
@@ -530,7 +642,7 @@ impl<T: Backend> Forge for T {
         // Gitea no permite condicionar el PATCH a esta lectura. En ambos
         // sentidos el PATCH contiene solo el título.
         if !current.draft {
-            if http.kind == ForgeKind::Gitea {
+            if matches!(http.kind, ForgeKind::Gitea | ForgeKind::GitLab) {
                 return self
                     .update_pull_request(repo, current.number, Some(&current.title), None, true)
                     .await
@@ -579,6 +691,19 @@ impl<T: Backend> Forge for T {
     }
 
     async fn comment_pull_request(&self, repo: &RepoRef, number: u64, body: &str) -> Result<()> {
+        if self.http().kind == ForgeKind::GitLab {
+            let http = self.http();
+            http.send(
+                http.request(
+                    Method::POST,
+                    Some(repo),
+                    &["pulls", &number.to_string(), "comments"],
+                )
+                .json(&json!({ "body": body })),
+            )
+            .await?;
+            return Ok(());
+        }
         comment(self.http(), repo, number, body).await
     }
 
@@ -590,6 +715,33 @@ impl<T: Backend> Forge for T {
 
     async fn list_reviews(&self, repo: &RepoRef, number: u64) -> Result<Vec<Review>> {
         let http = self.http();
+        if http.kind == ForgeKind::GitLab {
+            let data: Value = http
+                .json(http.request(
+                    Method::GET,
+                    Some(repo),
+                    &["pulls", &number.to_string(), "reviews"],
+                ))
+                .await?;
+            return Ok(data["approved_by"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| {
+                    let user = &entry["user"];
+                    Some(Review {
+                        id: user["id"].as_u64()?,
+                        action: ReviewAction::Approve,
+                        author: user["username"].as_str().map(|login| Account {
+                            login: login.into(),
+                        }),
+                        body: None,
+                        url: String::new(),
+                        commit_id: None,
+                    })
+                })
+                .collect());
+        }
         let items: Vec<ReviewData> = http
             .pages(Some(repo), &["pulls", &number.to_string(), "reviews"], &[])
             .await?;
@@ -622,6 +774,25 @@ impl<T: Backend> Forge for T {
         action: ReviewAction,
         body: &str,
     ) -> Result<Review> {
+        if self.http().kind == ForgeKind::GitLab {
+            let http = self.http();
+            if action == ReviewAction::Approve {
+                http.send(http.request(
+                    Method::POST,
+                    Some(repo),
+                    &["pulls", &number.to_string(), "approve"],
+                ))
+                .await?;
+                return Ok(Review {
+                    id: number,
+                    action,
+                    author: None,
+                    body: None,
+                    url: String::new(),
+                    commit_id: None,
+                });
+            }
+        }
         post_review(self.http(), repo, number, action, json!({ "body": body })).await
     }
 
@@ -649,9 +820,16 @@ impl<T: Backend> Forge for T {
                     ForgeKind::Gitea => json!({
                         "path": c.path, "new_position": c.line, "old_position": 0, "body": c.body
                     }),
+                    ForgeKind::GitLab => json!({ "path": c.path, "line": c.line, "body": c.body }),
                 })
                 .collect();
             payload["comments"] = Value::Array(comments);
+        }
+        if http.kind == ForgeKind::GitLab {
+            payload["body"] = json!(review.body_with_comments());
+            if let Some(object) = payload.as_object_mut() {
+                object.remove("comments");
+            }
         }
         post_review(http, repo, number, review.action, payload).await
     }
@@ -661,6 +839,22 @@ impl<T: Backend> Forge for T {
             return Ok(Vec::new());
         }
         let http = self.http();
+        if http.kind == ForgeKind::GitLab {
+            let statuses: Vec<Value> = http
+                .pages(Some(repo), &["commits", sha, "statuses"], &[])
+                .await?;
+            return Ok(statuses
+                .into_iter()
+                .map(|status| Check {
+                    name: status["name"].as_str().unwrap_or("pipeline").to_owned(),
+                    state: status_state(status["status"].as_str().unwrap_or_default()),
+                    url: status["target_url"]
+                        .as_str()
+                        .and_then(|url| http.absolute(url)),
+                    job_id: None,
+                })
+                .collect());
+        }
         let data: StatusList = http
             .json(http.request(Method::GET, Some(repo), &["commits", sha, "status"]))
             .await?;
@@ -672,7 +866,7 @@ impl<T: Backend> Forge for T {
                 .and_then(|u| http.absolute(&u));
             let job_id = match http.kind {
                 ForgeKind::Gitea => url.as_deref().and_then(gitea_job_id),
-                ForgeKind::GitHub => None,
+                ForgeKind::GitHub | ForgeKind::GitLab => None,
             };
             let state = status.state.or(status.status).unwrap_or_default();
             push_check(
@@ -738,6 +932,7 @@ impl<T: Backend> Forge for T {
         let path: &[&str] = match http.kind {
             ForgeKind::Gitea => &["branches", base],
             ForgeKind::GitHub => &["branches", base, "protection", "required_status_checks"],
+            ForgeKind::GitLab => return Ok(None),
         };
         let data: Value = match http.json(http.request(Method::GET, Some(repo), path)).await {
             Ok(data) => data,
@@ -768,6 +963,7 @@ impl<T: Backend> Forge for T {
                     names.push(name.to_owned());
                 }
             }
+            ForgeKind::GitLab => return Ok(None),
         }
         names.sort();
         names.dedup();
@@ -776,6 +972,22 @@ impl<T: Backend> Forge for T {
 
     async fn ci_evidence(&self, repo: &RepoRef, sha: &str) -> Result<Option<Vec<CiEvidence>>> {
         let http = self.http();
+        if http.kind == ForgeKind::GitLab {
+            let statuses: Vec<Value> = http
+                .pages(Some(repo), &["commits", sha, "statuses"], &[])
+                .await?;
+            return Ok(Some(
+                statuses
+                    .into_iter()
+                    .map(|status| CiEvidence {
+                        name: status["name"].as_str().unwrap_or_default().into(),
+                        state: status_state(status["status"].as_str().unwrap_or_default()),
+                        started_at: status["created_at"].as_str().map(str::to_owned),
+                        gitea_job: None,
+                    })
+                    .collect(),
+            ));
+        }
         let statuses: StatusList = http
             .json(http.request(Method::GET, Some(repo), &["commits", sha, "status"]))
             .await?;
@@ -925,6 +1137,36 @@ impl<T: Backend> Forge for T {
                 }
                 all
             }
+            ForgeKind::GitLab => {
+                let items: Vec<Value> = http
+                    .pages(Some(repo), &["pulls", &n, "discussions"], &[])
+                    .await?;
+                items
+                    .into_iter()
+                    .flat_map(|discussion| {
+                        discussion["notes"].as_array().cloned().unwrap_or_default()
+                    })
+                    .filter(|note| note["system"] != true)
+                    .map(|note| ReviewComment {
+                        id: note["id"].as_u64().unwrap_or_default(),
+                        review_id: None,
+                        path: note["position"]["new_path"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .into(),
+                        line: note["position"]["new_line"].as_u64(),
+                        body: note["body"].as_str().unwrap_or_default().into(),
+                        author: note["author"]["username"].as_str().map(|login| Account {
+                            login: login.into(),
+                        }),
+                        commit_id: note["position"]["head_sha"].as_str().map(str::to_owned),
+                        url: note["url"].as_str().unwrap_or_default().into(),
+                        in_reply_to: None,
+                        resolved: false,
+                        outdated: note["resolvable"].as_bool() == Some(false),
+                    })
+                    .collect()
+            }
         };
         comments.sort_by_key(|c| c.id);
         comments.dedup_by_key(|c| c.id);
@@ -968,6 +1210,22 @@ impl<T: Backend> Forge for T {
                     StatusCode::CREATED | StatusCode::ACCEPTED => Ok(MergeOutcome::Queued),
                     // Gitea respondía 204; versiones recientes fusionan y responden 200.
                     StatusCode::OK | StatusCode::NO_CONTENT => Ok(MergeOutcome::Merged),
+                    status => Err(ForgeError::Api {
+                        status: status.as_u16(),
+                        message: "respuesta de merge inesperada".into(),
+                    }),
+                }
+            }
+            ForgeKind::GitLab => {
+                let response = http
+                    .send(http.request(Method::PUT, Some(repo), &path).json(&json!({
+                        "sha": expected_head_sha,
+                        "squash": method == "squash"
+                    })))
+                    .await?;
+                match response.status() {
+                    StatusCode::OK => Ok(MergeOutcome::Merged),
+                    StatusCode::ACCEPTED => Ok(MergeOutcome::Queued),
                     status => Err(ForgeError::Api {
                         status: status.as_u16(),
                         message: "respuesta de merge inesperada".into(),
@@ -1030,9 +1288,36 @@ async fn comment(http: &Http, repo: &RepoRef, number: u64, body: &str) -> Result
     Ok(())
 }
 
-#[derive(Deserialize)]
+#[derive(Debug)]
 struct UserData {
     login: String,
+}
+
+impl<'de> Deserialize<'de> for UserData {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Fields {
+            #[serde(default)]
+            login: Option<String>,
+            #[serde(default)]
+            username: Option<String>,
+        }
+
+        let fields = Fields::deserialize(deserializer)?;
+        let login = fields
+            .login
+            .or(fields.username)
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| {
+                <D::Error as serde::de::Error>::custom(
+                    "la cuenta de la forja no incluye login ni username",
+                )
+            })?;
+        Ok(Self { login })
+    }
 }
 
 impl From<UserData> for Account {
@@ -1043,23 +1328,50 @@ impl From<UserData> for Account {
 
 #[derive(Deserialize)]
 struct IssueData {
+    #[serde(alias = "iid")]
     number: u64,
+    updated_at: Option<String>,
+    content_version: Option<i64>,
     title: String,
+    #[serde(alias = "description")]
     body: Option<String>,
     state: ResourceState,
+    #[serde(alias = "author")]
     user: Option<UserData>,
     assignee: Option<UserData>,
     assignees: Option<Vec<UserData>>,
     labels: Option<Vec<LabelData>>,
+    #[serde(alias = "web_url")]
     html_url: String,
     pull_request: Option<Value>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug)]
 struct LabelData {
-    #[serde(default)]
     id: u64,
     name: String,
+}
+
+impl<'de> Deserialize<'de> for LabelData {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Object {
+                #[serde(default)]
+                id: u64,
+                name: String,
+            },
+            Name(String),
+        }
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Object { id, name } => Self { id, name },
+            Wire::Name(name) => Self { id: 0, name },
+        })
+    }
 }
 
 impl From<IssueData> for Issue {
@@ -1070,6 +1382,8 @@ impl From<IssueData> for Issue {
         }
         Self {
             number: data.number,
+            revision: data.updated_at,
+            content_version: data.content_version,
             title: data.title,
             body: data.body,
             state: data.state,
@@ -1088,14 +1402,20 @@ impl From<IssueData> for Issue {
 
 #[derive(Deserialize)]
 struct PullData {
+    #[serde(alias = "iid")]
     number: u64,
     title: String,
     updated_at: Option<String>,
+    #[serde(alias = "description")]
     body: Option<String>,
     state: ResourceState,
+    #[serde(alias = "author")]
     user: Option<UserData>,
+    #[serde(alias = "web_url")]
     html_url: String,
+    #[serde(default)]
     head: BranchData,
+    #[serde(default)]
     base: BranchData,
     draft: Option<bool>,
     /// Id global de GitHub (para GraphQL).
@@ -1106,10 +1426,19 @@ struct PullData {
     merged_at: Option<String>,
     mergeable: Option<bool>,
     mergeable_state: Option<String>,
+    #[serde(default)]
+    source_branch: Option<String>,
+    #[serde(default)]
+    target_branch: Option<String>,
+    #[serde(default)]
+    sha: Option<String>,
     /// Gitea y Forgejo: antepasado común de la cabecera y la base. Sin tipar: si viene raro, no
     /// se sabe si va por detrás, pero el PR se lee igual.
     #[serde(default)]
     merge_base: Value,
+    /// Extensión opcional del informe estructurado usada por forjas compatibles y la simulación.
+    #[serde(default)]
+    test_report: Option<TestReport>,
 }
 
 /// Comparación de GitHub: solo interesa cuánto va por detrás.
@@ -1118,11 +1447,14 @@ struct CompareData {
     behind_by: u32,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct BranchData {
     #[serde(rename = "ref")]
+    #[serde(default)]
     name: String,
+    #[serde(default)]
     sha: String,
+    #[serde(default)]
     repo: Option<BranchRepo>,
 }
 
@@ -1180,6 +1512,9 @@ impl PullData {
             })
             .map(|m| m != self.base.sha);
 
+        let head = self.source_branch.unwrap_or(self.head.name);
+        let head_sha = self.sha.unwrap_or(self.head.sha);
+        let base = self.target_branch.unwrap_or(self.base.name);
         PullRequest {
             number: self.number,
             title: self.title,
@@ -1188,9 +1523,9 @@ impl PullData {
             state: self.state,
             author: self.user.map(Into::into),
             url: self.html_url,
-            head: self.head.name,
-            head_sha: self.head.sha,
-            base: self.base.name,
+            head,
+            head_sha,
+            base,
             draft,
             merged,
             mergeability,
@@ -1198,6 +1533,7 @@ impl PullData {
             checks: None,
             skipped_names: None,
             skipped_names_truncated: None,
+            test_report: self.test_report,
             behind,
         }
     }
@@ -1228,9 +1564,49 @@ async fn post_review(
     action: ReviewAction,
     mut payload: Value,
 ) -> Result<Review> {
+    if http.kind == ForgeKind::GitLab {
+        if action == ReviewAction::Approve {
+            http.send(http.request(
+                Method::POST,
+                Some(repo),
+                &["pulls", &number.to_string(), "approve"],
+            ))
+            .await?;
+            return Ok(Review {
+                id: number,
+                action,
+                author: None,
+                body: None,
+                url: String::new(),
+                commit_id: payload["commit_id"].as_str().map(str::to_owned),
+            });
+        }
+        let body = payload["body"].as_str().unwrap_or_default();
+        let note: Value = http
+            .json(
+                http.request(
+                    Method::POST,
+                    Some(repo),
+                    &["pulls", &number.to_string(), "comments"],
+                )
+                .json(&json!({ "body": body })),
+            )
+            .await?;
+        return Ok(Review {
+            id: note["id"].as_u64().unwrap_or_default(),
+            action,
+            author: note["author"]["username"].as_str().map(|login| Account {
+                login: login.into(),
+            }),
+            body: note["body"].as_str().map(str::to_owned),
+            url: note["web_url"].as_str().unwrap_or_default().into(),
+            commit_id: payload["commit_id"].as_str().map(str::to_owned),
+        });
+    }
     let event = match (http.kind, action) {
         (ForgeKind::GitHub, ReviewAction::Approve) => "APPROVE",
         (ForgeKind::Gitea, ReviewAction::Approve) => "APPROVED",
+        (ForgeKind::GitLab, ReviewAction::Approve) => "APPROVE",
         (_, ReviewAction::RequestChanges) => "REQUEST_CHANGES",
         (_, ReviewAction::Comment) => "COMMENT",
     };
@@ -1542,8 +1918,10 @@ fn rank(state: CheckState) -> u8 {
 /// Estado de un estado de commit (GitHub `state`, Gitea `status`).
 fn status_state(state: &str) -> CheckState {
     match state {
-        "failure" | "error" => CheckState::Failure,
-        "pending" | "running" | "waiting" | "queued" => CheckState::Pending,
+        "failure" | "error" | "failed" | "canceled" | "cancelled" => CheckState::Failure,
+        "pending" | "running" | "waiting" | "queued" | "created" | "preparing" => {
+            CheckState::Pending
+        }
         "success" | "warning" => CheckState::Success,
         "skipped" => CheckState::Skipped,
         _ => CheckState::Unknown,
@@ -1564,6 +1942,17 @@ fn run_state(status: &str, conclusion: Option<&str>) -> CheckState {
         ) => CheckState::Failure,
         ("completed", _) => CheckState::Unknown,
         _ => CheckState::Pending,
+    }
+}
+
+fn gitlab_pipeline_state(state: &str) -> CiStatus {
+    match state {
+        "success" => CiStatus::Success,
+        "failed" | "canceled" | "skipped" => CiStatus::Failure,
+        "created" | "waiting_for_resource" | "preparing" | "pending" | "running" | "scheduled" => {
+            CiStatus::Pending
+        }
+        _ => CiStatus::Unknown,
     }
 }
 
@@ -1640,6 +2029,15 @@ async fn promote_draft(
                 .await?;
             Ok(Some(data.into_domain(http.kind)))
         }
+        ForgeKind::GitLab => {
+            let data: PullData = http
+                .json(
+                    http.request(Method::PUT, Some(repo), &["pulls", number])
+                        .json(&json!({ "draft": false })),
+                )
+                .await?;
+            Ok(Some(data.into_domain(http.kind)))
+        }
     }
 }
 
@@ -1656,6 +2054,21 @@ async fn ci_status(
 )> {
     if sha.is_empty() {
         return Ok((CiStatus::Unknown, None, None, None));
+    }
+    if http.kind == ForgeKind::GitLab {
+        let pipelines: Vec<Value> = http
+            .pages(
+                Some(repo),
+                &["pipelines"],
+                &[("sha", sha), ("order_by", "id"), ("sort", "desc")],
+            )
+            .await?;
+        let status = pipelines
+            .first()
+            .and_then(|pipeline| pipeline["status"].as_str())
+            .map(gitlab_pipeline_state)
+            .unwrap_or(CiStatus::NoChecks);
+        return Ok((status, None, None, None));
     }
     let mut data: CombinedStatus = http
         .json(http.request(Method::GET, Some(repo), &["commits", sha, "status"]))
@@ -1822,6 +2235,36 @@ mod ci_detail_tests {
     use super::*;
 
     #[test]
+    fn account_requires_a_non_empty_login_or_username() {
+        for value in [
+            json!({}),
+            json!({ "login": null, "username": null }),
+            json!({ "login": "", "username": "" }),
+            json!({ "login": "  ", "username": "\t" }),
+            json!({ "login": null }),
+            json!({ "username": "" }),
+        ] {
+            assert!(serde_json::from_value::<UserData>(value).is_err());
+        }
+
+        let account: Account = serde_json::from_value::<UserData>(json!({
+            "login": "preferido",
+            "username": "alternativo"
+        }))
+        .unwrap()
+        .into();
+        assert_eq!(account.login, "preferido");
+
+        let account: Account = serde_json::from_value::<UserData>(json!({
+            "login": null,
+            "username": "alternativo"
+        }))
+        .unwrap()
+        .into();
+        assert_eq!(account.login, "alternativo");
+    }
+
+    #[test]
     fn pull_candidate_uses_public_number_and_both_repositories() {
         let mut data = json!({
             "id": 9876, "number": 7, "title": "Cambio", "state": "open",
@@ -1842,6 +2285,54 @@ mod ci_detail_tests {
         data["head"]["repo"] = Value::Null;
         let pr: PullData = serde_json::from_value(data).unwrap();
         assert_eq!(pr.into_candidate(ForgeKind::Gitea).head_repo, None);
+    }
+
+    #[test]
+    fn simulated_pull_data_keeps_structured_test_report_without_network() {
+        let data: PullData = serde_json::from_value(json!({
+            "number": 7,
+            "title": "Cambio",
+            "state": "open",
+            "html_url": "https://forja.example/equipo/proyecto/pulls/7",
+            "head": {"ref": "trabajo", "sha": "sha-actual"},
+            "base": {"ref": "main", "sha": "sha-base"},
+            "test_report": {
+                "head_sha": "sha-actual",
+                "attempt": 2,
+                "state": "passed",
+                "passed": 9,
+                "failed": 0,
+                "omitted": 6,
+                "unreported_jobs": ["núcleo"],
+                "omitted_cases": (1..=6).map(|n| json!({
+                    "name": format!("navegador {n}"),
+                    "reason": "falta navegador Chromium",
+                })).collect::<Vec<_>>(),
+                "artifacts": [{
+                    "id": "signed_token_123",
+                    "name": "captura.png",
+                    "provenance": "CI escritorio",
+                    "state": "available",
+                }],
+            }
+        }))
+        .unwrap();
+        let pull = data.into_domain(ForgeKind::Gitea);
+        let report = pull.test_report.unwrap();
+        assert_eq!(report.head_sha, "sha-actual");
+        assert_eq!(report.attempt, 2);
+        assert_eq!((report.passed, report.failed, report.omitted), (9, 0, 6));
+        assert_eq!(report.unknown, None);
+        assert_eq!(report.unreported_jobs, vec!["núcleo".to_owned()]);
+        assert_eq!(report.omitted_cases.len(), 6);
+        assert!(
+            report
+                .omitted_cases
+                .iter()
+                .all(|case| case.reason == "falta navegador Chromium")
+        );
+        assert_eq!(report.artifacts.len(), 1);
+        assert!(!format!("{:?}", report.artifacts).contains("signed_token_123"));
     }
 
     type CombinedSummary = (

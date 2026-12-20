@@ -8,8 +8,9 @@
 use std::path::Path;
 
 use omabot_proto::campaign_report::{
-    CampaignMetrics, ComparedMetric, MetricUnit, MetricValue, PeriodComparison, PeriodSpan,
-    SourceRange, compare_periods, duplicate_notice, net_sales_from_csv, report_from_csv,
+    CampaignMetrics, ComparedMetric, MIN_SAMPLE_CONVERSIONS, MIN_SAMPLE_IMPRESSIONS, MetricUnit,
+    MetricValue, NetSalesCampaign, PeriodComparison, PeriodSpan, RULES_VERSION, SourceRange,
+    compare_periods, duplicate_notice, net_sales_from_csv, report_from_csv,
 };
 
 use crate::Res;
@@ -36,7 +37,8 @@ En una tasa, «Sin base» indica que su denominador es cero. «Sin dato»: falta
 Solo se comparan campañas con el mismo nombre y la misma moneda, sin convertirla.
 La duración va de la primera a la última fecha con filas; un día intermedio sin ninguna fila no se detecta.
 En las filas de origen, la cabecera del CSV es la fila 1.
-Las cifras no explican causas ni señalan una campaña ganadora.
+Un cambio entre periodos coincide en el tiempo con lo que pasó, pero no demuestra que lo causara: correlación no es causalidad.
+Las cifras no señalan una campaña ganadora; con muestra insuficiente, ni siquiera sirven para elegirla.
 ";
 
 const FOOTER: &str = "
@@ -50,7 +52,22 @@ const FOOTER: &str = "
 Cada total se suma antes de dividir y el resultado se redondea a dos decimales.
 «Sin base»: el denominador es cero. «Sin dato»: falta algún valor necesario; no se toma como cero.
 En las filas de origen, la cabecera del CSV es la fila 1.
-Las monedas no se convierten ni se mezclan. Las cifras no explican causas ni señalan una campaña ganadora.
+Las monedas no se convierten ni se mezclan.
+Las cifras describen lo ocurrido: una diferencia entre campañas es una correlación, no prueba la causa.
+No se señala una campaña ganadora; con muestra insuficiente, las cifras ni siquiera sirven para elegirla.
+";
+
+const NET_SALES_FOOTER: &str = "
+## Fórmulas
+
+- Venta neta = pedidos brutos − devoluciones, en la moneda de la campaña
+- ROAS neto = venta neta ÷ gasto comprobado, en veces
+
+La venta neta no es el saldo liquidado: no descuenta comisiones, retenciones ni plazos de cobro del medio de pago.
+Solo se calcula el ROAS neto si la campaña, la moneda y el periodo coinciden en los dos archivos; si no, el motivo lo explica.
+Cada total se suma antes de dividir. «Sin base»: el gasto es cero. «Sin dato»: falta algún valor necesario; no se toma como cero.
+Para recalcular con otro gasto, cambia el archivo de gasto y vuelve a ejecutar la orden.
+En las filas de origen, la cabecera del CSV es la fila 1.
 ";
 
 pub(super) fn cmd_campaign_report(args: &[String]) -> Res<()> {
@@ -96,45 +113,94 @@ pub(super) fn cmd_net_sales(args: &[String]) -> Res<()> {
     if json {
         print!("{}", json_line(&report)?);
     } else {
-        println!(
-            "# Ventas netas y gasto de campaña\n\n| Campaña | Moneda | Periodo ventas | Periodo gasto | Bruto | Devoluciones | Neto | Gasto | ROAS neto | Motivo | Fuentes |\n| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |"
-        );
-        for item in report {
-            let amount = |value: MetricValue| metric(value, 1.0, &format!(" {}", item.currency));
-            let ratio = metric(item.net_roas, 1.0, "");
-            let sales_period = format!(
-                "{} a {}",
-                item.sales_period.date_start, item.sales_period.date_end
-            );
-            let spend_period = item
-                .spend_period
-                .as_ref()
-                .map(|period| format!("{} a {}", period.date_start, period.date_end))
-                .unwrap_or_else(|| "—".into());
-            let sales_source = sources(&item.sales_sources);
-            let spend_source = if item.spend_sources.is_empty() {
-                "—".into()
-            } else {
-                sources(&item.spend_sources)
-            };
-            println!(
-                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | ventas: {}; gasto: {} |",
-                campaign_name(item.campaign.as_deref()),
-                markdown(&item.currency),
-                sales_period,
-                spend_period,
-                amount(item.gross_sales),
-                amount(item.returns),
-                amount(item.net_sales),
-                amount(item.ad_spend),
-                ratio,
-                item.unavailable_reason.as_deref().unwrap_or("—"),
-                sales_source,
-                spend_source
-            );
-        }
+        print!("{}", render_net_sales(&report));
     }
     Ok(())
+}
+
+fn render_net_sales(report: &[NetSalesCampaign]) -> String {
+    let mut out = String::from(
+        "# Ventas netas y gasto de campaña\n\n\
+         | Campaña | Moneda | Periodo ventas | Periodo gasto | Bruto | Devoluciones | Neto | Gasto | ROAS neto | Motivo | Fuentes |\n\
+         | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |\n",
+    );
+    for item in report {
+        let amount = |value: MetricValue| metric(value, 1.0, &format!(" {}", item.currency));
+        let spend_period = item
+            .spend_period
+            .as_ref()
+            .map(|period| format!("{} a {}", period.date_start, period.date_end))
+            .unwrap_or_else(|| "—".into());
+        let spend_source = if item.spend_sources.is_empty() {
+            "—".into()
+        } else {
+            sources(&item.spend_sources)
+        };
+        out.push_str(&format!(
+            "| {} | {} | {} a {} | {} | {} | {} | {} | {} | {} | {} | ventas: {}; gasto: {} |\n",
+            campaign_name(item.campaign.as_deref()),
+            markdown(&item.currency),
+            item.sales_period.date_start,
+            item.sales_period.date_end,
+            spend_period,
+            amount(item.gross_sales),
+            amount(item.returns),
+            amount(item.net_sales),
+            amount(item.ad_spend),
+            metric(item.net_roas, 1.0, ""),
+            item.unavailable_reason.as_deref().unwrap_or("—"),
+            sources(&item.sales_sources),
+            spend_source
+        ));
+    }
+    out.push_str(&format!(
+        "\n## Origen y reglas\n\n\
+         - Filtros: ninguno. Se usan todas las filas con datos, agrupadas por campaña y moneda; las filas repetidas idénticas no se suman.\n\
+         - Reglas: versión {RULES_VERSION}. Mismos archivos y misma versión dan las mismas cifras.\n"
+    ));
+    out.push_str(NET_SALES_FOOTER);
+    out
+}
+
+/// Origen común de un informe: fuentes, periodo, filtros y versión de las reglas.
+fn origin_section(report: &[CampaignMetrics]) -> String {
+    let mut rows: Vec<usize> = report
+        .iter()
+        .flat_map(|m| m.sources.iter())
+        .flat_map(|range| range.first_row..=range.last_row)
+        .collect();
+    rows.sort_unstable();
+    rows.dedup();
+    let source = report
+        .iter()
+        .flat_map(|m| m.sources.first())
+        .next()
+        .map(|range| range.source.clone())
+        .unwrap_or_default();
+    let mut ranges: Vec<SourceRange> = Vec::new();
+    for row in rows {
+        match ranges.last_mut() {
+            Some(last) if last.last_row + 1 == row => last.last_row = row,
+            _ => ranges.push(SourceRange {
+                source: source.clone(),
+                first_row: row,
+                last_row: row,
+            }),
+        }
+    }
+    let start = report.iter().map(|m| m.date_start.as_str()).min();
+    let end = report.iter().map(|m| m.date_end.as_str()).max();
+    let period = match (start, end) {
+        (Some(start), Some(end)) => format!("{start} a {end}"),
+        _ => "Sin dato".into(),
+    };
+    format!(
+        "- Fuente: {}.\n\
+         - Periodo: {period}.\n\
+         - Filtros: ninguno. Se usan todas las filas con datos, agrupadas por campaña y moneda; las filas vacías y las repetidas idénticas no se suman.\n\
+         - Reglas: versión {RULES_VERSION}. Muestra mínima por campaña: {MIN_SAMPLE_IMPRESSIONS} impresiones y {MIN_SAMPLE_CONVERSIONS} conversiones. Misma entrada y misma versión dan las mismas cifras.\n",
+        sources(&ranges)
+    )
 }
 
 #[derive(Debug, PartialEq)]
@@ -271,11 +337,16 @@ fn render_markdown(report: &[CampaignMetrics]) -> String {
                 duplicate_notice(d.row, d.repeats_row)
             ));
         }
+        if let Some(warning) = &m.sample_warning {
+            notices.push_str(&format!("- Campaña {campaign} ({currency}): {warning}.\n"));
+        }
     }
     if !notices.is_empty() {
         out.push_str("\n## Avisos\n\n");
         out.push_str(&notices);
     }
+    out.push_str("\n## Origen y reglas\n\n");
+    out.push_str(&origin_section(report));
     out.push_str(FOOTER);
     out
 }
@@ -352,6 +423,9 @@ fn render_comparison(comparison: &PeriodComparison) -> String {
                     duplicate_notice(d.row, d.repeats_row)
                 ));
             }
+            if let Some(warning) = &m.sample_warning {
+                notices.push_str(&format!("- Campaña {title}, periodo {label}: {warning}.\n"));
+            }
         }
         // Una campaña puede cubrir menos días que el archivo en el que está.
         let span = |side: &Option<CampaignMetrics>| Some(side.as_ref()?.period()?.days);
@@ -400,6 +474,22 @@ fn render_comparison(comparison: &PeriodComparison) -> String {
         out.push_str(&notices);
     }
     out.push_str(&sections);
+    out.push_str("\n## Origen y reglas\n");
+    for label in ["anterior", "actual"] {
+        let side: Vec<CampaignMetrics> = comparison
+            .campaigns
+            .iter()
+            .filter_map(|c| {
+                if label == "anterior" {
+                    c.previous.clone()
+                } else {
+                    c.current.clone()
+                }
+            })
+            .collect();
+        out.push_str(&format!("\n### Archivo {label}\n\n"));
+        out.push_str(&origin_section(&side));
+    }
     out.push_str(COMPARISON_FOOTER);
     out
 }
@@ -532,7 +622,56 @@ mod tests {
             "{out}"
         );
         assert!(out.ends_with(FOOTER));
+        for line in [
+            "- Campaña Invierno (EUR): muestra insuficiente: 4 conversiones (mínimo 10); no sirve para elegir una campaña ganadora.",
+            "- Fuente: ventas.csv, fila 2.",
+            "- Periodo: 2026-01-01 a 2026-01-01.",
+            "- Filtros: ninguno. Se usan todas las filas con datos, agrupadas por campaña y moneda; las filas vacías y las repetidas idénticas no se suman.",
+            "- Reglas: versión 1. Muestra mínima por campaña: 1000 impresiones y 10 conversiones. Misma entrada y misma versión dan las mismas cifras.",
+        ] {
+            assert!(out.lines().any(|l| l == line), "{line}\n{out}");
+        }
+    }
+
+    #[test]
+    fn a_large_enough_sample_has_no_notices_and_origin_spans_all_groups() {
+        let out = rows(
+            "2026-01-01,A,5000,200,20,80,240,EUR\n2026-01-03,B,5000,200,20,80,240,USD\n2026-01-02,A,5000,200,20,80,240,EUR\n",
+        );
         assert!(!out.contains("## Avisos"), "{out}");
+        // A ocupa las filas 2 y 4 y B la 3: el origen común las une.
+        assert!(out.contains("| ventas.csv, filas 2, 4 |"), "{out}");
+        assert!(out.contains("- Fuente: ventas.csv, filas 2-4.\n"), "{out}");
+        assert!(
+            out.contains("- Periodo: 2026-01-01 a 2026-01-03.\n"),
+            "{out}"
+        );
+        assert!(out.contains("correlación, no prueba la causa"), "{out}");
+    }
+
+    #[test]
+    fn net_sales_markdown_separates_net_sales_from_settled_balance() {
+        let report = net_sales_from_csv(
+            "ventas.csv",
+            "date,campaign,revenue,returns,currency\n2026-01-01,Invierno,100,15,EUR\n",
+            "gasto.csv",
+            "date,campaign,spend,currency\n2026-01-01,Invierno,25,EUR\n",
+        )
+        .unwrap();
+        let out = render_net_sales(&report);
+        assert!(
+            out.contains(
+                "| Invierno | EUR | 2026-01-01 a 2026-01-01 | 2026-01-01 a 2026-01-01 | 100,00 EUR | 15,00 EUR | 85,00 EUR | 25,00 EUR | 3,40 | — | ventas: ventas.csv, fila 2; gasto: gasto.csv, fila 2 |\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("La venta neta no es el saldo liquidado"),
+            "{out}"
+        );
+        assert!(out.contains("- Reglas: versión 1."), "{out}");
+        assert!(out.ends_with(NET_SALES_FOOTER));
+        assert_eq!(render_net_sales(&report), out);
     }
 
     #[test]
@@ -806,7 +945,25 @@ mod tests {
         ] {
             assert!(out.lines().any(|l| l == line), "{line}\n{out}");
         }
-        assert!(!out.contains("## Avisos"), "{out}");
+        // El único aviso es la muestra pequeña del periodo anterior (4 conversiones).
+        let notices: Vec<_> = out.lines().filter(|l| l.starts_with("- Campaña")).collect();
+        assert_eq!(
+            notices,
+            [
+                "- Campaña Invierno (EUR), periodo anterior: muestra insuficiente: 4 conversiones (mínimo 10); no sirve para elegir una campaña ganadora."
+            ],
+            "{out}"
+        );
+        for line in [
+            "### Archivo anterior",
+            "- Fuente: antes.csv, fila 2.",
+            "### Archivo actual",
+            "- Fuente: ahora.csv, fila 2.",
+            "- Periodo: 2026-01-02 a 2026-01-02.",
+        ] {
+            assert!(out.lines().any(|l| l == line), "{line}\n{out}");
+        }
+        assert!(out.contains("correlación no es causalidad"), "{out}");
         assert!(out.ends_with(COMPARISON_FOOTER));
     }
 
@@ -899,7 +1056,7 @@ mod tests {
     fn rows_that_differ_only_in_spend_are_not_repeats() {
         let out = rows("2026-01-01,A,1000,40,4,80,240,EUR\n2026-01-01,A,1000,40,4,81,240,EUR\n");
         assert!(!out.contains("posible duplicado"), "{out}");
-        assert!(!out.contains("## Avisos"), "{out}");
+        assert!(!out.contains("filas repetidas"), "{out}");
         let json = report(
             &format!(
                 "{HEADER}2026-01-01,A,1000,40,4,80,240,EUR\n2026-01-01,A,1000,40,4,81,240,EUR\n"

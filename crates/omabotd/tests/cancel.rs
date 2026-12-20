@@ -92,6 +92,7 @@ fn config(dir: &TempDir) -> Config {
         socket_path: dir.0.join("run").join("omabotd.sock"),
         data_dir: dir.0.join("data"),
         default_engine: "claude".into(),
+        detect_engines_at_startup: false,
         claude: ClaudeCodeConfig {
             program: fake_claude(&dir.0),
             ..Default::default()
@@ -148,6 +149,10 @@ impl Running {
 }
 
 fn start(cfg: Config) -> Running {
+    assert!(
+        !cfg.detect_engines_at_startup,
+        "las pruebas de cancelación deben omitir las sondas de arranque"
+    );
     let data_dir = cfg.data_dir.clone();
     let daemon = Daemon::bind(cfg).expect("bind");
     let (stop, rx) = oneshot::channel::<()>();

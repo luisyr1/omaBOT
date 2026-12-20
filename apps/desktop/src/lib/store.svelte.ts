@@ -82,6 +82,8 @@ export type View =
   | { kind: 'minutes' }
   /** Bandeja «Te necesita»; `key`: el elemento seleccionado. */
   | { kind: 'inbox'; key?: string | null }
+  /** Buzón ficticio local de la bandeja de trabajo (#909). */
+  | { kind: 'work-inbox' }
   /** Una skill de la biblioteca (#412), desde la búsqueda. */
   | { kind: 'skill'; name: string };
 

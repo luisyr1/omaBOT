@@ -13,12 +13,16 @@ pub mod slack;
 mod socket;
 pub mod telegram;
 
+#[cfg(test)]
+mod teams_contract;
+
 use async_trait::async_trait;
 use omabot_proto::{GatewayChatKind, GatewayKind, PAIRING_CODE_LEN, SecretString};
 
 /// Chat del otro lado.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatRef {
+    /// Id opaco del chat en el proveedor; el Hub lo devuelve al adaptador sin interpretarlo.
     pub id: String,
     pub kind: GatewayChatKind,
     /// Título del grupo o nombre de la persona.
@@ -87,6 +91,7 @@ pub enum Inbound {
 /// Un elemento recibido y el cursor que hay que guardar para no volver a recibirlo.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Received {
+    /// Cursor opaco del proveedor que el adaptador puede usar en el siguiente sondeo.
     pub cursor: String,
     /// `None`: algo que no nos interesa (otro tipo de actualización); solo cuenta el cursor.
     pub item: Option<Inbound>,
@@ -228,6 +233,10 @@ impl TurnReaction {
 }
 
 /// Adaptador de un servicio de mensajería.
+///
+/// Los ids de chat, mensaje y cursor pertenecen al proveedor: el contrato los conserva como
+/// cadenas opacas y el Hub no les asigna semántica. El adaptador debe conservar la relación entre
+/// el cursor devuelto y los eventos incluidos en el lote.
 #[async_trait]
 pub trait Gateway: Send + Sync {
     fn kind(&self) -> GatewayKind;
@@ -244,6 +253,8 @@ pub trait Gateway: Send + Sync {
     async fn whoami(&self) -> GatewayResult<String>;
 
     /// Lo que ha llegado después de `cursor` (espera un rato si no hay nada).
+    ///
+    /// Cada cursor devuelto debe permitir continuar el sondeo sin reinterpretar ids de eventos.
     async fn poll(&self, cursor: Option<&str>) -> GatewayResult<Vec<Received>>;
 
     /// Manda un mensaje y devuelve su id en el servicio.
@@ -303,6 +314,162 @@ pub trait Gateway: Send + Sync {
     /// Publica el menú de órdenes del chat. Por defecto, nada.
     async fn set_commands(&self, _commands: &[(&str, &str)]) -> GatewayResult<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod memory_test_double {
+    use super::*;
+    use std::{collections::VecDeque, sync::Mutex};
+
+    /// Doble sin red para probar el contrato que comparten los adaptadores de chat.
+    #[derive(Default)]
+    struct MemoryGateway {
+        batches: Mutex<VecDeque<GatewayResult<Vec<Received>>>>,
+        sent: Mutex<Vec<(String, Option<String>, Outbound)>>,
+    }
+
+    #[async_trait]
+    impl Gateway for MemoryGateway {
+        fn kind(&self) -> GatewayKind {
+            GatewayKind::Slack
+        }
+        fn max_text(&self) -> usize {
+            4_000
+        }
+        async fn whoami(&self) -> GatewayResult<String> {
+            Ok("@prueba".into())
+        }
+        async fn poll(&self, _cursor: Option<&str>) -> GatewayResult<Vec<Received>> {
+            self.batches
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Ok(Vec::new()))
+        }
+        async fn send(&self, chat: &str, out: &Outbound) -> GatewayResult<String> {
+            self.sent
+                .lock()
+                .unwrap()
+                .push((chat.into(), None, out.clone()));
+            Ok(format!("sent-{}", self.sent.lock().unwrap().len()))
+        }
+        async fn send_reply(
+            &self,
+            chat: &str,
+            message_ref: &str,
+            out: &Outbound,
+        ) -> GatewayResult<String> {
+            self.sent
+                .lock()
+                .unwrap()
+                .push((chat.into(), Some(message_ref.into()), out.clone()));
+            Ok(format!("sent-{}", self.sent.lock().unwrap().len()))
+        }
+        async fn edit(
+            &self,
+            _chat: &str,
+            _message_ref: &str,
+            _out: &Outbound,
+        ) -> GatewayResult<()> {
+            Ok(())
+        }
+        async fn delete(&self, _chat: &str, _message_ref: &str) -> GatewayResult<()> {
+            Ok(())
+        }
+        async fn answer_button(&self, _callback_id: &str, _text: &str) -> GatewayResult<()> {
+            Ok(())
+        }
+        async fn send_file(
+            &self,
+            _chat: &str,
+            _name: &str,
+            _bytes: Vec<u8>,
+            _caption: &str,
+            _silent: bool,
+        ) -> GatewayResult<String> {
+            Ok("file".into())
+        }
+        async fn fetch_file(&self, _file: &RemoteFile, _max_bytes: u64) -> GatewayResult<Vec<u8>> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn message(cursor: &str, channel: &str, thread: &str, mentioned: bool) -> Received {
+        Received {
+            cursor: cursor.into(),
+            item: Some(Inbound::Message {
+                chat: ChatRef {
+                    id: channel.into(),
+                    kind: GatewayChatKind::Group,
+                    title: channel.into(),
+                    thread: Some(thread.into()),
+                    mentioned,
+                },
+                sender: SenderRef {
+                    id: "persona-ficticia".into(),
+                    name: "Persona de prueba".into(),
+                    is_bot: false,
+                },
+                message_ref: format!("mensaje-{cursor}"),
+                text: "hola".into(),
+                reply_to: None,
+                quote: None,
+                files: Vec::new(),
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn contrato_conserva_canales_hilos_menciones_y_reintenta_sondeo_tras_error() {
+        let gateway = MemoryGateway::default();
+        gateway.batches.lock().unwrap().extend([
+            Err(GatewayError::new(
+                GatewayErrorKind::Network,
+                "desconexión simulada",
+            )),
+            Ok(vec![
+                message("1", "canal-a", "hilo-a", true),
+                message("2", "canal-b", "hilo-b", false),
+            ]),
+        ]);
+
+        assert_eq!(
+            gateway.poll(None).await.unwrap_err().kind,
+            GatewayErrorKind::Network
+        );
+        let events = gateway.poll(Some("cursor-anterior")).await.unwrap();
+        assert_eq!(events[0].cursor, "1");
+        assert_eq!(events[1].cursor, "2");
+        let (Some(Inbound::Message { chat: a, .. }), Some(Inbound::Message { chat: b, .. })) =
+            (&events[0].item, &events[1].item)
+        else {
+            panic!("se esperaban mensajes")
+        };
+        assert_eq!(
+            (&*a.id, a.thread.as_deref(), a.mentioned),
+            ("canal-a", Some("hilo-a"), true)
+        );
+        assert_eq!(
+            (&*b.id, b.thread.as_deref(), b.mentioned),
+            ("canal-b", Some("hilo-b"), false)
+        );
+
+        gateway
+            .send_reply("canal-a", "hilo-a", &Outbound::plain("respuesta a"))
+            .await
+            .unwrap();
+        gateway
+            .send_reply("canal-b", "hilo-b", &Outbound::plain("respuesta b"))
+            .await
+            .unwrap();
+        let sent = gateway.sent.lock().unwrap();
+        assert_eq!(
+            sent.iter()
+                .map(|(chat, thread, _)| (chat.as_str(), thread.as_deref()))
+                .collect::<Vec<_>>(),
+            [("canal-a", Some("hilo-a")), ("canal-b", Some("hilo-b"))]
+        );
     }
 }
 
@@ -518,6 +685,107 @@ pub fn tail(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum MemoryReadState {
+        Complete,
+        Partial,
+        Revoked,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct MemoryRead<T> {
+        items: Vec<T>,
+        state: MemoryReadState,
+    }
+
+    #[derive(Debug)]
+    struct MemoryPage<T> {
+        items: Vec<T>,
+        next_cursor: Option<String>,
+    }
+
+    /// Doble paginado puro: registra lecturas y puede revocarse entre dos páginas.
+    struct MemoryPagedDouble<T> {
+        pages: VecDeque<MemoryPage<T>>,
+        requested_cursors: Vec<Option<String>>,
+        revoked: bool,
+    }
+
+    impl<T> MemoryPagedDouble<T> {
+        fn new(pages: impl IntoIterator<Item = MemoryPage<T>>) -> Self {
+            Self {
+                pages: pages.into_iter().collect(),
+                requested_cursors: Vec::new(),
+                revoked: false,
+            }
+        }
+
+        fn read_all(&mut self, mut between_pages: impl FnMut(&mut Self)) -> MemoryRead<T> {
+            let mut cursor = None;
+            let mut items = Vec::new();
+            loop {
+                if self.revoked {
+                    return MemoryRead {
+                        items,
+                        state: MemoryReadState::Revoked,
+                    };
+                }
+                self.requested_cursors.push(cursor.clone());
+                let Some(page) = self.pages.pop_front() else {
+                    return MemoryRead {
+                        items,
+                        state: MemoryReadState::Partial,
+                    };
+                };
+                items.extend(page.items);
+                let Some(next_cursor) = page.next_cursor else {
+                    return MemoryRead {
+                        items,
+                        state: MemoryReadState::Complete,
+                    };
+                };
+                cursor = Some(next_cursor);
+                between_pages(self);
+            }
+        }
+    }
+
+    #[test]
+    fn memory_pager_stops_before_requesting_or_publishing_after_revocation() {
+        let mut double = MemoryPagedDouble::new([
+            MemoryPage {
+                items: vec!["página-uno"],
+                next_cursor: Some("cursor-dos".into()),
+            },
+            MemoryPage {
+                items: vec!["página-dos"],
+                next_cursor: None,
+            },
+        ]);
+
+        let report = double.read_all(|double| double.revoked = true);
+
+        assert_eq!(report.state, MemoryReadState::Revoked);
+        assert_eq!(report.items, ["página-uno"]);
+        assert_eq!(double.requested_cursors, [None]);
+        assert_eq!(double.pages.len(), 1, "la segunda página no se leyó");
+    }
+
+    #[test]
+    fn memory_pager_marks_a_missing_continuation_page_as_partial() {
+        let mut double = MemoryPagedDouble::new([MemoryPage {
+            items: vec!["página-uno"],
+            next_cursor: Some("cursor-dos".into()),
+        }]);
+
+        let report = double.read_all(|_| {});
+
+        assert_eq!(report.state, MemoryReadState::Partial);
+        assert_eq!(report.items, ["página-uno"]);
+        assert_eq!(double.requested_cursors, [None, Some("cursor-dos".into())]);
+    }
 
     #[test]
     fn pairing_codes_use_the_unambiguous_alphabet() {

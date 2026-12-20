@@ -6563,6 +6563,17 @@
         "task_id": {
           "format": "uuid",
           "type": "string"
+        },
+        "test_report": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TestReport"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Informe de pruebas de la cabecera consultada, si existe."
         }
       },
       "required": [
@@ -6861,6 +6872,47 @@
       "required": [
         "display_name",
         "id"
+      ],
+      "type": "object"
+    },
+    "OfficeReportComment": {
+      "description": "Comentario de revisión ligado a una aparición exacta del fragmento del documento.",
+      "properties": {
+        "note": {
+          "type": "string"
+        },
+        "occurrence": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "quote": {
+          "type": "string"
+        },
+        "stale": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "note",
+        "occurrence",
+        "quote"
+      ],
+      "type": "object"
+    },
+    "OmittedCase": {
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "reason"
       ],
       "type": "object"
     },
@@ -8124,6 +8176,41 @@
             "type": {
               "enum": [
                 "office_report_docx_saved"
+              ],
+              "type": "string"
+            },
+            "warnings": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "file",
+            "name",
+            "size",
+            "type",
+            "warnings"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "file": {
+              "$ref": "#/definitions/LibraryFileRef"
+            },
+            "name": {
+              "type": "string"
+            },
+            "size": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "office_report_pdf_saved"
               ],
               "type": "string"
             },
@@ -11518,6 +11605,13 @@
               "format": "uuid",
               "type": "string"
             },
+            "comments": {
+              "default": [],
+              "items": {
+                "$ref": "#/definitions/OfficeReportComment"
+              },
+              "type": "array"
+            },
             "markdown": {
               "type": "string"
             },
@@ -11532,6 +11626,54 @@
             "type": {
               "enum": [
                 "export_office_report_docx"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "bot_id",
+            "markdown",
+            "revision",
+            "title",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Genera un PDF local de una revisión y lo guarda como una nueva entrada de Biblioteca.",
+          "properties": {
+            "allowed_origins": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "bot_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "comments": {
+              "default": [],
+              "items": {
+                "$ref": "#/definitions/OfficeReportComment"
+              },
+              "type": "array"
+            },
+            "markdown": {
+              "type": "string"
+            },
+            "revision": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "title": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "export_office_report_pdf"
               ],
               "type": "string"
             }
@@ -19214,6 +19356,113 @@
         "name"
       ],
       "type": "object"
+    },
+    "TestArtifact": {
+      "description": "Metadatos de un artefacto. El protocolo no lleva URLs firmadas ni rutas privadas.",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "provenance": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/definitions/TestArtifactState"
+        }
+      },
+      "required": [
+        "name",
+        "provenance",
+        "state"
+      ],
+      "type": "object"
+    },
+    "TestArtifactState": {
+      "enum": [
+        "available",
+        "expired",
+        "forbidden"
+      ],
+      "type": "string"
+    },
+    "TestReport": {
+      "description": "Informe estructurado de pruebas para una cabecera concreta. Es informativo y nunca afecta a `ready` ni a las reglas de aprobación.",
+      "properties": {
+        "artifacts": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/TestArtifact"
+          },
+          "type": "array"
+        },
+        "attempt": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "failed": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "head_sha": {
+          "type": "string"
+        },
+        "omitted": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "omitted_cases": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/OmittedCase"
+          },
+          "type": "array"
+        },
+        "passed": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "state": {
+          "$ref": "#/definitions/TestRunState"
+        },
+        "unknown": {
+          "description": "Ausente cuando el informe no permite contar las pruebas desconocidas.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "unreported_jobs": {
+          "default": [],
+          "description": "Controles verdes cuyo detalle de pruebas no se publicó.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "attempt",
+        "failed",
+        "head_sha",
+        "omitted",
+        "passed",
+        "state"
+      ],
+      "type": "object"
+    },
+    "TestRunState": {
+      "enum": [
+        "pending",
+        "passed",
+        "failed"
+      ],
+      "type": "string"
     },
     "TimelineEntry": {
       "description": "Una entrada de la línea de tiempo.",

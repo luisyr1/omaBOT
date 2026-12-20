@@ -400,17 +400,60 @@ struct SyncArgs {}
 fn task_sync_base() -> Tool {
     Tool::new(
         "task_sync_base",
-        "Trae la base registrada de origin y la integra solo en la rama del worktree de tu \
-         tarea. No confirma ni empuja. Si hay conflictos deja los ficheros para resolverlos. \
-         Después pasa task_check y termina con task_commit_push.",
+        "Pone al día la rama del worktree de tu tarea: primero con su propia rama en origin, \
+         si ha avanzado (avance rápido o fusión confirmada en local), y después integra la \
+         base registrada sin confirmar. No empuja. Si hay conflictos deja los ficheros para \
+         resolverlos. Después pasa task_check y termina con task_commit_push.",
         json!({"type": "object", "additionalProperties": false}),
         |ctx: ToolCtx, args: Value| async move {
             let _: SyncArgs = parse_args(args)?;
-            let (_, path, branch) = active_task(&ctx.hub, &ctx.bot)?;
+            let (task, path, branch) = active_task(&ctx.hub, &ctx.bot)?;
             let credential = credential_for(&ctx.hub, &ctx.bot).await;
-            let sync = blocking(move || devgit::sync_base(&path, &branch, credential.as_ref()))
-                .await
-                .map_err(|e| ctx.hub.redact(&e))?;
+            let (bot_name, engine) = (
+                ctx.bot.name.clone(),
+                ctx.hub.resolve_engine(&ctx.bot.engine).to_owned(),
+            );
+            let issue = task.issue_number;
+            let remote_branch = branch.clone();
+            let sync = blocking(move || {
+                devgit::sync_base(
+                    &path,
+                    &branch,
+                    &devgit::SyncAuthor {
+                        issue,
+                        bot: &bot_name,
+                        engine: &engine,
+                    },
+                    credential.as_ref(),
+                )
+            })
+            .await
+            .map_err(|e| ctx.hub.redact(&e))?;
+            let remote = match &sync.remote {
+                devgit::RemoteSync::Unpublished | devgit::RemoteSync::UpToDate => String::new(),
+                devgit::RemoteSync::FastForward { head } => format!(
+                    "Rama avanzada hasta origin/{remote_branch} ({}). ",
+                    &head[..head.len().min(12)]
+                ),
+                devgit::RemoteSync::Merged { commit } => format!(
+                    "origin/{remote_branch} integrada con el commit de fusión {} (en local, \
+                     sin empujar). ",
+                    &commit[..commit.len().min(12)]
+                ),
+                devgit::RemoteSync::Conflicts { files } => {
+                    let text = format!(
+                        "Conflictos al integrar origin/{remote_branch} (tu propia rama \
+                         remota) en {} fichero(s); la base no se ha tocado. Resuélvelos en el \
+                         worktree, pasa task_check, confirma con task_commit_push y vuelve a \
+                         task_sync_base para la base.\n{}",
+                        files.len(),
+                        crate::hub::feedback::fence(&crate::hub::feedback::defang(
+                            &files.join("\n")
+                        ))
+                    );
+                    return Ok(ToolOutput::text(ctx.hub.redact(&text)));
+                }
+            };
             let text = if !sync.conflicts.is_empty() {
                 format!(
                     "Conflictos al integrar origin/{} en {} fichero(s). Resuélvelos en el \
@@ -427,13 +470,19 @@ fn task_sync_base() -> Tool {
                          con task_commit_push.",
                     sync.base
                 )
-            } else {
+            } else if remote.is_empty() {
                 format!(
                     "La rama ya incluye origin/{}; no hay nada que integrar.",
                     sync.base
                 )
+            } else {
+                format!(
+                    "La rama ya incluye origin/{}. Pasa task_check y empuja con \
+                     task_commit_push.",
+                    sync.base
+                )
             };
-            Ok(ToolOutput::text(ctx.hub.redact(&text)))
+            Ok(ToolOutput::text(ctx.hub.redact(&format!("{remote}{text}"))))
         },
     )
 }
@@ -1796,7 +1845,9 @@ mod tests {
         let root = dir.path();
         fs::create_dir_all(root.join("scripts")).unwrap();
         fs::write(root.join(CHECK_SCRIPT), script).unwrap();
-        run_checks_with_timeout(root, 1, false, None, true, Duration::from_secs(5)).await
+        // Margen amplio: los guiones salen al momento, pero bajo carga arrancar
+        // `bash` puede tardar; un plazo corto haría intermitentes estas pruebas.
+        run_checks_with_timeout(root, 1, false, None, true, Duration::from_secs(60)).await
     }
 
     #[test]
@@ -1884,55 +1935,80 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn result_file_symlinks_fifo_and_replacement_fail_without_blocking() {
-        use tokio::time::timeout;
-
-        let symlink = timeout(
-            Duration::from_secs(2),
-            run_fake_check(
+        // De extremo a extremo: el guion sustituye el fichero de resultado y el
+        // control debe fallar. Aquí no se mide tiempo: arrancar `bash` bajo carga
+        // puede tardar segundos, y un `open` bloqueado tampoco lo cazaría un
+        // `timeout` de Tokio, porque `read_check_result` es síncrona. La garantía
+        // de no bloquear la comprueba `read_check_result_never_blocks_on_fifo_or_symlink`.
+        let cases = [
+            (
+                "enlace colgante",
                 "rm \"$OMABOT_CHECK_RESULT_PATH\"; ln -s missing-result \"$OMABOT_CHECK_RESULT_PATH\"; exit 0",
             ),
-        )
-        .await
-        .expect("leer un enlace colgante no debía bloquear")
-        .unwrap();
-        assert_eq!(symlink.code, Some(1));
-        assert!(!symlink.ok);
-
-        let symlink_to_file = timeout(
-            Duration::from_secs(2),
-            run_fake_check(
+            (
+                "enlace a otro fichero",
                 "target=\"$OMABOT_CHECK_RESULT_PATH.other\"; printf '%s' 'OMABOT_CHECK_UNVERIFIED' > \"$target\"; rm \"$OMABOT_CHECK_RESULT_PATH\"; ln -s \"$target\" \"$OMABOT_CHECK_RESULT_PATH\"; exit 0",
             ),
-        )
-        .await
-        .expect("leer un enlace a otro fichero no debía bloquear")
-        .unwrap();
-        assert_eq!(symlink_to_file.code, Some(1));
-        assert!(!symlink_to_file.ok);
-
-        let fifo = timeout(
-            Duration::from_secs(2),
-            run_fake_check(
+            (
+                "FIFO sin escritor",
                 "rm \"$OMABOT_CHECK_RESULT_PATH\"; mkfifo \"$OMABOT_CHECK_RESULT_PATH\"; exit 0",
             ),
-        )
-        .await
-        .expect("abrir una FIFO sin escritor no debía bloquear")
-        .unwrap();
-        assert_eq!(fifo.code, Some(1));
-        assert!(!fifo.ok);
-
-        let replaced = timeout(
-            Duration::from_secs(2),
-            run_fake_check(
+            (
+                "fichero sustituido",
                 "rm \"$OMABOT_CHECK_RESULT_PATH\"; : > \"$OMABOT_CHECK_RESULT_PATH\"; exit 0",
             ),
-        )
-        .await
-        .expect("validar un fichero sustituido no debía bloquear")
-        .unwrap();
-        assert_eq!(replaced.code, Some(1));
-        assert!(!replaced.ok);
+        ];
+        for (description, script) in cases {
+            let check = run_fake_check(script).await.unwrap();
+            assert_eq!(check.code, Some(1), "{description}");
+            assert!(!check.ok, "{description}");
+        }
+    }
+
+    /// Abre la ruta como lo hace el daemon, pero en un hilo aparte con plazo
+    /// propio: si `open` bloqueara (p. ej., sin `O_NONBLOCK` ante una FIFO sin
+    /// escritor), la prueba falla en vez de colgarse.
+    #[cfg(unix)]
+    fn read_check_result_off_thread(path: &Path, file: std::fs::File) -> CheckResultFile {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let path = path.to_path_buf();
+        std::thread::spawn(move || {
+            let mut file = file;
+            let _ = sender.send(read_check_result(&path, &mut file));
+        });
+        receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("read_check_result se ha bloqueado")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_check_result_never_blocks_on_fifo_or_symlink() {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("check-result");
+
+        let original = create_check_result(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let status = Command::new("mkfifo").arg(&path).status().unwrap();
+        assert!(status.success());
+        assert_eq!(
+            read_check_result_off_thread(&path, original),
+            CheckResultFile::NonRegular
+        );
+        std::fs::remove_file(&path).unwrap();
+
+        let fifo_target = dir.path().join("fifo-target");
+        let status = Command::new("mkfifo").arg(&fifo_target).status().unwrap();
+        assert!(status.success());
+        let original = create_check_result(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&fifo_target, &path).unwrap();
+        assert_eq!(
+            read_check_result_off_thread(&path, original),
+            CheckResultFile::Symlink
+        );
     }
 
     #[cfg(unix)]

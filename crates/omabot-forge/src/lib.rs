@@ -7,13 +7,13 @@ mod http;
 
 use async_trait::async_trait;
 
-pub use adapter::{GitHub, Gitea};
+pub use adapter::{GitHub, GitLab, Gitea};
 pub use cache::{CacheStats, cache_stats};
 pub use domain::{
     Account, Check, CheckCounts, CheckState, CiEvidence, CiStatus, ForgeKind, Issue, IssueComment,
     IssueFilter, MergeMethod, MergeOutcome, Mergeability, NewPullRequest, NewReview,
-    NewReviewComment, PullRequest, RepoRef, ResourceState, Review, ReviewAction, ReviewComment,
-    log_tail,
+    NewReviewComment, OmittedCase, PullRequest, RepoRef, ResourceState, Review, ReviewAction,
+    ReviewComment, TestArtifact, TestArtifactState, TestReport, TestRunState, log_tail,
 };
 
 pub type Result<T> = std::result::Result<T, ForgeError>;
@@ -77,6 +77,33 @@ pub trait Forge: Send + Sync {
     }
     async fn create_issue(&self, repo: &RepoRef, title: &str, body: &str) -> Result<Issue>;
     async fn get_issue(&self, repo: &RepoRef, number: u64) -> Result<Issue>;
+    /// Edita solo los campos indicados de una issue. Etiquetas se gestionan por separado y
+    /// esta operación no debe alterar asignaciones, hito ni otros metadatos.
+    async fn update_issue(
+        &self,
+        _repo: &RepoRef,
+        _number: u64,
+        _body: Option<&str>,
+    ) -> Result<Issue> {
+        Err(ForgeError::Api {
+            status: 501,
+            message: "esta forja no admite editar issues".into(),
+        })
+    }
+    /// Edita el cuerpo solo si la versión de contenido sigue siendo la esperada. Las forjas
+    /// que no implementan bloqueo optimista deben fallar cerradas.
+    async fn update_issue_body_if_version(
+        &self,
+        _repo: &RepoRef,
+        _number: u64,
+        _body: &str,
+        _content_version: i64,
+    ) -> Result<Issue> {
+        Err(ForgeError::Api {
+            status: 501,
+            message: "esta forja no admite editar issues con bloqueo optimista".into(),
+        })
+    }
     /// Issues (sin PR) que cumplen el filtro, recorriendo todas las páginas.
     async fn list_issues(&self, repo: &RepoRef, filter: &IssueFilter) -> Result<Vec<Issue>>;
     /// Comentarios de conversación, recorriendo todas las páginas.

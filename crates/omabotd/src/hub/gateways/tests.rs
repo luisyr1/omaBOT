@@ -275,6 +275,44 @@ fn token() -> SecretString {
     SecretString::new(concat!("123456", ":", "AAFakeTokenForTests_", "0123456789"))
 }
 
+#[tokio::test]
+async fn common_gateway_contract_preserves_opaque_room_and_event_ids() {
+    let gateway = FakeGw::default();
+    let message = Inbound::Message {
+        chat: ChatRef {
+            id: "!sala:ejemplo.test".into(),
+            kind: GatewayChatKind::Group,
+            title: "Sala ficticia".into(),
+            thread: Some("$hilo:ejemplo.test".into()),
+            mentioned: false,
+        },
+        sender: SenderRef {
+            id: "@persona:ejemplo.test".into(),
+            name: "Persona de prueba".into(),
+            is_bot: false,
+        },
+        message_ref: "$evento:ejemplo.test".into(),
+        text: "mensaje ficticio".into(),
+        reply_to: None,
+        quote: None,
+        files: Vec::new(),
+    };
+
+    gateway.push(message.clone());
+    let received = gateway.poll(Some("cursor-previo")).await.unwrap();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].cursor, "1");
+    assert_eq!(received[0].item, Some(message));
+
+    let outbound = Outbound::plain("respuesta ficticia");
+    let sent = gateway
+        .send_reply("!sala:ejemplo.test", "$evento:ejemplo.test", &outbound)
+        .await
+        .unwrap();
+    assert_eq!(sent, "100");
+    assert_eq!(gateway.sends_to("!sala:ejemplo.test"), vec![outbound]);
+}
+
 /// Hub con la pasarela configurada (token en el llavero de memoria) y encendida, sin tareas.
 async fn setup() -> (Arc<Hub>, Arc<FakeGw>) {
     setup_kind(TG).await
@@ -3213,6 +3251,85 @@ async fn socket_gateways_share_reactions_and_single_use_stop_in_threads() {
         worker.abort();
         assert!(worker.await.unwrap_err().is_cancelled());
     }
+}
+
+#[tokio::test]
+async fn telegram_fake_maps_received_running_done_failed_and_stopped() {
+    let (hub, gw) = setup().await;
+    pair_me(&hub);
+    let pair = hub.db(|s| s.gateway_chat(TG, ME)).unwrap().unwrap();
+    let worker = hub.start_gateway_progress(gw.clone());
+    let outcomes = [
+        (
+            "31",
+            TurnReaction::Done,
+            super::super::TurnStatus::Done {
+                text: "listo".into(),
+            },
+        ),
+        (
+            "32",
+            TurnReaction::Failed,
+            super::super::TurnStatus::Failed {
+                error: "ficticio".into(),
+            },
+        ),
+        (
+            "33",
+            TurnReaction::Stopped,
+            super::super::TurnStatus::Cancelled,
+        ),
+    ];
+
+    for (message_ref, outcome, terminal) in outcomes {
+        let id = hub.new_turn(hub.test_front().id);
+        hub.track_gateway_progress(TG, &pair, None, message_ref, &[id]);
+        wait_for("reacción de recibido", || {
+            gw.ops()
+                .contains(&Op::Reaction {
+                    chat: ME.into(),
+                    r: message_ref.into(),
+                    state: TurnReaction::Received,
+                    remove: false,
+                })
+                .then_some(())
+        })
+        .await;
+        wait_for("panel de parada", || {
+            gw.sends_to(ME)
+                .last()
+                .filter(|out| out.text == "Turno en curso o en cola.")
+                .cloned()
+        })
+        .await;
+        hub.set_turn(id, super::super::TurnStatus::Running);
+        wait_for("reacción de en curso", || {
+            gw.ops()
+                .contains(&Op::Reaction {
+                    chat: ME.into(),
+                    r: message_ref.into(),
+                    state: TurnReaction::Thinking,
+                    remove: false,
+                })
+                .then_some(())
+        })
+        .await;
+        hub.set_turn(id, terminal);
+        wait_for("reacción terminal", || {
+            gw.ops()
+                .contains(&Op::Reaction {
+                    chat: ME.into(),
+                    r: message_ref.into(),
+                    state: outcome,
+                    remove: false,
+                })
+                .then_some(())
+        })
+        .await;
+    }
+
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
 }
 
 async fn check_signed_approvals(kind: GatewayKind) {

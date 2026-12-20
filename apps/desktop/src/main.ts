@@ -15,6 +15,7 @@ import {
   windowLabel,
 } from './lib/transport';
 import { initSkin } from './lib/skin';
+import { initI18n, language, t } from './lib/i18n';
 import { connectOmarchy } from './lib/omarchyBridge';
 import { afterStartupFrame, renderStartup } from './lib/startup';
 
@@ -29,6 +30,7 @@ document.documentElement.classList.toggle('web', web);
 // La misma página sirve a la ventana principal y al chat rápido (#94), que es otra ventana.
 const quick = windowLabel() === 'rapido';
 initSkin();
+initI18n();
 connectOmarchy();
 document.documentElement.classList.toggle('quick', quick);
 const target = document.getElementById('app')!;
@@ -54,8 +56,9 @@ void afterStartupFrame().then(async (reason) => {
 }).catch(() => {
   const status = target.querySelector('[role="status"]');
   if (status) {
-    status.textContent = web
-      ? 'No se pudo abrir omaBOT. Abre de nuevo el enlace que muestra «omabot web».'
-      : 'No se pudo abrir omaBOT. Cierra la ventana y vuelve a intentarlo.';
+    let activeLanguage: 'es' | 'en' = 'es';
+    const unsubscribe = language.subscribe((value) => { activeLanguage = value; });
+    unsubscribe();
+    status.textContent = t(web ? 'startup.error.web' : 'startup.error.desktop', {}, activeLanguage);
   }
 });

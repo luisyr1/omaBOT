@@ -112,6 +112,11 @@ simulados utiliza el llavero en memoria que configura `scripts/check.sh`.
 
 Los tests de Rust simulan HTTP y WebSocket. La lista anterior es el protocolo
 para verificar contra servicios reales, no evidencia de que se haya ejecutado.
+Además, el contrato común tiene un doble determinista en memoria que ejercita
+eventos con menciones, dos canales e hilos independientes, y una desconexión
+seguida de recepción. Ese doble no abre conexiones ni acredita el comportamiento
+de Slack o Discord; la matriz manual sigue pendiente hasta ejecutarla en espacios
+de prueba.
 
 ## Límites de entrega
 

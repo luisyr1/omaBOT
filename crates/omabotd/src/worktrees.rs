@@ -33,6 +33,10 @@ pub const CACHE_DIRS: &[&str] = &["target", "node_modules"];
 const CACHE_DEPTH: usize = 3;
 /// Largo máximo del slug del título en el nombre de la rama.
 const MAX_SLUG: usize = 40;
+/// Commits que puede llevar `origin/main` por delante del punto en que la base de una tarea
+/// nueva se separa de ella (#1320). Más atrás, el worktree no se crea: la rama nacería de un
+/// código ya muy distinto y la primera integración traería cientos de ficheros.
+pub const MAX_BASE_BEHIND: u32 = 500;
 
 /// Worktree listo para una tarea.
 #[derive(Debug, Clone, Serialize)]
@@ -163,6 +167,78 @@ pub(crate) fn validate_origin_base(repo: &Path, base: Option<&str>) -> Result<()
             String::from_utf8_lossy(&output.stderr).trim()
         ))
     }
+}
+
+/// Comprueba que el commit `base_sha` en que nacería una tarea parte de un `origin/main`
+/// reciente (#1320): debe compartir historia con `origin/main` y separarse de ella como mucho
+/// `max_behind` commits atrás. Sin remoto `origin` no hay con qué comparar y se acepta; con
+/// `origin` configurado pero sin `origin/main` legible se rechaza, porque no se puede
+/// comprobar. `base` es la base tal como se pidió, para el mensaje.
+pub(crate) fn check_base_freshness(
+    repo: &Path,
+    base: &str,
+    base_sha: &str,
+    max_behind: u32,
+) -> Result<(), String> {
+    const REFERENCE: &str = "refs/remotes/origin/main";
+    let mut remotes = git(repo);
+    remotes.arg("remote");
+    if !run(remotes)?.lines().any(|remote| remote == "origin") {
+        return Ok(());
+    }
+    let mut c = git(repo);
+    c.args(["rev-parse", "--verify", "--quiet"])
+        .arg(format!("{REFERENCE}^{{commit}}"));
+    let out = c
+        .output()
+        .map_err(|e| format!("no se pudo leer origin/main: {e}"))?;
+    if !out.status.success() {
+        let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let detail = if detail.is_empty() {
+            "no existe o no apunta a un commit".to_owned()
+        } else {
+            detail
+        };
+        return Err(format!(
+            "origin está configurado pero no se puede leer origin/main ({detail}): no se \
+             crea el worktree sin comprobar la base. Actualiza la copia principal con \
+             `git fetch origin main`"
+        ));
+    }
+    let main = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let short = &base_sha[..base_sha.len().min(12)];
+    let mut c = git(repo);
+    c.args(["merge-base", base_sha, &main]);
+    let out = c
+        .output()
+        .map_err(|e| format!("no se pudo comparar la base con origin/main: {e}"))?;
+    if !out.status.success() {
+        if out.status.code() == Some(1) && out.stderr.is_empty() {
+            return Err(format!(
+                "la base «{base}» ({short}) no comparte historia con origin/main: no se crea el \
+                 worktree. Usa origin/main como base"
+            ));
+        }
+        return Err(format!(
+            "no se pudo comparar la base con origin/main: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let fork = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let mut c = git(repo);
+    c.args(["rev-list", "--count"])
+        .arg(format!("{fork}..{main}"));
+    let behind: u32 = run(c)?
+        .parse()
+        .map_err(|e| format!("no se pudo contar la distancia a origin/main: {e}"))?;
+    if behind > max_behind {
+        return Err(format!(
+            "la base «{base}» ({short}) se separa de origin/main {behind} commits atrás (máximo \
+             {max_behind}): no se crea el worktree desde una base tan antigua. Usa origin/main \
+             como base o actualiza la copia principal"
+        ));
+    }
+    Ok(())
 }
 
 /// Directorios administrativos canónicos de una copia de Git.
@@ -388,6 +464,10 @@ pub fn create_with<S: AsRef<str>>(
     c.args(["rev-parse", "--verify", "--quiet"])
         .arg(format!("refs/heads/{branch}"));
     let exists = run(c).is_ok();
+    if !exists {
+        // La rama nueva saldría de `base_sha`: no desde una base ajena o muy atrasada (#1320).
+        check_base_freshness(&repo, base, &base_sha, MAX_BASE_BEHIND)?;
+    }
     let mut c = git(&repo);
     c.args(["worktree", "add", "--quiet"]);
     if exists {
@@ -1035,6 +1115,135 @@ pub(crate) mod tests {
             validate_origin_base(repo.path(), Some("feature/bad\n\u{1b}[31m")),
             Err("el nombre de la base solicitada no es válido".into())
         );
+    }
+
+    /// `repo` con un remoto `origin` desnudo al que se ha empujado `main`.
+    fn with_origin(repo: &Repo) -> tempfile::TempDir {
+        let remote = tempfile::tempdir().unwrap();
+        git_in(remote.path(), &["init", "-q", "--bare"]);
+        repo.git(&["remote", "add", "origin", remote.path().to_str().unwrap()]);
+        repo.git(&["push", "-q", "origin", "main"]);
+        remote
+    }
+
+    fn empty_commits(repo: &Repo, n: usize) {
+        for i in 0..n {
+            repo.git(&["commit", "-q", "--allow-empty", "-m", &format!("paso {i}")]);
+        }
+    }
+
+    #[test]
+    fn base_far_behind_origin_main_is_rejected() {
+        // Caso de #1320: la tarea nació en 768d75c, 2373 commits por detrás de origin/main,
+        // sin aviso. Aquí, a escala: la base antigua queda 4 commits atrás con un máximo de 3.
+        let repo = Repo::new();
+        let _remote = with_origin(&repo);
+        let old = repo.git(&["rev-parse", "HEAD"]);
+        empty_commits(&repo, 3);
+        repo.git(&["push", "-q", "origin", "main"]);
+        // En el límite todavía vale.
+        assert_eq!(check_base_freshness(repo.path(), "x", &old, 3), Ok(()));
+        empty_commits(&repo, 1);
+        repo.git(&["push", "-q", "origin", "main"]);
+        let e = check_base_freshness(repo.path(), &old[..7], &old, 3).unwrap_err();
+        assert_eq!(
+            e,
+            format!(
+                "la base «{}» ({}) se separa de origin/main 4 commits atrás (máximo 3): no se \
+                 crea el worktree desde una base tan antigua. Usa origin/main como base o \
+                 actualiza la copia principal",
+                &old[..7],
+                &old[..12]
+            )
+        );
+        // El propio origin/main y una base por delante (commits locales) valen.
+        let head = repo.git(&["rev-parse", "HEAD"]);
+        assert_eq!(check_base_freshness(repo.path(), "main", &head, 3), Ok(()));
+        empty_commits(&repo, 2);
+        let ahead = repo.git(&["rev-parse", "HEAD"]);
+        assert_eq!(check_base_freshness(repo.path(), "HEAD", &ahead, 0), Ok(()));
+        // Una rama que sale de un origin/main reciente, aunque no sea ancestro, también.
+        repo.git(&["checkout", "-q", "-b", "feature", &head]);
+        empty_commits(&repo, 1);
+        let feature = repo.git(&["rev-parse", "HEAD"]);
+        assert_eq!(
+            check_base_freshness(repo.path(), "feature", &feature, 0),
+            Ok(())
+        );
+        // Pedido como SHA explícito, ni siquiera pasa la validación de task_start.
+        assert!(validate_origin_base(repo.path(), Some(&old[..7])).is_err());
+    }
+
+    #[test]
+    fn base_without_history_in_origin_main_creates_no_worktree() {
+        let repo = Repo::new();
+        let _remote = with_origin(&repo);
+        repo.git(&["checkout", "-q", "--orphan", "ajena"]);
+        repo.git(&["commit", "-q", "-m", "otra historia"]);
+        let alien = repo.git(&["rev-parse", "HEAD"]);
+        repo.git(&["checkout", "-q", "main"]);
+        let root = tempfile::tempdir().unwrap();
+        let task = TaskId::now_v7();
+        let e = create(root.path(), repo.path(), task, "Ajena", Some(&alien)).unwrap_err();
+        assert_eq!(
+            e,
+            format!(
+                "la base «{alien}» ({}) no comparte historia con origin/main: no se crea el \
+                 worktree. Usa origin/main como base",
+                &alien[..12]
+            )
+        );
+        assert!(!root.path().join(task.to_string()).exists());
+        assert!(
+            repo.git(&["branch", "--list", &branch_name(task, "Ajena")])
+                .is_empty()
+        );
+        // Con la base al día, la misma tarea se crea sin problema.
+        let wt = create(root.path(), repo.path(), task, "Ajena", Some("origin/main")).unwrap();
+        assert_eq!(wt.base_sha, repo.git(&["rev-parse", "origin/main"]));
+    }
+
+    #[test]
+    fn base_freshness_is_not_checked_without_origin_main() {
+        let repo = Repo::new();
+        let old = repo.git(&["rev-parse", "HEAD"]);
+        empty_commits(&repo, 2);
+        assert_eq!(check_base_freshness(repo.path(), "x", &old, 0), Ok(()));
+    }
+
+    #[test]
+    fn base_is_rejected_when_origin_has_no_main_tracking_ref() {
+        // `origin` configurado pero sin `origin/main` (copia sin actualizar): no se acepta a
+        // ciegas ni se crea rama ni worktree.
+        let repo = Repo::new();
+        let remote = tempfile::tempdir().unwrap();
+        git_in(remote.path(), &["init", "-q", "--bare"]);
+        repo.git(&["remote", "add", "origin", remote.path().to_str().unwrap()]);
+        let head = repo.git(&["rev-parse", "HEAD"]);
+        let expected = "origin está configurado pero no se puede leer origin/main (no existe \
+                        o no apunta a un commit): no se crea el worktree sin comprobar la base. \
+                        Actualiza la copia principal con `git fetch origin main`";
+        let assert_rejected = |title: &str| {
+            let e = check_base_freshness(repo.path(), "HEAD", &head, 10).unwrap_err();
+            assert_eq!(e, expected);
+            let root = tempfile::tempdir().unwrap();
+            let task = TaskId::now_v7();
+            assert_eq!(
+                create(root.path(), repo.path(), task, title, None).unwrap_err(),
+                expected
+            );
+            assert!(!root.path().join(task.to_string()).exists());
+            assert!(
+                repo.git(&["branch", "--list", &branch_name(task, title)])
+                    .is_empty()
+            );
+        };
+        assert_rejected("Sin ref");
+        // Referencia rota: apunta a un objeto que no existe. Tampoco se da por buena.
+        let refs = repo.path().join(".git/refs/remotes/origin");
+        std::fs::create_dir_all(&refs).unwrap();
+        std::fs::write(refs.join("main"), format!("{}\n", "deadbeef".repeat(5))).unwrap();
+        assert_rejected("Ref rota");
     }
 
     #[test]

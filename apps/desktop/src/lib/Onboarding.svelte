@@ -558,6 +558,7 @@
       {:else if !candidates.length}
         {#if recheckStatus}<p role="status">{recheckStatus}</p>{/if}
         <p>No hay datos del catálogo de motores: no se encontró ningún motor. Esto no significa que falte iniciar sesión: cuando un motor sí aparece como «Falta iniciar sesión», abre «Cómo iniciar sesión» en su tarjeta, ejecuta la orden y vuelve a comprobar.</p>
+        <p>Si no tienes ningún motor instalado, sigue las instrucciones de instalación de su proveedor. omaBOT no instala motores por su cuenta. Después vuelve aquí y pulsa «Volver a comprobar».</p>
         <p>Puedes pulsar «Saltar» para abrir el chat con Coordi sin cambiar el motor. Retoma la guía en Ajustes → General → Retomar la guía; para configurar la IA directamente, ve a Ajustes → Motores → Modelos.</p>
         <p>Para preparar el primer equipo, ve a Ajustes → Bots y permisos → Preparar el equipo.</p>
       {/if}

@@ -125,6 +125,7 @@ impl ForgeState {
                 checks: None,
                 skipped_names: None,
                 skipped_names_truncated: None,
+                test_report: None,
                 updated_at: None,
                 behind: None,
             },
@@ -198,6 +199,8 @@ impl ForgeFactory for FakeForges {
 pub fn issue(number: u64, labels: &[&str], body: &str, state: ResourceState) -> Issue {
     Issue {
         number,
+        revision: None,
+        content_version: None,
         title: format!("Issue {number}"),
         body: Some(body.into()),
         state,

@@ -5,7 +5,8 @@
 //! - solo se trabaja en el worktree de la tarea y en su rama, que tiene que ser `bot/…`,
 //!   la actual del worktree y distinta de la base y de `main`/`master`;
 //! - el push va a `origin` con un refspec explícito `rama:rama`, **nunca** con `--force` ni
-//!   `+`: si la rama remota ha divergido, git lo rechaza y el bot tiene que integrarla;
+//!   `+`: si la rama remota ha divergido, git lo rechaza y el bot la integra con
+//!   `task_sync_base` (avance rápido o fusión confirmada en local, #1265);
 //! - las credenciales son las de git del sistema (su *credential helper*). Si hay token de
 //!   forja y `origin` es HTTPS en el mismo servidor, se ofrece además con un `GIT_ASKPASS`
 //!   temporal que lo lee del entorno del proceso: el token no va en la URL, ni en disco, ni
@@ -182,17 +183,46 @@ pub fn bot_identity(bot: &str) -> (String, String) {
     )
 }
 
-/// Resultado local de integrar la base. No se crea ningún commit ni se empuja.
+/// Resultado local de sincronizar la rama de la tarea. Nunca se empuja.
+///
+/// Primero se pone al día con su propia rama en `origin` ([`RemoteSync`], #1265) y después
+/// se integra la base sin confirmar (`merge_pending`). Si la rama remota deja conflictos, la
+/// base no se toca: `merge_pending` y `conflicts` son los de esa fusión.
 #[derive(Debug, Serialize)]
 pub struct BaseSync {
     pub base: String,
+    pub remote: RemoteSync,
     pub merge_pending: bool,
     pub conflicts: Vec<String>,
+}
+
+/// Cómo ha quedado la rama local de la tarea respecto a la suya en `origin` (#1265).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RemoteSync {
+    /// `origin` aún no tiene la rama de la tarea.
+    Unpublished,
+    /// La rama local ya incluye la remota.
+    UpToDate,
+    /// La rama local avanzó hasta la remota sin commit nuevo.
+    FastForward { head: String },
+    /// Las dos habían divergido: fusión confirmada en local, sin empujar.
+    Merged { commit: String },
+    /// Fusión con la remota en curso, con estos ficheros en conflicto.
+    Conflicts { files: Vec<String> },
+}
+
+/// Quién firma el commit de fusión que crea [`sync_base`].
+pub struct SyncAuthor<'a> {
+    pub issue: Option<u64>,
+    pub bot: &'a str,
+    pub engine: &'a str,
 }
 
 pub fn sync_base(
     dir: &Path,
     branch: &str,
+    author: &SyncAuthor<'_>,
     credential: Option<&Credential>,
 ) -> Result<BaseSync, String> {
     let base = check_task_branch(dir, branch)?.ok_or("la tarea no tiene rama base registrada")?;
@@ -223,8 +253,43 @@ pub fn sync_base(
         );
     }
     let askpass = askpass_for(dir, credential)?;
+    let remote = sync_remote_branch(dir, branch, author, askpass.as_ref())?;
+    if let RemoteSync::Conflicts { files } = &remote {
+        return Ok(BaseSync {
+            base,
+            merge_pending: true,
+            conflicts: files.clone(),
+            remote,
+        });
+    }
+    fetch_ref(dir, &source, &target, askpass.as_ref())
+        .map_err(|e| format!("no se pudo traer la base: {e}"))?;
+    check_task_branch(dir, branch)?;
+    let before = rev_parse(dir, "HEAD")?;
+    let base_sha = rev_parse(dir, &target)?;
+    let mut c = merge_command(dir, branch, &["--no-ff", "--no-commit"], &base_sha);
+    // Git exige identidad aunque todavía no vaya a crear un commit.
+    set_identity(&mut c, "omaBOT");
+    let merged = run_heavy(c, "git-merge");
+    let (merge_pending, conflicts) = settle_base_merge(dir, &before, &base_sha, merged)
+        .map_err(|e| format!("no se pudo integrar la base: {e}"))?;
+    Ok(BaseSync {
+        base,
+        remote,
+        merge_pending,
+        conflicts,
+    })
+}
+
+/// `git fetch` de una sola referencia, sin `+`: si la remota se reescribió, falla.
+fn fetch_ref(
+    dir: &Path,
+    source: &str,
+    target: &str,
+    askpass: Option<&Askpass>,
+) -> Result<String, String> {
     let mut c = git(dir);
-    // El refmap vacío desactiva los refspecs configurados: solo se actualiza esta base.
+    // El refmap vacío desactiva los refspecs configurados: solo se actualiza esta referencia.
     c.args([
         "fetch",
         "--no-tags",
@@ -236,11 +301,14 @@ pub fn sync_base(
         REMOTE,
         &format!("{source}:{target}"),
     ]);
-    if let Some(a) = &askpass {
+    if let Some(a) = askpass {
         a.apply(&mut c);
     }
-    run_heavy(c, "git-fetch").map_err(|e| format!("no se pudo traer la base: {e}"))?;
-    check_task_branch(dir, branch)?;
+    run_heavy(c, "git-fetch")
+}
+
+/// `git merge` endurecido: sin opciones de la rama, rerere ni autostash.
+fn merge_command(dir: &Path, branch: &str, mode: &[&str], rev: &str) -> Command {
     let mut c = git(dir);
     c.args([
         "-c",
@@ -250,33 +318,307 @@ pub fn sync_base(
         "-c",
         "merge.autoStash=false",
         "merge",
-        "--no-ff",
+    ]);
+    c.args(mode);
+    c.args([
         "--no-squash",
-        "--no-commit",
         "--no-edit",
         "--no-autostash",
         "--no-verify-signatures",
         "--strategy=ort",
         "--",
-        &target,
+        rev,
     ]);
-    // Git exige identidad aunque todavía no vaya a crear un commit.
-    set_identity(&mut c, "omaBOT");
+    c
+}
+
+/// Pone la rama de la tarea al día con su copia en `origin` (#1265): otro intento, otra
+/// sesión o una persona pueden haberla empujado y entonces el push del bot se rechaza. Sin
+/// `--force` ni rebase: avance rápido si la local no tiene nada propio y, si han divergido,
+/// fusión confirmada en local con la validación de #1331. Ante cualquier salida inesperada
+/// el worktree vuelve a como estaba.
+fn sync_remote_branch(
+    dir: &Path,
+    branch: &str,
+    author: &SyncAuthor<'_>,
+    askpass: Option<&Askpass>,
+) -> Result<RemoteSync, String> {
+    let source = format!("refs/heads/{branch}");
+    let target = format!("refs/remotes/{REMOTE}/{branch}");
+    let mut c = git(dir);
+    c.args(["ls-remote", "--heads", REMOTE, &source]);
+    if let Some(a) = askpass {
+        a.apply(&mut c);
+    }
+    let listed = run_heavy(c, "git-ls-remote")
+        .map_err(|e| format!("no se pudo consultar la rama de la tarea en {REMOTE}: {e}"))?;
+    if listed.is_empty() {
+        return Ok(RemoteSync::Unpublished);
+    }
+    fetch_ref(dir, &source, &target, askpass).map_err(|e| {
+        format!("no se pudo traer {REMOTE}/{branch} (¿se ha reescrito su historia?): {e}")
+    })?;
+    check_task_branch(dir, branch)?;
+    let before = rev_parse(dir, "HEAD")?;
+    let remote = rev_parse(dir, &target)?;
+    if is_ancestor(dir, &remote, &before)? {
+        return Ok(RemoteSync::UpToDate);
+    }
+    if is_ancestor(dir, &before, &remote)? {
+        let c = merge_command(dir, branch, &["--ff-only"], &remote);
+        let merged = run_heavy(c, "git-merge");
+        let checked = merged
+            .map_err(|e| format!("no se pudo avanzar hasta {REMOTE}/{branch}: {e}"))
+            .and_then(|_| {
+                if rev_parse(dir, "HEAD")? != remote || git_state(dir, "MERGE_HEAD")? {
+                    return Err(format!("la rama no quedó en {REMOTE}/{branch}"));
+                }
+                ensure_clean(dir, &format!("tras avanzar hasta {REMOTE}/{branch}"))
+            });
+        if let Err(e) = checked {
+            return Err(undo(dir, &before, e));
+        }
+        return Ok(RemoteSync::FastForward { head: remote });
+    }
+    let mut c = merge_command(dir, branch, &["--no-ff", "--no-commit"], &remote);
+    set_identity(&mut c, author.bot);
     let merged = run_heavy(c, "git-merge");
+    let message = format!("Integra {REMOTE}/{branch} en la rama local de la tarea");
+    let info = CommitInfo {
+        message: &message,
+        issue: author.issue,
+        bot: author.bot,
+        engine: author.engine,
+    };
+    Ok(match settle_merge(dir, &before, &remote, merged, &info)? {
+        Settled::Conflicts(files) => RemoteSync::Conflicts { files },
+        Settled::Integrated(Some(commit)) => RemoteSync::Merged { commit },
+        Settled::Integrated(None) => RemoteSync::UpToDate,
+    })
+}
+
+/// Tras un push fallido: ¿la rama de la tarea en `origin` tiene commits que `HEAD` no
+/// incluye? No depende del idioma ni de los `hint:` de git. Ante la duda, `false`.
+fn remote_has_foreign_work(dir: &Path, branch: &str, askpass: Option<&Askpass>) -> bool {
+    let mut c = git(dir);
+    c.args([
+        "ls-remote",
+        "--heads",
+        REMOTE,
+        &format!("refs/heads/{branch}"),
+    ]);
+    if let Some(a) = askpass {
+        a.apply(&mut c);
+    }
+    let Ok(listed) = run_heavy(c, "git-ls-remote") else {
+        return false;
+    };
+    let Some(sha) = listed.split_whitespace().next() else {
+        return false;
+    };
+    // Un objeto que no está en local tampoco está en HEAD.
+    !matches!(is_ancestor(dir, sha, "HEAD"), Ok(true))
+}
+
+/// Cómo ha quedado una integración tras [`settle_merge`].
+#[derive(Debug)]
+enum Settled {
+    /// Fusión en curso con estos ficheros en conflicto.
+    Conflicts(Vec<String>),
+    /// Integrada: con el commit de fusión nuevo, o `None` si ya estaba incluida.
+    Integrated(Option<String>),
+}
+
+/// Cierra lo que haya dejado `git merge --no-commit` de `merged` en `before` (#1331). Solo
+/// hay tres salidas válidas: conflictos por resolver, un commit de fusión verificado en
+/// `HEAD` o `merged` ya incluida sin nada preparado. Cualquier otra cosa (un error de git o
+/// un índice con cambios sin fusión en curso, #1320) devuelve el worktree a `before`.
+fn settle_merge(
+    dir: &Path,
+    before: &str,
+    merged_sha: &str,
+    merged: Result<String, String>,
+    info: &CommitInfo<'_>,
+) -> Result<Settled, String> {
+    settle_merge_inner(dir, before, merged_sha, merged, info).map_err(|e| undo(dir, before, e))
+}
+
+fn settle_merge_inner(
+    dir: &Path,
+    before: &str,
+    merged_sha: &str,
+    merged: Result<String, String>,
+    info: &CommitInfo<'_>,
+) -> Result<Settled, String> {
     let merge_pending = git_state(dir, "MERGE_HEAD")?;
     let mut c = git(dir);
     c.args(["diff", "--name-only", "--diff-filter=U"]);
     let conflicts: Vec<_> = run(c)?.lines().map(str::to_owned).collect();
-    if let Err(e) = merged
+    if let Err(e) = merged {
+        if merge_pending && !conflicts.is_empty() {
+            return Ok(Settled::Conflicts(conflicts));
+        }
+        return Err(format!("no se pudo integrar: {e}"));
+    }
+    if !conflicts.is_empty() {
+        return Err(format!(
+            "git dio la integración por buena pero quedan {} fichero(s) en conflicto",
+            conflicts.len()
+        ));
+    }
+    if merge_pending {
+        if rev_parse(dir, "MERGE_HEAD")? != merged_sha {
+            return Err("la fusión en curso no es la esperada".into());
+        }
+        let full = commit_message(info)?;
+        let mut c = git(dir);
+        set_identity(&mut c, info.bot);
+        c.args(["commit", "--quiet", "--no-verify", "-m", &full]);
+        run_heavy(c, "git-commit").map_err(|e| format!("no se pudo confirmar la fusión: {e}"))?;
+        let head = rev_parse(dir, "HEAD")?;
+        let parents =
+            rev_parse(dir, "HEAD^1")? == before && rev_parse(dir, "HEAD^2")? == merged_sha;
+        if !parents || git_state(dir, "MERGE_HEAD")? {
+            return Err("el commit creado no es la fusión esperada".into());
+        }
+        ensure_clean(dir, "tras confirmar la fusión")?;
+        return Ok(Settled::Integrated(Some(head)));
+    }
+    ensure_already_included(dir, before, merged_sha)?;
+    Ok(Settled::Integrated(None))
+}
+
+/// Como [`settle_merge`], pero para la base: la fusión se deja en curso, sin confirmar,
+/// para que el bot pase los controles y la confirme con `task_commit_push`. Salidas
+/// válidas: la fusión de `merged_sha` en curso sobre `before` (con o sin conflictos) o
+/// `merged_sha` ya incluida sin nada preparado. Lo demás devuelve el worktree a `before`.
+/// Devuelve si queda fusión en curso y los ficheros en conflicto.
+fn settle_base_merge(
+    dir: &Path,
+    before: &str,
+    merged_sha: &str,
+    merged: Result<String, String>,
+) -> Result<(bool, Vec<String>), String> {
+    settle_base_merge_inner(dir, before, merged_sha, merged).map_err(|e| undo(dir, before, e))
+}
+
+fn settle_base_merge_inner(
+    dir: &Path,
+    before: &str,
+    merged_sha: &str,
+    merged: Result<String, String>,
+) -> Result<(bool, Vec<String>), String> {
+    let merge_pending = git_state(dir, "MERGE_HEAD")?;
+    let mut c = git(dir);
+    c.args(["diff", "--name-only", "--diff-filter=U"]);
+    let conflicts: Vec<_> = run(c)?.lines().map(str::to_owned).collect();
+    if let Err(e) = &merged
         && (!merge_pending || conflicts.is_empty())
     {
-        return Err(format!("no se pudo integrar la base: {e}"));
+        return Err(e.clone());
     }
-    Ok(BaseSync {
-        base,
-        merge_pending,
-        conflicts,
-    })
+    if merged.is_ok() && !conflicts.is_empty() {
+        return Err(format!(
+            "git dio la integración por buena pero quedan {} fichero(s) en conflicto",
+            conflicts.len()
+        ));
+    }
+    if merge_pending {
+        if rev_parse(dir, "MERGE_HEAD")? != merged_sha {
+            return Err("la fusión en curso no es la esperada".into());
+        }
+        if rev_parse(dir, "HEAD")? != before {
+            return Err("la cabecera cambió durante la fusión".into());
+        }
+        return Ok((true, conflicts));
+    }
+    ensure_already_included(dir, before, merged_sha)?;
+    Ok((false, Vec::new()))
+}
+
+/// Sin fusión en curso, solo vale «ya estaba incluida»: HEAD igual y nada preparado.
+fn ensure_already_included(dir: &Path, before: &str, merged_sha: &str) -> Result<(), String> {
+    let staged = {
+        let mut c = git(dir);
+        c.args(["diff", "--cached", "--name-only", before]);
+        run(c)?.lines().filter(|l| !l.is_empty()).count()
+    };
+    if staged > 0 {
+        return Err(format!(
+            "git dio la integración por buena sin commit de fusión y con {staged} fichero(s) \
+             preparados"
+        ));
+    }
+    if rev_parse(dir, "HEAD")? != before {
+        return Err("la cabecera cambió sin commit de fusión".into());
+    }
+    if !is_ancestor(dir, merged_sha, "HEAD")? {
+        return Err("git no integró los cambios y no dejó una fusión en curso".into());
+    }
+    ensure_clean(dir, "tras integrar")
+}
+
+/// Devuelve el worktree a `before` tras el error `e` y explica cómo ha quedado.
+fn undo(dir: &Path, before: &str, e: String) -> String {
+    match restore_head(dir, before) {
+        Ok(()) => {
+            format!("{e}. Se ha deshecho la integración: el índice y el worktree están como antes")
+        }
+        Err(r) => format!(
+            "{e}. Además, no se pudo devolver el worktree a {before}: {r}. No confirmes ni \
+             empujes hasta revisarlo"
+        ),
+    }
+}
+
+/// Devuelve rama, índice y ficheros versionados a `head` y quita la fusión en curso.
+/// Antes de integrar el worktree estaba limpio, así que no se pierde trabajo.
+fn restore_head(dir: &Path, head: &str) -> Result<(), String> {
+    let mut c = git(dir);
+    c.args(["reset", "--hard", "--quiet", head]);
+    run_heavy(c, "git-reset")?;
+    if rev_parse(dir, "HEAD")? != head || git_state(dir, "MERGE_HEAD")? {
+        return Err("la cabecera o la fusión en curso no se restauraron".into());
+    }
+    ensure_clean(dir, "tras restaurar")
+}
+
+fn ensure_clean(dir: &Path, when: &str) -> Result<(), String> {
+    let mut c = git(dir);
+    c.args(["status", "--porcelain"]);
+    let dirty = run(c)?.lines().filter(|l| !l.is_empty()).count();
+    if dirty > 0 {
+        return Err(format!("quedan {dirty} fichero(s) con cambios {when}"));
+    }
+    Ok(())
+}
+
+fn rev_parse(dir: &Path, rev: &str) -> Result<String, String> {
+    let mut c = git(dir);
+    c.args([
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        &format!("{rev}^{{commit}}"),
+    ]);
+    run(c).map_err(|_| format!("no se pudo resolver {rev}"))
+}
+
+/// ¿`ancestor` está en la historia de `rev`? Distingue «no» (código 1) de un error de git.
+fn is_ancestor(dir: &Path, ancestor: &str, rev: &str) -> Result<bool, String> {
+    let mut c = git(dir);
+    c.args(["merge-base", "--is-ancestor", ancestor, rev]);
+    let out = c
+        .output()
+        .map_err(|e| format!("no se pudo ejecutar git: {e}"))?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(format!(
+            "no se pudo comparar {ancestor} con {rev}: {}",
+            tail(String::from_utf8_lossy(&out.stderr).trim(), 500)
+        )),
+    }
 }
 
 fn git_state(dir: &Path, name: &str) -> Result<bool, String> {
@@ -421,7 +763,21 @@ pub fn commit_and_push(
     if let Some(a) = &askpass {
         a.apply(&mut c);
     }
-    run_heavy(c, "git-push").map_err(|e| format!("git push falló: {e}"))?;
+    run_heavy(c, "git-push").map_err(|e| {
+        if e.contains("rejected")
+            || e.contains("non-fast-forward")
+            || remote_has_foreign_work(dir, branch, askpass.as_ref())
+        {
+            // #1265: la rama remota avanzó; el commit local se conserva.
+            format!(
+                "git push rechazado: {REMOTE}/{branch} tiene commits que tu rama no incluye. Tu \
+                 commit sigue en local: usa task_sync_base para ponerte al día (sin rebase ni \
+                 force), pasa los controles y vuelve a task_commit_push. Detalle: {e}"
+            )
+        } else {
+            format!("git push falló: {e}")
+        }
+    })?;
 
     let mut c = git(dir);
     c.args(["rev-parse", "HEAD"]);
@@ -1007,7 +1363,10 @@ pub(crate) mod tests {
         git_in(other.path(), &["push", "-q", "origin", branch]);
         std::fs::write(wt.join("hola.txt"), "hola de nuevo\n").unwrap();
         let e = commit_and_push(wt, branch, &info("Más"), None).unwrap_err();
-        assert!(e.contains("git push falló"), "{e}");
+        assert!(
+            e.contains("git push rechazado") && e.contains("task_sync_base"),
+            "{e}"
+        );
         assert_ne!(
             git_in(remote, &["rev-parse", branch]),
             git_in(wt, &["rev-parse", "HEAD"])
@@ -1041,25 +1400,27 @@ pub(crate) mod tests {
             (repo, "main"),
             (repo, branch),
         ] {
-            assert!(sync_base(dir, requested, None).is_err());
+            assert!(sync_base(dir, requested, &AUTHOR, None).is_err());
         }
         assert_eq!(git_in(wt, &["rev-parse", "bot/otra"]), original);
         git_in(wt, &["switch", "-q", branch]);
         std::fs::write(wt.join("cambio"), "sin confirmar").unwrap();
         assert!(
-            sync_base(wt, branch, None)
+            sync_base(wt, branch, &AUTHOR, None)
                 .unwrap_err()
                 .contains("sin confirmar")
         );
         std::fs::remove_file(wt.join("cambio")).unwrap();
-        assert!(!sync_base(wt, branch, None).unwrap().merge_pending);
+        let sync = sync_base(wt, branch, &AUTHOR, None).unwrap();
+        assert!(!sync.merge_pending);
+        assert_eq!(sync.remote, RemoteSync::Unpublished);
 
         std::fs::write(repo.join("nuevo"), "base").unwrap();
         git_in(repo, &["add", "nuevo"]);
         git_in(repo, &["commit", "-qm", "Base nueva"]);
         git_in(repo, &["push", "-q", "origin", "main"]);
         let main = git_in(remote, &["rev-parse", "main"]);
-        let sync = sync_base(wt, branch, None).unwrap();
+        let sync = sync_base(wt, branch, &AUTHOR, None).unwrap();
         assert!(sync.merge_pending && sync.conflicts.is_empty());
         assert_eq!(git_in(wt, &["rev-parse", "HEAD"]), original);
         assert_eq!(git_in(wt, &["rev-parse", "MERGE_HEAD"]), main);
@@ -1084,8 +1445,9 @@ pub(crate) mod tests {
         git_in(repo, &["commit", "-qm", "Modifica base"]);
         git_in(repo, &["push", "-q", "origin", "main"]);
 
-        let sync = sync_base(wt, branch, None).unwrap();
+        let sync = sync_base(wt, branch, &AUTHOR, None).unwrap();
         assert!(sync.merge_pending);
+        assert_eq!(sync.remote, RemoteSync::UpToDate);
         assert_eq!(sync.conflicts, ["conflicto"]);
         assert!(
             std::fs::read_to_string(wt.join("conflicto"))
@@ -1098,7 +1460,7 @@ pub(crate) mod tests {
             first.head_sha
         );
         assert!(
-            sync_base(wt, branch, None)
+            sync_base(wt, branch, &AUTHOR, None)
                 .unwrap_err()
                 .contains("en curso")
         );
@@ -1119,6 +1481,222 @@ pub(crate) mod tests {
             message.lines().any(|line| line == "Engine: fake"),
             "{message}"
         );
+    }
+
+    const AUTHOR: SyncAuthor<'static> = SyncAuthor {
+        issue: Some(48),
+        bot: "Pixel",
+        engine: "fake",
+    };
+
+    /// Otra copia (otro intento, otra sesión o una persona) empuja `file` a la rama de la
+    /// tarea en `origin`. Devuelve el SHA remoto nuevo.
+    fn push_from_elsewhere(s: &Setup, file: &str, content: &str) -> String {
+        let branch = s.wt.branch.as_str();
+        let other = tempfile::tempdir().unwrap();
+        git_in(
+            other.path(),
+            &[
+                "clone",
+                "-q",
+                "-b",
+                branch,
+                &s.remote.path().to_string_lossy(),
+                ".",
+            ],
+        );
+        std::fs::write(other.path().join(file), content).unwrap();
+        git_in(other.path(), &["add", file]);
+        git_in(other.path(), &["commit", "-qm", "Cambio desde otra copia"]);
+        git_in(other.path(), &["push", "-q", "origin", branch]);
+        git_in(s.remote.path(), &["rev-parse", branch])
+    }
+
+    /// Regresión de #1265: la rama remota de la tarea avanza y el worktree, sin trabajo
+    /// propio nuevo, se pone al día por avance rápido.
+    #[test]
+    fn sync_fast_forwards_when_the_task_branch_advanced_remotely() {
+        let s = Setup::new();
+        let (wt, branch) = (&s.wt.path, s.wt.branch.as_str());
+        std::fs::write(wt.join("propio"), "1\n").unwrap();
+        commit_and_push(wt, branch, &info("Primer intento"), None).unwrap();
+        let remote = push_from_elsewhere(&s, "ajeno", "remoto\n");
+
+        let sync = sync_base(wt, branch, &AUTHOR, None).unwrap();
+        assert_eq!(
+            sync.remote,
+            RemoteSync::FastForward {
+                head: remote.clone()
+            }
+        );
+        assert!(!sync.merge_pending && sync.conflicts.is_empty());
+        assert_eq!(git_in(wt, &["rev-parse", "HEAD"]), remote);
+        assert_eq!(
+            std::fs::read_to_string(wt.join("ajeno")).unwrap(),
+            "remoto\n"
+        );
+        assert!(git_in(wt, &["status", "--porcelain"]).is_empty());
+        // Ya al día: una segunda llamada no cambia nada.
+        let again = sync_base(wt, branch, &AUTHOR, None).unwrap();
+        assert_eq!(again.remote, RemoteSync::UpToDate);
+        assert_eq!(git_in(wt, &["rev-parse", "HEAD"]), remote);
+        // Y el trabajo siguiente se empuja sin rechazo.
+        std::fs::write(wt.join("propio"), "2\n").unwrap();
+        let pushed = commit_and_push(wt, branch, &info("Sigue"), None).unwrap();
+        assert_eq!(git_in(wt, &["rev-parse", "HEAD^"]), remote);
+        assert_eq!(
+            git_in(s.remote.path(), &["rev-parse", branch]),
+            pushed.head_sha
+        );
+    }
+
+    /// Regresión de #1265: con commits locales y la remota avanzada, el push se rechaza con
+    /// una pista; task_sync_base confirma la fusión (validada como en #1331) y el siguiente
+    /// push entra sin force.
+    #[test]
+    fn diverged_task_branch_is_merged_and_then_pushes() {
+        let s = Setup::new();
+        let (wt, branch) = (&s.wt.path, s.wt.branch.as_str());
+        std::fs::write(wt.join("propio"), "1\n").unwrap();
+        commit_and_push(wt, branch, &info("Primer intento"), None).unwrap();
+        let remote = push_from_elsewhere(&s, "ajeno", "remoto\n");
+        std::fs::write(wt.join("propio"), "2\n").unwrap();
+        let e = commit_and_push(wt, branch, &info("Trabajo local"), None).unwrap_err();
+        assert!(e.contains("task_sync_base"), "{e}");
+        let local = git_in(wt, &["rev-parse", "HEAD"]);
+        assert_eq!(git_in(s.remote.path(), &["rev-parse", branch]), remote);
+
+        let sync = sync_base(wt, branch, &AUTHOR, None).unwrap();
+        let head = git_in(wt, &["rev-parse", "HEAD"]);
+        assert_eq!(sync.remote, RemoteSync::Merged { commit: head });
+        assert!(!sync.merge_pending && sync.conflicts.is_empty());
+        assert_eq!(git_in(wt, &["rev-parse", "HEAD^1"]), local);
+        assert_eq!(git_in(wt, &["rev-parse", "HEAD^2"]), remote);
+        assert!(!git_state(wt, "MERGE_HEAD").unwrap());
+        assert!(git_in(wt, &["status", "--porcelain"]).is_empty());
+        let message = git_in(wt, &["show", "-s", "--format=%B", "HEAD"]);
+        assert!(message.starts_with("Integra origin/"), "{message}");
+        assert!(message.lines().any(|l| l == "Bot: Pixel"), "{message}");
+
+        let pushed = commit_and_push(wt, branch, &info("Reintento"), None).unwrap();
+        assert_eq!(pushed.commit, None);
+        assert_eq!(
+            git_in(s.remote.path(), &["rev-parse", branch]),
+            pushed.head_sha
+        );
+    }
+
+    /// Con conflictos con la propia rama remota, la base no se integra y la fusión queda en
+    /// curso para resolverla; task_commit_push la confirma y empuja.
+    #[test]
+    fn conflicts_with_the_remote_task_branch_leave_the_base_alone() {
+        let s = Setup::new();
+        let (wt, branch) = (&s.wt.path, s.wt.branch.as_str());
+        let repo = s.repo.path();
+        std::fs::write(wt.join("propio"), "1\n").unwrap();
+        commit_and_push(wt, branch, &info("Primer intento"), None).unwrap();
+        let remote = push_from_elsewhere(&s, "propio", "remoto\n");
+        std::fs::write(wt.join("propio"), "local\n").unwrap();
+        git_in(wt, &["add", "propio"]);
+        git_in(wt, &["commit", "-qm", "Local"]);
+        let local = git_in(wt, &["rev-parse", "HEAD"]);
+        std::fs::write(repo.join("nuevo"), "base").unwrap();
+        git_in(repo, &["add", "nuevo"]);
+        git_in(repo, &["commit", "-qm", "Base nueva"]);
+        git_in(repo, &["push", "-q", "origin", "main"]);
+
+        let sync = sync_base(wt, branch, &AUTHOR, None).unwrap();
+        assert_eq!(
+            sync.remote,
+            RemoteSync::Conflicts {
+                files: vec!["propio".into()]
+            }
+        );
+        assert!(sync.merge_pending);
+        assert_eq!(sync.conflicts, ["propio"]);
+        assert_eq!(git_in(wt, &["rev-parse", "HEAD"]), local);
+        assert_eq!(git_in(wt, &["rev-parse", "MERGE_HEAD"]), remote);
+        assert!(!wt.join("nuevo").exists());
+
+        std::fs::write(wt.join("propio"), "resuelto\n").unwrap();
+        let pushed = commit_and_push(wt, branch, &info("Resuelve"), None).unwrap();
+        assert_eq!(git_in(wt, &["rev-parse", "HEAD^2"]), remote);
+        assert_eq!(
+            git_in(s.remote.path(), &["rev-parse", branch]),
+            pushed.head_sha
+        );
+        // Después ya se puede integrar la base.
+        let sync = sync_base(wt, branch, &AUTHOR, None).unwrap();
+        assert_eq!(sync.remote, RemoteSync::UpToDate);
+        assert!(sync.merge_pending && sync.conflicts.is_empty());
+    }
+
+    /// La validación de #1331 también protege la rama remota: un «éxito» sin commit de
+    /// fusión y con ficheros preparados se deshace.
+    #[test]
+    fn unconfirmed_remote_merge_with_staged_files_is_rolled_back() {
+        let s = Setup::new();
+        let (wt, branch) = (&s.wt.path, s.wt.branch.as_str());
+        std::fs::write(wt.join("propio"), "1\n").unwrap();
+        commit_and_push(wt, branch, &info("Primer intento"), None).unwrap();
+        let remote = push_from_elsewhere(&s, "ajeno", "remoto\n");
+        git_in(
+            wt,
+            &[
+                "fetch",
+                "-q",
+                "origin",
+                &format!("{branch}:refs/remotes/origin/{branch}"),
+            ],
+        );
+        let before = git_in(wt, &["rev-parse", "HEAD"]);
+        git_in(wt, &["merge", "-q", "--squash", &remote]);
+        assert!(!git_in(wt, &["diff", "--cached", "--name-only"]).is_empty());
+
+        let e = settle_merge(wt, &before, &remote, Ok(String::new()), &info("x")).unwrap_err();
+        assert!(
+            e.contains("sin commit de fusión") && e.contains("como antes"),
+            "{e}"
+        );
+        assert_eq!(git_in(wt, &["rev-parse", "HEAD"]), before);
+        assert!(git_in(wt, &["status", "--porcelain"]).is_empty());
+        assert!(!wt.join("ajeno").exists());
+    }
+
+    /// Lo mismo para la base: un «éxito» de git sin fusión en curso, con `HEAD` igual y
+    /// ficheros preparados, se deshace y no deja nada que task_commit_push pueda subir.
+    #[test]
+    fn unconfirmed_base_merge_with_staged_files_is_rolled_back() {
+        let s = Setup::new();
+        let (wt, branch) = (&s.wt.path, s.wt.branch.as_str());
+        let repo = s.repo.path();
+        std::fs::write(wt.join("propio"), "1\n").unwrap();
+        commit_and_push(wt, branch, &info("Primer intento"), None).unwrap();
+        std::fs::write(repo.join("nuevo"), "base").unwrap();
+        git_in(repo, &["add", "nuevo"]);
+        git_in(repo, &["commit", "-qm", "Base nueva"]);
+        git_in(repo, &["push", "-q", "origin", "main"]);
+        git_in(
+            wt,
+            &["fetch", "-q", "origin", "main:refs/remotes/origin/main"],
+        );
+        let base = git_in(wt, &["rev-parse", "refs/remotes/origin/main"]);
+        let before = git_in(wt, &["rev-parse", "HEAD"]);
+        git_in(wt, &["merge", "-q", "--squash", &base]);
+        assert!(!git_state(wt, "MERGE_HEAD").unwrap());
+        assert!(!git_in(wt, &["diff", "--cached", "--name-only"]).is_empty());
+
+        let e = settle_base_merge(wt, &before, &base, Ok(String::new())).unwrap_err();
+        assert!(
+            e.contains("sin commit de fusión") && e.contains("como antes"),
+            "{e}"
+        );
+        assert_eq!(git_in(wt, &["rev-parse", "HEAD"]), before);
+        assert!(git_in(wt, &["status", "--porcelain"]).is_empty());
+        assert!(!wt.join("nuevo").exists());
+        let e = commit_and_push(wt, branch, &info("No debería subir"), None).unwrap_err();
+        assert!(e.contains("no hay cambios"), "{e}");
+        assert_eq!(git_in(s.remote.path(), &["rev-parse", branch]), before);
     }
 
     #[test]

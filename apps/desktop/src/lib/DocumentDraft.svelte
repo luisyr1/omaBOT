@@ -5,15 +5,24 @@
   import {
     acceptAllHunks, acceptHunk, addComment, clearProposal, createDraft, createReviewSender, editDraft, editHunk,
     expectedReplies, extractProposal, isCurrentVersion, loadProposal, markSent, rejectAllHunks, rejectHunk, removeComment,
-    replyForReview, restoreVersion, reviewMessage, saveVersion, type DocumentDraft,
+    replyForReview, reportExportInputs, restoreVersion, reviewMessage, reviewPayloadBytes, saveVersion, draftStorageKey,
+    restoreDraft, type DocumentDraft,
   } from './document-draft';
   import type { ChannelPage } from './types';
 
-  // Borrador solo en memoria, con su historial de versiones: cerrar la revisión lo descarta.
-  // Se puede mandar una copia al chat del canal como mensaje; la página no se publica ni se modifica.
-  let { page, channelId, onclose }: { page: ChannelPage; channelId: string; onclose: () => void } = $props();
+  // El borrador y su historial se guardan en el almacenamiento local de esta conversación.
+  let { page, channelId, botId, onclose }: { page: ChannelPage; channelId: string; botId?: string; onclose: () => void } = $props();
   // Se parte de la página al abrir la revisión; ChannelPages recrea el componente por página.
-  let draft: DocumentDraft = $state(createDraft(untrack(() => page)));
+  const storageKey = draftStorageKey(channelId, untrack(() => page.id));
+  function readLocalDraft(): DocumentDraft {
+    try { return restoreDraft(globalThis.localStorage?.getItem(storageKey) ?? null, untrack(() => page)); }
+    catch { return createDraft(untrack(() => page)); }
+  }
+  let draft: DocumentDraft = $state(readLocalDraft());
+  $effect(() => {
+    try { globalThis.localStorage?.setItem(storageKey, JSON.stringify(draft)); }
+    catch { /* Si el perfil no permite almacenamiento, el borrador sigue disponible mientras la vista está abierta. */ }
+  });
   let editor: HTMLTextAreaElement | undefined = $state();
   let note = $state('');
   let notice = $state('');
@@ -35,17 +44,97 @@
     notice = '';
   }
 
-  const sender = createReviewSender(api.sendMessage, () => newClientId());
+  // El canal de origen queda ligado al abrir la página; el editor no puede redirigir el envío.
+  const sender = createReviewSender(api.sendMessage, channelId, () => newClientId());
   let sending = $state(false);
   let sent = $state('');
   let sendError = $state('');
+  let exporting = $state(false);
+  let exportNotice = $state('');
+  let exportError = $state('');
+  let exportedFile: { path: string; format: 'DOCX' | 'PDF' } | null = $state(null);
+  let exportedPair: { docx: string; pdf: string } | null = $state(null);
+
+  async function exportReport(format: 'DOCX' | 'PDF') {
+    if (!botId) return;
+    exporting = true;
+    exportNotice = '';
+    exportError = '';
+    exportedFile = null;
+    exportedPair = null;
+    try {
+      const inputs = reportExportInputs({
+        botId, title: page.title, revision: draft.baseVersion, markdown: draft.markdown,
+        comments: draft.comments,
+      });
+      const result = format === 'DOCX'
+        ? await api.exportOfficeReportDocx(inputs.docx)
+        : await api.exportOfficeReportPdf(inputs.pdf);
+      if (result.file.source === 'workspace') exportedFile = { path: result.file.path, format };
+      exportNotice = `${format} guardado en la Biblioteca: ${result.name}${result.warnings.length ? ` ${result.warnings.join(' ')}` : ''}`;
+    } catch (e) {
+      exportError = `No se ha exportado el ${format}; no se ha guardado un archivo parcial. ${String(e)}`;
+    } finally {
+      exporting = false;
+    }
+  }
+
+  async function exportPairedReport() {
+    if (!botId) return;
+    exporting = true;
+    exportNotice = '';
+    exportError = '';
+    exportedFile = null;
+    exportedPair = null;
+    try {
+      // Ambas peticiones salen de una sola instantánea del borrador y comparten revisión y fuentes.
+      const inputs = reportExportInputs({
+        botId, title: page.title, revision: draft.baseVersion, markdown: draft.markdown,
+        comments: draft.comments,
+      });
+      const docx = await api.exportOfficeReportDocx(inputs.docx);
+      const pdf = await api.exportOfficeReportPdf(inputs.pdf);
+      if (docx.file.source === 'workspace' && pdf.file.source === 'workspace') {
+        exportedPair = { docx: docx.file.path, pdf: pdf.file.path };
+      }
+      const warnings = [...docx.warnings, ...pdf.warnings];
+      exportNotice = `DOCX y PDF de la revisión ${inputs.docx.revision} guardados en la Biblioteca: ${docx.name} y ${pdf.name}${warnings.length ? ` ${warnings.join(' ')}` : ''}`;
+    } catch (e) {
+      exportError = `La pareja DOCX/PDF no se ha completado. Si el primer formato llegó a guardarse, conserva su versión; vuelve a generar ambos desde la revisión actual. ${String(e)}`;
+    } finally {
+      exporting = false;
+    }
+  }
+
+  async function openPairedFile(format: 'DOCX' | 'PDF') {
+    if (!botId || !exportedPair) return;
+    const path = format === 'DOCX' ? exportedPair.docx : exportedPair.pdf;
+    try {
+      await api.openBotLibraryFile(botId, { source: 'workspace', path });
+    } catch (e) {
+      exportError = `El ${format} está guardado, pero no se pudo abrir: ${String(e)}`;
+    }
+  }
+
+  async function openExport() {
+    if (!botId || !exportedFile) return;
+    try {
+      await api.openBotLibraryFile(botId, { source: 'workspace', path: exportedFile.path });
+    } catch (e) {
+      exportError = `El ${exportedFile.format} está guardado, pero no se pudo abrir: ${String(e)}`;
+    }
+  }
 
   async function sendReview() {
     sending = true;
     sent = '';
     sendError = '';
     const markdown = draft.markdown;
-    const result = await sender.send(channelId, reviewMessage(draft, { channelId, pageTitle: page.title }));
+    const context = { channelId, pageTitle: page.title };
+    const result = await sender.send(
+      reviewMessage(draft, context),
+      reviewPayloadBytes(draft, context),
+    );
     sending = sender.sending;
     if (result.ok) {
       draft = saveVersion(markSent(draft, markdown), 'Tras enviar la revisión al chat');
@@ -131,7 +220,7 @@
     <button class="btn" type="button" onclick={onclose}>Cerrar revisión</button>
   </div>
   <p class="hint">
-    Borrador local sobre la versión {draft.baseVersion}. No se guarda: al cerrar se descarta.
+    Borrador local sobre la versión {draft.baseVersion}. Se recupera al volver a abrir esta página en esta conversación.
     «Enviar cambios al chat» manda una copia al chat del canal sin publicar la página.
   </p>
 
@@ -166,10 +255,30 @@
   {/if}
 
   <div class="send">
-    <button class="btn" type="button" onclick={sendReview} disabled={sending} aria-busy={sending}>
+    <button class="btn" type="button" onclick={exportPairedReport} disabled={exporting || !botId} aria-busy={exporting}>
+      {exporting ? 'Exportando…' : 'Exportar revisión a DOCX y PDF'}
+    </button>
+    <button id="send-review-button" class="btn" type="button" onclick={sendReview} disabled={sending} aria-busy={sending}>
       {sending ? 'Enviando…' : sendError ? 'Reintentar envío' : 'Enviar cambios al chat'}
     </button>
   </div>
+  <div class="send">
+    <button class="btn" type="button" onclick={() => exportReport('DOCX')} disabled={exporting || !botId} aria-busy={exporting}>
+      {exporting ? 'Exportando…' : 'Exportar revisión a DOCX'}
+    </button>
+    <button class="btn" type="button" onclick={() => exportReport('PDF')} disabled={exporting || !botId} aria-busy={exporting}>
+      {exporting ? 'Exportando…' : 'Exportar revisión a PDF'}
+    </button>
+    {#if exportedFile}<button class="btn" type="button" onclick={openExport}>Abrir {exportedFile.format}</button>{/if}
+    {#if exportedPair}
+      <button class="btn" type="button" onclick={() => openPairedFile('DOCX')}>Abrir DOCX</button>
+      <button class="btn" type="button" onclick={() => openPairedFile('PDF')}>Abrir PDF</button>
+    {/if}
+  </div>
+  <p class="hint">El DOCX incluye los comentarios de revisión. El PDF se exporta sin comentarios.</p>
+  {#if !botId}<p class="hint">La exportación a la Biblioteca está disponible en canales directos con un bot.</p>{/if}
+  {#if exportNotice}<p role="status">{exportNotice}</p>{/if}
+  {#if exportError}<p role="alert">{exportError}</p>{/if}
   {#if sent}<p role="status">{sent}</p>{/if}
   {#if sendError}<p role="alert">{sendError}</p>{/if}
 

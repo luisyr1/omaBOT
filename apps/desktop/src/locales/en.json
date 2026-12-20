@@ -1,0 +1,15 @@
+{
+  "appearance.title": "Appearance",
+  "appearance.description": "The theme is saved on this client and does not change the layout.",
+  "appearance.skin": "Theme",
+  "appearance.skin.noche": "Night",
+  "appearance.skin.grafito": "Graphite",
+  "appearance.skin.calido": "Warm",
+  "appearance.fontLicenses": "Font licenses:",
+  "language.label": "Interface language",
+  "language.system": "Automatic (system language)",
+  "language.spanish": "Spanish",
+  "language.english": "English",
+  "startup.error.web": "omaBOT could not open. Reopen the link shown by «omabot web».",
+  "startup.error.desktop": "omaBOT could not open. Close the window and try again."
+}

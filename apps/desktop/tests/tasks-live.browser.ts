@@ -208,19 +208,26 @@ test('Tareas: el primer encargo avanza de columna con eventos y sigue a la vista
 
     const resize = async (width: number, height: number) => {
       await command('POST', '/window/rect', { width, height });
-      for (let attempt = 0; attempt < 3; attempt += 1) {
-        const viewport = await execute('return { width: innerWidth, height: innerHeight }');
-        if (Math.abs(viewport.width - width) <= 2 && Math.abs(viewport.height - height) <= 2) break;
-        const outer = await command('GET', '/window/rect');
-        await command('POST', '/window/rect', {
-          width: outer.width + width - viewport.width,
-          height: outer.height + height - viewport.height,
-        });
-      }
+      let nextAdjustment = Date.now();
       await waitUntil(async () => {
         const viewport = await execute('return { width: innerWidth, height: innerHeight }');
-        return Math.abs(viewport.width - width) <= 2 && Math.abs(viewport.height - height) <= 2;
-      });
+        if (Math.abs(viewport.width - width) <= 2 && Math.abs(viewport.height - height) <= 2) return viewport;
+        // ChromeDriver fija el tamaño exterior y puede responder antes de que cambie el viewport.
+        // Corrige sobre la medida actual, con pausa entre intentos, para no acumular ajustes con
+        // una lectura todavía antigua.
+        if (Date.now() >= nextAdjustment) {
+          const outer = await command('GET', '/window/rect');
+          await command('POST', '/window/rect', {
+            width: outer.width + width - viewport.width,
+            height: outer.height + height - viewport.height,
+          });
+          nextAdjustment = Date.now() + 250;
+        }
+        return false;
+      }, driver, async () => ({
+        viewport: await execute('return { width: innerWidth, height: innerHeight }'),
+        window: await command('GET', '/window/rect'),
+      }));
       await executeAsync('const done = arguments[arguments.length - 1]; requestAnimationFrame(() => requestAnimationFrame(() => done(true)));');
     };
 

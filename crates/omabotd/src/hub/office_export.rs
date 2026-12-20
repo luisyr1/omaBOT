@@ -8,11 +8,14 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
-use omabot_proto::{BotId, ErrorCode, LibraryFileRef, MAX_PAGE_MARKDOWN_BYTES, Reply};
+use omabot_proto::{
+    BotId, ErrorCode, LibraryFileRef, MAX_PAGE_MARKDOWN_BYTES, OfficeReportComment, Reply,
+};
 
 use super::{Failure, Hub, bad};
 
 const MAX_DOCX_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PDF_BYTES: usize = 16 * 1024 * 1024;
 const MAX_XLSX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_OFFICE_ARCHIVE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -35,6 +38,10 @@ pub(crate) struct ReportSection {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReportBlock {
     Paragraph(String),
+    ListItem {
+        text: String,
+        ordered: bool,
+    },
     Table {
         headers: Vec<String>,
         rows: Vec<Vec<String>>,
@@ -103,6 +110,22 @@ pub(crate) fn build_report(
             continue;
         }
         if trimmed.starts_with("# ") {
+            continue;
+        }
+        if let Some((text, ordered)) = list_item(trimmed) {
+            let clean = clean_text(
+                text,
+                &definitions,
+                allowed_origins,
+                &mut references,
+                &mut warnings,
+            );
+            if !clean.is_empty() {
+                section.blocks.push(ReportBlock::ListItem {
+                    text: clean,
+                    ordered,
+                });
+            }
             continue;
         }
         if trimmed.starts_with('|') {
@@ -190,6 +213,22 @@ pub(crate) fn build_report(
     }
 }
 
+fn list_item(line: &str) -> Option<(&str, bool)> {
+    if let Some(text) = line
+        .strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))
+        .or_else(|| line.strip_prefix("+ "))
+    {
+        return Some((text, false));
+    }
+    let split = line.find(['.', ')'])?;
+    let (marker, rest) = line.split_at(split);
+    (!marker.is_empty()
+        && marker.chars().all(|ch| ch.is_ascii_digit())
+        && rest[1..].starts_with(' '))
+    .then(|| (&rest[2..], true))
+}
+
 impl Hub {
     pub(super) fn export_csv_xlsx(
         &self,
@@ -249,6 +288,7 @@ impl Hub {
         revision: u32,
         markdown: &str,
         allowed_origins: &[String],
+        comments: &[OfficeReportComment],
     ) -> Result<Reply, Failure> {
         self.active_bot(bot_id)?;
         if title.trim().is_empty() || title.len() > 200 || title.chars().any(char::is_control) {
@@ -266,9 +306,10 @@ impl Hub {
         if allowed_origins.len() > 32 {
             return Err(bad("hay demasiados orígenes permitidos"));
         }
+        validate_review_comments(markdown, comments)?;
         let origins: Vec<_> = allowed_origins.iter().map(String::as_str).collect();
         let report = build_report(title, revision, markdown, &origins);
-        let bytes = docx_bytes(&report).map_err(|_| {
+        let bytes = docx_bytes_with_comments(&report, comments, &origins).map_err(|_| {
             (
                 ErrorCode::Internal,
                 "no se pudo generar el documento DOCX".into(),
@@ -310,26 +351,395 @@ impl Hub {
             warnings,
         })
     }
+
+    pub(super) fn export_office_report_pdf(
+        &self,
+        bot_id: BotId,
+        title: &str,
+        revision: u32,
+        markdown: &str,
+        allowed_origins: &[String],
+    ) -> Result<Reply, Failure> {
+        self.active_bot(bot_id)?;
+        if title.trim().is_empty() || title.len() > 200 || title.chars().any(char::is_control) {
+            return Err(bad("el título del informe no es válido"));
+        }
+        if revision == 0 {
+            return Err(bad("la revisión del informe debe ser mayor que cero"));
+        }
+        if markdown.len() > MAX_PAGE_MARKDOWN_BYTES {
+            return Err((
+                ErrorCode::MessageTooLarge,
+                "el informe supera el tamaño permitido".into(),
+            ));
+        }
+        if allowed_origins.len() > 32 {
+            return Err(bad("hay demasiados orígenes permitidos"));
+        }
+        let origins: Vec<_> = allowed_origins.iter().map(String::as_str).collect();
+        let report = build_report(title, revision, markdown, &origins);
+        let bytes = pdf_bytes(&report).map_err(|_| {
+            (
+                ErrorCode::Internal,
+                "no se pudo generar el documento PDF".into(),
+            )
+        })?;
+        if bytes.len() > MAX_PDF_BYTES {
+            return Err((
+                ErrorCode::MessageTooLarge,
+                "el PDF supera el tamaño permitido".into(),
+            ));
+        }
+        let directory = self.identity.bot_dir(bot_id);
+        let stem = report_stem(&report);
+        let name = save_version(&directory, &stem, "pdf", &bytes).map_err(|_| {
+            (
+                ErrorCode::Internal,
+                "no se pudo guardar la nueva versión PDF".into(),
+            )
+        })?;
+        let mut warnings: Vec<String> = report
+            .warnings
+            .iter()
+            .map(|warning| match warning {
+                Warning::LocalPath => "Se omitió una ruta local.".to_owned(),
+                Warning::PersonalMetadata => {
+                    "Se omitieron metadatos personales o comentarios HTML.".to_owned()
+                }
+                Warning::ExternalResource => {
+                    "Se omitió un recurso externo no permitido.".to_owned()
+                }
+                Warning::DisallowedCitation => {
+                    "Se omitió una cita con origen no permitido.".to_owned()
+                }
+            })
+            .collect();
+        warnings.push(
+            "Se usó la fuente estándar Helvetica del formato PDF; no se incrustó una fuente."
+                .into(),
+        );
+        Ok(Reply::OfficeReportPdfSaved {
+            file: LibraryFileRef::Workspace { path: name.clone() },
+            name,
+            size: bytes.len() as u64,
+            warnings,
+        })
+    }
 }
 
-/// Serializa el informe en un DOCX OOXML mínimo con entradas ZIP `stored`.
-pub(crate) fn docx_bytes(report: &Report) -> io::Result<Vec<u8>> {
-    let mut document = String::from(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
+fn validate_review_comments(
+    markdown: &str,
+    comments: &[OfficeReportComment],
+) -> Result<(), Failure> {
+    if comments.len() > 500 {
+        return Err(bad("hay demasiados comentarios para exportar"));
+    }
+    let visible_markdown = remove_html_comments(markdown, &mut Vec::new());
+    for comment in comments {
+        if comment.stale
+            || comment.quote.trim().is_empty()
+            || comment.note.trim().is_empty()
+            || comment.quote.len() > 16_384
+            || comment.note.len() > 16_384
+            || !contains_occurrence(&visible_markdown, &comment.quote, comment.occurrence)
+        {
+            return Err(bad(
+                "un comentario está desfasado o no conserva su fragmento anclado",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn contains_occurrence(text: &str, quote: &str, occurrence: usize) -> bool {
+    let Some(step) = quote.chars().next().map(char::len_utf8) else {
+        return false;
+    };
+    let mut offset = 0;
+    for seen in 0..=occurrence {
+        let Some(relative) = text[offset..].find(quote) else {
+            return false;
+        };
+        let found = offset + relative;
+        if seen == occurrence {
+            return true;
+        }
+        offset = found + step;
+    }
+    false
+}
+
+fn report_stem(report: &Report) -> String {
+    let revision_suffix = format!(" — revisión {}", report.revision);
+    let title = report
+        .title
+        .strip_suffix(&revision_suffix)
+        .unwrap_or(&report.title);
+    format!("{}-revision-{}", slug(title), report.revision)
+}
+
+fn pdf_display_text(text: &str) -> String {
+    let mut output = String::new();
+    let mut remaining = text;
+    while let Some(open) = remaining.find('[') {
+        let after_open = &remaining[open + 1..];
+        let Some(close) = after_open.find("](") else {
+            output.push_str(&remaining[..open + 1]);
+            remaining = after_open;
+            continue;
+        };
+        let url_start = open + 1 + close + 2;
+        let Some(end) = remaining[url_start..].find(')') else {
+            output.push_str(&remaining[..open + 1]);
+            remaining = after_open;
+            continue;
+        };
+        output.push_str(&remaining[..open]);
+        output.push_str(&remaining[open + 1..open + 1 + close]);
+        remaining = &remaining[url_start + end + 1..];
+    }
+    output.push_str(remaining);
+    output
+}
+
+/// Renderiza texto saneado con la fuente estándar Helvetica del formato PDF.
+pub(crate) fn pdf_bytes(report: &Report) -> io::Result<Vec<u8>> {
+    use printpdf::{
+        BuiltinFont, Mm, Op, PdfDocument, PdfFontHandle, PdfPage, PdfSaveOptions, Pt, TextItem,
+        TextMatrix,
+    };
+
+    let mut document = PdfDocument::new(&report.title);
+    let font = BuiltinFont::Helvetica
+        .get_parsed_font()
+        .ok_or_else(|| invalid_data("no se pudieron cargar las métricas de Helvetica"))?;
+    let printable_width_pt = 174.0 * 72.0 / 25.4;
+    let mut lines = Vec::new();
+    push_wrapped_pdf_lines(
+        &mut lines,
+        &pdf_display_text(&report.title),
+        20.0,
+        &font,
+        printable_width_pt,
     );
-    paragraph(&mut document, &report.title, Some("Title"));
     for section in &report.sections {
         if !section.heading.is_empty() {
-            paragraph(&mut document, &section.heading, Some("Heading1"));
+            push_wrapped_pdf_lines(
+                &mut lines,
+                &pdf_display_text(&section.heading),
+                16.0,
+                &font,
+                printable_width_pt,
+            );
         }
         for block in &section.blocks {
             match block {
-                ReportBlock::Paragraph(text) => paragraph(&mut document, text, None),
+                ReportBlock::Paragraph(text) => {
+                    push_wrapped_pdf_lines(
+                        &mut lines,
+                        &pdf_display_text(text),
+                        11.0,
+                        &font,
+                        printable_width_pt,
+                    );
+                }
+                ReportBlock::ListItem { text, ordered } => {
+                    let marker = if *ordered { "1. " } else { "• " };
+                    push_wrapped_pdf_lines(
+                        &mut lines,
+                        &pdf_display_text(&format!("{marker}{text}")),
+                        11.0,
+                        &font,
+                        printable_width_pt,
+                    );
+                }
+                ReportBlock::Table { headers, rows } => {
+                    push_wrapped_pdf_lines(
+                        &mut lines,
+                        &pdf_display_text(&headers.join("  |  ")),
+                        10.0,
+                        &font,
+                        printable_width_pt,
+                    );
+                    for row in rows {
+                        push_wrapped_pdf_lines(
+                            &mut lines,
+                            &pdf_display_text(&row.join("  |  ")),
+                            10.0,
+                            &font,
+                            printable_width_pt,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if let Some(footer) = &report.footer {
+        push_wrapped_pdf_lines(
+            &mut lines,
+            &pdf_display_text(footer),
+            9.0,
+            &font,
+            printable_width_pt,
+        );
+    }
+    if !report.references.is_empty() {
+        push_wrapped_pdf_lines(&mut lines, "Referencias", 14.0, &font, printable_width_pt);
+        for reference in &report.references {
+            push_wrapped_pdf_lines(
+                &mut lines,
+                &format!("[{}] {}", reference.number, reference.url),
+                9.0,
+                &font,
+                printable_width_pt,
+            );
+        }
+    }
+
+    let mut operations = vec![Op::StartTextSection];
+    let mut cursor_y_mm = 278.0;
+    for (text, size) in lines {
+        let line_height_mm = size * 1.25 * 25.4 / 72.0;
+        if cursor_y_mm - line_height_mm < 18.0 {
+            operations.push(Op::EndTextSection);
+            document
+                .pages
+                .push(PdfPage::new(Mm(210.0), Mm(297.0), operations));
+            operations = vec![Op::StartTextSection];
+            cursor_y_mm = 278.0;
+        }
+        operations.extend([
+            Op::SetTextMatrix {
+                matrix: TextMatrix::Translate(Mm(18.0).into(), Mm(cursor_y_mm).into()),
+            },
+            Op::SetFont {
+                font: PdfFontHandle::Builtin(BuiltinFont::Helvetica),
+                size: Pt(size),
+            },
+            Op::ShowText {
+                items: vec![TextItem::Text(text)],
+            },
+        ]);
+        cursor_y_mm -= line_height_mm;
+    }
+    if operations.len() > 1 {
+        operations.push(Op::EndTextSection);
+        document
+            .pages
+            .push(PdfPage::new(Mm(210.0), Mm(297.0), operations));
+    }
+    Ok(document.save(&PdfSaveOptions::default(), &mut Vec::new()))
+}
+
+fn push_wrapped_pdf_lines(
+    lines: &mut Vec<(String, f32)>,
+    text: &str,
+    font_size: f32,
+    font: &printpdf::ParsedFont,
+    max_width_pt: f32,
+) {
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let candidate = if line.is_empty() {
+            word.to_owned()
+        } else {
+            format!("{line} {word}")
+        };
+        if pdf_text_width(&candidate, font, font_size) <= max_width_pt {
+            line = candidate;
+            continue;
+        }
+        if !line.is_empty() {
+            lines.push((std::mem::take(&mut line), font_size));
+        }
+        for ch in word.chars() {
+            let candidate = format!("{line}{ch}");
+            if !line.is_empty() && pdf_text_width(&candidate, font, font_size) > max_width_pt {
+                lines.push((std::mem::take(&mut line), font_size));
+            }
+            line.push(ch);
+        }
+    }
+    if !line.is_empty() {
+        lines.push((line, font_size));
+    }
+}
+
+fn pdf_text_width(text: &str, font: &printpdf::ParsedFont, font_size: f32) -> f32 {
+    let fallback_gid = font.lookup_glyph_index('?'.into()).unwrap_or_default();
+    let units_per_em = f32::from(font.units_per_em.max(1));
+    text.chars()
+        .map(|ch| {
+            let glyph = font.lookup_glyph_index(ch as u32).unwrap_or(fallback_gid);
+            f32::from(font.get_glyph_width(glyph).unwrap_or(font.units_per_em / 2)) * font_size
+                / units_per_em
+        })
+        .sum()
+}
+
+/// Serializa el informe en un DOCX OOXML mínimo con entradas ZIP `stored`.
+#[cfg(test)]
+pub(crate) fn docx_bytes(report: &Report) -> io::Result<Vec<u8>> {
+    docx_bytes_with_comments(report, &[], &[])
+}
+
+fn docx_bytes_with_comments(
+    report: &Report,
+    comments: &[OfficeReportComment],
+    allowed_origins: &[&str],
+) -> io::Result<Vec<u8>> {
+    let mut document = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>"#,
+    );
+    let mut inline_links = Vec::new();
+    paragraph_inline(
+        &mut document,
+        &report.title,
+        Some("Title"),
+        &mut inline_links,
+        report.references.len() + 3,
+    );
+    for section in &report.sections {
+        if !section.heading.is_empty() {
+            paragraph_inline(
+                &mut document,
+                &section.heading,
+                Some("Heading1"),
+                &mut inline_links,
+                report.references.len() + 3,
+            );
+        }
+        for block in &section.blocks {
+            match block {
+                ReportBlock::Paragraph(text) => paragraph_inline(
+                    &mut document,
+                    text,
+                    None,
+                    &mut inline_links,
+                    report.references.len() + 3,
+                ),
+                ReportBlock::ListItem { text, ordered } => list_paragraph(
+                    &mut document,
+                    text,
+                    *ordered,
+                    &mut inline_links,
+                    report.references.len() + 3,
+                ),
                 ReportBlock::Table { headers, rows } => {
                     document.push_str("<w:tbl><w:tblPr><w:tblBorders><w:top w:val=\"single\"/><w:left w:val=\"single\"/><w:bottom w:val=\"single\"/><w:right w:val=\"single\"/><w:insideH w:val=\"single\"/><w:insideV w:val=\"single\"/></w:tblBorders></w:tblPr>");
-                    table_row(&mut document, headers);
+                    table_row(
+                        &mut document,
+                        headers,
+                        &mut inline_links,
+                        report.references.len() + 3,
+                    );
                     for row in rows {
-                        table_row(&mut document, row);
+                        table_row(
+                            &mut document,
+                            row,
+                            &mut inline_links,
+                            report.references.len() + 3,
+                        );
                     }
                     document.push_str("</w:tbl>");
                 }
@@ -337,7 +747,13 @@ pub(crate) fn docx_bytes(report: &Report) -> io::Result<Vec<u8>> {
         }
     }
     if let Some(footer) = &report.footer {
-        paragraph(&mut document, footer, Some("FooterText"));
+        paragraph_inline(
+            &mut document,
+            footer,
+            Some("FooterText"),
+            &mut inline_links,
+            report.references.len() + 3,
+        );
     }
     if !report.references.is_empty() {
         paragraph(&mut document, "Referencias", Some("Heading1"));
@@ -353,6 +769,34 @@ pub(crate) fn docx_bytes(report: &Report) -> io::Result<Vec<u8>> {
             document.push_str("</w:t></w:r></w:hyperlink></w:p>");
         }
     }
+    if !comments.is_empty() {
+        paragraph(&mut document, "Comentarios de revisión", Some("Heading1"));
+        for (index, comment) in comments.iter().enumerate() {
+            let mut warnings = Vec::new();
+            let quote = clean_text(
+                &comment.quote,
+                &[],
+                allowed_origins,
+                &mut Vec::new(),
+                &mut warnings,
+            );
+            let note = clean_text(
+                &comment.note,
+                &[],
+                allowed_origins,
+                &mut Vec::new(),
+                &mut warnings,
+            );
+            let text = format!(
+                "{}. Sobre el fragmento (aparición {}): «{}»",
+                index + 1,
+                comment.occurrence + 1,
+                quote
+            );
+            paragraph(&mut document, &text, None);
+            paragraph(&mut document, &format!("Comentario: {note}"), None);
+        }
+    }
     document.push_str("<w:sectPr><w:pgSz w:w=\"12240\" w:h=\"15840\"/><w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/></w:sectPr></w:body></w:document>");
 
     let mut rels = String::from(
@@ -365,18 +809,30 @@ pub(crate) fn docx_bytes(report: &Report) -> io::Result<Vec<u8>> {
         xml_attr(&mut rels, &reference.url);
         rels.push_str("\" TargetMode=\"External\"/>");
     }
+    rels.push_str("<Relationship Id=\"rId");
+    rels.push_str(&(report.references.len() + 2).to_string());
+    rels.push_str("\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering\" Target=\"numbering.xml\"/>");
+    for (index, url) in inline_links.iter().enumerate() {
+        rels.push_str("<Relationship Id=\"rId");
+        rels.push_str(&(report.references.len() + 3 + index).to_string());
+        rels.push_str("\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"");
+        xml_attr(&mut rels, url);
+        rels.push_str("\" TargetMode=\"External\"/>");
+    }
     rels.push_str("</Relationships>");
-    let files: [(&str, &[u8]); 5] = [
+    let files: [(&str, &[u8]); 6] = [
         ("[Content_Types].xml", CONTENT_TYPES.as_bytes()),
         ("_rels/.rels", ROOT_RELS.as_bytes()),
         ("word/document.xml", document.as_bytes()),
         ("word/_rels/document.xml.rels", rels.as_bytes()),
         ("word/styles.xml", STYLES.as_bytes()),
+        ("word/numbering.xml", NUMBERING.as_bytes()),
     ];
     stored_zip(&files, "DOCX")
 }
 
-const CONTENT_TYPES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>"#;
+const CONTENT_TYPES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/></Types>"#;
+const NUMBERING: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="0"><w:multiLevelType w:val="singleLevel"/><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="•"/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr></w:lvl></w:abstractNum><w:abstractNum w:abstractNumId="1"><w:multiLevelType w:val="singleLevel"/><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num><w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num></w:numbering>"#;
 const ROOT_RELS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
 const STYLES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:rPr><w:sz w:val="22"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/><w:basedOn w:val="Normal"/><w:rPr><w:b/><w:sz w:val="32"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:keepNext/><w:rPr><w:b/><w:sz w:val="28"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="FooterText"><w:name w:val="Footer Text"/><w:basedOn w:val="Normal"/></w:style></w:styles>"#;
 
@@ -392,12 +848,145 @@ fn paragraph(out: &mut String, text: &str, style: Option<&str>) {
     out.push_str("</w:t></w:r></w:p>");
 }
 
-fn table_row(out: &mut String, cells: &[String]) {
+fn paragraph_inline(
+    out: &mut String,
+    text: &str,
+    style: Option<&str>,
+    links: &mut Vec<String>,
+    first_link_id: usize,
+) {
+    out.push_str("<w:p>");
+    if let Some(style) = style {
+        out.push_str("<w:pPr><w:pStyle w:val=\"");
+        out.push_str(style);
+        out.push_str("\"/></w:pPr>");
+    }
+    inline_runs(out, text, 0, links, first_link_id);
+    out.push_str("</w:p>");
+}
+
+fn list_paragraph(
+    out: &mut String,
+    text: &str,
+    ordered: bool,
+    links: &mut Vec<String>,
+    first_link_id: usize,
+) {
+    let num_id = if ordered { 2 } else { 1 };
+    out.push_str("<w:p><w:pPr><w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"");
+    out.push_str(&num_id.to_string());
+    out.push_str("\"/></w:numPr></w:pPr>");
+    inline_runs(out, text, 0, links, first_link_id);
+    out.push_str("</w:p>");
+}
+
+fn inline_runs(
+    out: &mut String,
+    text: &str,
+    style: u8,
+    links: &mut Vec<String>,
+    first_link_id: usize,
+) {
+    let mut rest = text;
+    while !rest.is_empty() {
+        if rest.starts_with('[')
+            && let Some(close) = rest[1..].find("](")
+            && let Some(end) = rest[close + 3..].find(')')
+        {
+            let label_end = close + 1;
+            let url_start = label_end + 2;
+            let url_end = url_start + end;
+            let link_index = links.len();
+            links.push(rest[url_start..url_end].to_owned());
+            out.push_str("<w:hyperlink r:id=\"rId");
+            out.push_str(&(first_link_id + link_index).to_string());
+            out.push_str("\">");
+            inline_runs(out, &rest[1..label_end], style | 8, links, first_link_id);
+            out.push_str("</w:hyperlink>");
+            rest = &rest[url_end + 1..];
+            continue;
+        }
+
+        let markers = [("**", 1u8), ("__", 1u8), ("*", 2u8), ("_", 2u8), ("`", 4u8)];
+        let mut matched = None;
+        for (marker, bit) in markers {
+            if let Some(inner) = rest.strip_prefix(marker)
+                && let Some(end) = inner.find(marker)
+            {
+                matched = Some((marker, bit, end, inner));
+                break;
+            }
+        }
+        if let Some((marker, bit, end, inner)) = matched {
+            if end > 0 {
+                if marker == "`" {
+                    emit_run(out, &inner[..end], style | bit);
+                } else {
+                    inline_runs(out, &inner[..end], style | bit, links, first_link_id);
+                }
+            }
+            rest = &inner[end + marker.len()..];
+            continue;
+        }
+        let next = rest
+            .char_indices()
+            .skip(1)
+            .find(|(index, ch)| {
+                matches!(ch, '*' | '_' | '`') || (*ch == '[' && has_markdown_link(&rest[*index..]))
+            })
+            .map_or(rest.len(), |(index, _)| index);
+        if next == 0 && rest.starts_with('[') {
+            emit_run(out, "[", style);
+            rest = &rest[1..];
+        } else {
+            emit_run(out, &rest[..next], style);
+            rest = &rest[next..];
+        }
+    }
+}
+
+fn has_markdown_link(text: &str) -> bool {
+    text.starts_with('[')
+        && text
+            .find("](")
+            .and_then(|close| text[close + 2..].find(')'))
+            .is_some()
+}
+
+fn emit_run(out: &mut String, text: &str, style: u8) {
+    if text.is_empty() {
+        return;
+    }
+    out.push_str("<w:r>");
+    if style != 0 {
+        out.push_str("<w:rPr>");
+        if style & 1 != 0 {
+            out.push_str("<w:b/>");
+        }
+        if style & 2 != 0 {
+            out.push_str("<w:i/>");
+        }
+        if style & 4 != 0 {
+            out.push_str(
+                "<w:rFonts w:ascii=\"Consolas\" w:hAnsi=\"Consolas\"/><w:shd w:fill=\"F2F2F2\"/>",
+            );
+        }
+        if style & 8 != 0 {
+            out.push_str("<w:color w:val=\"0563C1\"/><w:u w:val=\"single\"/>");
+        }
+        out.push_str("</w:rPr>");
+    }
+    out.push_str("<w:t xml:space=\"preserve\">");
+    xml_text(out, text);
+    out.push_str("</w:t></w:r>");
+}
+
+fn table_row(out: &mut String, cells: &[String], links: &mut Vec<String>, first_link_id: usize) {
     out.push_str("<w:tr>");
     for cell in cells {
-        out.push_str("<w:tc><w:tcPr><w:tcW w:w=\"0\" w:type=\"auto\"/></w:tcPr><w:p><w:r><w:t xml:space=\"preserve\">");
-        xml_text(out, cell);
-        out.push_str("</w:t></w:r></w:p></w:tc>");
+        out.push_str("<w:tc><w:tcPr><w:tcW w:w=\"0\" w:type=\"auto\"/></w:tcPr>");
+        paragraph_inline(out, cell, None, links, first_link_id);
+        out.push_str("</w:tc>");
     }
     out.push_str("</w:tr>");
 }
@@ -662,7 +1251,11 @@ fn xml_unescape(value: &str) -> String {
 fn slug(title: &str) -> String {
     let mut slug = String::new();
     let mut dash = false;
-    for ch in title.chars().flat_map(char::to_lowercase) {
+    for ch in title
+        .chars()
+        .flat_map(char::to_lowercase)
+        .flat_map(transliterate)
+    {
         if ch.is_ascii_alphanumeric() {
             slug.push(ch);
             dash = false;
@@ -680,6 +1273,24 @@ fn slug(title: &str) -> String {
     } else {
         slug.into()
     }
+}
+
+fn transliterate(ch: char) -> Vec<char> {
+    let replacement = match ch {
+        'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' => "a",
+        'æ' => "ae",
+        'ç' => "c",
+        'é' | 'è' | 'ê' | 'ë' => "e",
+        'í' | 'ì' | 'î' | 'ï' => "i",
+        'ñ' => "n",
+        'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' => "o",
+        'œ' => "oe",
+        'ß' => "ss",
+        'ú' | 'ù' | 'û' | 'ü' => "u",
+        'ý' | 'ÿ' => "y",
+        _ => return vec![ch],
+    };
+    replacement.chars().collect()
 }
 
 fn footnote_definition(line: &str) -> Option<(&str, &str)> {
@@ -775,17 +1386,26 @@ fn clean_text(
             if is_image {
                 warnings.push(Warning::ExternalResource);
             } else {
-                clean.push_str(&clean_text(
+                let label = clean_text(
                     &tail[1..close],
                     definitions,
                     allowed_origins,
                     references,
                     warnings,
-                ));
-                if is_local_url(destination) {
-                    warnings.push(Warning::LocalPath);
+                );
+                if allowed_url(destination, allowed_origins) {
+                    clean.push('[');
+                    clean.push_str(&label);
+                    clean.push_str("](");
+                    clean.push_str(destination);
+                    clean.push(')');
                 } else {
-                    warnings.push(Warning::ExternalResource);
+                    clean.push_str(&label);
+                    warnings.push(if is_local_url(destination) {
+                        Warning::LocalPath
+                    } else {
+                        Warning::ExternalResource
+                    });
                 }
             }
             i += close + 2 + end + 1;
@@ -981,6 +1601,180 @@ fn origin(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stored_entry<'a>(archive: &'a [u8], wanted: &str) -> &'a str {
+        let mut at = 0usize;
+        while archive
+            .get(at..at + 4)
+            .is_some_and(|sig| sig == b"PK\x03\x04")
+        {
+            let size = u32::from_le_bytes(archive[at + 18..at + 22].try_into().unwrap()) as usize;
+            let name_len =
+                u16::from_le_bytes(archive[at + 26..at + 28].try_into().unwrap()) as usize;
+            let extra_len =
+                u16::from_le_bytes(archive[at + 28..at + 30].try_into().unwrap()) as usize;
+            let name_start = at + 30;
+            let data_start = name_start + name_len + extra_len;
+            let data_end = data_start + size;
+            let name = std::str::from_utf8(&archive[name_start..name_start + name_len]).unwrap();
+            if name == wanted {
+                return std::str::from_utf8(&archive[data_start..data_end]).unwrap();
+            }
+            at = data_end;
+        }
+        panic!("no se encontró {wanted} en el DOCX");
+    }
+
+    #[test]
+    fn pdf_wraps_long_paragraph_and_table_cell_without_losing_text() {
+        let long_paragraph = format!("INICIOPARRAFO{}FINPARRAFO", "parrafo-largo".repeat(500));
+        let long_cell = format!("INICIOCELDA{}FINCELDA", "celda-larga".repeat(350));
+        let markdown = format!(
+            "## Resumen\n\n| Concepto | Descripción |\n|---|---|\n| Informe | {long_cell} |\n\n{long_paragraph}"
+        );
+        let report = build_report("Informe de Café", 3, &markdown, &[]);
+        let bytes = pdf_bytes(&report).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"));
+        let pdf = printpdf::PdfDocument::parse(
+            &bytes,
+            &printpdf::PdfParseOptions::default(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let pages = pdf.extract_text();
+        assert!(
+            pages.len() > 1,
+            "el contenido largo debe continuar en otra página"
+        );
+        let extracted = pages.into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let compact: String = extracted.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert!(
+            compact.contains(&long_paragraph),
+            "se truncó el párrafo largo"
+        );
+        assert!(compact.contains(&long_cell), "se truncó la celda larga");
+        let printable_right_edge = 210.0 * 72.0 / 25.4 - 18.0 * 72.0 / 25.4;
+        for page in pdf.extract_text_boxes() {
+            for line in page.lines {
+                assert!(
+                    line.bbox[2] <= printable_right_edge + 1.0,
+                    "línea fuera del margen imprimible: {:?}",
+                    line.bbox
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pdf_includes_allowed_citations_and_footer_notes() {
+        let markdown = "## Resumen\nVentas citadas [^1].\n\n<footer>Nota de revisión: conservar el contexto.</footer>\n\n[^1]: https://ejemplo.test/informe";
+        let report = build_report("Informe de Café", 3, markdown, &["https://ejemplo.test"]);
+        let bytes = pdf_bytes(&report).unwrap();
+        let extracted = printpdf::PdfDocument::parse(
+            &bytes,
+            &printpdf::PdfParseOptions::default(),
+            &mut Vec::new(),
+        )
+        .unwrap()
+        .extract_text()
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
+        assert!(
+            extracted.contains("[1] https://ejemplo.test/informe"),
+            "no se conservó la referencia permitida: {extracted}"
+        );
+        assert!(
+            extracted.contains("Nota de revisión: conservar el contexto."),
+            "no se conservó la nota del informe: {extracted}"
+        );
+    }
+
+    #[test]
+    fn pdf_renders_allowed_markdown_links_as_label_only() {
+        let report = build_report(
+            "Informe",
+            1,
+            "Consulta [el informe](https://ejemplo.test/ayuda).",
+            &["https://ejemplo.test"],
+        );
+        let bytes = pdf_bytes(&report).unwrap();
+        let extracted = printpdf::PdfDocument::parse(
+            &bytes,
+            &printpdf::PdfParseOptions::default(),
+            &mut Vec::new(),
+        )
+        .unwrap()
+        .extract_text()
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+        assert!(extracted.contains("Consulta el informe."));
+        assert!(!extracted.contains("[el informe](https://ejemplo.test/ayuda)"));
+    }
+
+    #[test]
+    fn docx_treats_markdown_inside_inline_code_as_literal_text() {
+        let report = build_report("Informe", 1, "El valor `**x**` queda literal.", &[]);
+        let bytes = docx_bytes(&report).unwrap();
+        let document = stored_entry(&bytes, "word/document.xml");
+
+        assert!(document.contains("Consolas"));
+        assert!(document.contains("<w:t xml:space=\"preserve\">**x**</w:t>"));
+        assert!(!document.contains("<w:b/>"));
+    }
+
+    #[test]
+    fn docx_keeps_each_review_comment_next_to_its_exact_quoted_occurrence() {
+        let report = build_report("Informe", 4, "Primera marca. Segunda marca.", &[]);
+        let comments = [OfficeReportComment {
+            quote: "marca".into(),
+            occurrence: 1,
+            note: "Conservar la segunda referencia".into(),
+            stale: false,
+        }];
+        let bytes = docx_bytes_with_comments(&report, &comments, &[]).unwrap();
+        let document = stored_entry(&bytes, "word/document.xml");
+        assert!(document.contains("Comentarios de revisión"));
+        assert!(document.contains("Sobre el fragmento (aparición 2): «marca»"));
+        assert!(document.contains("Comentario: Conservar la segunda referencia"));
+    }
+
+    #[test]
+    fn refuses_stale_or_missing_comment_anchors_before_writing() {
+        let valid = OfficeReportComment {
+            quote: "aa".into(),
+            occurrence: 1,
+            note: "Nota".into(),
+            stale: false,
+        };
+        assert!(validate_review_comments("aaa", &[valid]).is_ok());
+
+        let stale = OfficeReportComment {
+            quote: "ausente".into(),
+            occurrence: 0,
+            note: "Nota".into(),
+            stale: true,
+        };
+        assert!(validate_review_comments("texto", &[stale]).is_err());
+
+        let hidden = OfficeReportComment {
+            quote: "oculto".into(),
+            occurrence: 0,
+            note: "No debe exportarse".into(),
+            stale: false,
+        };
+        assert!(validate_review_comments("visible <!-- oculto -->", &[hidden]).is_err());
+    }
+
+    #[test]
+    fn slug_translitera_tildes_para_nombres_de_exportacion() {
+        assert_eq!(slug("Datos de campaña"), "datos-de-campana");
+        assert_eq!(slug("Educación física"), "educacion-fisica");
+    }
 
     #[test]
     fn models_page_revision_tables_and_allowed_citations() {
@@ -1218,7 +2012,9 @@ mod tests {
             .blocks
             .iter()
             .filter_map(|block| match block {
-                ReportBlock::Paragraph(text) => Some(text.as_str()),
+                ReportBlock::Paragraph(text) | ReportBlock::ListItem { text, .. } => {
+                    Some(text.as_str())
+                }
                 _ => None,
             })
             .collect();
@@ -1296,7 +2092,7 @@ mod tests {
             ));
             at = end;
         }
-        assert_eq!(entries.len(), 5);
+        assert_eq!(entries.len(), 6);
         assert!(bytes[at..].starts_with(b"PK\x01\x02"));
         assert_eq!(&bytes[10..12], &[0, 0]);
         assert_eq!(&bytes[12..14], &[0x21, 0]);
@@ -1331,6 +2127,61 @@ mod tests {
                 .iter()
                 .any(|(_, xml)| xml.contains("/home/") || xml.contains("PRIVATE"))
         );
+    }
+
+    #[test]
+    fn docx_preserves_inline_markdown_and_uses_ooxml_numbering_for_lists() {
+        let report = build_report(
+            "Informe",
+            1,
+            "## Formato\nTexto **fuerte**, *énfasis*, \x60código\x60 y [enlace](https://ejemplo.test/ayuda).\n\n- Primer elemento\n- Segundo elemento\n1. Paso numerado",
+            &["https://ejemplo.test"],
+        );
+        let bytes = docx_bytes(&report).unwrap();
+        let mut at = 0usize;
+        let mut entries = Vec::new();
+        while bytes
+            .get(at..at + 4)
+            .is_some_and(|sig| sig == b"PK\x03\x04")
+        {
+            let size = u32::from_le_bytes(bytes[at + 18..at + 22].try_into().unwrap()) as usize;
+            let name_len = u16::from_le_bytes(bytes[at + 26..at + 28].try_into().unwrap()) as usize;
+            let start = at + 30 + name_len;
+            let end = start + size;
+            entries.push((
+                String::from_utf8(bytes[at + 30..start].to_vec()).unwrap(),
+                String::from_utf8(bytes[start..end].to_vec()).unwrap(),
+            ));
+            at = end;
+        }
+        let document = &entries
+            .iter()
+            .find(|(name, _)| name == "word/document.xml")
+            .unwrap()
+            .1;
+        assert!(document.contains("<w:b/>"));
+        assert!(document.contains("<w:i/>"));
+        assert!(document.contains("Consolas"));
+        assert!(
+            !document.contains('*'),
+            "quedaron asteriscos de Markdown en el OOXML"
+        );
+        assert!(document.contains("w:numPr"));
+        assert_eq!(document.matches("<w:numPr>").count(), 3);
+        let numbering = &entries
+            .iter()
+            .find(|(name, _)| name == "word/numbering.xml")
+            .unwrap()
+            .1;
+        assert!(numbering.contains("<w:numFmt w:val=\"bullet\"/>"));
+        assert!(numbering.contains("<w:numFmt w:val=\"decimal\"/>"));
+        let rels = &entries
+            .iter()
+            .find(|(name, _)| name == "word/_rels/document.xml.rels")
+            .unwrap()
+            .1;
+        assert!(rels.contains("Target=\"https://ejemplo.test/ayuda\""));
+        assert!(document.contains("<w:hyperlink r:id=\"rId3\">"));
     }
 
     #[test]

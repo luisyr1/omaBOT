@@ -488,6 +488,7 @@ impl Hub {
         Ok(MergeReadiness {
             conflicts_known: Some(merge_info::conflicts_known(a.conflicts, &pr)),
             jobs: merge_info::jobs(&pr),
+            test_report: merge_info::test_report(&pr),
             review_count: open.then(|| u32::try_from(reviews.len()).unwrap_or(u32::MAX)),
             review,
             behind,
@@ -765,6 +766,7 @@ mod tests {
             checks: None,
             skipped_names: None,
             skipped_names_truncated: None,
+            test_report: None,
             updated_at: None,
             behind: None,
         }

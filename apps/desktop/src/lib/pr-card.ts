@@ -189,6 +189,13 @@ export function forHead(r: MergeReadiness | null | undefined, head: string | nul
   return r && head && r.head_sha !== head ? null : r;
 }
 
+/** Informe de pruebas únicamente cuando el informe y la lectura corresponden a la cabecera vista. */
+export function testReportForHead(r: MergeReadiness | null | undefined, head: string | null | undefined) {
+  const report = r?.test_report;
+  if (!r || !head || r.head_sha !== head || !report || report.head_sha !== head) return null;
+  return report;
+}
+
 /** Las cuatro casillas de la tarjeta, siempre las cuatro. `r`, ya pasado por `forHead`. */
 export function statusBoxes(r: MergeReadiness | null): StatusBox[] {
   return [ciBox(r), reviewBox(r), conflictsBox(r), limitsBox(r)];

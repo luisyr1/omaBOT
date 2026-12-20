@@ -32,6 +32,7 @@ impl Fixture {
             ForgeKind::Gitea => {
                 Box::new(Gitea::new(&format!("{}/forja/", server.uri()), &credential).unwrap())
             }
+            ForgeKind::GitLab => Box::new(GitLab::new(&server.uri(), &credential).unwrap()),
         };
         assert_eq!(forge.kind(), kind);
         Self {
@@ -46,18 +47,21 @@ impl Fixture {
         let (prefix, scheme) = match self.forge.kind() {
             ForgeKind::GitHub => ("/api/v3", "Bearer"),
             ForgeKind::Gitea => ("/forja/api/v1", "token"),
+            ForgeKind::GitLab => ("/api/v4", ""),
         };
         let request = Mock::given(method(verb))
             .and(path(format!("{prefix}{suffix}")))
-            .and(header(
-                "authorization",
-                format!("{scheme} {}", self.credential),
-            ));
+            .and(if self.forge.kind() == ForgeKind::GitLab {
+                header("private-token", self.credential.clone())
+            } else {
+                header("authorization", format!("{scheme} {}", self.credential))
+            });
         match self.forge.kind() {
             ForgeKind::GitHub => request
                 .and(header("accept", "application/vnd.github+json"))
                 .and(header("x-github-api-version", "2022-11-28")),
             ForgeKind::Gitea => request.and(header("accept", "application/json")),
+            ForgeKind::GitLab => request.and(header("accept", "application/json")),
         }
     }
 
@@ -69,6 +73,7 @@ impl Fixture {
 fn issue_data(number: u64) -> Value {
     json!({
         "number": number,
+        "updated_at": "2026-12-18T15:00:00Z",
         "title": "Preparar entrega",
         "body": "Detalles",
         "state": "open",
@@ -137,6 +142,23 @@ async fn issues(kind: ForgeKind) {
         ResourceState::Open
     );
 
+    let mut updated = issue_data(8);
+    updated["body"] = json!("Detalles\n\nCriterios");
+    updated["milestone"] = json!({"id": 5, "title": "Entrega"});
+    fixture
+        .repo_request("PATCH", "/issues/8")
+        .and(body_json(json!({ "body": "Detalles\n\nCriterios" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(updated))
+        .expect(1)
+        .mount(&fixture.server)
+        .await;
+    let changed = forge
+        .update_issue(repo, 8, Some("Detalles\n\nCriterios"))
+        .await
+        .unwrap();
+    assert_eq!(changed.body.as_deref(), Some("Detalles\n\nCriterios"));
+    assert_eq!(changed.revision.as_deref(), Some("2026-12-18T15:00:00Z"));
+
     let size_key = if kind == ForgeKind::GitHub {
         "per_page"
     } else {
@@ -194,6 +216,7 @@ async fn issues(kind: ForgeKind) {
     let (assignee, size) = match kind {
         ForgeKind::GitHub => ("assignee", "per_page"),
         ForgeKind::Gitea => ("assigned_by", "limit"),
+        ForgeKind::GitLab => unreachable!(),
     };
     for (page, response) in [
         (
@@ -265,6 +288,48 @@ async fn gitea_issues() {
     issues(ForgeKind::Gitea).await;
 }
 
+#[tokio::test]
+async fn gitea_issue_body_patch_sends_content_version_and_surfaces_stale_version() {
+    let fixture = Fixture::new(ForgeKind::Gitea).await;
+    let mut response = issue_data(8);
+    response["content_version"] = json!(12);
+    fixture
+        .repo_request("PATCH", "/issues/8")
+        .and(body_json(
+            json!({"body":"Criterios nuevos", "content_version":12}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response))
+        .expect(1)
+        .mount(&fixture.server)
+        .await;
+    fixture
+        .forge
+        .update_issue_body_if_version(&fixture.repo, 8, "Criterios nuevos", 12)
+        .await
+        .unwrap();
+
+    fixture
+        .repo_request("PATCH", "/issues/8")
+        .and(body_json(
+            json!({"body":"Criterios nuevos", "content_version":11}),
+        ))
+        .respond_with(
+            ResponseTemplate::new(409).set_body_json(json!({"message":"content version conflict"})),
+        )
+        .expect(1)
+        .mount(&fixture.server)
+        .await;
+    let error = fixture
+        .forge
+        .update_issue_body_if_version(&fixture.repo, 8, "Criterios nuevos", 11)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        ForgeError::Conflict(_) | ForgeError::Api { status: 409, .. }
+    ));
+}
+
 async fn pulls(kind: ForgeKind) {
     let fixture = Fixture::new(kind).await;
     let forge = &fixture.forge;
@@ -307,6 +372,7 @@ async fn pulls(kind: ForgeKind) {
             detail["mergeable_state"] = json!("behind");
         }
         ForgeKind::Gitea => detail["mergeable"] = json!(true),
+        ForgeKind::GitLab => unreachable!(),
     }
     fixture
         .repo_request("GET", "/pulls/12")
@@ -359,6 +425,7 @@ async fn pulls(kind: ForgeKind) {
             assert_eq!(pull.mergeability, Mergeability::Mergeable);
             assert_eq!(pull.ci_status, Some(CiStatus::Success));
         }
+        ForgeKind::GitLab => unreachable!(),
     }
 
     let mut merged = detail;
@@ -683,6 +750,7 @@ async fn reviews(kind: ForgeKind) {
     let approval_event = match kind {
         ForgeKind::GitHub => "APPROVE",
         ForgeKind::Gitea => "APPROVED",
+        ForgeKind::GitLab => unreachable!(),
     };
     for (action, event) in [
         (ReviewAction::Approve, approval_event),
@@ -725,6 +793,7 @@ async fn labels_and_review_list(kind: ForgeKind) {
             mount_gitea_labels(&fixture).await;
             json!({ "labels": [2, 3] })
         }
+        ForgeKind::GitLab => unreachable!(),
     };
     fixture
         .repo_request("POST", "/issues/8/labels")
@@ -749,6 +818,7 @@ async fn labels_and_review_list(kind: ForgeKind) {
     let (changes, comment) = match kind {
         ForgeKind::GitHub => ("CHANGES_REQUESTED", "COMMENTED"),
         ForgeKind::Gitea => ("REQUEST_CHANGES", "COMMENT"),
+        ForgeKind::GitLab => unreachable!(),
     };
     fixture
         .repo_request("GET", "/pulls/12/reviews")
@@ -852,6 +922,7 @@ async fn label_removal_and_assignees(kind: ForgeKind) {
                 .mount(&fixture.server)
                 .await;
         }
+        ForgeKind::GitLab => unreachable!(),
     }
     forge.remove_label(repo, 8, "en-curso").await.unwrap();
     forge.remove_label(repo, 8, "prio:p0").await.unwrap();
@@ -912,6 +983,7 @@ async fn label_removal_and_assignees(kind: ForgeKind) {
                 .mount(&fixture.server)
                 .await;
         }
+        ForgeKind::GitLab => unreachable!(),
     }
     let issue = forge
         .assign_issue(repo, 8, &["pixel".into()])
@@ -1019,6 +1091,7 @@ async fn review_with_inline_comments(kind: ForgeKind) {
             "path": "src/lib.rs", "new_position": 7, "old_position": 0,
             "body": "[grave] Falta el caso vacío"
         }),
+        ForgeKind::GitLab => unreachable!(),
     };
     fixture
         .repo_request("POST", "/pulls/12/reviews")
@@ -1109,6 +1182,7 @@ async fn merge(kind: ForgeKind) {
             json!({ "Do": "squash", "head_commit_id": HEAD_SHA }),
             ResponseTemplate::new(204),
         ),
+        ForgeKind::GitLab => unreachable!(),
     };
     fixture
         .repo_request(verb, "/pulls/12/merge")
@@ -1639,6 +1713,7 @@ async fn checks(kind: ForgeKind) {
     let state_key = match kind {
         ForgeKind::GitHub => "state",
         ForgeKind::Gitea => "status",
+        ForgeKind::GitLab => unreachable!(),
     };
     fixture
         .repo_request("GET", &format!("/commits/{HEAD_SHA}/status"))
@@ -1703,6 +1778,7 @@ async fn checks(kind: ForgeKind) {
                 ]
             );
         }
+        ForgeKind::GitLab => unreachable!(),
     }
     assert!(forge.list_checks(repo, "").await.unwrap().is_empty());
 }
@@ -2026,6 +2102,7 @@ async fn review_comments(kind: ForgeKind) {
                 .mount(&fixture.server)
                 .await;
         }
+        ForgeKind::GitLab => unreachable!(),
     }
     let comments = forge.list_review_comments(&fixture.repo, 12).await.unwrap();
     assert_eq!(comments.len(), 2);
@@ -2054,6 +2131,7 @@ async fn review_comments(kind: ForgeKind) {
             assert!(second.resolved && !second.outdated);
             assert_eq!(second.line, Some(2));
         }
+        ForgeKind::GitLab => unreachable!(),
     }
 }
 
@@ -2528,4 +2606,103 @@ async fn gitea_required_ci_checks_propagates_connection_failures() {
         forge.required_ci_checks(&repo, "main").await,
         Err(ForgeError::Transport(_))
     ));
+}
+
+#[tokio::test]
+async fn gitlab_v4_reads_recorded_issue_response() {
+    let server = MockServer::start().await;
+    let forge = GitLab::new(&server.uri(), "token-ficticio").unwrap();
+    let repo: RepoRef = "equipo/proyecto".parse().unwrap();
+    Mock::given(method("GET"))
+        .and(path("/api/v4/projects/equipo%2Fproyecto/issues/17"))
+        .and(header("private-token", "token-ficticio"))
+        .and(header("accept", "application/json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "iid": 17,
+            "title": "Incidencia grabada",
+            "description": "Respuesta local de prueba",
+            "state": "opened",
+            "author": { "id": 3, "username": "cuenta-ficticia" },
+            "assignees": [],
+            "labels": ["prioridad::alta"],
+            "web_url": "https://gitlab.invalid/equipo/proyecto/-/issues/17"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let issue = forge.get_issue(&repo, 17).await.unwrap();
+    assert_eq!(issue.number, 17);
+    assert_eq!(issue.state, ResourceState::Open);
+    assert_eq!(issue.author.unwrap().login, "cuenta-ficticia");
+    assert_eq!(issue.labels, ["prioridad::alta"]);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn gitlab_v4_creates_merge_request_and_merges_with_expected_sha() {
+    let server = MockServer::start().await;
+    let forge = GitLab::new(&server.uri(), "token-ficticio").unwrap();
+    let repo: RepoRef = "equipo/proyecto".parse().unwrap();
+    let recorded_mr = json!({
+        "iid": 9,
+        "title": "Cambio grabado",
+        "description": "Respuesta local de prueba",
+        "state": "opened",
+        "author": { "id": 3, "username": "cuenta-ficticia" },
+        "web_url": "https://gitlab.invalid/equipo/proyecto/-/merge_requests/9",
+        "source_branch": "feature",
+        "target_branch": "main",
+        "sha": HEAD_SHA,
+        "draft": true,
+        "mergeable": true
+    });
+    Mock::given(method("POST"))
+        .and(path("/api/v4/projects/equipo%2Fproyecto/merge_requests"))
+        .and(body_json(json!({
+            "source_branch": "feature",
+            "target_branch": "main",
+            "title": "Cambio grabado",
+            "description": "Respuesta local de prueba",
+            "draft": true
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(recorded_mr))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(
+            "/api/v4/projects/equipo%2Fproyecto/merge_requests/9/merge",
+        ))
+        .and(body_json(json!({ "sha": HEAD_SHA, "squash": true })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "state": "merged" })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mr = forge
+        .create_pull_request(
+            &repo,
+            &NewPullRequest {
+                head: "feature".into(),
+                base: "main".into(),
+                title: "Cambio grabado".into(),
+                body: "Respuesta local de prueba".into(),
+                draft: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(mr.number, 9);
+    assert_eq!(mr.head_sha, HEAD_SHA);
+    assert_eq!(mr.base, "main");
+    assert!(mr.draft);
+    assert_eq!(
+        forge
+            .merge_pull_request(&repo, 9, HEAD_SHA, MergeMethod::Squash)
+            .await
+            .unwrap(),
+        MergeOutcome::Merged
+    );
+    server.verify().await;
 }

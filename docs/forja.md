@@ -12,6 +12,16 @@ las peticiones y respuestas de cada forja.
   raíz de la API. En GitHub Enterprise Server incluye la ruta `/api/v3`.
 - `Gitea::new` usa la API v1 de Gitea y Forgejo. Acepta la URL de la instancia,
   una instalación bajo una subruta o la URL completa de su API `/api/v1`.
+- `GitLab::new` usa la API v4 de GitLab. Acepta la URL de la instancia, una
+  instalación bajo una subruta o la URL completa de su API `/api/v4`; autentica
+  con la cabecera `PRIVATE-TOKEN`. `RepoRef` admite namespaces anidados para GitLab, por
+  ejemplo `grupo/subgrupo/proyecto` (namespace `grupo/subgrupo`, proyecto
+  `proyecto`). Issues y merge requests usan sus números internos (`iid`), y las
+  solicitudes de merge incluyen el SHA esperado para que GitLab rechace una
+  cabecera que haya cambiado. Los resultados de CI proceden de los estados que
+  GitLab publica para el commit. La API de GitLab no expone las revisiones como
+  eventos equivalentes a GitHub: las aprobaciones se leen del endpoint de
+  aprobaciones y los comentarios en línea de las discusiones.
 - GitHub admite el campo `draft` al abrir un PR. Gitea y Forgejo usan por defecto
   los prefijos de título `WIP:` y `[WIP]`. El adaptador añade `WIP: ` al
   solicitar un borrador y devuelve el título que confirme la forja. En una

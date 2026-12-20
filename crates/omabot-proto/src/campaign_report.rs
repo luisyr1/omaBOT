@@ -52,6 +52,44 @@ pub struct CampaignMetrics {
     /// van solo en `duplicate_rows`. Solo es un aviso: no cambia las sumas.
     #[serde(default)]
     pub possible_duplicates: Vec<PossibleDuplicate>,
+    /// Por qué la muestra no basta para elegir una campaña ganadora (ver
+    /// [`MIN_SAMPLE_IMPRESSIONS`] y [`MIN_SAMPLE_CONVERSIONS`]). `None` si alcanza los mínimos.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_warning: Option<String>,
+}
+
+/// Versión de las reglas de cálculo. Con la misma entrada y la misma versión, el informe
+/// da las mismas cifras; si cambia una fórmula o un umbral, se sube.
+pub const RULES_VERSION: u32 = 1;
+/// Impresiones mínimas de un grupo para que sus tasas sirvan para comparar campañas.
+pub const MIN_SAMPLE_IMPRESSIONS: u64 = 1000;
+/// Conversiones mínimas de un grupo para que su CPA y su conversión sirvan para comparar.
+pub const MIN_SAMPLE_CONVERSIONS: u64 = 10;
+
+/// Explica por qué una muestra no basta para recomendar una campaña ganadora.
+/// Un recuento ausente no se toma como cero: se dice que no se puede medir.
+pub fn sample_warning(impressions: Option<u64>, conversions: Option<u64>) -> Option<String> {
+    let mut reasons = Vec::new();
+    match impressions {
+        None => reasons.push("faltan impresiones para medirla".to_string()),
+        Some(value) if value < MIN_SAMPLE_IMPRESSIONS => reasons.push(format!(
+            "{value} impresiones (mínimo {MIN_SAMPLE_IMPRESSIONS})"
+        )),
+        Some(_) => {}
+    }
+    match conversions {
+        None => reasons.push("faltan conversiones para medirla".to_string()),
+        Some(value) if value < MIN_SAMPLE_CONVERSIONS => reasons.push(format!(
+            "{value} conversiones (mínimo {MIN_SAMPLE_CONVERSIONS})"
+        )),
+        Some(_) => {}
+    }
+    (!reasons.is_empty()).then(|| {
+        format!(
+            "muestra insuficiente: {}; no sirve para elegir una campaña ganadora",
+            reasons.join(" y ")
+        )
+    })
 }
 
 /// Venta bruta, devoluciones y ROAS neto enlazados con gasto CSV comprobado.
@@ -443,6 +481,7 @@ pub fn report_from_csv(source: &str, csv: &str) -> Result<Vec<CampaignMetrics>, 
                 missing_dates_truncated,
                 duplicate_rows,
                 possible_duplicates,
+                sample_warning: sample_warning(impressions, conversions),
             })
         })
         .collect()
@@ -1887,6 +1926,56 @@ mod tests {
         assert_eq!(report[0].sales_sources.len(), 1);
         assert_eq!(report[0].sales_sources[0].first_row, 2);
         assert_eq!(report[0].sales_sources[0].last_row, 2);
+    }
+
+    #[test]
+    fn muestra_compartida_suma_antes_de_dividir_y_cero_impresiones_no_tiene_base() {
+        // Filas de distinto peso: 50 de 1.000 es un 5 %, no la media de 10 % y 3,75 %.
+        let csv = "date,campaign,impressions,clicks,currency\n\
+                   2026-01-01,A,200,20,EUR\n\
+                   2026-01-02,A,800,30,EUR\n\
+                   2026-01-01,Pausada,0,0,EUR\n";
+        let report = report_from_csv("muestra.csv", csv).unwrap();
+        let a = &report[0];
+        assert_eq!(a.impressions, Some(1000));
+        assert_eq!(a.clicks, Some(50));
+        assert_eq!(a.ctr, MetricValue::Value(0.05));
+        // La campaña sin impresiones solo deja sin base su propia tasa.
+        assert_eq!(report[1].campaign.as_deref(), Some("Pausada"));
+        assert_eq!(report[1].ctr, MetricValue::NoBase);
+    }
+
+    #[test]
+    fn avisa_de_muestra_insuficiente_sin_tomar_la_ausencia_como_cero() {
+        assert_eq!(sample_warning(Some(1000), Some(10)), None);
+        assert_eq!(
+            sample_warning(Some(1000), Some(4)).as_deref(),
+            Some(
+                "muestra insuficiente: 4 conversiones (mínimo 10); no sirve para elegir una campaña ganadora"
+            )
+        );
+        assert_eq!(
+            sample_warning(Some(999), None).as_deref(),
+            Some(
+                "muestra insuficiente: 999 impresiones (mínimo 1000) y faltan conversiones para medirla; no sirve para elegir una campaña ganadora"
+            )
+        );
+
+        let csv = "date,campaign,impressions,clicks,conversions,currency\n\
+                   2026-01-01,Grande,5000,200,20,EUR\n\
+                   2026-01-01,Pequena,1000,40,4,EUR\n";
+        let report = report_from_csv("muestra.csv", csv).unwrap();
+        assert_eq!(report[0].sample_warning, None);
+        assert!(
+            report[1]
+                .sample_warning
+                .as_deref()
+                .unwrap()
+                .contains("4 conversiones")
+        );
+        // Sin aviso, el campo no aparece en el JSON: los consumidores antiguos no cambian.
+        let json = serde_json::to_string(&report[0]).unwrap();
+        assert!(!json.contains("sample_warning"), "{json}");
     }
 
     #[test]

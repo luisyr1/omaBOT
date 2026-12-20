@@ -15,6 +15,7 @@ fn start(root: &Path) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
         socket_path: root.join("run/d.sock"),
         data_dir: root.join("data"),
         default_engine: "fake".into(),
+        detect_engines_at_startup: false,
         claude: Default::default(),
         fake_delay: Duration::ZERO,
         secrets: SecretsBackend::Memory,

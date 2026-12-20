@@ -1224,6 +1224,35 @@ export interface MergeJobs {
   skipped_names_truncated?: boolean | null;
 }
 
+export type TestRunState = 'pending' | 'passed' | 'failed';
+export type TestArtifactState = 'available' | 'expired' | 'forbidden';
+
+export interface OmittedCase {
+  name: string;
+  reason: string;
+}
+
+/** Metadatos de un artefacto, sin URL firmada ni ruta local. */
+export interface TestArtifact {
+  name: string;
+  provenance: string;
+  state: TestArtifactState;
+}
+
+/** Informe por SHA. Informativo; no modifica el estado de aprobación del PR. */
+export interface TestReport {
+  head_sha: string;
+  attempt: number;
+  state: TestRunState;
+  passed: number;
+  failed: number;
+  omitted: number;
+  unknown?: number | null;
+  unreported_jobs: string[];
+  omitted_cases: OmittedCase[];
+  artifacts: TestArtifact[];
+}
+
 /** La revisión que cuenta del PR. `current`: si es de la cabecera actual (ausente: no se sabe). */
 export interface MergeReview {
   author?: string;
@@ -1254,6 +1283,7 @@ export interface MergeReadiness {
   /** Solo con `true` que `conflicts` sea falso quiere decir que no los hay. */
   conflicts_known?: boolean;
   jobs?: MergeJobs;
+  test_report?: TestReport;
   review_count?: number;
   review?: MergeReview;
   behind?: boolean;

@@ -127,7 +127,11 @@ impl Hub {
 fn pptx_slug(title: &str) -> String {
     let mut slug = String::new();
     let mut dash = false;
-    for ch in title.chars().flat_map(char::to_lowercase) {
+    for ch in title
+        .chars()
+        .flat_map(char::to_lowercase)
+        .flat_map(transliterate)
+    {
         if ch.is_ascii_alphanumeric() {
             slug.push(ch);
             dash = false;
@@ -144,5 +148,34 @@ fn pptx_slug(title: &str) -> String {
         "presentacion".into()
     } else {
         slug.into()
+    }
+}
+
+fn transliterate(ch: char) -> Vec<char> {
+    let replacement = match ch {
+        'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' => "a",
+        'æ' => "ae",
+        'ç' => "c",
+        'é' | 'è' | 'ê' | 'ë' => "e",
+        'í' | 'ì' | 'î' | 'ï' => "i",
+        'ñ' => "n",
+        'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' => "o",
+        'œ' => "oe",
+        'ß' => "ss",
+        'ú' | 'ù' | 'û' | 'ü' => "u",
+        'ý' | 'ÿ' => "y",
+        _ => return vec![ch],
+    };
+    replacement.chars().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pptx_slug;
+
+    #[test]
+    fn translitera_tildes_en_el_nombre_pptx() {
+        assert_eq!(pptx_slug("Datos de campaña"), "datos-de-campana");
+        assert_eq!(pptx_slug("Educación física"), "educacion-fisica");
     }
 }

@@ -282,8 +282,30 @@ Fecha;Campaña;Impresiones;Clics;Conversiones;Gasto;Ingresos;Moneda
   the optional period column.
 - `--json` prints one JSON object per line instead, with the totals and the
   unrounded values.
+- A campaign with fewer than 1000 impressions or 10 conversions, or with those
+  counts missing, gets a `muestra insuficiente` (insufficient sample) notice: its
+  figures are not enough to pick a winner. In `--json`, the same text is in
+  `sample_warning`, which is absent when the sample is large enough.
+- The `Origen y reglas` (origin and rules) section lists the source rows, the
+  period, the filters (none: every data row is used, grouped by campaign and
+  currency) and the rules version. The same file with the same version always
+  gives the same figures.
 
-The report does not pick a winning campaign or explain causes.
+The report does not pick a winning campaign or explain causes: a difference
+between campaigns or periods is a correlation, not proof of a cause.
+
+#### Try it
+
+```sh
+printf 'date,campaign,impressions,clicks,conversions,spend,revenue,currency\n2026-01-01,A,200,20,2,40,120,EUR\n2026-01-02,A,800,30,2,40,120,EUR\n2026-01-01,B,0,0,0,0,0,EUR\n' > prueba.csv
+omabot informe-campana prueba.csv > informe.md
+```
+
+`informe.md` shows campaign A with a CTR of 5,00 % (50 clicks out of 1000
+impressions, not the average of the daily rates), campaign B with `Sin base`,
+an insufficient-sample notice for both, and `prueba.csv, filas 2-4` as the
+source. Running it again gives an identical file; open it with any Markdown
+viewer or share it as is.
 
 ### Compare two periods
 
@@ -309,6 +331,29 @@ the totals and rates, with the source file and rows of each period.
   are fractions: `0.01` is 1 %, or one percentage point in a rate difference.
 - If either file is missing or not valid, nothing is printed to standard output
   and the exit code is 1.
+- Insufficient-sample notices and the `Origen y reglas` section appear for each
+  file.
+
+### Net sales and ad spend
+
+```sh
+omabot informe-ventas-netas ventas.csv gasto.csv
+```
+
+The sales file has `fecha`, `campaña`, `ingresos` (gross orders), `devoluciones`
+(returns) and `moneda`; the spend file has `fecha`, `campaña`, `gasto` and
+`moneda`. With 100 EUR of orders, 15 EUR returned and 25 EUR of spend for the
+same campaign and dates, the report shows 85 EUR of net sales and a net ROAS of
+3,40.
+
+- Net sales are not the settled balance: they do not subtract fees, holds or
+  payout delays.
+- The net ROAS is only calculated when campaign, currency and dates match in
+  both files. Otherwise the `Motivo` (reason) column says why: no link to the
+  spend, zero spend, a different currency or different dates.
+- Each figure lists its source file and rows. To recalculate with another spend,
+  edit the spend file and run the command again.
+- `--json` prints a single JSON array on one line.
 
 ## Compare Search Console exports
 

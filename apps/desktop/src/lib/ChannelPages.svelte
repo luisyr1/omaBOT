@@ -2,6 +2,10 @@
   import { onMount } from 'svelte';
   import { api } from './api';
   import DocumentDraft from './DocumentDraft.svelte';
+  import SpreadsheetDraft from './SpreadsheetDraft.svelte';
+  import PresentationDraft from './PresentationDraft.svelte';
+  import { store } from './store.svelte';
+  import { extractSpreadsheet } from './spreadsheet-draft';
   import { renderPageMarkdown } from './markdown';
   import type { ChannelPage, ChannelPageSummary } from './types';
 
@@ -12,6 +16,9 @@
   let busy = $state(false);
   let error = $state('');
   let reviewing = $state(false);
+  let presentationDemo = $state(false);
+  let isSpreadsheet = $derived(!!page && !!extractSpreadsheet(page.markdown));
+  let botId = $derived(store.channels.find((channel) => channel.id === channelId)?.bot_id);
 
   async function load(operation: () => Promise<void>) {
     if (busy) return;
@@ -47,17 +54,26 @@
     void list();
   }
 
+  function createMarkdownDraft() {
+    page = { id: 'borrador-local', title: 'Borrador Markdown', version: 0, markdown: '' };
+    reviewing = true;
+  }
+
   onMount(() => { void list(); });
 </script>
 
 <section class="pages" aria-labelledby="channel-pages-heading" aria-busy={busy}>
   <div class="page-header">
     <h2 id="channel-pages-heading">Páginas del canal</h2>
+    <button class="btn" type="button" onclick={() => (presentationDemo = true)}>Probar borrador de presentación</button>
     {#if page}
       <button class="btn" type="button" onclick={back} disabled={busy}>Volver a la lista</button>
       {#if !reviewing}
-        <button class="btn" type="button" onclick={() => (reviewing = true)} disabled={busy}>Revisar</button>
+        <button class="btn" type="button" onclick={() => (reviewing = true)} disabled={busy}>{isSpreadsheet ? 'Revisar hoja' : 'Revisar'}</button>
       {/if}
+    {/if}
+    {#if !page}
+      <button class="btn" type="button" onclick={createMarkdownDraft}>Crear borrador Markdown</button>
     {/if}
     {#if !reviewing}
       <button class="btn" type="button" disabled={busy}
@@ -66,15 +82,20 @@
   </div>
 
   {#if busy}<p role="status">Cargando páginas…</p>{/if}
+  {#if presentationDemo}<PresentationDraft {channelId} onclose={() => (presentationDemo = false)} />{/if}
   {#if error}<p role="alert">{error}</p>{/if}
   {#if page && reviewing}
     {#key page.id}
-      <DocumentDraft {page} {channelId} onclose={() => (reviewing = false)} />
+      {#if isSpreadsheet}
+        <SpreadsheetDraft {page} {channelId} onclose={() => (reviewing = false)} />
+      {:else}
+        <DocumentDraft {page} {channelId} {botId} onclose={() => (reviewing = false)} />
+      {/if}
     {/key}
   {:else if page}
     <article>
       <h3>{page.title}</h3>
-      <p class="version">Versión {page.version}</p>
+      <p class="version">Revisión {page.version}</p>
       <div class="markdown">{@html renderPageMarkdown(page.markdown)}</div>
     </article>
   {:else if pages.length}
@@ -106,5 +127,9 @@
   .item .version { margin-inline-start: .5rem; }
   .markdown { max-width: 75ch; line-height: 1.55; }
   .markdown :global(.h) { font-weight: 700; }
+  .markdown :global(.md-table) { max-width: 100%; overflow-x: auto; margin: 0 0 .75rem; }
+  .markdown :global(.md-table:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .markdown :global(table) { border-collapse: collapse; }
+  .markdown :global(th), .markdown :global(td) { border: 1px solid var(--line); padding: .35rem .55rem; text-align: start; }
   .markdown :global(pre) { overflow: auto; padding: .8rem; border: 1px solid var(--line); border-radius: .5rem; }
 </style>

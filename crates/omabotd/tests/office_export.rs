@@ -4,7 +4,7 @@
 mod support;
 
 use base64::Engine as _;
-use omabot_proto::{Bot, BotSpec, ErrorCode, LibraryFileRef, Reply, Request};
+use omabot_proto::{Bot, BotSpec, ErrorCode, LibraryFileRef, OfficeReportComment, Reply, Request};
 use support::{Client, FakeForges, TempDir, TestDaemon};
 
 async fn create_bot(client: &mut Client) -> Bot {
@@ -60,6 +60,7 @@ async fn exports_docx_into_library_versions_regeneration_and_leaves_no_partial_o
             revision: 1,
             markdown: "No se debe guardar".into(),
             allowed_origins: Vec::new(),
+            comments: Vec::new(),
         })
         .await;
     assert!(matches!(
@@ -70,15 +71,22 @@ async fn exports_docx_into_library_versions_regeneration_and_leaves_no_partial_o
         }
     ));
 
-    let export = |markdown: &str| Request::ExportOfficeReportDocx {
+    let export = |markdown: &str, quote: &str| Request::ExportOfficeReportDocx {
         bot_id: bot.id,
         title: "Informe de Café".into(),
         revision: 7,
         markdown: markdown.into(),
         allowed_origins: vec!["https://ejemplo.test".into()],
+        comments: vec![OfficeReportComment {
+            quote: quote.into(),
+            occurrence: 0,
+            note: "Mantener esta celda revisada".into(),
+            stale: false,
+        }],
     };
     let first = client.request(export(
         "## Encabezado largo con acentos y detalle\n\n| Concepto | Importe |\n|---|---:|\n| Café | 1.234,56 € |\n\nDato [^1].\n\n[^1]: https://ejemplo.test/fuente",
+        "Café",
     )).await;
     let Reply::OfficeReportDocxSaved {
         file: LibraryFileRef::Workspace { path: first_path },
@@ -92,8 +100,57 @@ async fn exports_docx_into_library_versions_regeneration_and_leaves_no_partial_o
     let first_bytes = read_all(&mut client, bot.id, first_path.clone()).await;
     assert!(first_bytes.starts_with(b"PK\x03\x04"));
 
+    let stale = client
+        .request(Request::ExportOfficeReportDocx {
+            bot_id: bot.id,
+            title: "Informe de Café".into(),
+            revision: 7,
+            markdown: "El contenido ya cambió".into(),
+            allowed_origins: Vec::new(),
+            comments: vec![OfficeReportComment {
+                quote: "Café".into(),
+                occurrence: 0,
+                note: "Comentario huérfano".into(),
+                stale: false,
+            }],
+        })
+        .await;
+    assert!(matches!(
+        stale,
+        Reply::Error {
+            code: ErrorCode::BadRequest,
+            ..
+        }
+    ));
+
+    let hidden_anchor = client
+        .request(Request::ExportOfficeReportDocx {
+            bot_id: bot.id,
+            title: "Informe de Café".into(),
+            revision: 7,
+            markdown: "Texto visible.\n\n<!-- ancla privada -->".into(),
+            allowed_origins: Vec::new(),
+            comments: vec![OfficeReportComment {
+                quote: "ancla privada".into(),
+                occurrence: 0,
+                note: "No debe filtrarse al documento".into(),
+                stale: false,
+            }],
+        })
+        .await;
+    assert!(matches!(
+        hidden_anchor,
+        Reply::Error {
+            code: ErrorCode::BadRequest,
+            ..
+        }
+    ));
+
     let second = client
-        .request(export("## Nueva revisión\n\nContenido actualizado."))
+        .request(export(
+            "## Nueva revisión\n\nContenido actualizado.",
+            "Contenido",
+        ))
         .await;
     let Reply::OfficeReportDocxSaved {
         file: LibraryFileRef::Workspace { path: second_path },
@@ -122,6 +179,86 @@ async fn exports_docx_into_library_versions_regeneration_and_leaves_no_partial_o
         .filter(|file| file.name.ends_with(".docx"))
         .collect();
     assert_eq!(reports.len(), 2);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn exports_pdf_with_sanitized_spanish_text_and_saves_new_library_versions() {
+    let dir = TempDir::new("office-pdf-export");
+    let daemon = TestDaemon::start(&dir.0, &FakeForges::default(), |_| {});
+    let mut client = Client::connect(&daemon.cfg).await;
+    let bot = create_bot(&mut client).await;
+    let export = || {
+        Request::ExportOfficeReportPdf {
+        bot_id: bot.id,
+        title: "Informe de Café".into(),
+        revision: 3,
+        markdown: "## Resumen\n\n| Concepto | Importe |\n|---|---:|\n| Café | 1.234,56 € |\n\nLa revisión señala acción y año [^1].\n\n[^1]: https://ejemplo.test/fuente".into(),
+        allowed_origins: vec!["https://ejemplo.test".into()],
+        comments: vec![OfficeReportComment {
+            quote: "acción y año".into(),
+            occurrence: 0,
+            note: "Este comentario no debe salir en el PDF".into(),
+            stale: true,
+        }],
+    }
+    };
+    let Reply::OfficeReportPdfSaved {
+        file: LibraryFileRef::Workspace { path: first_path },
+        warnings,
+        ..
+    } = client.request(export()).await
+    else {
+        panic!("no se guardó el PDF")
+    };
+    assert!(warnings.iter().any(|warning| warning.contains("Helvetica")));
+    let first_bytes = read_all(&mut client, bot.id, first_path.clone()).await;
+    assert!(first_bytes.starts_with(b"%PDF-"));
+    let extracted = printpdf::PdfDocument::parse(
+        &first_bytes,
+        &printpdf::PdfParseOptions::default(),
+        &mut Vec::new(),
+    )
+    .unwrap()
+    .extract_text()
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" ");
+    for text in [
+        "Informe de Café",
+        "Concepto",
+        "acción y año",
+        "[1] https://ejemplo.test/fuente",
+    ] {
+        assert!(extracted.contains(text), "falta {text:?} en {extracted:?}");
+    }
+    assert!(!extracted.contains("Este comentario no debe salir en el PDF"));
+    assert!(!extracted.contains("Comentarios de revisión"));
+
+    let Reply::OfficeReportPdfSaved {
+        file: LibraryFileRef::Workspace { path: second_path },
+        ..
+    } = client.request(export()).await
+    else {
+        panic!("no se guardó la versión PDF nueva")
+    };
+    assert_ne!(first_path, second_path);
+    assert_eq!(read_all(&mut client, bot.id, first_path).await, first_bytes);
+    let Reply::BotLibrary { library } = client
+        .request(Request::ListBotLibrary { bot_id: bot.id })
+        .await
+    else {
+        panic!("no se listó la Biblioteca")
+    };
+    assert_eq!(
+        library
+            .files
+            .iter()
+            .filter(|file| file.name.ends_with(".pdf"))
+            .count(),
+        2
+    );
     daemon.stop().await;
 }
 

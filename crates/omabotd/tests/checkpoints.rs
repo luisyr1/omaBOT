@@ -64,6 +64,20 @@ async fn restores_worktree_contents_without_touching_git_or_external_files() {
     });
     let mut c = Client::connect(&daemon.cfg).await;
     let (task_id, wt) = start_developer(&mut c, &daemon, &repo).await;
+    let other_wt = dir.0.join("otro-worktree");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "otra-rama",
+            other_wt.to_str().unwrap(),
+        ],
+    );
+    fs::write(other_wt.join("README.md"), "cambio del otro worktree\n").unwrap();
+    fs::write(other_wt.join("solo-otro"), "conservar\n").unwrap();
+    let other_status = git(&other_wt, &["status", "--porcelain"]);
     let main_refs = git(&repo, &["show-ref"]);
     let outside = dir.0.join("fuera");
     fs::write(&outside, "no tocar").unwrap();
@@ -243,6 +257,15 @@ async fn restores_worktree_contents_without_touching_git_or_external_files() {
     assert_eq!(git(&wt, &["rev-parse", "HEAD"]), head);
     assert_eq!(git(&repo, &["show-ref"]), main_refs);
     assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+    assert_eq!(
+        fs::read_to_string(other_wt.join("README.md")).unwrap(),
+        "cambio del otro worktree\n"
+    );
+    assert_eq!(
+        fs::read_to_string(other_wt.join("solo-otro")).unwrap(),
+        "conservar\n"
+    );
+    assert_eq!(git(&other_wt, &["status", "--porcelain"]), other_status);
 
     let text = c
         .say(&format!(

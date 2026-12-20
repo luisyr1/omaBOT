@@ -630,6 +630,21 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Hub {
+    /// Actualiza el catálogo de motores en segundo plano al arrancar el daemon.
+    pub(crate) fn spawn_engine_catalog_detection(
+        self: &Arc<Self>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        if !self.config.detect_engines_at_startup
+            || self.config.default_engine == omabot_engines::ENGINE_FAKE
+        {
+            return None;
+        }
+        let hub = self.clone();
+        Some(tokio::spawn(async move {
+            let _ = hub.catalog.detected(false).await;
+        }))
+    }
+
     pub(crate) fn apply_config_reload(&self, result: Result<omabot_config::Settings, String>) {
         let settings = match result {
             Ok(settings) => settings,
@@ -3724,7 +3739,23 @@ impl Hub {
                 revision,
                 markdown,
                 allowed_origins,
+                comments,
             } => self.export_office_report_docx(
+                bot_id,
+                &title,
+                revision,
+                &markdown,
+                &allowed_origins,
+                &comments,
+            )?,
+            Request::ExportOfficeReportPdf {
+                bot_id,
+                title,
+                revision,
+                markdown,
+                allowed_origins,
+                comments: _,
+            } => self.export_office_report_pdf(
                 bot_id,
                 &title,
                 revision,
@@ -6486,8 +6517,17 @@ impl Hub {
 
     pub(crate) fn task_for_dev_tool(&self, bot: BotId) -> Option<Task> {
         let (turn, task) = self.turn_of(bot);
-        let task = if turn.is_some() {
-            self.assigned_open_task(bot, task?)?
+        let task = if let Some(turn) = turn {
+            let task = task
+                .or_else(|| self.bound_turn_task(turn).flatten())
+                .or_else(|| {
+                    self.open_dispatch(bot).and_then(|dispatch| {
+                        (dispatch.kind == omabot_proto::DispatchKind::Work
+                            && dispatch.turn_id == Some(turn))
+                        .then_some(dispatch.task_id)
+                    })
+                })?;
+            self.assigned_open_task(bot, task)?
         } else if let Some(dispatch) = self.open_dispatch(bot) {
             if dispatch.kind != omabot_proto::DispatchKind::Work {
                 return None;
@@ -6790,6 +6830,9 @@ impl Hub {
             self.spawn_approval_description(bot.clone(), &q);
         }
         tracing::info!(bot = %bot.id, question = %q.id, "pregunta abierta");
+        if q.approval.is_some() {
+            crate::ntfy::approval_pending();
+        }
         let seat = self.pause_turn_seat(bot.id);
         self.set_state(bot.id, BotState::WaitingApproval);
         if q.audience == omabot_proto::QuestionAudience::Coordinator {
@@ -7944,6 +7987,7 @@ impl Hub {
             socket_path: std::env::temp_dir().join("omabot-tests-sin-socket.sock"),
             data_dir,
             default_engine: omabot_engines::ENGINE_FAKE.into(),
+            detect_engines_at_startup: false,
             claude: ClaudeCodeConfig::default(),
             fake_delay: Duration::ZERO,
             secrets: SecretsBackend::Memory,
@@ -8096,6 +8140,12 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn fake_engine_does_not_start_catalog_probes() {
+        let hub = Hub::for_tests_with(|config| config.detect_engines_at_startup = true);
+        assert!(hub.spawn_engine_catalog_detection().is_none());
+    }
 
     fn minutes_proposal(created_at: Instant, source_bytes: usize) -> MinutesProposal {
         MinutesProposal {

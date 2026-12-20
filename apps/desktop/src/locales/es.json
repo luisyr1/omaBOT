@@ -1,0 +1,15 @@
+{
+  "appearance.title": "Apariencia",
+  "appearance.description": "La piel se guarda en este cliente y no cambia la disposición.",
+  "appearance.skin": "Piel",
+  "appearance.skin.noche": "Noche",
+  "appearance.skin.grafito": "Grafito",
+  "appearance.skin.calido": "Cálido",
+  "appearance.fontLicenses": "Licencias de las fuentes:",
+  "language.label": "Idioma de la interfaz",
+  "language.system": "Automático (idioma del sistema)",
+  "language.spanish": "Español",
+  "language.english": "Inglés",
+  "startup.error.web": "No se pudo abrir omaBOT. Abre de nuevo el enlace que muestra «omabot web».",
+  "startup.error.desktop": "No se pudo abrir omaBOT. Cierra la ventana y vuelve a intentarlo."
+}

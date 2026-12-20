@@ -9,6 +9,7 @@ use crate::{ForgeError, Result};
 pub enum ForgeKind {
     GitHub,
     Gitea,
+    GitLab,
 }
 
 /// Referencia de repositorio serializada como `propietario/nombre`.
@@ -30,7 +31,9 @@ impl RepoRef {
 
         let owner = owner.into();
         let name = name.into();
-        if !valid(&owner) || !valid(&name) {
+        // GitLab admite namespaces anidados: `grupo/subgrupo/proyecto`. Guardamos el
+        // namespace completo en owner; GitHub y Gitea siguen usando un solo segmento.
+        if !owner.split('/').all(valid) || !valid(&name) {
             return Err(ForgeError::InvalidRepo);
         }
         Ok(Self { owner, name })
@@ -82,7 +85,9 @@ pub struct Account {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResourceState {
+    #[serde(alias = "opened")]
     Open,
+    #[serde(alias = "merged", alias = "locked")]
     Closed,
 }
 
@@ -111,6 +116,10 @@ pub struct IssueFilter {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Issue {
     pub number: u64,
+    /// Marca temporal del proveedor para detectar ediciones concurrentes, si está disponible.
+    pub revision: Option<String>,
+    /// Versión de contenido de Gitea para PATCH con bloqueo optimista.
+    pub content_version: Option<i64>,
     pub title: String,
     pub body: Option<String>,
     pub state: ResourceState,
@@ -178,10 +187,65 @@ pub struct PullRequest {
     /// Si los nombres fueron truncados por superar el límite de transporte.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped_names_truncated: Option<bool>,
+    /// Informe estructurado de pruebas aportado por la forja, si existe. Va asociado a una
+    /// cabecera concreta y no se usa para decidir si el PR puede fusionarse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_report: Option<TestReport>,
     /// ¿Va por detrás de su base? Solo si la forja lo dice en el propio PR (Gitea y Forgejo,
     /// con `merge_base`); en GitHub, [`crate::Forge::commits_behind`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behind: Option<bool>,
+}
+
+/// Informe estructurado de una ejecución de pruebas de CI. Los artefactos solo llevan un
+/// identificador opaco, nunca una URL firmada ni una ruta local.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestReport {
+    pub head_sha: String,
+    pub attempt: u32,
+    pub state: TestRunState,
+    pub passed: u32,
+    pub failed: u32,
+    pub omitted: u32,
+    /// Ausente cuando el informe no permite contar las pruebas desconocidas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<u32>,
+    /// Controles verdes cuyo detalle de pruebas no se publicó.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreported_jobs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted_cases: Vec<OmittedCase>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<TestArtifact>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestRunState {
+    Pending,
+    Passed,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OmittedCase {
+    pub name: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestArtifact {
+    pub name: String,
+    pub provenance: String,
+    pub state: TestArtifactState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestArtifactState {
+    Available,
+    Expired,
+    Forbidden,
 }
 
 /// Trabajos de CI de un commit por estado. Los omitidos no cuentan; los de estado desconocido,

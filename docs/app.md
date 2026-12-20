@@ -8,6 +8,56 @@ sin kit de UI ni dependencias pesadas (el JS de producción pesa ~30 KB comprimi
 La app no tiene lógica propia: todo vive en `omabotd`. La app es un cliente más del socket,
 igual que `omabot` (la CLI).
 
+## Probar la revisión de Markdown
+
+Prueba reproducible con el motor falso: desde la raíz del proyecto arranca el daemon de desarrollo
+con `OMABOT_ENGINE=fake scripts/dev.sh start`; abre la app de escritorio y entra en el chat de un
+canal con una página. En **Páginas del canal**, abre esa página o pulsa **Crear borrador Markdown**.
+En el editor, añade una línea, usa Inicio y Mayús+Fin para seleccionar texto, pulsa Tab hasta la
+nota, escríbela y activa **Comentar selección** con Intro. Comprueba que se ven la cita y la nota,
+y que editar/comentar no añadió mensajes al chat. Recarga la vista: el texto y los comentarios se
+recuperan del almacenamiento local del mismo perfil, canal, documento y revisión. Pulsa Tab hasta **Enviar cambios al chat** y
+actívalo una vez: el chat del canal de origen debe mostrar un único JSON `omabot.document-review`
+versión 2 con `document_id`, `base_text`, `edited_text`, `unified_diff` y `comments`. La versión 2
+identifica el JSON plano con la instrucción de respuesta; el extractor también reconoce respuestas
+JSON cercadas de la versión 1.
+
+Cuando termine la respuesta eco de `fake`, pulsa **Traer la respuesta del bot a esta revisión**.
+El texto editado aparece como propuesta separada; al ser un eco no tiene cambios pendientes.
+Para probar la revisión por cambios, pega una versión Markdown completa con dos líneas modificadas
+en **Revisar propuesta**. Comprueba que cada cambio muestra su texto anterior y el texto propuesto;
+acepta uno con su botón **Aceptar**, rechaza otro con **Rechazar** y verifica que solo se incorpora
+el aceptado al borrador. **Aceptar todos los pendientes** y **Rechazar todos los pendientes**
+permiten decidir el resto de una vez. Estas decisiones solo cambian el borrador local: el chat y la
+página publicada siguen iguales.
+
+Para ver un conflicto, carga una propuesta, edita en el borrador una zona que coincida con uno de
+sus cambios y comprueba que ese cambio aparece **En conflicto**, explica por qué no se aplica y no
+se puede aceptar; sí se puede rechazar. Para probar el historial, guarda una versión, acepta o
+rechaza un cambio y pulsa **Volver a esta versión**: se restaura el borrador, la propuesta y sus
+comentarios, y el estado anterior queda como una revisión nueva del historial local.
+
+En escritorio y web se puede hacer el recorrido entero con teclado: Tab y Mayús+Tab recorren
+campos y botones, Inicio/Mayús+Fin selecciona texto para comentar, y Intro o Espacio activa el
+control enfocado. En cada superficie, verifica que una edición directa que solape un cambio
+propuesto lo deja en conflicto, que aceptar o rechazar actualiza el borrador y que el historial
+permite volver atrás. Para web, deja el daemon falso en marcha y abre el cliente con
+`cd apps/desktop && npm run dev`; usa el mismo canal y repite los pasos.
+
+La prueba de navegador usa el fixture `document-draft.html` con contenido ficticio y valida la
+recuperación tras recargar, el envío único al canal de origen, los controles de teclado y el no
+desbordamiento horizontal a 480 px; no
+usa datos personales. Si se adjunta una captura manual al PR, usa ese mismo fixture o contenido
+ficticio y comprueba antes de adjuntarla que no muestra rutas, nombres ni mensajes reales.
+
+La pantalla usa `textarea`, `input` y botones nativos con etiquetas asociadas. El recorrido se
+puede hacer con Tab, Mayús+Tab, flechas de selección y Intro/Espacio; no abre rutas del equipo ni
+permite redirigir el mensaje a otro canal.
+
+La prueba automatizada del componente real y el puente fake es `cd apps/desktop && node tests/document-draft.browser.ts`;
+necesita Chromium, ChromeDriver y permiso para abrir un puerto local. Si el entorno bloquea el
+puerto, la prueba se marca omitida y se puede seguir el recorrido manual anterior en escritorio y web.
+
 ## Arrancarla
 
 Requisitos (Arch/Omarchy): `webkit2gtk-4.1`, `gtk3`, `librsvg`, Node con npm y Rust. La CLI de

@@ -378,6 +378,7 @@ impl Hub {
                 return false;
             }
         }
+        crate::ntfy::pull_request_ready();
         let Some(front) = self.db(|s| s.front_bot()).ok().flatten() else {
             return false;
         };
@@ -1132,6 +1133,7 @@ mod tests {
                 checks: None,
                 skipped_names: None,
                 skipped_names_truncated: None,
+                test_report: None,
                 updated_at: None,
                 behind: None,
             })
@@ -3469,6 +3471,8 @@ mod tests {
             seen.review_error = true;
             seen.issue = Some(Issue {
                 number: 3,
+                revision: None,
+                content_version: None,
                 title: "Saludo".into(),
                 body: None,
                 state: ResourceState::Open,

@@ -1,13 +1,57 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  MAX_DRAFT_VERSIONS, MAX_MESSAGE_TEXT, acceptAllHunks, acceptHunk, addComment, clearProposal, createDraft,
+  MAX_DRAFT_VERSIONS, MAX_MESSAGE_TEXT, acceptAllHunks, acceptHunk, addComment, citationOrigins, clearProposal, createDraft,
   createReviewSender, diffLines, editDraft, editHunk, expectedReplies, extractProposal, findOccurrence, isCurrentVersion,
   loadProposal, markSent, occurrenceAt, rejectAllHunks, rejectHunk, removeComment, replyForReview, restoreVersion,
-  reviewMessage, reviewTooLarge, saveVersion,
+  reportExportInputs, reviewMessage, reviewPayloadBytes, reviewTooLarge, saveVersion,
+  draftStorageKey, restoreDraft,
 } from '../src/lib/document-draft.ts';
 
 const page = { id: 'pagina-1', version: 3, markdown: '# Plan\n\nRevisar el plan. Cerrar el plan antes del lunes.\n' };
+
+test('recupera borrador, comentarios e historial solo para la misma página y revisión', () => {
+  let draft = createDraft(page, 10);
+  draft = addComment(draft, ...select(draft.markdown, 'el plan', 0), 'Aclarar');
+  draft = editDraft(draft, `${draft.markdown}Añadido.\n`);
+  const restored = restoreDraft(JSON.stringify(draft), page);
+  assert.equal(draftStorageKey('canal-a', page.id), 'omabot.document-draft.v1:canal-a:pagina-1');
+  assert.equal(restored.markdown, draft.markdown);
+  assert.deepEqual(restored.comments, draft.comments);
+  assert.deepEqual(restored.history, draft.history);
+  assert.equal(restoreDraft(JSON.stringify(draft), { ...page, version: 4 }).markdown, page.markdown);
+  assert.equal(restoreDraft('{incompleto', page).markdown, page.markdown);
+});
+
+test('citationOrigins conserva solo orígenes de definiciones de cita explícitas', () => {
+  assert.deepEqual(citationOrigins('Texto https://otro.invalid\n\n[^1]: https://ejemplo.test/a\n[^2]: https://ejemplo.test/b\n[^3]: https://usuario@privado.invalid/x'), ['https://ejemplo.test']);
+  assert.deepEqual(
+    citationOrigins('[enlace](https://oculto.test/ruta)\n<!--\n[^1]: https://oculto.test/fuente\n-->'),
+    [],
+    'una definición dentro de un comentario HTML no autoriza enlaces visibles al mismo origen',
+  );
+});
+
+test('la interfaz prepara exportaciones con orígenes permitidos, comentarios solo para DOCX', () => {
+  const markdown = '## Café y revisión\n\n| Concepto | Importe |\n|---|---:|\n| Café | 1.234,56 € |\n\nDato citado [^1].\n\n[^1]: https://ejemplo.test/fuente';
+  let draft = createDraft({ id: 'p', version: 5, markdown });
+  draft = addComment(draft, ...select(draft.markdown, 'Dato', 0), 'Verificar el dato');
+  const inputs = reportExportInputs({
+    botId: 'bot-prueba', title: 'Informe', revision: draft.baseVersion, markdown: draft.markdown, comments: draft.comments,
+  });
+
+  assert.deepEqual(inputs.docx.allowedOrigins, ['https://ejemplo.test']);
+  assert.deepEqual(inputs.docx.comments, [{ quote: 'Dato', occurrence: 0, note: 'Verificar el dato', stale: false }]);
+  assert.deepEqual(inputs.pdf.allowedOrigins, ['https://ejemplo.test']);
+  assert.ok(!('comments' in inputs.pdf), 'la exportación PDF no envía comentarios');
+  assert.equal(inputs.docx.revision, inputs.pdf.revision);
+  assert.equal(inputs.docx.title, inputs.pdf.title);
+  assert.equal(inputs.docx.markdown, inputs.pdf.markdown);
+  assert.deepEqual(inputs.docx.allowedOrigins, inputs.pdf.allowedOrigins);
+  assert.match(inputs.pdf.markdown, /Café/);
+  assert.match(inputs.pdf.markdown, /1\.234,56 €/);
+  assert.match(inputs.pdf.markdown, /\[\^1\]: https:\/\/ejemplo\.test\/fuente/);
+});
 
 function select(text: string, quote: string, occurrence: number): [number, number] {
   const start = findOccurrence(text, quote, occurrence);
@@ -70,6 +114,17 @@ test('las ediciones fuera del ancla desplazan el comentario sin desfasarlo', () 
   assert.equal(draft.comments[0].stale, true, 'editar dentro de la cita la desfasa');
 });
 
+test('las anclas Unicode usan los desplazamientos nativos de textarea', () => {
+  const markdown = '😀 inicio café fin';
+  let draft = createDraft({ id: 'p', version: 1, markdown });
+  const start = markdown.indexOf('café');
+  draft = addComment(draft, start, start + 'café'.length, 'Revisar el acento');
+  draft = editDraft(draft, `X ${markdown}`);
+  const comment = draft.comments[0];
+  assert.equal(comment.stale, false);
+  assert.equal(draft.markdown.slice(comment.start, comment.start + comment.quote.length), 'café');
+});
+
 test('un reemplazo que abarca varias citas las desfasa en vez de adivinar', () => {
   let draft = createDraft({ id: 'p', version: 1, markdown: 'uno dos tres' });
   draft = addComment(draft, ...select(draft.markdown, 'dos', 0), 'nota');
@@ -116,37 +171,56 @@ function reviewedDraft() {
 
 test('el mensaje de revisión lleva contexto, texto revisado y comentarios, y nunca empieza por /', () => {
   const draft = reviewedDraft();
-  const text = reviewMessage(draft, { channelId: 'canal-1', pageTitle: '/plan' });
-  assert.ok(text.startsWith('Revisión de documento'), 'empieza por «Revisión de documento» aunque el título empiece por /');
-  assert.ok(text.includes('Canal: canal-1'));
-  assert.ok(text.includes('Página: pagina-1 (revisión sobre la versión 3)'));
-  assert.ok(text.includes('Revisar el presupuesto. Cerrar el plan antes del lunes.'), 'incluye el texto revisado');
-  assert.ok(text.includes('## Comentarios (2)'));
-  assert.ok(text.includes('desfasado: el texto comentado ya no está') && text.includes('Concretar qué plan'));
-  assert.ok(text.includes('aparición 1') && text.includes('Poner fecha exacta'));
-  assert.ok(text.includes('> el plan'), 'cita el texto comentado');
-
-  const fenced = reviewMessage(createDraft({ id: 'p', version: 1, markdown: 'a\n```js\nx\n```\n' }), { channelId: 'c', pageTitle: 't' });
-  assert.ok(fenced.includes('````markdown\n'), 'la valla es más larga que las del propio Markdown');
-  assert.ok(reviewMessage(createDraft(page), { channelId: 'c', pageTitle: 't' }).includes('Sin comentarios.'));
+  const text = reviewMessage(draft, { channelId: 'canal-1', pageTitle: 'Plan' });
+  assert.ok(text.startsWith('{'), 'el mensaje es JSON y nunca se interpreta como una orden');
+  const payload = JSON.parse(text);
+  assert.equal(payload.format, 'omabot.document-review');
+  assert.equal(payload.version, 2);
+  assert.match(payload.response_instruction, /versión completa/);
+  assert.equal(payload.channel_id, 'canal-1');
+  assert.equal(payload.document_id, 'pagina-1');
+  assert.deepEqual(payload.page, { id: 'pagina-1', title: 'Plan', base_version: 3 });
+  assert.equal(payload.base_text, page.markdown);
+  assert.equal(payload.edited_text, draft.markdown);
+  assert.ok(payload.unified_diff.includes('--- base_text\n+++ edited_text\n@@'));
+  assert.ok(payload.unified_diff.includes('-Revisar el plan. Cerrar el plan antes del lunes.'));
+  assert.ok(payload.unified_diff.includes('+Revisar el presupuesto. Cerrar el plan antes del lunes.'));
+  assert.equal(payload.comments.length, 2);
+  assert.equal(payload.comments[0].note, 'Concretar qué plan');
+  assert.equal(payload.comments[1].quote, 'el plan');
+  assert.equal(payload.comments[1].occurrence, 0);
+  assert.equal(draft.markdown.slice(payload.comments[1].start, payload.comments[1].start + payload.comments[1].quote.length), 'el plan');
 });
 
 test('envía una sola llamada al canal de la página, sin adjuntos y en cola', async () => {
   const api = fakeApi();
-  const sender = createReviewSender(api.send, api.newId);
-  const text = reviewMessage(reviewedDraft(), { channelId: 'canal-1', pageTitle: 'Plan' });
-  const result = sender.send('canal-1', text);
+  const sender = createReviewSender(api.send, 'canal-1', api.newId);
+  const draft = reviewedDraft();
+  const context = { channelId: 'canal-1', pageTitle: 'Plan' };
+  const text = reviewMessage(draft, context);
+  assert.equal(new TextEncoder().encode(text).length, reviewPayloadBytes(draft, context),
+    'el preflight mide el envelope JSON completo que se manda');
+  const result = sender.send(text);
   api.pending[0].resolve({ delivery: 'queued' });
   assert.deepEqual(await result, { ok: true, accepted: { delivery: 'queued' } });
   assert.equal(api.calls.length, 1);
   assert.deepEqual(api.calls[0], { channel: 'canal-1', text, attachments: [], mode: 'queue', opts: { clientId: 'c-prueba-1' } });
+  const payload = JSON.parse(api.calls[0].text);
+  assert.equal(payload.format, 'omabot.document-review');
+  assert.equal(payload.version, 2);
+  assert.equal(payload.base_text, page.markdown);
+  assert.equal(payload.edited_text, reviewedDraft().markdown);
+  assert.ok(payload.unified_diff.includes('-Revisar el plan.'));
+  assert.equal(payload.comments.length, 2);
+  assert.equal(extractProposal(api.calls[0].text), reviewedDraft().markdown,
+    'la respuesta eco del motor fake se convierte en propuesta independiente del borrador');
 });
 
 test('un doble clic mientras el envío está en curso no duplica la llamada', async () => {
   const api = fakeApi();
-  const sender = createReviewSender(api.send, api.newId);
-  const first = sender.send('canal-1', 'Revisión de documento: uno');
-  const second = sender.send('canal-1', 'Revisión de documento: uno');
+  const sender = createReviewSender(api.send, 'canal-1', api.newId);
+  const first = sender.send('Revisión de documento: uno');
+  const second = sender.send('Revisión de documento: uno');
   assert.equal(sender.sending, true);
   assert.equal(first, second, 'el segundo clic recibe el mismo envío');
   assert.equal(api.calls.length, 1);
@@ -157,29 +231,29 @@ test('un doble clic mientras el envío está en curso no duplica la llamada', as
 
 test('el reintento de un envío fallido conserva su clientId; un envío nuevo estrena otro', async () => {
   const api = fakeApi();
-  const sender = createReviewSender(api.send, api.newId);
+  const sender = createReviewSender(api.send, 'canal-1', api.newId);
   const text = 'Revisión de documento: dos';
 
-  const failed = sender.send('canal-1', text);
+  const failed = sender.send(text);
   api.pending[0].reject(new Error('sin conexión'));
   const error = await failed;
   assert.equal(error.ok, false);
   assert.ok(!error.ok && error.error.includes('sin conexión') && error.error.includes('reintentarlo'));
 
-  const retry = sender.send('canal-1', text);
+  const retry = sender.send(text);
   api.pending[1].resolve({ delivery: 'started' });
   assert.equal((await retry).ok, true);
   assert.equal(api.calls[1].opts.clientId, api.calls[0].opts.clientId, 'el reintento usa el mismo clientId');
 
-  const again = sender.send('canal-1', text);
+  const again = sender.send(text);
   api.pending[2].resolve({ delivery: 'started' });
   await again;
   assert.notEqual(api.calls[2].opts.clientId, api.calls[0].opts.clientId, 'tras un envío correcto, otro envío es nuevo');
 
-  const failedOther = sender.send('canal-1', 'Revisión de documento: tres');
+  const failedOther = sender.send('Revisión de documento: tres');
   api.pending[3].reject(new Error('caído'));
   await failedOther;
-  const edited = sender.send('canal-1', 'Revisión de documento: tres, editada');
+  const edited = sender.send('Revisión de documento: tres, editada');
   api.pending[4].resolve({ delivery: 'started' });
   await edited;
   assert.notEqual(api.calls[4].opts.clientId, api.calls[3].opts.clientId, 'si cambia el texto ya no es un reintento');
@@ -188,17 +262,52 @@ test('el reintento de un envío fallido conserva su clientId; un envío nuevo es
 
 test('una revisión de más de 256 KiB no se envía y explica por qué', async () => {
   const api = fakeApi();
-  const sender = createReviewSender(api.send, api.newId);
+  const sender = createReviewSender(api.send, 'canal-1', api.newId);
   assert.equal(MAX_MESSAGE_TEXT, 256 * 1024);
   assert.equal(reviewTooLarge('a'.repeat(MAX_MESSAGE_TEXT)), null, 'justo en el límite cabe');
   // 'ñ' ocupa dos bytes: el límite se mide en bytes UTF-8, no en caracteres.
   const big = 'Revisión de documento ' + 'ñ'.repeat(MAX_MESSAGE_TEXT / 2);
-  const result = await sender.send('canal-1', big);
+  const result = await sender.send(big);
   assert.equal(result.ok, false);
   assert.ok(!result.ok && /ocupa \d+ KiB/.test(result.error) && result.error.includes('256 KiB'));
   assert.ok(!result.ok && result.error.includes('no se ha enviado nada'));
   assert.equal(api.calls.length, 0, 'no llega a llamar a la API');
   assert.equal(sender.sending, false);
+});
+
+test('el envelope JSON UTF-8 real admite 256 KiB exactos y rechaza el exceso multibyte', async () => {
+  const context = { channelId: 'canal-1', pageTitle: '' };
+  const empty = createDraft({ id: 'p', version: 1, markdown: '' });
+  const fixedBytes = reviewPayloadBytes(empty, context);
+  const remainder = MAX_MESSAGE_TEXT - fixedBytes;
+  const repetitions = Math.floor(remainder / 4); // «ñ» aparece en base y editado: 4 bytes por repetición.
+  const title = 'T'.repeat(remainder % 4); // El título ajusta los bytes restantes del JSON real.
+  const markdown = 'ñ'.repeat(repetitions);
+  const draft = createDraft({ id: 'p', version: 1, markdown });
+  const exactContext = { ...context, pageTitle: title };
+  const exactMessage = reviewMessage(draft, exactContext);
+  assert.equal(reviewPayloadBytes(draft, exactContext), MAX_MESSAGE_TEXT);
+  assert.equal(new TextEncoder().encode(exactMessage).length, MAX_MESSAGE_TEXT);
+  assert.equal(reviewTooLarge(exactMessage, reviewPayloadBytes(draft, exactContext)), null,
+    'el envelope real de 262144 bytes se admite');
+
+  const api = fakeApi();
+  const sender = createReviewSender(api.send, 'canal-1', api.newId);
+  const sent = sender.send(exactMessage, reviewPayloadBytes(draft, exactContext));
+  assert.equal(api.calls.length, 1);
+  api.pending[0].resolve({ delivery: 'queued' });
+  assert.equal((await sent).ok, true);
+  assert.equal(api.calls[0].text, exactMessage, 'el fake recibe el envelope completo en el límite exacto');
+
+  const over = addComment(draft, 0, 1, 'ñ');
+  const overMessage = reviewMessage(over, exactContext);
+  const overBytes = reviewPayloadBytes(over, exactContext);
+  const rejected = await sender.send(overMessage, overBytes);
+  assert.ok(overBytes > MAX_MESSAGE_TEXT);
+  assert.equal(rejected.ok, false);
+  assert.equal(api.calls.length, 1, 'el exceso se rechaza antes de llamar sendMessage');
+  assert.equal(over.markdown, draft.markdown, 'el rechazo conserva íntegro el texto del borrador');
+  assert.equal(over.comments[0].note, 'ñ', 'el comentario multibyte sigue en el borrador');
 });
 
 // --- Propuesta del bot como cambios marcados (corte 3) ---
@@ -335,9 +444,11 @@ test('extrae la propuesta de la respuesta del bot', () => {
   assert.equal(extractProposal('Aquí va:\n\n```markdown\n# Plan\n\nTexto.\n```\n\nSaludos.'), '# Plan\n\nTexto.\n');
   assert.equal(extractProposal('````md\na\n```js\nx\n```\n````\n'), 'a\n```js\nx\n```\n', 'respeta vallas más largas');
   assert.equal(extractProposal('Solo texto.\n'), 'Solo texto.\n', 'sin bloque, la respuesta entera');
-
-  assert.ok(reviewMessage(createDraft(page), { channelId: 'c', pageTitle: 't' }).includes('bloque ```markdown'),
-    'el mensaje pide la versión completa en un bloque markdown');
+  const legacy = 'Respuesta v1:\n```json\n{"format":"omabot.document-review","version":1,"edited_text":"Texto anterior\\n"}\n```';
+  assert.equal(extractProposal(legacy), 'Texto anterior\n', 'acepta respuestas JSON v1 cercadas');
+  const echo = reviewMessage(createDraft(page), { channelId: 'c', pageTitle: 't' });
+  assert.equal(extractProposal(echo), page.markdown, 'el eco JSON del motor fake propone el texto editado');
+  assert.match(JSON.parse(echo).response_instruction, /versión completa.*bloque Markdown/);
 });
 
 // --- Historial local y vuelta atrás (corte 4) ---

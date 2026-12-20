@@ -36,6 +36,7 @@ pub enum SecretsBackend {
 
 /// Valor de `Bot::engine` que delega en [`Config::default_engine`].
 pub const ENGINE_DEFAULT: &str = "default";
+const ENV_DISABLE_STARTUP_ENGINE_DETECTION: &str = "OMABOT_DISABLE_STARTUP_ENGINE_DETECTION";
 
 pub const DEFAULT_IDLE_SLEEP_MIN: u32 = 15;
 
@@ -45,6 +46,9 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// Motor de los bots con `engine = "default"`. `OMABOT_ENGINE`, por defecto `fake`.
     pub default_engine: String,
+    /// La detección al arrancar se apaga automáticamente en modo fake y puede omitirse con
+    /// `OMABOT_DISABLE_STARTUP_ENGINE_DETECTION=1`.
+    pub detect_engines_at_startup: bool,
     pub claude: ClaudeCodeConfig,
     /// Pausa entre trozos del motor falso (`OMABOT_FAKE_DELAY_MS`), para ver el streaming.
     pub fake_delay: Duration,
@@ -621,7 +625,8 @@ impl Config {
     /// `OMABOT_SECRETS`, `OMABOT_REPLAY_LIMIT`, `OMABOT_MAX_ATTACHMENT_MB`,
     /// `OMABOT_MAX_LINE_BYTES`, `OMABOT_PR_SYNC_SECS`, `OMABOT_NOTICE_TURNS`,
     /// `OMABOT_DEV_CHECK_ATTEMPTS`, `OMABOT_SHUTDOWN_GRACE_SECS`, `OMABOT_INTERRUPTED_TASKS`,
-    /// `OMABOT_USAGE_LIMIT_*`, `OMABOT_ACP_*`, `OMABOT_KEEP_AWAKE*` y `OMABOT_CLAUDE_*`.
+    /// `OMABOT_USAGE_LIMIT_*`, `OMABOT_ACP_*`, `OMABOT_KEEP_AWAKE*`, `OMABOT_CLAUDE_*` y
+    /// `OMABOT_DISABLE_STARTUP_ENGINE_DETECTION`.
     pub fn from_env() -> anyhow::Result<Self> {
         Self::with_settings(omabot_config::Settings::from_env())
     }
@@ -643,6 +648,12 @@ impl Config {
                 KNOWN_ENGINES.join(", ")
             );
         }
+        let detect_engines_at_startup = startup_engine_detection_enabled(
+            &default_engine,
+            std::env::var(ENV_DISABLE_STARTUP_ENGINE_DETECTION)
+                .ok()
+                .as_deref(),
+        );
         let fake_delay = Duration::from_millis(settings.fake_delay_ms.value);
         let secrets = match std::env::var("OMABOT_SECRETS").as_deref() {
             Ok("memory") => SecretsBackend::Memory,
@@ -741,6 +752,7 @@ impl Config {
             socket_path: omabot_proto::paths::socket_path(),
             data_dir: omabot_store::data_dir(),
             default_engine,
+            detect_engines_at_startup,
             claude: ClaudeCodeConfig::from_env(),
             fake_delay,
         })
@@ -762,9 +774,26 @@ impl Config {
     }
 }
 
+fn startup_engine_detection_enabled(default_engine: &str, disabled: Option<&str>) -> bool {
+    default_engine != ENGINE_FAKE && disabled != Some("1")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Duration, InterruptedTasks, NoticeTurns, UsageLimitPolicy};
+
+    #[test]
+    fn startup_engine_detection_skips_fake_and_can_be_disabled() {
+        assert!(!super::startup_engine_detection_enabled(
+            omabot_engines::ENGINE_FAKE,
+            None
+        ));
+        assert!(!super::startup_engine_detection_enabled(
+            "claude",
+            Some("1")
+        ));
+        assert!(super::startup_engine_detection_enabled("claude", None));
+    }
 
     #[test]
     fn welcome_is_enabled_unless_explicitly_disabled() {

@@ -52,6 +52,30 @@ fn recover(root: &Path, profile: &str, id: Option<&str>, code: i32) -> Value {
     result
 }
 
+fn wait_until_lock_available(path: &Path) {
+    use std::fs::OpenOptions;
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let probe = OpenOptions::new().write(true).open(path).unwrap();
+        match probe.try_lock() {
+            Ok(()) => {
+                probe.unlock().unwrap();
+                return;
+            }
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("no se pudo comprobar el flock: {error}"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "el flock siguió ocupado tras 5 segundos"
+        );
+    }
+}
+
 #[test]
 fn recovers_original_failures_only_in_their_profile() {
     let tmp = tempfile::tempdir().unwrap();
@@ -116,7 +140,12 @@ fn locked_operation_is_busy_until_the_interrupted_record_can_be_read() {
     assert_eq!(installed["status"], "installed");
     assert_eq!(installed["operation_id"], id);
     assert_eq!(recover(root, "b", None, 0), installed);
+    // Libera el cerrojo antes de comprobar que ya se puede leer el registro.
+    // El cierre del descriptor también lo libera, pero hacerlo explícito evita
+    // depender del momento en que el SO procese ese cierre respecto al hijo.
+    lock.unlock().unwrap();
     drop(lock);
+    wait_until_lock_available(&root.join("state/omabot-a/updates/update.lock"));
 
     for (status, code) in [
         ("interrupted", 1),

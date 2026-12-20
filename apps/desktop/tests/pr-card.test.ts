@@ -16,6 +16,7 @@ import {
   keepFocus,
   splitSummary,
   statusBoxes,
+  testReportForHead,
   verifiedFiles,
   withPostponedLast,
 } from '../src/lib/pr-card.ts';
@@ -93,6 +94,84 @@ test('CI: omitidos conocidos, detalle ausente y nombres externos seguros', () =>
 
 test('CI: los nombres largos del desplegable pueden partirse en pantalla estrecha', () => {
   assert.match(prReadyCard, /\.more-checks li\s*\{\s*overflow-wrap:\s*anywhere;/);
+});
+
+test('fixture de forja simulada: resumen estructurado, omisiones y artefactos por SHA', () => {
+  const previous = ready({
+    head_sha: 'sha-anterior',
+    test_report: {
+      head_sha: 'sha-anterior', attempt: 1, state: 'passed',
+      passed: 15, failed: 0, omitted: 0, unknown: 0, unreported_jobs: [], omitted_cases: [],
+      artifacts: [{ name: 'captura.png', provenance: 'CI escritorio', state: 'available' }],
+    },
+  });
+  const omittedCases = Array.from({ length: 6 }, (_, i) => ({
+    name: `navegador ${i + 1}`,
+    reason: 'falta navegador Chromium en este entorno',
+  }));
+  const current = ready({
+    head_sha: 'sha-actual',
+    jobs: {
+      total: 2, success: 2, pending: 0, failure: 0,
+      skipped_names: omittedCases.map(({ name }) => name),
+      skipped_names_truncated: false,
+    },
+    test_report: {
+      head_sha: 'sha-actual', attempt: 2, state: 'passed',
+      passed: 9, failed: 0, omitted: 6, unreported_jobs: ['núcleo'],
+      omitted_cases: omittedCases,
+      artifacts: [],
+    },
+  });
+
+  // La simulación ofrece la cabecera anterior y la actual. Solo se atribuye el informe actual a SHA actual.
+  assert.equal(forHead(previous, current.head_sha), null);
+  assert.equal(testReportForHead(previous, current.head_sha), null);
+  const report = forHead(current, current.head_sha)?.test_report;
+  assert.ok(report);
+  assert.equal(testReportForHead(current, current.head_sha), report);
+  assert.deepEqual([report.passed, report.failed, report.omitted, report.unknown ?? null], [9, 0, 6, null]);
+  assert.deepEqual(report.unreported_jobs, ['núcleo']);
+  assert.equal(report.omitted_cases.length, 6);
+  assert.ok(report.omitted_cases.every((item) => item.reason === 'falta navegador Chromium en este entorno'));
+  assert.deepEqual(box(current, 'ci')!.more, ['navegador 4', 'navegador 5', 'navegador 6']);
+  assert.equal(report.artifacts.length, 0);
+  assert.match(prReadyCard, /Pruebas omitidas/);
+  assert.match(prReadyCard, /Controles verdes sin informe de pruebas/);
+  assert.match(prReadyCard, /Esta forja no ofrece artefactos/);
+});
+
+test('repetir CI mantiene el intento y separa pendiente de fallido; sin informe dice Sin detalle', () => {
+  const attempt = (state: 'pending' | 'failed') => ready({ test_report: {
+    head_sha: 'abc1234def', attempt: 3, state,
+    passed: 2, failed: state === 'failed' ? 1 : 0, omitted: 0, unknown: 0, unreported_jobs: [],
+    omitted_cases: [], artifacts: [],
+  } });
+  const pending = forHead(attempt('pending'), 'abc1234def')!.test_report!;
+  const failed = forHead(attempt('failed'), 'abc1234def')!.test_report!;
+  assert.equal(pending.attempt, failed.attempt);
+  assert.equal(pending.state, 'pending');
+  assert.equal(failed.state, 'failed');
+  assert.equal(box(ready(), 'ci')!.id, 'ci');
+  assert.match(prReadyCard, /Pruebas: Sin detalle · resultados desconocidos/);
+});
+
+test('artefactos caducados y sin permisos muestran estado y procedencia sin URL', () => {
+  const report = {
+    head_sha: 'abc1234def', attempt: 1, state: 'passed' as const,
+    passed: 1, failed: 0, omitted: 0, unknown: 0, unreported_jobs: [], omitted_cases: [],
+    artifacts: [
+      { name: 'captura.png', provenance: 'CI escritorio', state: 'expired' as const },
+      { name: 'registro.txt', provenance: 'CI núcleo', state: 'forbidden' as const },
+    ],
+  };
+  const encoded = JSON.stringify(report);
+  assert.doesNotMatch(encoded, /https?:|token|\/home\//i);
+  assert.match(prReadyCard, /caducado/);
+  assert.match(prReadyCard, /sin permisos/);
+  assert.match(prReadyCard, /Abrir en la forja/);
+  assert.match(prReadyCard, /<details class="test-evidence">/);
+  assert.match(prReadyCard, /overflow-wrap:\s*anywhere/);
 });
 
 test('revisión: cambios pedidos bloquea; sin ellos no se inventa el revisor', () => {

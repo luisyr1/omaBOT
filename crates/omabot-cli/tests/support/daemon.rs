@@ -9,6 +9,7 @@ pub fn bind_fake(dir: &Path, socket: PathBuf) -> Daemon {
         socket_path: socket,
         data_dir: dir.join("data"),
         default_engine: "fake".into(),
+        detect_engines_at_startup: false,
         claude: Default::default(),
         fake_delay: Duration::ZERO,
         secrets: SecretsBackend::Memory,

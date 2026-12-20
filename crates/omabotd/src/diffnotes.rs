@@ -3,7 +3,8 @@
 //! - [`task_diff`]: compara el contenido actual del worktree (lo confirmado, lo que no y los
 //!   ficheros nuevos no ignorados: un árbol temporal) con el
 //!   commit en el que la rama sale de su base (`merge-base`). La base es la rama apuntada por
-//!   `task_start` (`branch.<rama>.omabotbase`) o, sin ella, la rama por defecto de `origin`.
+//!   `task_start` (`branch.<rama>.omabotbase`, preferida en `origin`; ver [`resolve_base`])
+//!   o, sin ella, la rama por defecto de `origin`.
 //!   Con tope de tamaño: primero `--numstat` y luego el parche solo de lo que cabe; los
 //!   binarios se nombran sin trozos.
 //! - [`file_lines`]: las líneas de un fichero en un lado del diff (el nuevo, del disco del
@@ -79,7 +80,72 @@ fn git_diff_cmd(dir: &Path, objects: &Path) -> Command {
     c
 }
 
+/// Ejecuta una consulta de `git` que sale con 1 cuando la respuesta es «no»: `Ok(None)` en ese
+/// caso, `Ok(Some(stdout))` si acaba bien y `Err` con cualquier otro fallo de Git.
+fn run_probe(mut c: Command) -> Result<Option<String>, String> {
+    let out = c
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("no se pudo ejecutar git: {e}"))?;
+    match out.status.code() {
+        Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())),
+        Some(1) => Ok(None),
+        _ => Err(format!(
+            "git falló: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+    }
+}
+
+/// `git merge-base HEAD <rev>`: `Ok(None)` si no comparten historia; `Err` si Git falla.
+fn merge_base_checked(dir: &Path, rev: &str) -> Result<Option<String>, String> {
+    let mut c = git(dir);
+    c.args(["merge-base", "HEAD", rev]);
+    Ok(run_probe(c)?.filter(|sha| !sha.is_empty()))
+}
+
+/// `git merge-base HEAD <rev>`, si comparten historia (cualquier fallo cuenta como «no»).
+fn merge_base_with(dir: &Path, rev: &str) -> Option<String> {
+    merge_base_checked(dir, rev).ok().flatten()
+}
+
+/// ¿Existe la rama remota `origin/<rama>` (`refs/remotes/origin/<rama>`)? `Err` si Git falla.
+fn remote_ref_exists(dir: &Path, remote: &str) -> Result<bool, String> {
+    let mut c = git(dir);
+    c.args([
+        "show-ref",
+        "--verify",
+        "--quiet",
+        &format!("refs/remotes/{remote}"),
+    ]);
+    Ok(run_probe(c)?.is_some())
+}
+
+/// El merge-base con la rama remota `origin/<rama>`, si existe. Falla cerrado: si existe pero no
+/// comparte historia con la rama de la tarea (o Git falla), es un error y no se cae a la base
+/// local, porque la forja compara el PR con la remota y el diff contaría otra cosa.
+fn remote_merge_base(dir: &Path, remote: &str) -> Result<Option<String>, String> {
+    let fail = |e: String| format!("no se pudo comparar la rama de la tarea con {remote}: {e}");
+    if !remote_ref_exists(dir, remote).map_err(fail)? {
+        return Ok(None);
+    }
+    match merge_base_checked(dir, remote).map_err(fail)? {
+        Some(sha) => Ok(Some(sha)),
+        None => Err(format!(
+            "la rama de la tarea no comparte historia con su base ({remote})"
+        )),
+    }
+}
+
 /// Contra qué se compara: `(rama base, commit del merge-base)`.
+///
+/// Con la base apuntada como rama local (`main`), manda su copia de `origin` (`origin/main`),
+/// que es contra la que la forja calcula el PR: la rama local de la copia principal puede estar
+/// muy atrasada y el diff arrastraría todo lo integrado después. Si existe `origin/<base>`,
+/// manda siempre, aunque la local lleve commits sin publicar que la rama ya contiene: la forja
+/// también los cuenta en el PR. Sin `origin/<base>` se usa la local; si existe pero no comparte
+/// historia con la rama, es un error (no se cae a la local: contaría ficheros distintos de los
+/// del PR en la forja).
 pub fn resolve_base(dir: &Path) -> Result<(String, String), String> {
     let mut c = git(dir);
     c.args(["branch", "--show-current"]);
@@ -89,9 +155,21 @@ pub fn resolve_base(dir: &Path) -> Result<(String, String), String> {
         .then(|| base_branch_of(dir, &branch))
         .flatten()
     {
-        candidates.push(base.clone());
-        if !base.starts_with("origin/") {
-            candidates.push(format!("origin/{base}"));
+        if base.starts_with("origin/") {
+            if let Some(r) = remote_merge_base(dir, &base)? {
+                return Ok((base, r));
+            }
+            candidates.push(base);
+        } else {
+            let remote = format!("origin/{base}");
+            // Sin `origin/<base>` se usa la local; si existe, tiene que ser comparable.
+            if let Some(r) = remote_merge_base(dir, &remote)? {
+                return Ok((remote, r));
+            }
+            if let Some(l) = merge_base_with(dir, &base) {
+                return Ok((base, l));
+            }
+            candidates.push(base);
         }
     }
     let mut c = git(dir);
@@ -107,11 +185,7 @@ pub fn resolve_base(dir: &Path) -> Result<(String, String), String> {
         candidates.push(def);
     }
     for cand in &candidates {
-        let mut c = git(dir);
-        c.args(["merge-base", "HEAD", cand]);
-        if let Ok(sha) = run_text(c)
-            && !sha.is_empty()
-        {
+        if let Some(sha) = merge_base_with(dir, cand) {
             return Ok((cand.clone(), sha));
         }
     }
@@ -785,6 +859,108 @@ mod tests {
         let d2 = task_diff(&wt, uuid::Uuid::nil()).unwrap();
         assert_ne!(d.diff_id, d2.diff_id);
         assert_eq!(d.head_sha, d2.head_sha);
+    }
+
+    #[test]
+    fn stale_local_base_does_not_leak_upstream_changes() {
+        // La `main` local de la copia principal se queda atrás; `origin/main` lleva un commit
+        // ajeno y la tarea sale de `origin/main`. El diff solo debe tener lo de la tarea.
+        let repo = Repo::new();
+        let remote = tempfile::tempdir().unwrap();
+        git_in(remote.path(), &["init", "-q", "--bare"]);
+        let url = remote.path().to_str().unwrap();
+        git_in(repo.path(), &["remote", "add", "origin", url]);
+        git_in(repo.path(), &["push", "-q", "origin", "main"]);
+        let stale = git_in(repo.path(), &["rev-parse", "main"]);
+        git_in(repo.path(), &["checkout", "-q", "-b", "otro"]);
+        std::fs::write(repo.path().join("ajeno.txt"), "de otro PR\n").unwrap();
+        git_in(repo.path(), &["add", "."]);
+        git_in(repo.path(), &["commit", "-qm", "otro PR"]);
+        git_in(repo.path(), &["push", "-q", "origin", "otro:main"]);
+        git_in(repo.path(), &["checkout", "-q", "main"]);
+        git_in(repo.path(), &["fetch", "-q", "origin"]);
+        let upstream = git_in(repo.path(), &["rev-parse", "origin/main"]);
+        assert_eq!(git_in(repo.path(), &["rev-parse", "main"]), stale);
+
+        let root = tempfile::tempdir().unwrap();
+        let wt = crate::worktrees::create(
+            root.path(),
+            repo.path(),
+            uuid::Uuid::now_v7(),
+            "Notas",
+            Some("origin/main"),
+        )
+        .unwrap()
+        .path;
+        std::fs::write(wt.join("mio.txt"), "de la tarea\n").unwrap();
+        git_in(&wt, &["add", "."]);
+        git_in(&wt, &["commit", "-qm", "tarea"]);
+
+        // Antes se probaba primero la `main` local: su merge-base es el commit atrasado y el
+        // diff incluía `ajeno.txt`.
+        assert_eq!(
+            merge_base_with(&wt, "main").as_deref(),
+            Some(stale.as_str())
+        );
+        let d = task_diff(&wt, uuid::Uuid::nil()).unwrap();
+        assert_eq!(
+            (d.base_ref.as_str(), d.base_sha.as_str()),
+            ("origin/main", upstream.as_str())
+        );
+        let paths: Vec<&str> = d.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["mio.txt"]);
+
+        // Si la `main` local lleva un commit sin publicar y la rama lo contiene, sigue mandando
+        // `origin/main`: la forja compara el PR con ella y también cuenta ese fichero.
+        git_in(repo.path(), &["merge", "-q", "--ff-only", "origin/main"]);
+        std::fs::write(repo.path().join("local.txt"), "sin publicar\n").unwrap();
+        git_in(repo.path(), &["add", "."]);
+        git_in(repo.path(), &["commit", "-qm", "local"]);
+        git_in(&wt, &["merge", "-q", "--no-edit", "main"]);
+        let d = task_diff(&wt, uuid::Uuid::nil()).unwrap();
+        assert_eq!(
+            (d.base_ref.as_str(), d.base_sha.as_str()),
+            ("origin/main", upstream.as_str())
+        );
+        let mut paths: Vec<&str> = d.files.iter().map(|f| f.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["local.txt", "mio.txt"]);
+        let forge = git_in(&wt, &["diff", "--name-only", "origin/main...HEAD"]);
+        let mut forge: Vec<&str> = forge.lines().collect();
+        forge.sort_unstable();
+        assert_eq!(paths, forge);
+    }
+
+    #[test]
+    fn unrelated_remote_base_fails_closed() {
+        // Sin `origin/main`, la base local vale.
+        let repo = Repo::new();
+        let (_root, wt) = worktree(&repo);
+        let local = git_in(repo.path(), &["rev-parse", "main"]);
+        let (base_ref, base_sha) = resolve_base(&wt).unwrap();
+        assert_eq!(
+            (base_ref.as_str(), base_sha.as_str()),
+            ("main", local.as_str())
+        );
+
+        // `origin/main` existe pero no comparte historia con la tarea: error, no la local.
+        let remote = tempfile::tempdir().unwrap();
+        git_in(remote.path(), &["init", "-q", "--bare"]);
+        let url = remote.path().to_str().unwrap();
+        git_in(repo.path(), &["remote", "add", "origin", url]);
+        git_in(repo.path(), &["checkout", "-q", "--orphan", "ajena"]);
+        git_in(repo.path(), &["commit", "-qm", "otra historia"]);
+        git_in(repo.path(), &["push", "-q", "origin", "ajena:main"]);
+        git_in(repo.path(), &["checkout", "-q", "main"]);
+        git_in(repo.path(), &["fetch", "-q", "origin"]);
+        assert_eq!(
+            merge_base_with(&wt, "main").as_deref(),
+            Some(local.as_str())
+        );
+        assert_eq!(merge_base_with(&wt, "origin/main"), None);
+        let err = resolve_base(&wt).unwrap_err();
+        assert!(err.contains("origin/main"), "{err}");
+        assert!(task_diff(&wt, uuid::Uuid::nil()).is_err());
     }
 
     #[test]

@@ -32,7 +32,7 @@
   const counts = $derived(store.taskCounts);
   const openTasks = $derived(counts.open + counts.results.length);
   /** Ajustes (o una de sus páginas, o el editor de un bot) ocupa la zona principal. */
-  const settingsOpen = $derived(!['chat', 'inbox', 'tasks', 'minutes', 'skill', 'routines'].includes(store.view.kind));
+  const settingsOpen = $derived(!['chat', 'inbox', 'work-inbox', 'tasks', 'minutes', 'skill', 'routines'].includes(store.view.kind));
   const settingsWarn = $derived(
     store.profileProposals.length > 0 ||
       store.attention.some((i) => i.kind === 'disk_low') ||
@@ -209,6 +209,11 @@
       {/if}
     </button>
   {/each}
+  <button class="rail-item" aria-current={store.view.kind === 'work-inbox' ? 'page' : undefined}
+    aria-label="Bandeja de trabajo (buzón de ejemplo)" title="Bandeja de trabajo (buzón de ejemplo)"
+    onclick={() => { store.view = { kind: 'work-inbox' }; onNavigate(); }}>
+    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v14H4z M4 10h4l2 3h4l2-3h4" /></svg>
+  </button>
 </nav>
 <nav class="column" aria-label="Equipo y canales">
   <div class="brand">

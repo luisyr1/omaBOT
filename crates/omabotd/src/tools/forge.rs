@@ -457,6 +457,8 @@ mod tests {
                 .push((repo.to_string(), title.to_owned(), body.to_owned()));
             Ok(Issue {
                 number: 40 + seen.issues.len() as u64,
+                revision: None,
+                content_version: None,
                 title: title.into(),
                 body: Some(body.into()),
                 state: ResourceState::Open,
@@ -559,6 +561,7 @@ mod tests {
                 checks: None,
                 skipped_names: None,
                 skipped_names_truncated: None,
+                test_report: None,
                 updated_at: None,
                 behind: None,
             })

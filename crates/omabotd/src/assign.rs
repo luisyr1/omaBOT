@@ -307,6 +307,8 @@ mod tests {
     fn issue(number: u64, labels: &[&str], body: &str) -> Issue {
         Issue {
             number,
+            revision: None,
+            content_version: None,
             title: format!("Issue {number}"),
             body: Some(body.into()),
             state: ResourceState::Open,

@@ -17,12 +17,16 @@
 //! | `omabot://tarea/<id>` | Abre esa tarea en el tablero (id completo o corto) |
 
 use std::fmt;
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, ErrorKind, Write};
+#[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(unix)]
 use crate::transport::LocalStream;
 
 /// Esquema de los enlaces.
@@ -325,6 +329,7 @@ impl AppLink {
 // ─────────────── Pasarle un enlace a la app que ya corre ───────────────
 
 /// Espera máxima de la otra app al pasarle un enlace.
+#[cfg(unix)]
 pub const FORWARD_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Qué pasó al intentar pasarle un enlace a la app que ya corre.
@@ -337,6 +342,7 @@ pub enum Forward {
 }
 
 /// Pasa `url` a la app que escucha en `path`.
+#[cfg(unix)]
 pub fn forward_to_app(path: &Path, url: &str) -> Forward {
     let mut s = match LocalStream::connect(path) {
         Ok(s) => s,
@@ -545,6 +551,7 @@ mod tests {
         assert_eq!(reply(""), Err("la app ha cerrado sin contestar".into()));
     }
 
+    #[cfg(unix)]
     #[test]
     fn forward_without_app_says_so() {
         let tmp = tempdir("omabot-applink-");
@@ -563,10 +570,12 @@ mod tests {
     }
 
     /// Directorio temporal que se borra al soltarlo (#455).
+    #[cfg(unix)]
     fn tempdir(prefix: &str) -> tempfile::TempDir {
         tempfile::Builder::new().prefix(prefix).tempdir().unwrap()
     }
 
+    #[cfg(unix)]
     #[test]
     fn forward_reads_the_answer() {
         // Se suelta el último: después de cerrar el hilo que escucha en el socket.

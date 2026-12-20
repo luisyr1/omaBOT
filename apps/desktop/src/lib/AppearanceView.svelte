@@ -6,26 +6,39 @@
   import { setSkin, skinFrom, skinState, SKINS } from './skin';
   import { onMount } from 'svelte';
   import { detectOmarchy } from './omarchyBridge';
+  import { language, languagePreference, setLanguagePreference, t, type LanguagePreference } from './i18n';
 
   onMount(() => { void detectOmarchy(); });
 
   function change(event: Event & { currentTarget: HTMLSelectElement }) {
     setSkin(skinFrom(event.currentTarget.value));
   }
+
+  function changeLanguage(event: Event & { currentTarget: HTMLSelectElement }) {
+    setLanguagePreference(event.currentTarget.value as LanguagePreference);
+  }
 </script>
 
 <section class="page" aria-labelledby="appearance-title">
   <div class="page-inner">
     <header>
-      <h1 id="appearance-title">Apariencia</h1>
-      <p class="lede">La piel se guarda en este cliente y no cambia la disposición.</p>
+      <h1 id="appearance-title">{t('appearance.title', {}, $language)}</h1>
+      <p class="lede">{t('appearance.description', {}, $language)}</p>
     </header>
     <div class="card">
       <label class="field">
-        <span>Piel</span>
+        <span>{t('language.label', {}, $language)}</span>
+        <select class="select" value={$languagePreference} onchange={changeLanguage}>
+          <option value="system">{t('language.system', {}, $language)}</option>
+          <option value="es">{t('language.spanish', {}, $language)}</option>
+          <option value="en">{t('language.english', {}, $language)}</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>{t('appearance.skin', {}, $language)}</span>
         <select class="select" value={$skinState.choice === 'omarchy' && !$skinState.available ? 'noche' : $skinState.choice} onchange={change}>
-          {#each Object.entries(SKINS) as [id, label] (id)}
-            <option value={id}>{label}</option>
+          {#each Object.keys(SKINS) as id (id)}
+            <option value={id}>{t(`appearance.skin.${id}`, {}, $language)}</option>
           {/each}
           {#if $skinState.available}
             <option value="omarchy">Omarchy</option>
@@ -34,7 +47,7 @@
       </label>
     </div>
     <p class="lede">
-      Licencias de las fuentes:
+      {t('appearance.fontLicenses', {}, $language)}
       <a href={nunitoLicense} download="Nunito-OFL.txt">Nunito</a>,
       <a href={interLicense} download="Inter-OFL.txt">Inter</a>,
       <a href={spaceLicense} download="Space-Grotesk-OFL.txt">Space Grotesk</a> y

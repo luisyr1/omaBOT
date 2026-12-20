@@ -3,6 +3,12 @@
 //! Este módulo no empaqueta ZIP ni depende de la Biblioteca: devuelve rutas y bytes para que
 //! una capa de exportación los consuma. El contenido se representa con formas y texto nativos.
 
+const RESULTS_TABLE_X: u32 = 760_000;
+const RESULTS_TABLE_Y: u32 = 1_800_000;
+const RESULTS_TABLE_WIDTH: u32 = 10_500_000;
+const RESULTS_TABLE_MAX_HEIGHT: u32 = 2_550_000;
+const RESULTS_CHART_Y: u32 = RESULTS_TABLE_Y + RESULTS_TABLE_MAX_HEIGHT + 150_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SlideKind {
     Objective,
@@ -247,7 +253,9 @@ fn shape(shape: Shape<'_>) -> String {
 }
 
 fn chart_frame() -> String {
-    "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"20\" name=\"Gráfico de resultados\"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x=\"760000\" y=\"4500000\"/><a:ext cx=\"10500000\" cy=\"1600000\"/></p:xfrm><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:id=\"rId3\"/></a:graphicData></a:graphic></p:graphicFrame>".into()
+    format!(
+        "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"20\" name=\"Gráfico de resultados\"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x=\"760000\" y=\"{RESULTS_CHART_Y}\"/><a:ext cx=\"10500000\" cy=\"1600000\"/></p:xfrm><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:id=\"rId3\"/></a:graphicData></a:graphic></p:graphicFrame>"
+    )
 }
 
 fn table_cell(text: &str, header: bool) -> String {
@@ -260,12 +268,11 @@ fn table_cell(text: &str, header: bool) -> String {
 }
 
 fn results_table(p: &Presentation) -> String {
-    const X: u32 = 760_000;
-    const Y: u32 = 1_800_000;
-    const WIDTH: u32 = 10_500_000;
-    const MAX_HEIGHT: u32 = 2_550_000;
+    const X: u32 = RESULTS_TABLE_X;
+    const Y: u32 = RESULTS_TABLE_Y;
+    const WIDTH: u32 = RESULTS_TABLE_WIDTH;
     let row_count = p.results.len() + 1;
-    let row_height = (MAX_HEIGHT / row_count as u32).min(340_000);
+    let row_height = (RESULTS_TABLE_MAX_HEIGHT / row_count as u32).min(340_000);
     let headers = ["Métrica", "Valor", "Fuente", "Periodo"];
     let widths = [3_000_000, 1_800_000, 3_000_000, 2_700_000];
     let mut rows = format!(

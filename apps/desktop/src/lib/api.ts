@@ -255,6 +255,19 @@ export const api = {
   /** Bytes de un adjunto, para miniaturas. */
   botLibrary: async (botId: string) =>
     (await request<{ library: BotLibrary }>({ type: 'list_bot_library', bot_id: botId })).library,
+  exportOfficeReportDocx: (input: {
+    botId: string; title: string; revision: number; markdown: string; allowedOrigins?: string[];
+    comments: { quote: string; occurrence: number; note: string; stale: boolean }[];
+  }) => request<{ file: LibraryFileRef; name: string; size: number; warnings: string[] }>({
+    type: 'export_office_report_docx', bot_id: input.botId, title: input.title, revision: input.revision,
+    markdown: input.markdown, allowed_origins: input.allowedOrigins ?? [], comments: input.comments,
+  }),
+  exportOfficeReportPdf: (input: {
+    botId: string; title: string; revision: number; markdown: string; allowedOrigins?: string[];
+  }) => request<{ file: LibraryFileRef; name: string; size: number; warnings: string[] }>({
+    type: 'export_office_report_pdf', bot_id: input.botId, title: input.title, revision: input.revision,
+    markdown: input.markdown, allowed_origins: input.allowedOrigins ?? [],
+  }),
   botLibraryBytes: (botId: string, file: LibraryFileRef) => invoke<ArrayBuffer>('bot_library_bytes', { botId, file }),
   openBotLibraryFile: (botId: string, file: LibraryFileRef) => invoke<void>('open_bot_library_file', { botId, file }),
   attachmentBytes: (id: string) => invoke<ArrayBuffer>('attachment_bytes', { id }),

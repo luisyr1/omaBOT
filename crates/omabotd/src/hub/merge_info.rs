@@ -7,7 +7,10 @@
 use std::time::Duration;
 
 use omabot_forge::{Forge, Mergeability, PullRequest, RepoRef, Review, ReviewAction};
-use omabot_proto::{MergeJobs, MergeReview, MergeReviewAction};
+use omabot_proto::{
+    MergeJobs, MergeReview, MergeReviewAction, OmittedCase, TestArtifact, TestArtifactState,
+    TestReport, TestRunState,
+};
 
 use super::merge::valid_sha;
 use super::prsync::standing_request;
@@ -21,6 +24,10 @@ const MAX_LOGIN: usize = 60;
 const MAX_CHECK_NAME: usize = 80;
 /// Bytes, como mucho, de la descripción del PR en la que se buscan las limitaciones.
 const MAX_BODY: usize = 64 * 1024;
+const MAX_OMITTED_CASES: usize = 100;
+const MAX_ARTIFACTS: usize = 20;
+const MAX_TEST_NAME_CHARS: usize = 120;
+const OMITTED_METADATA: &str = "[omitido]";
 
 /// ¿Consta si hay conflictos? O los hay, o la forja dice que se puede fusionar o que solo va por
 /// detrás. Lo demás (aún lo calcula, borrador, bloqueado por otra cosa…) no lo aclara.
@@ -50,6 +57,91 @@ pub(super) fn jobs(pr: &PullRequest) -> Option<MergeJobs> {
         }),
         skipped_names_truncated: pr.skipped_names_truncated,
     })
+}
+
+/// Copia el informe solo si pertenece a la cabecera consultada. Los campos externos se limitan
+/// y los metadatos de artefacto nunca admiten URLs, rutas ni credenciales.
+pub(super) fn test_report(pr: &PullRequest) -> Option<TestReport> {
+    let report = pr
+        .test_report
+        .as_ref()
+        .filter(|r| r.head_sha == pr.head_sha)?;
+    Some(TestReport {
+        head_sha: report.head_sha.clone(),
+        attempt: report.attempt,
+        state: match report.state {
+            omabot_forge::TestRunState::Pending => TestRunState::Pending,
+            omabot_forge::TestRunState::Passed => TestRunState::Passed,
+            omabot_forge::TestRunState::Failed => TestRunState::Failed,
+        },
+        passed: report.passed,
+        failed: report.failed,
+        omitted: report.omitted,
+        unknown: report.unknown,
+        unreported_jobs: report
+            .unreported_jobs
+            .iter()
+            .take(20)
+            .map(|name| safe_test_name(name))
+            .collect(),
+        omitted_cases: report
+            .omitted_cases
+            .iter()
+            .take(MAX_OMITTED_CASES)
+            .map(|c| OmittedCase {
+                name: safe_test_name(&c.name),
+                reason: safe_test_name(&c.reason),
+            })
+            .collect(),
+        artifacts: report
+            .artifacts
+            .iter()
+            .take(MAX_ARTIFACTS)
+            .map(|a| TestArtifact {
+                name: safe_test_name(&a.name),
+                provenance: safe_provenance(&a.provenance),
+                state: match a.state {
+                    omabot_forge::TestArtifactState::Available => TestArtifactState::Available,
+                    omabot_forge::TestArtifactState::Expired => TestArtifactState::Expired,
+                    omabot_forge::TestArtifactState::Forbidden => TestArtifactState::Forbidden,
+                },
+            })
+            .collect(),
+    })
+}
+
+/// Acepta nombres cortos de pruebas con caracteres de uso corriente, sin cadenas que parezcan
+/// identificadores opacos.
+fn safe_test_name(value: &str) -> String {
+    let value = value.trim_matches(' ');
+    let valid_chars = |c: char| c.is_alphanumeric() || matches!(c, ' ' | '.' | '_' | ':' | '-');
+    let mut run = 0;
+    let mut has_long_alphanumeric_run = false;
+    for c in value.chars() {
+        if c.is_alphanumeric() {
+            run += 1;
+            has_long_alphanumeric_run |= run >= 24;
+        } else {
+            run = 0;
+        }
+    }
+    if !value.is_empty()
+        && value.chars().count() <= MAX_TEST_NAME_CHARS
+        && value.chars().all(valid_chars)
+        && !has_long_alphanumeric_run
+    {
+        value.to_owned()
+    } else {
+        OMITTED_METADATA.to_owned()
+    }
+}
+
+/// La procedencia nunca se acepta desde texto libre: solo estos valores del informe local.
+fn safe_provenance(value: &str) -> String {
+    match value {
+        "CI escritorio" | "CI núcleo" => value.to_owned(),
+        _ => OMITTED_METADATA.to_owned(),
+    }
 }
 
 /// ¿Va por detrás de la base, y cuántos commits? En GitHub, una petición; en Gitea y Forgejo,
@@ -453,7 +545,11 @@ pub(super) fn limitations(body: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use omabot_forge::{Account, CheckCounts, CiStatus, ResourceState};
+    use omabot_forge::{
+        Account, CheckCounts, CiStatus, OmittedCase as ForgeOmittedCase, ResourceState,
+        TestArtifact as ForgeTestArtifact, TestArtifactState as ForgeArtifactState,
+        TestReport as ForgeTestReport, TestRunState as ForgeRunState,
+    };
 
     const HEAD: &str = "abcdef0123456789";
     const OLD: &str = "1111111111111111";
@@ -478,6 +574,7 @@ mod tests {
             checks: None,
             skipped_names: None,
             skipped_names_truncated: None,
+            test_report: None,
             updated_at: None,
             behind: None,
         }
@@ -527,6 +624,110 @@ mod tests {
         pr.skipped_names = None;
         pr.skipped_names_truncated = None;
         assert_eq!(jobs(&pr).unwrap().skipped_names, None);
+    }
+
+    #[test]
+    fn structured_test_report_is_sha_scoped_and_strips_sensitive_artifact_data() {
+        let mut current = pr();
+        current.test_report = Some(ForgeTestReport {
+            head_sha: HEAD.into(),
+            attempt: 2,
+            state: ForgeRunState::Passed,
+            passed: 9,
+            failed: 0,
+            omitted: 6,
+            unknown: None,
+            unreported_jobs: vec!["núcleo".into()],
+            omitted_cases: (1..=6)
+                .map(|n| ForgeOmittedCase {
+                    name: format!("navegador {n}"),
+                    reason: "falta navegador Chromium".into(),
+                })
+                .collect(),
+            artifacts: vec![
+                ForgeTestArtifact {
+                    name: "captura.png".into(),
+                    provenance: "CI escritorio".into(),
+                    state: ForgeArtifactState::Available,
+                },
+                ForgeTestArtifact {
+                    name: "registro.txt".into(),
+                    provenance: "CI núcleo".into(),
+                    state: ForgeArtifactState::Expired,
+                },
+                ForgeTestArtifact {
+                    name: "captura privada.png".into(),
+                    provenance: "CI escritorio".into(),
+                    state: ForgeArtifactState::Forbidden,
+                },
+            ],
+        });
+        let report = test_report(&current).unwrap();
+        assert_eq!(report.passed, 9);
+        assert_eq!(report.omitted_cases.len(), 6);
+        assert_eq!(report.unreported_jobs, vec!["núcleo".to_owned()]);
+        assert_eq!(report.artifacts[0].provenance, "CI escritorio");
+        assert_eq!(report.artifacts[1].state, TestArtifactState::Expired);
+        assert_eq!(report.artifacts[2].state, TestArtifactState::Forbidden);
+
+        current.head_sha = OLD.into();
+        assert!(test_report(&current).is_none());
+
+        current.head_sha = HEAD.into();
+        let mut unsafe_report = current.test_report.take().unwrap();
+        unsafe_report.artifacts[0].name = "https%3A%2F%2Ffake.invalid%2Fsigned%3Fv%3D1".into();
+        unsafe_report.artifacts[0].provenance = "CI&#x2f;host".into();
+        unsafe_report.omitted_cases[0].reason = "..%2F..%2Fprivate".into();
+        current.test_report = Some(unsafe_report);
+        let sanitized = test_report(&current).unwrap();
+        assert_eq!(sanitized.artifacts[0].name, OMITTED_METADATA);
+        assert_eq!(sanitized.artifacts[0].provenance, OMITTED_METADATA);
+        assert_eq!(sanitized.omitted_cases[0].reason, OMITTED_METADATA);
+        let value = serde_json::to_value(&sanitized).unwrap();
+        assert!(value["artifacts"][0].get("id").is_none());
+    }
+
+    #[test]
+    fn test_metadata_whitelists_normal_names_and_omits_opaque_values() {
+        let mut current = pr();
+        current.test_report = Some(ForgeTestReport {
+            head_sha: HEAD.into(),
+            attempt: 1,
+            state: ForgeRunState::Passed,
+            passed: 1,
+            failed: 0,
+            omitted: 0,
+            unknown: None,
+            unreported_jobs: vec![
+                "navegador Chromium 123".into(),
+                "aB3dE5fG7hJ9kL2mN4pQ6rS8tU1vW3x".into(),
+                "/home/persona/x".into(),
+                "~/x".into(),
+            ],
+            omitted_cases: Vec::new(),
+            artifacts: vec![
+                ForgeTestArtifact {
+                    name: "navegador Chromium 123".into(),
+                    provenance: "CI escritorio".into(),
+                    state: ForgeArtifactState::Available,
+                },
+                ForgeTestArtifact {
+                    name: "aB3dE5fG7hJ9kL2mN4pQ6rS8tU1vW3x".into(),
+                    provenance: "run-8K2fQ9mV7xN4pR1tY6wC3zA5bD0eL2hJ".into(),
+                    state: ForgeArtifactState::Available,
+                },
+            ],
+        });
+
+        let report = test_report(&current).unwrap();
+        assert_eq!(report.unreported_jobs[0], "navegador Chromium 123");
+        assert_eq!(report.unreported_jobs[1], OMITTED_METADATA);
+        assert_eq!(report.unreported_jobs[2], OMITTED_METADATA);
+        assert_eq!(report.unreported_jobs[3], OMITTED_METADATA);
+        assert_eq!(report.artifacts[0].name, "navegador Chromium 123");
+        assert_eq!(report.artifacts[0].provenance, "CI escritorio");
+        assert_eq!(report.artifacts[1].name, OMITTED_METADATA);
+        assert_eq!(report.artifacts[1].provenance, OMITTED_METADATA);
     }
 
     fn shown(reviews: &[Review], downgraded: bool) -> (String, MergeReviewAction, Option<bool>) {

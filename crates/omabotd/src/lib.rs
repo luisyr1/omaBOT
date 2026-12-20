@@ -12,31 +12,50 @@
 //! # }
 //! ```
 
+#[allow(dead_code)]
+pub mod activecampaign;
 mod anchored;
+pub mod asana;
 mod assign;
 mod attachments;
 pub mod awake;
+pub mod brevo;
 mod brief;
+pub mod calendar;
+pub mod calendly;
 #[cfg(target_os = "linux")]
 mod check_target;
 mod checkpoints;
+pub mod clickup;
 pub mod config;
 pub mod crash;
 mod devgit;
 mod diffnotes;
 mod disk;
 mod doctor;
+pub mod dropbox;
+pub mod email;
 mod engines;
 mod floor;
+pub mod freshdesk;
 pub mod gateway;
 mod hub;
 mod identity;
 mod injection;
+pub mod intercom;
+pub mod local_ranges;
 pub mod logging;
 mod loopguard;
+pub mod mailchimp;
+#[cfg(test)]
+mod mailchimp_contract_tests;
+pub mod mattermost;
 pub mod mcp;
 mod memory;
+pub mod morning;
+mod ntfy;
 mod peer_process;
+pub mod pipedrive;
 mod plugins;
 mod procs;
 pub mod profile_isolation;
@@ -51,18 +70,26 @@ mod safegit;
 mod schema;
 mod secrets;
 mod server;
+pub mod shopify;
+pub mod signal;
 mod silence;
 mod skills;
 pub mod startup_profile;
 mod templates;
 #[cfg(test)]
 mod test_scripts;
+pub mod ticketing;
 mod tidy;
 mod timeline;
+pub mod todoist;
 mod tools;
 mod usage;
+pub mod vcard_local;
+pub mod woocommerce;
 pub mod worktrees;
 pub mod wtsetup;
+pub mod zoho_crm;
+pub mod zoom;
 
 pub use awake::KeepAwakeConfig;
 pub use checkpoints::CheckpointPolicy;

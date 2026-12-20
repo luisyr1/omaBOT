@@ -36,6 +36,7 @@ fn config(dir: &TempDir) -> Config {
         socket_path: dir.0.join("run").join("omabotd.sock"),
         data_dir: dir.0.join("data"),
         default_engine: "fake".into(),
+        detect_engines_at_startup: false,
         claude: ClaudeCodeConfig::default(),
         fake_delay: Duration::ZERO,
         secrets: SecretsBackend::Memory,

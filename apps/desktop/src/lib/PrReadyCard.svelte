@@ -12,7 +12,7 @@
   import Mascot from './Mascot.svelte';
   import { renderMarkdown } from './markdown';
   import { approveGate, shortSha } from './merge';
-  import { ago, canDismiss, diffStat, fold, forHead, splitSummary, statusBoxes, TONE_ICON, TONE_LABEL } from './pr-card';
+  import { ago, canDismiss, diffStat, fold, forHead, splitSummary, statusBoxes, testReportForHead, TONE_ICON, TONE_LABEL } from './pr-card';
   import { store } from './store.svelte';
   import { botLabel } from './templates.svelte';
   import type { AttentionItem, DiffFile, MergeReadiness } from './types';
@@ -46,6 +46,7 @@
   const folded = $derived(fold(parts.rest, files, open));
   /** La cabecera que la persona tiene delante: la del aviso. */
   const sha = $derived(item.head_sha ?? r?.head_sha ?? null);
+  const testReport = $derived(testReportForHead(seen, sha));
   const gate = $derived(approveGate(r, sha, busy));
   const title = $derived(task?.title ?? r?.pr_title ?? item.title);
 
@@ -145,6 +146,47 @@
               <summary>{b.moreLabel}</summary>
               <ul>{#each b.more as name}<li>{name}</li>{/each}</ul>
             </details>
+          {/if}
+          {#if b.id === 'ci'}
+            {#if testReport}
+              <details class="test-evidence">
+                <summary>Pruebas de {shortSha(testReport.head_sha)} · intento {testReport.attempt} · {testReport.state === 'pending' ? 'pendiente' : testReport.state === 'failed' ? 'fallido' : 'terminado'}</summary>
+                <p>{testReport.passed} superadas · {testReport.failed} fallidas · {testReport.omitted} omitidas · {testReport.unknown ?? 'sin detalle'} desconocidas</p>
+                {#if testReport.omitted_cases.length}
+                  <ul aria-label="Pruebas omitidas">
+                    {#each testReport.omitted_cases as skipped (skipped.name)}
+                      <li><strong>{skipped.name}:</strong> {skipped.reason}</li>
+                    {/each}
+                  </ul>
+                {:else if testReport.omitted > 0}
+                  <p>Sin detalle de las pruebas omitidas.</p>
+                {/if}
+                {#if testReport.unreported_jobs.length}
+                  <ul aria-label="Controles verdes sin informe de pruebas">
+                    {#each testReport.unreported_jobs as job (job)}
+                      <li>{job}: control en verde, informe de pruebas sin detalle.</li>
+                    {/each}
+                  </ul>
+                {/if}
+                {#if testReport.artifacts.length}
+                  <ul aria-label="Artefactos y procedencia">
+                    {#each testReport.artifacts as artifact, index (index)}
+                      <li>
+                        <strong>{artifact.name}</strong> · {artifact.provenance} ·
+                        {artifact.state === 'available' ? 'disponible' : artifact.state === 'expired' ? 'caducado' : 'sin permisos'}
+                      </li>
+                    {/each}
+                  </ul>
+                  {#if testReport.artifacts.some((artifact) => artifact.state === 'available')}
+                    <p>Consulta los artefactos disponibles con «Abrir en la forja»; omaBOT no descarga su contenido.</p>
+                  {/if}
+                {:else}
+                  <p>Esta forja no ofrece artefactos.</p>
+                {/if}
+              </details>
+            {:else}
+              <p class="test-evidence">Pruebas: Sin detalle · resultados desconocidos</p>
+            {/if}
           {/if}
         </div>
       </li>
@@ -328,6 +370,28 @@
     padding-left: 18px;
   }
   .more-checks li {
+    overflow-wrap: anywhere;
+  }
+  .test-evidence {
+    margin-top: 5px;
+    font-size: 12px;
+    color: var(--muted);
+    overflow-wrap: anywhere;
+  }
+  .test-evidence summary {
+    min-height: 32px;
+    display: flex;
+    align-items: center;
+    cursor: pointer;
+  }
+  .test-evidence p {
+    margin: 3px 0;
+  }
+  .test-evidence ul {
+    margin: 3px 0 0;
+    padding-left: 18px;
+  }
+  .test-evidence li {
     overflow-wrap: anywhere;
   }
   .sr {

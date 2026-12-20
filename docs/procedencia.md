@@ -16,6 +16,14 @@ Dependencias (crates, no código copiado): `croner` (MIT) para las expresiones c
 rutinas (#146) y `jiff` (MIT o Unlicense, ya venía en el árbol) para las zonas horarias.
 La CLI reutiliza `semver` 1 (MIT o Apache-2.0) para validar la versión del origen
 de actualización (#795) sin ejecutar Cargo sobre el repositorio consultado.
+`printpdf` 0.13.1 (MIT AND BSD-3-Clause) genera los informes PDF de oficina (#1276). Usa la fuente PDF estándar
+Helvetica, que proporciona el visor y no requiere distribuir ni incrustar archivos de fuente.
+
+Benchmarks de CI (#107): [`criterion` 0.8.2](https://crates.io/crates/criterion/0.8.2)
+(Apache-2.0 o MIT) se usa solo como dependencia de desarrollo de `omabot-proto` y
+`omabot-store` para medir serialización, inserciones y consultas. [`hyperfine`](https://github.com/sharkdp/hyperfine)
+(Apache-2.0 o MIT) se instala como herramienta del runner para medir arranque y CLI;
+no se distribuye con omaBOT. No se copia ni adapta código de estas herramientas.
 
 Piel Omarchy (#89) usa como dependencias directas de la app crates que ya estaban
 en el lockfile. `gio` 0.18 (MIT) vigila directorios con el monitor nativo de GLib,

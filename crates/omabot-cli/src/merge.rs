@@ -358,6 +358,7 @@ mod tests {
             ready: false,
             blockers: vec!["la CI de la cabecera está en rojo".into()],
             jobs: None,
+            test_report: None,
             review_count: None,
             review: None,
             behind: None,

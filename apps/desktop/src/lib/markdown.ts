@@ -329,7 +329,7 @@ function scanItemFence(lines: string[], from: number, length: number, contentInd
   return { end: firstBoundary ?? end, closed: false };
 }
 
-export function renderMarkdown(src: string, options: { filePaths?: boolean; diagrams?: boolean; links?: boolean; mentions?: readonly string[]; tables?: boolean; chatCode?: 'complete' | 'streaming' } = {}): string {
+export function renderMarkdown(src: string, options: { filePaths?: boolean; diagrams?: boolean; links?: boolean; mentions?: readonly string[]; tables?: boolean; tableLabel?: string; scrollCodeBlocks?: boolean; chatCode?: 'complete' | 'streaming' } = {}): string {
   const format = (text: string) => inline(text, options.filePaths ?? false, options.links ?? true, options.mentions ?? []);
   const out: string[] = [];
   const rawLines = src.split('\n');
@@ -359,7 +359,7 @@ export function renderMarkdown(src: string, options: { filePaths?: boolean; diag
       i++; // cierre (o fin del texto mientras llega en streaming)
       const body = code.join('\n');
       const diagram = closed && options.diagrams && fence[2].toLowerCase() === 'mermaid' ? flowchartSvg(body) : null;
-      const scroll = options.tables || options.chatCode ? ' tabindex="0" aria-label="Bloque de código"' : '';
+      const scroll = (options.scrollCodeBlocks ?? (options.tables || options.chatCode)) ? ' tabindex="0" aria-label="Bloque de código"' : '';
       if (diagram) out.push(`<div class="md-diagram">${diagram}</div>`);
       else out.push(renderCodeBlock(code, fence[2], original, scroll));
       continue;
@@ -379,7 +379,7 @@ export function renderMarkdown(src: string, options: { filePaths?: boolean; diag
         for (let cells = tableCells(lines[i]); cells.length === headings.length; cells = tableCells(lines[++i])) {
           body.push(`<tr>${cells.map((cell) => `<td>${format(cell)}</td>`).join('')}</tr>`);
         }
-        out.push(`<div class="md-table" role="region" aria-label="Tabla del mensaje" tabindex="0"><table><thead><tr>${headings.map((cell) => `<th scope="col">${format(cell)}</th>`).join('')}</tr></thead><tbody>${body.join('')}</tbody></table></div>`);
+        out.push(`<div class="md-table" role="region" aria-label="${escape(options.tableLabel ?? 'Tabla del mensaje')}" tabindex="0"><table><thead><tr>${headings.map((cell) => `<th scope="col">${format(cell)}</th>`).join('')}</tr></thead><tbody>${body.join('')}</tbody></table></div>`);
         continue;
       }
     }
@@ -430,7 +430,7 @@ export function renderMarkdown(src: string, options: { filePaths?: boolean; diag
             i = closed ? end + 1 : end;
             const body = code.join('\n');
             const diagram = closed && options.diagrams && nestedFence[2].toLowerCase() === 'mermaid' ? flowchartSvg(body) : null;
-            const scroll = options.tables || options.chatCode ? ' tabindex="0" aria-label="Bloque de código"' : '';
+            const scroll = (options.scrollCodeBlocks ?? (options.tables || options.chatCode)) ? ' tabindex="0" aria-label="Bloque de código"' : '';
             blocks.push(diagram ? `<div class="md-diagram">${diagram}</div>` : renderCodeBlock(code, nestedFence[2], original, scroll));
             if (!closed) break;
             afterFence = true;
@@ -454,5 +454,5 @@ export function renderMarkdown(src: string, options: { filePaths?: boolean; diag
 
 /** Páginas de solo lectura: sin botones de fichero, diagramas, enlaces ni recursos remotos. */
 export function renderPageMarkdown(src: string): string {
-  return renderMarkdown(src, { filePaths: false, diagrams: false, links: false });
+  return renderMarkdown(src, { filePaths: false, diagrams: false, links: false, tables: true, tableLabel: 'Tabla de la página', scrollCodeBlocks: false });
 }

@@ -226,10 +226,40 @@ fn la_diapo_resultados_tiene_una_tabla_unica_con_fuente_y_periodo() {
     assert_eq!(results.matches("Sin dato €").count(), 1);
     assert!(results.contains("<a:t>conjunto ficticio A</a:t>"));
     assert!(results.contains("<a:t>mayo de 2026</a:t>"));
+    assert_eq!(results.matches("conjunto ficticio A").count(), 3);
+    assert_eq!(results.matches("mayo de 2026").count(), 3);
     assert!(!results.contains("Contenido editable"));
     assert!(!results.contains("Dato editable"));
     assert!(results.contains("y=\"1800000\""));
     assert!(results.contains("cy=\"1360000\""));
+    assert!(results.contains("y=\"4500000\""));
+}
+
+#[test]
+fn el_grafico_queda_bajo_la_tabla_en_su_altura_maxima() {
+    let mut presentation = sample();
+    presentation.results = (0..8)
+        .map(|index| ResultValue {
+            label: format!("Métrica {index}"),
+            value: Some(format!("{index},5")),
+            unit: Some("%".into()),
+            source: format!("fuente {index}"),
+            period: "mayo de 2026".into(),
+        })
+        .collect();
+    let parts = build_parts(&presentation, &SlideKind::DEFAULT_ORDER).unwrap();
+    let results = String::from_utf8(
+        parts
+            .iter()
+            .find(|(path, _)| path == "ppt/slides/slide2.xml")
+            .unwrap()
+            .1
+            .clone(),
+    )
+    .unwrap();
+
+    assert!(results.contains("y=\"1800000\""));
+    assert!(results.contains("cy=\"2549997\""));
     assert!(results.contains("y=\"4500000\""));
 }
 

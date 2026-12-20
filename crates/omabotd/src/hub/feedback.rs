@@ -839,6 +839,7 @@ mod tests {
             checks: None,
             skipped_names: None,
             skipped_names_truncated: None,
+            test_report: None,
             updated_at: None,
             behind: None,
         }

@@ -501,6 +501,8 @@ impl Daemon {
         let mut conns = JoinSet::new();
         let mut config_read = None;
         let mut reload_reader = reload.as_ref().map(StartupReload::attach).transpose()?;
+        // Detecta Ollama y los demás motores sin retrasar la escucha del socket.
+        let _engine_catalog = self.hub.spawn_engine_catalog_detection();
         // Sondeo de los PR de las tareas abiertas (#300), si está activado.
         let pr_sync = self.hub.spawn_pr_sync();
         // Caducidad de las preguntas y de las concesiones de sesión (#210).
