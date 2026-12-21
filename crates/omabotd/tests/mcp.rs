@@ -3310,6 +3310,7 @@ async fn vault_is_write_only_and_audits_destination_leaks() {
         result.contains("Se ejecutó") && result.contains(site),
         "{result}"
     );
+    assert!(result.contains("secreto:servicio.invalid"), "{result}");
     assert!(proof.exists());
     assert!(!result.contains(password) && !result.contains(user));
 

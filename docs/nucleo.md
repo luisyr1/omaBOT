@@ -1,5 +1,11 @@
 # Núcleo de omaBOT (rama `core-base`)
 
+## Documentos Markdown de tareas
+
+El protocolo de tareas permite leer y guardar un Markdown del worktree asignado al bot, ligado al canal de ese bot. El daemon valida la ruta relativa, extensión, tamaño y contenido UTF-8; el guardado exige el hash de la lectura (o destino inexistente al crear) y escribe un temporal en el mismo directorio antes de reemplazar el destino. Un hash desfasado devuelve conflicto y el cliente conserva su borrador local. En **Tareas → Archivos**, los `.md` se abren en un área de texto; «Guardar Markdown» confirma el guardado, y «Recargar del worktree» recupera la versión externa. Si hay desconexión o conflicto, se conserva una copia local del borrador y se informa el error.
+
+**Límite conocido.** El temporal se crea con `openat` y el reemplazo se hace con `renameat`, ambos relativos al descriptor del directorio padre, que se abre sin seguir enlaces simbólicos; así el guardado no puede salir del worktree. La comprobación final del hash y el `renameat` son, sin embargo, dos operaciones separadas: POSIX no ofrece compare-and-swap de ficheros frente a escritores que no colaboran (el propio bot o un editor externo). Si alguien escribe el mismo fichero justo en ese intervalo, el guardado puede pisar su cambio. La ventana es mínima porque la comprobación se repite justo antes del reemplazo, pero no es cero.
+
 Base mínima, compilable y probada sobre la que crecer. No es el producto entero.
 
 La [auditoría de invariantes](invariantes.md) enlaza los controles del daemon con
@@ -2407,6 +2413,16 @@ entorno (`env -i`) pierde la etiqueta y no se ve; las sesiones de terminal que a
   `truncated`. El daemon resuelve el worktree por la tarea, sin aceptar rutas del
   cliente. Las rutas vienen de Git, sin ficheros borrados ni nuevos ignorados,
   y no se recorren destinos de enlaces. La app agrupa las rutas en carpetas.
+- `task_markdown {task_id, channel_id, path}` lee UTF-8 de un `.md` de hasta 512 KiB
+  para abrirlo en el editor. Solo responde si el canal es el del bot asignado y el
+  destino canónico sigue dentro del worktree de esa tarea. Rechaza rutas absolutas,
+  traversal, enlaces fuera de raíz, binarios y otros formatos.
+- Prueba manual al integrar el editor: abre el panel de una tarea con bot asignado,
+  expande sus carpetas y selecciona `*.md`; el editor debe mostrar el título/ruta y
+  el contenido. Comprueba también un Markdown en una subcarpeta. Para documentar la
+  prueba, captura el editor con un archivo ficticio (por ejemplo `docs/prueba.md`)
+  y oculta nombres, rutas y contenido personales. Este corte de daemon no incluye
+  todavía el editor visual.
 - **Cambios** reutiliza `task_diff` y muestra un único fichero seleccionado.
   Consultar el diff no actualiza el índice real ni añade objetos al repositorio.
 - **Terminal** reutiliza la línea de tiempo para consultar órdenes sin enviar

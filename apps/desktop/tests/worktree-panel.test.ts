@@ -52,3 +52,25 @@ test('la plantilla de terminal no tiene entrada ni puente de teclado; solo trasp
   visit(fragment);
   assert.deepEqual(events, ['onclick']);
 });
+
+test('tras guardar solo se borra el borrador local si sigue siendo lo enviado', async () => {
+  const { clearSavedDraft, markdownDraftKey } = await import('../src/lib/worktree-panel.ts');
+  const data = new Map<string, string>();
+  const storage = { getItem: (k: string) => data.get(k) ?? null, removeItem: (k: string) => { data.delete(k); } };
+  const nota = markdownDraftKey('t1', 'docs/nota.md');
+  const otra = markdownDraftKey('t1', 'docs/otra.md');
+  assert.notEqual(nota, otra);
+
+  // Se guarda «v1» y, con la petición pendiente, se edita a «v2»: el borrador nuevo se conserva.
+  data.set(nota, 'v2');
+  assert.equal(clearSavedDraft(storage, nota, 'v1'), false);
+  assert.equal(data.get(nota), 'v2');
+
+  // Con la petición pendiente se abre y edita otro fichero: su borrador no se toca.
+  data.set(otra, 'borrador de otra');
+  assert.equal(clearSavedDraft(storage, nota, 'v2'), true);
+  assert.equal(data.has(nota), false);
+  assert.equal(data.get(otra), 'borrador de otra');
+
+  assert.equal(clearSavedDraft(undefined, nota, 'v2'), false);
+});

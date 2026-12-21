@@ -14,6 +14,8 @@ use omabot_proto::{
 
 use super::{Failure, Hub, bad};
 
+mod template;
+
 const MAX_DOCX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PDF_BYTES: usize = 16 * 1024 * 1024;
 const MAX_XLSX_BYTES: usize = 16 * 1024 * 1024;
@@ -60,6 +62,19 @@ pub(crate) enum Warning {
     PersonalMetadata,
     ExternalResource,
     DisallowedCitation,
+}
+
+impl Warning {
+    /// Aviso de saneado para la persona, igual en todos los formatos del informe.
+    fn message(self) -> String {
+        match self {
+            Warning::LocalPath => "Se omitió una ruta local.",
+            Warning::PersonalMetadata => "Se omitieron metadatos personales o comentarios HTML.",
+            Warning::ExternalResource => "Se omitió un recurso externo no permitido.",
+            Warning::DisallowedCitation => "Se omitió una cita con origen no permitido.",
+        }
+        .to_owned()
+    }
 }
 
 /// Construye el modelo a partir del título y Markdown de la revisión actual de la página.
@@ -291,21 +306,7 @@ impl Hub {
         comments: &[OfficeReportComment],
     ) -> Result<Reply, Failure> {
         self.active_bot(bot_id)?;
-        if title.trim().is_empty() || title.len() > 200 || title.chars().any(char::is_control) {
-            return Err(bad("el título del informe no es válido"));
-        }
-        if revision == 0 {
-            return Err(bad("la revisión del informe debe ser mayor que cero"));
-        }
-        if markdown.len() > MAX_PAGE_MARKDOWN_BYTES {
-            return Err((
-                ErrorCode::MessageTooLarge,
-                "el informe supera el tamaño permitido".into(),
-            ));
-        }
-        if allowed_origins.len() > 32 {
-            return Err(bad("hay demasiados orígenes permitidos"));
-        }
+        validate_report_input(title, revision, markdown, allowed_origins)?;
         validate_review_comments(markdown, comments)?;
         let origins: Vec<_> = allowed_origins.iter().map(String::as_str).collect();
         let report = build_report(title, revision, markdown, &origins);
@@ -323,22 +324,7 @@ impl Hub {
                     "no se pudo guardar la nueva versión DOCX".into(),
                 )
             })?;
-        let mut warnings: Vec<String> = report
-            .warnings
-            .iter()
-            .map(|warning| match warning {
-                Warning::LocalPath => "Se omitió una ruta local.".to_owned(),
-                Warning::PersonalMetadata => {
-                    "Se omitieron metadatos personales o comentarios HTML.".to_owned()
-                }
-                Warning::ExternalResource => {
-                    "Se omitió un recurso externo no permitido.".to_owned()
-                }
-                Warning::DisallowedCitation => {
-                    "Se omitió una cita con origen no permitido.".to_owned()
-                }
-            })
-            .collect();
+        let mut warnings: Vec<String> = report.warnings.iter().map(|w| w.message()).collect();
         warnings.push("El documento no incrusta fuentes; se mostrarán con las fuentes disponibles en el editor.".into());
         if sources_changed {
             warnings
@@ -361,21 +347,7 @@ impl Hub {
         allowed_origins: &[String],
     ) -> Result<Reply, Failure> {
         self.active_bot(bot_id)?;
-        if title.trim().is_empty() || title.len() > 200 || title.chars().any(char::is_control) {
-            return Err(bad("el título del informe no es válido"));
-        }
-        if revision == 0 {
-            return Err(bad("la revisión del informe debe ser mayor que cero"));
-        }
-        if markdown.len() > MAX_PAGE_MARKDOWN_BYTES {
-            return Err((
-                ErrorCode::MessageTooLarge,
-                "el informe supera el tamaño permitido".into(),
-            ));
-        }
-        if allowed_origins.len() > 32 {
-            return Err(bad("hay demasiados orígenes permitidos"));
-        }
+        validate_report_input(title, revision, markdown, allowed_origins)?;
         let origins: Vec<_> = allowed_origins.iter().map(String::as_str).collect();
         let report = build_report(title, revision, markdown, &origins);
         let bytes = pdf_bytes(&report).map_err(|_| {
@@ -398,22 +370,7 @@ impl Hub {
                 "no se pudo guardar la nueva versión PDF".into(),
             )
         })?;
-        let mut warnings: Vec<String> = report
-            .warnings
-            .iter()
-            .map(|warning| match warning {
-                Warning::LocalPath => "Se omitió una ruta local.".to_owned(),
-                Warning::PersonalMetadata => {
-                    "Se omitieron metadatos personales o comentarios HTML.".to_owned()
-                }
-                Warning::ExternalResource => {
-                    "Se omitió un recurso externo no permitido.".to_owned()
-                }
-                Warning::DisallowedCitation => {
-                    "Se omitió una cita con origen no permitido.".to_owned()
-                }
-            })
-            .collect();
+        let mut warnings: Vec<String> = report.warnings.iter().map(|w| w.message()).collect();
         warnings.push(
             "Se usó la fuente estándar Helvetica del formato PDF; no se incrustó una fuente."
                 .into(),
@@ -425,6 +382,31 @@ impl Hub {
             warnings,
         })
     }
+}
+
+/// Límites comunes de la instantánea de informe que se exporta a DOCX o PDF.
+fn validate_report_input(
+    title: &str,
+    revision: u32,
+    markdown: &str,
+    allowed_origins: &[String],
+) -> Result<(), Failure> {
+    if title.trim().is_empty() || title.len() > 200 || title.chars().any(char::is_control) {
+        return Err(bad("el título del informe no es válido"));
+    }
+    if revision == 0 {
+        return Err(bad("la revisión del informe debe ser mayor que cero"));
+    }
+    if markdown.len() > MAX_PAGE_MARKDOWN_BYTES {
+        return Err((
+            ErrorCode::MessageTooLarge,
+            "el informe supera el tamaño permitido".into(),
+        ));
+    }
+    if allowed_origins.len() > 32 {
+        return Err(bad("hay demasiados orígenes permitidos"));
+    }
+    Ok(())
 }
 
 fn validate_review_comments(
@@ -597,16 +579,17 @@ pub(crate) fn pdf_bytes(report: &Report) -> io::Result<Vec<u8>> {
     }
 
     let mut operations = vec![Op::StartTextSection];
-    let mut cursor_y_mm = 278.0;
+    // Deja espacio para el alto real de las cajas tipográficas dentro de los márgenes.
+    let mut cursor_y_mm = 270.0;
     for (text, size) in lines {
         let line_height_mm = size * 1.25 * 25.4 / 72.0;
-        if cursor_y_mm - line_height_mm < 18.0 {
+        if cursor_y_mm - line_height_mm < 26.0 {
             operations.push(Op::EndTextSection);
             document
                 .pages
                 .push(PdfPage::new(Mm(210.0), Mm(297.0), operations));
             operations = vec![Op::StartTextSection];
-            cursor_y_mm = 278.0;
+            cursor_y_mm = 270.0;
         }
         operations.extend([
             Op::SetTextMatrix {
@@ -1602,7 +1585,7 @@ fn origin(url: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn stored_entry<'a>(archive: &'a [u8], wanted: &str) -> &'a str {
+    pub(super) fn stored_entry<'a>(archive: &'a [u8], wanted: &str) -> &'a str {
         let mut at = 0usize;
         while archive
             .get(at..at + 4)
@@ -1662,6 +1645,165 @@ mod tests {
                     line.bbox
                 );
             }
+        }
+    }
+
+    #[test]
+    fn pdf_keeps_long_report_table_and_three_allowed_citations_across_pages() {
+        let mut markdown = String::from(
+            "## Encabezado largo con acentos: extraordinariamente detallado para probar el ajuste de línea\n\n| Concepto | Importe |\n|---|---:|\n",
+        );
+        for row in 0..60 {
+            markdown.push_str(&format!("| Café {row} | 1.234,56 € |\n"));
+        }
+        markdown.push_str(
+            "\nCitas [^1], [^2] y [^3].\n\n[^1]: https://ejemplo.test/uno\n[^2]: https://ejemplo.test/dos\n[^3]: https://ejemplo.test/tres",
+        );
+        let report = build_report(
+            "Informe de Café — revisión de 1.234,56 €",
+            4,
+            &markdown,
+            &["https://ejemplo.test"],
+        );
+        let bytes = pdf_bytes(&report).unwrap();
+        let pdf = printpdf::PdfDocument::parse(
+            &bytes,
+            &printpdf::PdfParseOptions::default(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let pages = pdf.extract_text();
+        assert!(
+            pages.len() >= 2,
+            "la tabla de muestra debe ocupar dos páginas"
+        );
+        let extracted = pages
+            .iter()
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for expected in [
+            "Informe de Café — revisión de 1.234,56 € — revisión 4",
+            "Encabezado largo con acentos",
+            "1.234,56 €",
+            "[1] https://ejemplo.test/uno",
+            "[2] https://ejemplo.test/dos",
+            "[3] https://ejemplo.test/tres",
+        ] {
+            assert!(
+                extracted.contains(expected),
+                "falta {expected:?} en {extracted:?}"
+            );
+        }
+        for row in 0..60 {
+            let expected = format!("Café {row} | 1.234,56 €");
+            assert!(
+                extracted.contains(&expected),
+                "falta la fila {row} o su importe en {extracted:?}"
+            );
+        }
+        assert!(pages[0].iter().any(|text| text.contains("Café 0")));
+        assert!(
+            pages[1..]
+                .iter()
+                .any(|page| page.iter().any(|text| text.contains("Café 59")))
+        );
+
+        let margin_pt = 18.0 * 72.0 / 25.4;
+        let page_width_pt = 210.0 * 72.0 / 25.4;
+        let page_height_pt = 297.0 * 72.0 / 25.4;
+        let pages_with_boxes = pdf.extract_text_boxes();
+        assert!(
+            pages_with_boxes.iter().any(|page| !page.lines.is_empty()),
+            "la extracción debe producir líneas de texto para comprobar los márgenes"
+        );
+        for page in pages_with_boxes {
+            for line in page.lines {
+                assert!(
+                    line.bbox[0] >= margin_pt - 1.0
+                        && line.bbox[1] >= margin_pt - 1.0
+                        && line.bbox[2] <= page_width_pt - margin_pt + 1.0
+                        && line.bbox[3] <= page_height_pt - margin_pt + 1.0,
+                    "línea fuera de los cuatro márgenes imprimibles: {:?}",
+                    line.bbox
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pdf_keeps_long_table_cell_wrapped_within_page_margins() {
+        let long_cell = format!("INICIOCELDA{}FINCELDA", "celda-larga".repeat(900));
+        let markdown = format!("| Concepto | Descripción |\n|---|---|\n| Informe | {long_cell} |");
+        let report = build_report("Informe de Café", 3, &markdown, &[]);
+        let bytes = pdf_bytes(&report).unwrap();
+        let pdf = printpdf::PdfDocument::parse(
+            &bytes,
+            &printpdf::PdfParseOptions::default(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+
+        let pages = pdf.extract_text();
+        assert!(pages.len() > 1, "la celda debe continuar en otra página");
+        let extracted = pages.into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let compact: String = extracted.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert!(compact.contains(&long_cell), "se truncó la celda larga");
+
+        let printable_left_edge = 18.0 * 72.0 / 25.4;
+        let printable_right_edge = 210.0 * 72.0 / 25.4 - 18.0 * 72.0 / 25.4;
+        let printable_top_edge = 18.0 * 72.0 / 25.4;
+        let printable_bottom_edge = (297.0 - 18.0) * 72.0 / 25.4;
+        let pages = pdf.extract_text_boxes().into_iter().collect::<Vec<_>>();
+        let cell_pages = pages
+            .iter()
+            .filter(|page| {
+                page.lines.iter().any(|line| {
+                    line.words
+                        .iter()
+                        .any(|word| word.text.contains("CELDA") || word.text.contains("celda"))
+                })
+            })
+            .count();
+        assert!(
+            cell_pages > 1,
+            "la celda debe aparecer en más de una página"
+        );
+        let cell_lines = pages
+            .iter()
+            .flat_map(|page| page.lines.iter())
+            .filter(|line| {
+                line.words
+                    .iter()
+                    .any(|word| word.text.contains("CELDA") || word.text.contains("celda"))
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            cell_lines.len() > 2,
+            "la celda debe envolverse en varias líneas"
+        );
+        for line in cell_lines {
+            assert!(
+                line.bbox[0] >= printable_left_edge - 1.0,
+                "línea fuera del margen izquierdo: {:?}",
+                line.bbox
+            );
+            assert!(
+                line.bbox[2] <= printable_right_edge + 1.0,
+                "línea fuera del margen derecho: {:?}",
+                line.bbox
+            );
+            assert!(
+                line.bbox[1] >= printable_top_edge - 1.0,
+                "línea fuera del límite superior imprimible: {:?}",
+                line.bbox
+            );
+            assert!(
+                line.bbox[3] <= printable_bottom_edge + 1.0,
+                "línea fuera del límite inferior imprimible: {:?}",
+                line.bbox
+            );
         }
     }
 

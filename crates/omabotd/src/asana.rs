@@ -51,6 +51,7 @@ pub enum Access {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Error {
     Denied,
+    AmbiguousSelection,
     WrongAccountOrSelection,
     NotSelected,
 }
@@ -100,7 +101,8 @@ pub trait AsanaReader {
 }
 /// Autoriza selección y lectura por separado de la interfaz de consumo.
 pub trait AsanaAuthorizer {
-    fn select(&self, selected_names: &[&str]) -> Selection;
+    /// Selecciona por nombre; falla si un nombre identifica más de un proyecto.
+    fn select(&self, selected_names: &[&str]) -> Result<Selection, Error>;
     fn grant_read(
         &self,
         selection: &Selection,
@@ -138,7 +140,18 @@ impl MemoryAsana {
     }
 }
 impl AsanaAuthorizer for MemoryAsana {
-    fn select(&self, selected_names: &[&str]) -> Selection {
+    fn select(&self, selected_names: &[&str]) -> Result<Selection, Error> {
+        for name in selected_names {
+            if self
+                .projects
+                .iter()
+                .filter(|(_, project)| project.name == *name)
+                .count()
+                > 1
+            {
+                return Err(Error::AmbiguousSelection);
+            }
+        }
         let projects = self
             .projects
             .iter()
@@ -148,11 +161,11 @@ impl AsanaAuthorizer for MemoryAsana {
             .collect();
         let id = self.next_selection.get() + 1;
         self.next_selection.set(id);
-        Selection {
+        Ok(Selection {
             account: self.account,
             id,
             projects,
-        }
+        })
     }
     fn grant_read(&self, s: &Selection, explicitly_allowed: bool) -> Option<PermissionGrant> {
         (explicitly_allowed && s.account == self.account).then_some(PermissionGrant {
@@ -270,7 +283,7 @@ mod tests {
     #[test]
     fn selected_scope_and_output_debug_hide_provider_ids() {
         let db = fixture();
-        let s = db.select(&["Trabajo"]);
+        let s = db.select(&["Trabajo"]).unwrap();
         let g = db.grant_read(&s, true).unwrap();
         let ps = db.projects(&s, &g).unwrap();
         assert_eq!(ps.len(), 1);
@@ -284,8 +297,8 @@ mod tests {
     #[test]
     fn grants_and_references_cannot_cross_selection() {
         let db = fixture();
-        let a = db.select(&["Trabajo"]);
-        let b = db.select(&["Personal"]);
+        let a = db.select(&["Trabajo"]).unwrap();
+        let b = db.select(&["Personal"]).unwrap();
         let ga = db.grant_read(&a, true).unwrap();
         let gb = db.grant_read(&b, true).unwrap();
         assert_eq!(db.projects(&b, &ga), Err(Error::WrongAccountOrSelection));

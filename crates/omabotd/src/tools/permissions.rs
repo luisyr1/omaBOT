@@ -36,8 +36,8 @@
 //! Un bot sin capacidades de herramienta no ve ninguna y su motor no recibe servidor MCP.
 
 use omabot_proto::{
-    CAP_BACKGROUND, CAP_BROWSER, CAP_COORDINATION, CAP_DEV, CAP_MEMORY, CAP_REVIEW, CAP_SECRETS,
-    CAP_SKILLS, CAP_VAULT, CAP_WEB, CAP_WORKER,
+    CAP_BACKGROUND, CAP_BROWSER, CAP_COORDINATION, CAP_DEV, CAP_LOCAL_NOTES, CAP_MEMORY,
+    CAP_REVIEW, CAP_SECRETS, CAP_SKILLS, CAP_VAULT, CAP_WEB, CAP_WORKER,
 };
 
 /// Grupos de capacidades: nombre → patrones de herramienta (nombre exacto o prefijo `x_*`).
@@ -122,6 +122,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
     (CAP_WEB, &["web_search", "web_fetch"]),
     (CAP_BROWSER, super::browser::NAMES),
     (CAP_VAULT, &["vault_login"]),
+    (CAP_LOCAL_NOTES, &["notes_read"]),
 ];
 
 /// Patrones de herramienta que concede una capacidad de grupo (vacío si no es un grupo).
@@ -338,5 +339,15 @@ mod tests {
         for (name, _) in GROUPS {
             assert!(omabot_proto::TOOL_CAPABILITIES.contains(name), "{name}");
         }
+    }
+
+    #[test]
+    fn local_notes_capability_is_separate_and_not_granted_by_default() {
+        use omabot_proto::CAP_LOCAL_NOTES;
+
+        assert_eq!(expand(CAP_LOCAL_NOTES), &["notes_read"]);
+        assert!(!allows(&[], "notes_read"));
+        assert!(!allows(&caps(&[CAP_MEMORY]), "notes_read"));
+        assert!(allows(&caps(&[CAP_LOCAL_NOTES]), "notes_read"));
     }
 }

@@ -417,6 +417,78 @@ async fn cancel_turn_kills_process_group_and_settles_the_mascot() {
     daemon.stop().await;
 }
 
+/// Cancelar solo el turno en curso (por id, como el botón de la cabecera) no toca la cola de
+/// la persona: el mensaje en cola sigue su curso y llega a su motor.
+#[tokio::test]
+async fn cancel_active_turn_by_id_keeps_the_queue_and_runs_it() {
+    let dir = TempDir::new();
+    let cfg = config(&dir);
+    let daemon = start(cfg.clone());
+    let mut cli = Client::connect(&cfg).await;
+
+    let (reply_id, _bot_id) = cli.send("haz algo largo").await;
+    // Un segundo mensaje de la persona queda en cola detrás del primero.
+    let (queued_id, _) = cli.send("y luego esto").await;
+    cli.wait_event(
+        |e| matches!(e, Event::MessageDelta { message_id, .. } if *message_id == reply_id),
+    )
+    .await;
+    let procs = pids(&dir, 1).await;
+
+    let Reply::TurnsCancelled { turn_ids } = cli
+        .request(Request::CancelTurn {
+            bot_id: None,
+            turn_id: Some(reply_id),
+        })
+        .await
+    else {
+        panic!("esperaba TurnsCancelled");
+    };
+    // Solo el turno en curso: el de la cola no se toca.
+    assert_eq!(turn_ids, vec![reply_id]);
+    for p in &procs {
+        assert!(!alive(*p), "el proceso {p} sigue vivo");
+    }
+
+    // La cola sobrevive: el mensaje en cola arranca su propia CLI y empieza a escribir.
+    cli.wait_event(
+        |e| matches!(e, Event::MessageDelta { message_id, .. } if *message_id == queued_id),
+    )
+    .await;
+    let all = pids(&dir, 2).await;
+    assert_eq!(all.len(), 4, "{all:?}");
+
+    // El turno cancelado queda marcado; el de la cola sigue en marcha.
+    let Reply::Messages { messages, .. } = cli
+        .request(Request::ListMessages {
+            channel: "general".into(),
+            limit: None,
+        })
+        .await
+    else {
+        panic!()
+    };
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.id == reply_id && m.text.contains("cancelado"))
+    );
+    assert!(!messages.iter().any(|m| m.id == queued_id));
+
+    // Limpieza: se cancela el de la cola por su id.
+    let Reply::TurnsCancelled { turn_ids } = cli
+        .request(Request::CancelTurn {
+            bot_id: None,
+            turn_id: Some(queued_id),
+        })
+        .await
+    else {
+        panic!()
+    };
+    assert_eq!(turn_ids, vec![queued_id]);
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn shutdown_cancels_running_turns() {
     let dir = TempDir::new();

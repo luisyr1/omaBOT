@@ -1,6 +1,9 @@
 //! `--help` muestra la ayuda sin conectar al daemon, y un texto con «-» necesita `--`.
 
-use std::os::unix::{net::UnixListener, process::ExitStatusExt};
+use std::os::unix::{
+    net::UnixListener,
+    process::{CommandExt, ExitStatusExt},
+};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -815,11 +818,17 @@ fn closed_stdout_terminates_silently_with_sigpipe() {
     let (reader, writer) = std::io::pipe().unwrap();
     // Cerrar el lector antes de arrancar la CLI evita una carrera con `head`.
     drop(reader);
-    let out = Command::new(env!("CARGO_BIN_EXE_omabot"))
-        .args(["say", "--help"])
-        .stdout(Stdio::from(writer))
-        .output()
-        .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_omabot"));
+    command.args(["say", "--help"]).stdout(Stdio::from(writer));
+    // Rust puede heredar SIGPIPE ignorado desde el runner; fijarlo para esta prueba.
+    // SAFETY: signal es seguro en pre_exec y usa constantes válidas de libc.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    let out = command.output().unwrap();
 
     assert!(
         out.stderr.is_empty(),

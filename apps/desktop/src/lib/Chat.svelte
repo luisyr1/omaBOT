@@ -423,6 +423,43 @@
     if (!document.activeElement || document.activeElement === document.body) input?.focus();
   }
 
+  /**
+   * Cancela el turno de un mensaje que sigue llegando (#86): su id es el del turno. Sale una vez
+   * aunque se pulse dos veces; al lograrse, el evento `turn_cancelled` remata el mensaje como
+   * cancelado y el botón desaparece.
+   */
+  let cancelling = $state<Record<string, boolean>>({});
+  async function cancelMessageTurn(m: UiMessage) {
+    if (!store.connected || cancelling[m.id]) return;
+    cancelling[m.id] = true;
+    try {
+      await api.cancelTurn({ turn_id: m.id });
+    } catch (e) {
+      store.notice = `No se pudo cancelar el turno: ${e}`;
+    } finally {
+      cancelling[m.id] = false;
+    }
+  }
+
+  /** Mensaje que el bot de la tarjeta está escribiendo ahora: su id es el de su turno (#86). */
+  const activeTurn = $derived(coord ? store.thread.find((m) => m.streaming && m.bot_id === coord.id) : undefined);
+  /**
+   * Cancela solo el turno en curso del bot de la tarjeta (#86). Los mensajes de la persona que
+   * esperan en cola son otros turnos y siguen su curso.
+   */
+  let cancellingBot = $state(false);
+  async function cancelBotTurn() {
+    if (!store.connected || !activeTurn || cancellingBot) return;
+    cancellingBot = true;
+    try {
+      await api.cancelTurn({ turn_id: activeTurn.id });
+    } catch (e) {
+      store.notice = `No se pudo cancelar el turno: ${e}`;
+    } finally {
+      cancellingBot = false;
+    }
+  }
+
   /** «Descartar»: la fila desaparece con su botón; el foco pasa al campo, no a la página. */
   async function discardFailed(pending: PendingSend) {
     store.discardSend(pending);
@@ -1113,6 +1150,20 @@
       </div>
     {/if}
     <div class="header-actions">
+      {#if isCoordView && coord && isBusy(coord) && activeTurn}
+        <!-- Cancela solo el turno en curso, sin tocar la cola de la persona (#86); «Parar» es la cascada. -->
+        <button
+          class="btn"
+          type="button"
+          disabled={!store.connected}
+          aria-disabled={cancellingBot ? 'true' : undefined}
+          aria-label="Cancelar el turno de {nameOf(coord)}"
+          title="Cancela el turno en curso de {nameOf(coord)}; los mensajes que tenga en cola siguen."
+          onclick={() => void cancelBotTurn()}
+        >
+          {cancellingBot ? 'Cancelando…' : 'Cancelar'}
+        </button>
+      {/if}
       {#if busy && showingPages}
         <!-- Con las páginas abiertas no hay compositor, que es donde está «Parar». -->
         <button class="btn halt" type="button" onclick={stopBusy}>Parar</button>
@@ -1374,6 +1425,21 @@
                 </div>
               {/if}
             </div>
+            {#if m.streaming && bot}
+              <!-- Cancela el turno de este mensaje (#86): su id es el del turno. -->
+              {@const inFlight = cancelling[m.id]}
+              <button
+                class="cancel-turn"
+                type="button"
+                disabled={!store.connected}
+                aria-disabled={inFlight ? 'true' : undefined}
+                aria-label="Cancelar el turno de {bot.name}"
+                title="Cancela el turno en curso de {bot.name}; el mensaje queda marcado como cancelado."
+                onclick={() => void cancelMessageTurn(m)}
+              >
+                {inFlight ? 'Cancelando…' : 'Cancelar'}
+              </button>
+            {/if}
             {#if m.attachments.length}
               <Attachments items={m.attachments} botId={m.bot_id} />
             {/if}
@@ -2624,6 +2690,26 @@
   }
   .retry:disabled,
   .retry[aria-disabled='true'] {
+    opacity: 0.5;
+    cursor: default;
+  }
+  /* Cancela el turno de un mensaje que sigue llegando (#86). */
+  .cancel-turn {
+    flex: none;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    color: var(--text);
+    border-radius: 999px;
+    padding: 2px 10px;
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .cancel-turn:hover:not(:disabled) {
+    border-color: var(--blue);
+  }
+  .cancel-turn:disabled,
+  .cancel-turn[aria-disabled='true'] {
     opacity: 0.5;
     cursor: default;
   }

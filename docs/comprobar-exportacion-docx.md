@@ -12,11 +12,36 @@
 4. Si necesitas evidencias compartibles, usa datos ficticios y sanea la captura para
    que no incluya rutas locales ni datos personales.
 
-La prueba automatizada `la interfaz prepara exportaciones con orígenes permitidos,
-comentarios solo para DOCX` verifica que los datos preparados para ambas exportaciones
-comparten título, revisión, Markdown, citas y orígenes permitidos. La inspección del
-aspecto, la paginación y la edición de una celda requiere el recorrido visual en
-LibreOffice descrito arriba.
+## Revisar la selección de plantilla
+
+En la pantalla **Revisión del documento**, pulsa **Exportar con plantilla…**. El diálogo
+muestra el título, la revisión, una muestra del borrador y las secciones/pie de la
+plantilla elegida. Cambiar entre **Informe** y **Resumen ejecutivo** actualiza esa
+vista previa. **Cancelar** cierra el diálogo sin exportar ni crear archivos; confirmar
+guarda DOCX y PDF juntos desde la misma instantánea, y la confirmación indica la
+plantilla y revisión. La vista previa es una previsualización textual de estructura,
+no una imagen paginada de los documentos finales. No se incluye captura: la prueba de
+navegador verifica la pantalla, el cambio de plantilla y que cancelar no cree artefactos.
+
+Pruebas automáticas:
+
+- `docx_is_a_valid_stored_zip_with_expected_report_content` comprueba en DOCX el título
+  con revisión, el encabezado largo, acentos, importes, las 60 filas de la tabla y los
+  tres enlaces de cita permitidos.
+- `pdf_keeps_long_report_table_and_three_allowed_citations_across_pages` comprueba en
+  PDF el mismo tipo de muestra, que llega a dos páginas, conserva las citas y que las
+  líneas quedan dentro de los márgenes imprimibles.
+- `la interfaz prepara exportaciones con orígenes permitidos, comentarios solo para DOCX`
+  comprueba que DOCX y PDF se preparan desde el mismo título, revisión, Markdown, citas
+  y orígenes permitidos.
+- `DocumentDraft: edición, ancla, envío único y eco fake con teclado en web` verifica
+  que la vista previa cambia al elegir plantilla, que cancelar no exporta y que la
+  confirmación usa la misma revisión y contenido del borrador para el par.
+
+La edición y guardado de una celda en Writer, así como la inspección visual de la
+paginación y los solapes del PDF, son comprobaciones manuales. No quedan verificadas
+por las pruebas automáticas; hay que completar el recorrido descrito arriba en un
+escritorio con LibreOffice.
 
 1. Genera un DOCX de un informe con texto como `**negrita**`, `*cursiva*`,
    texto entre acentos graves (código), un enlace Markdown a un origen permitido, una lista con guiones

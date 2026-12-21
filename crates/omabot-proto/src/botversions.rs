@@ -14,7 +14,9 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{BotId, CAP_COORDINATION, CAP_DEV, CAP_VAULT, PermissionEffect, PermissionRule};
+use crate::{
+    BotId, CAP_COORDINATION, CAP_DEV, CAP_LOCAL_NOTES, CAP_VAULT, PermissionEffect, PermissionRule,
+};
 
 pub type BotProposalId = Uuid;
 
@@ -26,7 +28,8 @@ pub const MAX_PENDING_BOT_PROPOSALS: usize = 10;
 pub const DEFAULT_BOT_VERSIONS: u32 = 50;
 pub const MAX_BOT_VERSIONS: u32 = 500;
 /// Capacidades cuyo cambio se resalta: dan poder sobre el código, el equipo o la bóveda.
-pub const SENSITIVE_CAPABILITIES: [&str; 3] = [CAP_DEV, CAP_COORDINATION, CAP_VAULT];
+pub const SENSITIVE_CAPABILITIES: [&str; 4] =
+    [CAP_DEV, CAP_COORDINATION, CAP_VAULT, CAP_LOCAL_NOTES];
 
 /// Líneas de contexto que se conservan alrededor de cada cambio en un diff de texto.
 const DIFF_CONTEXT: usize = 2;
@@ -585,6 +588,8 @@ mod tests {
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].added, ["attach_file"]);
         assert!(!changes[0].sensitive);
+        after.capabilities = vec!["memory".into(), CAP_LOCAL_NOTES.into()];
+        assert!(diff_configs(&before, &after)[0].sensitive);
         after.capabilities = vec!["dev".into()];
         after.model = Some("sonnet".into());
         after.instructions = "Programa y prueba.".into();

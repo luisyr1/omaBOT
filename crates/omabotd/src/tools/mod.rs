@@ -24,6 +24,7 @@ mod dispatch;
 pub(crate) mod engine_approval;
 mod files;
 pub(crate) mod forge;
+mod local_notes;
 mod memory;
 mod pages;
 pub(crate) mod permissions;
@@ -126,6 +127,7 @@ impl ToolHost {
             skills::tools(),
             secrets::tools(),
             vault::tools(),
+            vec![local_notes::tool()],
             web::tools(),
             browser::tools(),
         ]

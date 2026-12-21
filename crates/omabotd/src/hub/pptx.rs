@@ -378,17 +378,21 @@ fn chart_xml(p: &Presentation) -> String {
 
 fn chart_workbook(p: &Presentation) -> Vec<u8> {
     let mut rows = String::from(
-        "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Resultado</t></is></c><c r=\"B1\" t=\"inlineStr\"><is><t>Valor</t></is></c></row>",
+        "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Resultado</t></is></c><c r=\"B1\" t=\"inlineStr\"><is><t>Valor</t></is></c><c r=\"C1\" t=\"inlineStr\"><is><t>Fuente</t></is></c><c r=\"D1\" t=\"inlineStr\"><is><t>Periodo</t></is></c></row>",
     );
     for (i, result) in p.results.iter().enumerate() {
         rows.push_str(&format!(
-            "<row r=\"{}\"><c r=\"A{}\" t=\"inlineStr\"><is><t>{}</t></is></c>{}</row>",
+            "<row r=\"{}\"><c r=\"A{}\" t=\"inlineStr\"><is><t>{}</t></is></c>{}<c r=\"C{}\" t=\"inlineStr\"><is><t>{}</t></is></c><c r=\"D{}\" t=\"inlineStr\"><is><t>{}</t></is></c></row>",
             i + 2,
             i + 2,
             esc(&result.label),
             numeric_result(result.value.as_deref())
                 .map(|value| format!("<c r=\"B{}\"><v>{value}</v></c>", i + 2))
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            i + 2,
+            esc(&result.source),
+            i + 2,
+            esc(&result.period)
         ));
     }
     let sheet = format!(

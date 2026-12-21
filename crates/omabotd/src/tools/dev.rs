@@ -402,7 +402,8 @@ fn task_sync_base() -> Tool {
         "task_sync_base",
         "Pone al día la rama del worktree de tu tarea: primero con su propia rama en origin, \
          si ha avanzado (avance rápido o fusión confirmada en local), y después integra la \
-         base registrada sin confirmar. No empuja. Si hay conflictos deja los ficheros para \
+         base registrada. Sin conflictos, confirma la fusión en local; si falla, deja el \
+         worktree como estaba. No empuja. Si hay conflictos deja los ficheros para \
          resolverlos. Después pasa task_check y termina con task_commit_push.",
         json!({"type": "object", "additionalProperties": false}),
         |ctx: ToolCtx, args: Value| async move {
@@ -464,10 +465,11 @@ fn task_sync_base() -> Tool {
                         &sync.conflicts.join("\n")
                     ))
                 )
-            } else if sync.merge_pending {
+            } else if let Some(commit) = &sync.merge_commit {
                 format!(
-                    "Base origin/{} integrada sin conflictos. Pasa task_check y confirma \
-                         con task_commit_push.",
+                    "Base origin/{} integrada sin conflictos con el commit de fusión {commit} \
+                         (en local, sin empujar). Pasa task_check y empuja con \
+                         task_commit_push.",
                     sync.base
                 )
             } else if remote.is_empty() {

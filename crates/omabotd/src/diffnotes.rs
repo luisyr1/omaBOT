@@ -13,8 +13,10 @@
 //!
 //! Todo es síncrono (procesos `git`): el daemon lo llama con `spawn_blocking`.
 
+use sha2::Digest;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::{fs::File, io::Read};
 
 use omabot_proto::{
     DiffFile, DiffFileStatus, DiffHunk, DiffSide, HunkLine, HunkLineKind, MAX_DIFF_LINE_CHARS,
@@ -31,6 +33,8 @@ const MAX_PATHSPEC_BYTES: usize = 64 * 1024;
 /// Tamaño, como mucho, de un fichero del que se leen líneas (las notas de ficheros mayores no
 /// citan código).
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Tamaño máximo del Markdown que se abre en el editor.
+pub const MAX_TASK_MARKDOWN_BYTES: u64 = 512 * 1024;
 
 /// Ejecuta `git` y devuelve stdout tal cual (sin recortar: el último espacio de un diff
 /// cuenta).
@@ -577,6 +581,306 @@ pub fn worktree_files(dir: &Path) -> Result<(Vec<String>, bool), String> {
     Ok((list, paths.next().is_some()))
 }
 
+/// Lee un Markdown mediante descriptores anclados al worktree y sin seguir enlaces simbólicos.
+pub fn read_task_markdown(dir: &Path, path: &str) -> Result<String, String> {
+    let bytes = path.as_bytes();
+    if path.contains('\\')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    {
+        return Err("la ruta debe ser relativa al worktree".into());
+    }
+    let rel = relative(path)?;
+    if !rel
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+    {
+        return Err("solo se pueden abrir ficheros Markdown (.md)".into());
+    }
+    let root = dir
+        .canonicalize()
+        .map_err(|e| format!("no se pudo abrir el worktree: {e}"))?;
+    let mut file = open_beneath_without_symlinks(&root, &rel)?;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(MAX_TASK_MARKDOWN_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("no se pudo leer el Markdown: {e}"))?;
+    if bytes.len() as u64 > MAX_TASK_MARKDOWN_BYTES {
+        return Err("el Markdown supera el tamaño máximo de apertura".into());
+    }
+    if bytes.contains(&0) {
+        return Err("el fichero no es texto Markdown válido".into());
+    }
+    String::from_utf8(bytes).map_err(|_| "el fichero no es texto UTF-8 válido".into())
+}
+
+/// Hash de revisión para guardar condicionalmente y detectar cambios externos.
+pub fn task_markdown_hash(content: &str) -> String {
+    format!("{:x}", sha2::Sha256::digest(content.as_bytes()))
+}
+
+/// Guarda texto Markdown mediante fichero temporal en el mismo directorio y rename atómico.
+/// `expected_hash=None` solo crea un destino que aún no existe.
+#[cfg(unix)]
+pub fn save_task_markdown(
+    dir: &Path,
+    path: &str,
+    content: &str,
+    expected_hash: Option<&str>,
+) -> Result<String, String> {
+    save_task_markdown_with_parent_hook(dir, path, content, expected_hash, || {})
+}
+
+#[cfg(unix)]
+fn save_task_markdown_with_parent_hook(
+    dir: &Path,
+    path: &str,
+    content: &str,
+    expected_hash: Option<&str>,
+    after_parent_open: impl FnOnce(),
+) -> Result<String, String> {
+    if content.len() as u64 > MAX_TASK_MARKDOWN_BYTES || content.contains('\0') {
+        return Err("el Markdown es inválido o supera el tamaño máximo".into());
+    }
+    let rel = relative(path)?;
+    if !rel
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+    {
+        return Err("solo se pueden guardar ficheros Markdown (.md)".into());
+    }
+    let root = dir
+        .canonicalize()
+        .map_err(|e| format!("no se pudo abrir el worktree: {e}"))?;
+    let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
+    let parent = open_directory_beneath(&root, parent_rel)?;
+    after_parent_open();
+    let target_name = std::ffi::CString::new(
+        rel.file_name()
+            .ok_or_else(|| "la ruta no apunta a un fichero".to_owned())?
+            .as_encoded_bytes(),
+    )
+    .map_err(|_| "la ruta contiene un byte nulo".to_owned())?;
+    let current = read_markdown_at(&parent, &target_name)?;
+    let matches = match (expected_hash, current.as_deref()) {
+        (None, None) => true,
+        (Some(expected), Some(current)) => task_markdown_hash(current) == expected,
+        _ => false,
+    };
+    if !matches {
+        return Err(
+            "conflicto: el documento cambió externamente; recárgalo o conserva tu borrador".into(),
+        );
+    }
+    let temp_name = std::ffi::CString::new(format!(".omabot-{}.tmp", uuid::Uuid::now_v7()))
+        .map_err(|_| "nombre temporal inválido".to_owned())?;
+    let result = (|| {
+        use std::io::Write;
+        let mut file = openat_file(
+            &parent,
+            &temp_name,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
+            0o600,
+        )
+        .map_err(|e| format!("no se pudo crear el temporal: {e}"))?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("no se pudo escribir el temporal: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("no se pudo sincronizar el temporal: {e}"))?;
+        let latest = read_markdown_at(&parent, &target_name)?;
+        let still_current = match (expected_hash, latest.as_deref()) {
+            (None, None) => true,
+            (Some(expected), Some(latest)) => task_markdown_hash(latest) == expected,
+            _ => false,
+        };
+        if !still_current {
+            return Err("conflicto: el documento cambió durante el guardado".into());
+        }
+        {
+            use std::os::fd::AsRawFd;
+            // El descriptor ancla el directorio validado: sustituir después un componente de
+            // la ruta por un enlace simbólico no redirige el rename fuera de él.
+            let rc = unsafe {
+                libc::renameat(
+                    parent.as_raw_fd(),
+                    temp_name.as_ptr(),
+                    parent.as_raw_fd(),
+                    target_name.as_ptr(),
+                )
+            };
+            if rc != 0 {
+                return Err(format!(
+                    "no se pudo guardar el Markdown: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+        Ok(task_markdown_hash(content))
+    })();
+    if result.is_err() {
+        {
+            use std::os::fd::AsRawFd;
+            unsafe { libc::unlinkat(parent.as_raw_fd(), temp_name.as_ptr(), 0) };
+        }
+    }
+    result
+}
+
+#[cfg(not(unix))]
+pub fn save_task_markdown(
+    _dir: &Path,
+    _path: &str,
+    _content: &str,
+    _expected_hash: Option<&str>,
+) -> Result<String, String> {
+    Err("la escritura segura de Markdown no está disponible en esta plataforma".into())
+}
+
+#[cfg(unix)]
+fn openat_file(
+    parent: &File,
+    name: &std::ffi::CStr,
+    flags: libc::c_int,
+    mode: libc::mode_t,
+) -> std::io::Result<File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    // SAFETY: el descriptor parent es válido y name está terminado en NUL.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_CLOEXEC,
+            mode,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fd es nuevo y pasa a ser propiedad exclusiva de File.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn open_directory_beneath(root: &Path, rel: &Path) -> Result<File, String> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let mut parent = File::open(root).map_err(|e| format!("no se pudo abrir el worktree: {e}"))?;
+    for component in rel.components() {
+        let Component::Normal(name) = component else {
+            return Err("la carpeta no es válida".into());
+        };
+        let name = CString::new(name.as_encoded_bytes())
+            .map_err(|_| "la ruta contiene un byte nulo".to_owned())?;
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err("la carpeta no existe dentro del worktree".into());
+        }
+        // SAFETY: openat devuelve un descriptor nuevo que pasa a ser propiedad exclusiva de File.
+        parent = unsafe { File::from_raw_fd(fd) };
+    }
+    Ok(parent)
+}
+
+#[cfg(unix)]
+fn read_markdown_at(parent: &File, name: &std::ffi::CStr) -> Result<Option<String>, String> {
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(format!("no se pudo consultar el destino: {e}"));
+    }
+    // SAFETY: openat devuelve un descriptor nuevo que pasa a ser propiedad exclusiva de File.
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    if !file
+        .metadata()
+        .map_err(|e| format!("no se pudo consultar el destino: {e}"))?
+        .is_file()
+    {
+        return Err("el destino no es un fichero regular".into());
+    }
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(MAX_TASK_MARKDOWN_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("no se pudo leer el destino: {e}"))?;
+    if bytes.len() as u64 > MAX_TASK_MARKDOWN_BYTES || bytes.contains(&0) {
+        return Err("el destino no es texto Markdown válido o supera el tamaño máximo".into());
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| "el destino no es texto UTF-8 válido".into())
+}
+
+#[cfg(unix)]
+fn open_beneath_without_symlinks(root: &Path, rel: &Path) -> Result<File, String> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    let root_file = File::open(root).map_err(|e| format!("no se pudo abrir el worktree: {e}"))?;
+    let mut parent = root_file;
+    let mut components = rel
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .peekable();
+    while let Some(component) = components.next() {
+        let name = CString::new(component.as_encoded_bytes())
+            .map_err(|_| "la ruta contiene un byte nulo".to_owned())?;
+        let final_component = components.peek().is_none();
+        let flags = libc::O_RDONLY
+            | libc::O_CLOEXEC
+            | libc::O_NOFOLLOW
+            | libc::O_NONBLOCK
+            | if final_component {
+                0
+            } else {
+                libc::O_DIRECTORY
+            };
+        // SAFETY: parent mantiene abierto el descriptor y name es una cadena C terminada en NUL.
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err("no se encontró un fichero regular dentro del worktree".into());
+        }
+        // SAFETY: openat devuelve un descriptor nuevo que pasa a ser propiedad exclusiva de File.
+        let opened = unsafe { File::from_raw_fd(fd) };
+        if final_component {
+            if !opened
+                .metadata()
+                .map_err(|e| format!("no se pudo consultar el Markdown: {e}"))?
+                .is_file()
+            {
+                return Err("la ruta no apunta a un fichero del worktree".into());
+            }
+            return Ok(opened);
+        }
+        parent = opened;
+    }
+    Err("la ruta no apunta a un fichero del worktree".into())
+}
+
+#[cfg(not(unix))]
+fn open_beneath_without_symlinks(_root: &Path, _rel: &Path) -> Result<File, String> {
+    Err("la lectura segura de Markdown no está disponible en esta plataforma".into())
+}
+
 /// Ruta relativa sin `..`, sin raíz y sin nada raro.
 fn relative(path: &str) -> Result<PathBuf, String> {
     let p = Path::new(path);
@@ -690,6 +994,152 @@ mod tests {
             .iter()
             .find(|f| f.path == path)
             .unwrap_or_else(|| panic!("sin {path}: {:?}", d.files))
+    }
+
+    #[test]
+    fn task_markdown_is_limited_to_utf8_markdown_inside_the_worktree() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("docs")).unwrap();
+        std::fs::write(root.path().join("docs/guía.md"), "# Sintético\n").unwrap();
+        std::fs::write(outside.path().join("privado.md"), "no revelar").unwrap();
+        assert_eq!(
+            read_task_markdown(root.path(), "docs/guía.md").unwrap(),
+            "# Sintético\n"
+        );
+        for path in [
+            "../privado.md",
+            "C:\\privado\\secreto.md",
+            outside.path().join("privado.md").to_str().unwrap(),
+            "docs/guía.txt",
+        ] {
+            assert!(read_task_markdown(root.path(), path).is_err(), "{path}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                outside.path().join("privado.md"),
+                root.path().join("docs/alias.md"),
+            )
+            .unwrap();
+            assert!(read_task_markdown(root.path(), "docs/alias.md").is_err());
+        }
+    }
+
+    #[test]
+    fn task_markdown_enforces_size_and_text_boundaries() {
+        let root = tempfile::tempdir().unwrap();
+        let exact_limit = "x".repeat(MAX_TASK_MARKDOWN_BYTES as usize);
+        std::fs::write(root.path().join("limite.md"), &exact_limit).unwrap();
+        assert_eq!(
+            read_task_markdown(root.path(), "limite.md").unwrap().len(),
+            MAX_TASK_MARKDOWN_BYTES as usize
+        );
+
+        std::fs::write(
+            root.path().join("grande.md"),
+            "x".repeat(MAX_TASK_MARKDOWN_BYTES as usize + 1),
+        )
+        .unwrap();
+        assert!(
+            read_task_markdown(root.path(), "grande.md")
+                .unwrap_err()
+                .contains("tamaño máximo")
+        );
+
+        std::fs::write(root.path().join("utf8.md"), [0xff, 0xfe]).unwrap();
+        assert!(
+            read_task_markdown(root.path(), "utf8.md")
+                .unwrap_err()
+                .contains("UTF-8")
+        );
+        std::fs::write(root.path().join("nul.md"), b"texto\0oculto").unwrap();
+        assert!(
+            read_task_markdown(root.path(), "nul.md")
+                .unwrap_err()
+                .contains("texto Markdown")
+        );
+    }
+
+    #[test]
+    fn task_markdown_save_is_atomic_and_rejects_external_changes_and_links() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("docs")).unwrap();
+        let path = "docs/nota.md";
+        let first = save_task_markdown(root.path(), path, "base", None).unwrap();
+        assert_eq!(read_task_markdown(root.path(), path).unwrap(), "base");
+        assert!(
+            save_task_markdown(root.path(), path, "stale", None)
+                .unwrap_err()
+                .contains("conflicto")
+        );
+        std::fs::write(root.path().join(path), "externo").unwrap();
+        assert!(
+            save_task_markdown(root.path(), path, "local", Some(&first))
+                .unwrap_err()
+                .contains("conflicto")
+        );
+        let external = task_markdown_hash("externo");
+        save_task_markdown(root.path(), path, "guardado", Some(&external)).unwrap();
+        assert_eq!(read_task_markdown(root.path(), path).unwrap(), "guardado");
+        assert!(save_task_markdown(root.path(), "../fuera.md", "x", None).is_err());
+        assert!(save_task_markdown(root.path(), "nota.txt", "x", None).is_err());
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            std::fs::write(outside.path().join("real.md"), "privado").unwrap();
+            std::os::unix::fs::symlink(
+                outside.path().join("real.md"),
+                root.path().join("docs/alias.md"),
+            )
+            .unwrap();
+            assert!(
+                save_task_markdown(
+                    root.path(),
+                    "docs/alias.md",
+                    "no",
+                    Some(&task_markdown_hash("privado"))
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            std::fs::read_dir(root.path().join("docs"))
+                .unwrap()
+                .all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn task_markdown_save_does_not_follow_parent_replaced_by_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("docs")).unwrap();
+        std::fs::write(root.path().join("docs/nota.md"), "base").unwrap();
+        std::fs::write(outside.path().join("nota.md"), "privado").unwrap();
+        let expected = task_markdown_hash("base");
+
+        save_task_markdown_with_parent_hook(
+            root.path(),
+            "docs/nota.md",
+            "guardado",
+            Some(&expected),
+            || {
+                std::fs::rename(root.path().join("docs"), root.path().join("docs-movida")).unwrap();
+                std::os::unix::fs::symlink(outside.path(), root.path().join("docs")).unwrap();
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("nota.md")).unwrap(),
+            "privado"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("docs-movida/nota.md")).unwrap(),
+            "guardado"
+        );
     }
 
     #[test]

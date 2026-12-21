@@ -40,6 +40,23 @@ fixtures sintéticas que solo tienen sentido dentro del doble.
   privados: un consumidor externo no puede fabricarlos (`compile_fail` en su documentación).
   Las referencias solo las emite el doble al validar una operación (`issue` es privado),
   y `FileContent` solo se lee por sus métodos (`compile_fail` de `E0616`).
+- **Concesión opaca revalidada en cada lectura.** El consumidor usa un `OneDriveClient` y
+  concesiones `OneDriveGrant` (sin campos públicos ni `Clone`). Solo las emite
+  `OneDriveAuthorizer`, interno del crate (`pub(crate)`), y solo si la selección existe,
+  es de esa cuenta y concede hoy la operación; si no, no registra nada. Cada concesión
+  queda en el registro de su instancia, ligada a un ámbito (cuenta y selección), a una
+  operación (`List` o `Read`) y a un plazo en un reloj lógico, y se puede revocar.
+- **Orden de comprobación.** En cada operación del cliente, antes de tocar el doble:
+  instancia y registro (`InvalidGrant`, sin distinguir concesión ajena de desconocida),
+  revocación (`GrantRevoked`), caducidad (`GrantExpired`) y operación y ámbito
+  (`GrantOutOfScope`). Después, el doble vuelve a comprobar cuenta, selección y permiso
+  vigentes: retirar un permiso de la selección invalida las concesiones ya emitidas.
+  Solo entonces cuenta una consulta (`lookups`). Las pruebas negativas comprueban cero
+  consultas, cero lecturas y cero referencias nuevas con concesión ajena, revocada o
+  caducada, con operación equivocada y con otra selección o cuenta.
+- **Fronteras de la concesión.** `compile_fail` en la documentación del módulo: no se
+  puede fabricar un `OneDriveGrant` (`E0451`), nombrar el autorizador (`E0603`), montar
+  un `OneDriveClient` sin él (`E0451`) ni clonar una concesión (`E0599`).
 
 ## Límites del corte
 
@@ -51,15 +68,17 @@ fixtures sintéticas que solo tienen sentido dentro del doble.
 - No hay escritura, subida, movimiento ni borrado: el contrato es solo lectura.
 - Una integración real tendrá que implementar `OneDriveReader` con transporte y
   credenciales revisados aparte, y conservar estas propiedades con sus propias pruebas.
-- **Concesión revalidada: no implementada.** Este corte no crea una concesión opaca
-  emitida por un autorizador. El lector sigue recibiendo un `Scope`, y hoy no existe
-  ninguna pieza que revalide instancia, alcance y permisos vigentes en cada lectura
-  como exige el diseño. Lo que sí valida cada operación es cuenta, selección, permiso,
-  referencia y tipo, pero eso no equivale a una concesión revalidada por instancia. Ese
-  modelo queda pendiente en #1409 y debe cerrarse antes de exponer el lector a
-  consumidores externos.
-- Aunque los campos de `Scope` son privados, `OneDriveReader` y `Scope` siguen siendo
-  públicos en la API: un consumidor externo puede nombrarlos, pero no construirlos, así
-  que el lector no es utilizable desde fuera del crate hasta que exista esa capa.
+- **Sin cableado.** El autorizador solo lo usan las pruebas: no hay herramienta del
+  daemon, autorización humana ni persistencia de concesiones. El `Scope` que recibe el
+  cliente también lo entrega el lado de confianza (sus campos son privados); cómo llegan
+  ámbito y concesión al consumidor queda para el corte que cablee el daemon.
+- **Caducidad con reloj lógico.** El plazo se mide en un contador del doble que avanza el
+  autorizador, no con la hora del sistema; un adaptador real tendrá que fijar su propio
+  reloj y plazos.
+- **Registro en memoria.** Las concesiones revocadas o caducadas no se purgan; basta para
+  el doble, no para un proceso de larga duración.
+- `OneDriveReader` sigue siendo público como contrato de adaptador, pero recibe un `Scope`
+  que un consumidor externo no puede construir: el camino del consumidor es
+  `OneDriveClient` con su concesión.
 - `DriveError` y `ItemRef` ocultan en `Debug` sus identificadores y referencias; las
   variantes sin carga se muestran tal cual. Así una traza de error no filtra datos.

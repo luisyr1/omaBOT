@@ -35,6 +35,8 @@ export const CAP_SKILLS = 'skills';
 /** Pedir secretos con una tarjeta que los guarda en el llavero (`secret_request`, #340). */
 export const CAP_SECRETS = 'secrets';
 export const CAP_VAULT = 'vault';
+/** Leer bloques de la bóveda local configurada (`notes_read`). */
+export const CAP_LOCAL_NOTES = 'local_notes';
 
 export interface VaultCommand {
   program: string;

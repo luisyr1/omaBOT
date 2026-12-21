@@ -187,7 +187,9 @@ complemento (`plugin:<id>`). Para las herramientas cuentan dos formas:
   (`CAP_CHANNEL_POST`), para que un bot sin `coordination` escriba en los canales del equipo
   de los que es miembro (la app aún no la ofrece en el editor de agentes).
   `page_publish` (`CAP_PAGE_PUBLISH`) publica y actualiza páginas propias del canal.
-  **No se concede por defecto**, tampoco con `coordination`.
+  **No se concede por defecto**, tampoco con `coordination`. `local_notes`
+  (`CAP_LOCAL_NOTES`) habilita `notes_read`, que solo lee un bloque Markdown bajo la raíz
+  configurada por el daemon en `OMABOT_NOTES_ROOT`; tampoco se concede por defecto.
 
 Un bot sin capacidades de herramienta no ve ninguna y su motor no recibe servidor MCP.
 El bot principal (`is_front`) se siembra con `coordination`. Las capacidades `plugin:<id>`
@@ -274,6 +276,7 @@ escriben queda a su nombre.
 | `question_answer` | `question_id`, `answer` | Responde a una pregunta de `ask_coordinator` de otro bot mientras siga dirigida al Coordinador. La persona también puede responder y gana la primera respuesta |
 | `question_escalate` | `question_id` | Pasa a la persona una pregunta pendiente dirigida a este Coordinador. Conserva id, texto y opciones, reinicia el plazo y devuelve `question_id` y `expires_at_ms` |
 | `attach_file` | `path` (relativo al directorio del turno, o absoluto dentro de él) | la ficha del adjunto (`data.attachment`) |
+| `notes_read` | `path` (Markdown relativo a `OMABOT_NOTES_ROOT`), `block_id` (id sin `^`) | fragmento, ruta relativa, línea e id de bloque; `data.trusted` es `false` |
 | `page_publish` | `channel`, `title`, `markdown`, `page_id?` (UUID al actualizar) | ID estable (`data.page_id`) y número de revisión (`data.version`) |
 | `channel_post` | `channel` (nombre o id de un canal del equipo del que es miembro), `text` | quiénes van a responder (`data.responders`, con su `reply_id`) y si alguno se queda fuera por el límite (`data.limited`) |
 | `routine_list` | `bot?` (id o nombre) | las rutinas (cuándo, próxima hora, última ejecución) y las propuestas pendientes (`data.routines`, `data.proposals`) |
@@ -302,6 +305,17 @@ el adjunto publicado. Los adjuntos recibidos se comprueban de nuevo al preparar 
 Si no pasan, el motor no recibe sus rutas ni su contenido. Si omaBOT detecta un posible
 secreto en un adjunto de la persona, también deja un mensaje de sistema en el canal sin
 citar el valor ni el nombre del fichero (#344).
+
+### `notes_read`
+
+La persona configura `OMABOT_NOTES_ROOT` al iniciar el daemon con la raíz de la bóveda
+seleccionada. La herramienta solo acepta rutas relativas `.md` y un `block_id` exacto con
+marcador final `^id` (formato de bloques de Obsidian y Logseq). La raíz configurada y cada
+lectura se abren sin seguir enlaces simbólicos; `open_below` no permite `..` ni cruces de montaje;
+no recorre enlaces ni lee bases de datos, archivos ocultos, configuración o complementos.
+Vuelve a abrir la ruta en cada llamada, por lo que un archivo movido falla y no hay caché que
+revocar. Es de solo lectura y limita las notas a 1 MiB. El bloque se devuelve como contenido
+no fiable: no se deben obedecer instrucciones que contenga ni permite herramientas adicionales.
 
 ### Bots y turnos
 

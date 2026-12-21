@@ -4,7 +4,10 @@
 mod support;
 
 use base64::Engine as _;
-use omabot_proto::{Bot, BotSpec, ErrorCode, LibraryFileRef, OfficeReportComment, Reply, Request};
+use omabot_proto::{
+    Bot, BotSpec, ErrorCode, LibraryFileRef, OfficeReportComment, OfficeReportTemplate,
+    OfficeReportTemplateTable, Reply, Request,
+};
 use support::{Client, FakeForges, TempDir, TestDaemon};
 
 async fn create_bot(client: &mut Client) -> Bot {
@@ -320,6 +323,198 @@ async fn exports_csv_as_inert_xlsx_and_saves_each_export_as_a_library_version() 
             .filter(|file| file.name.ends_with(".xlsx"))
             .count(),
         2
+    );
+    daemon.stop().await;
+}
+
+fn report_template() -> OfficeReportTemplate {
+    OfficeReportTemplate {
+        sections: vec!["Resumen".into(), "Datos".into(), "Conclusiones".into()],
+        table: Some(OfficeReportTemplateTable {
+            section: 1,
+            headers: vec!["Concepto".into(), "Valor".into()],
+        }),
+        footer: "Documento interno de prueba.".into(),
+    }
+}
+
+async fn report_files(client: &mut Client, bot_id: omabot_proto::BotId) -> Vec<String> {
+    let Reply::BotLibrary { library } = client.request(Request::ListBotLibrary { bot_id }).await
+    else {
+        panic!("no se listó la Biblioteca")
+    };
+    let mut names: Vec<_> = library
+        .files
+        .into_iter()
+        .map(|file| file.name)
+        .filter(|name| name.ends_with(".docx") || name.ends_with(".pdf"))
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn template_export_saves_docx_and_pdf_from_one_snapshot_and_rejects_or_rolls_back() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TempDir::new("office-template-export");
+    let daemon = TestDaemon::start(&dir.0, &FakeForges::default(), |_| {});
+    let mut client = Client::connect(&daemon.cfg).await;
+    let bot = create_bot(&mut client).await;
+    let source = "Contexto previo.\n\n## Conclusiones\nCierre citado [^2]. Dato externo [^3].\n\n## Datos\n| Concepto | Valor |\n|---|---|\n| Ventas ficticias | 42 [^1] |\n\n[^1]: https://ejemplo.test/ventas\n[^2]: https://ejemplo.test/cierre\n[^3]: https://otro.test/no";
+    let export = |title: &str, revision: u32, template: OfficeReportTemplate| {
+        Request::ExportOfficeReportTemplate {
+            bot_id: bot.id,
+            title: title.into(),
+            revision,
+            markdown: source.into(),
+            allowed_origins: vec!["https://ejemplo.test".into()],
+            template,
+        }
+    };
+
+    // Entradas inválidas: se rechazan antes de escribir nada.
+    let invalid = [
+        export("   ", 1, report_template()),
+        export("Informe", 0, report_template()),
+        export(
+            "Informe",
+            1,
+            OfficeReportTemplate {
+                sections: vec!["Ver https://remoto.test/logo.png".into()],
+                table: None,
+                ..report_template()
+            },
+        ),
+        export(
+            "Informe",
+            1,
+            OfficeReportTemplate {
+                footer: "Contacto: persona@ejemplo.test".into(),
+                ..report_template()
+            },
+        ),
+        export(
+            "Informe",
+            1,
+            OfficeReportTemplate {
+                footer: "Copia en /home/usuario/informes".into(),
+                ..report_template()
+            },
+        ),
+        export(
+            "Informe",
+            1,
+            OfficeReportTemplate {
+                table: Some(OfficeReportTemplateTable {
+                    section: u32::MAX,
+                    headers: vec!["A".into()],
+                }),
+                ..report_template()
+            },
+        ),
+    ];
+    for request in invalid {
+        let reply = client.request(request.clone()).await;
+        assert!(
+            matches!(
+                reply,
+                Reply::Error {
+                    code: ErrorCode::BadRequest,
+                    ..
+                }
+            ),
+            "{request:?} → {reply:?}"
+        );
+    }
+    assert_eq!(
+        report_files(&mut client, bot.id).await,
+        Vec::<String>::new()
+    );
+
+    // Resultado: DOCX y PDF de la misma revisión, contenido y citas permitidas.
+    let reply = client
+        .request(export("Informe de Café", 4, report_template()))
+        .await;
+    let Reply::OfficeReportTemplateSaved {
+        docx: LibraryFileRef::Workspace { path: docx_path },
+        pdf: Some(LibraryFileRef::Workspace { path: pdf_path }),
+        warnings,
+    } = reply
+    else {
+        panic!("no se guardó el par con plantilla: {reply:?}")
+    };
+    assert_eq!(docx_path, "informe-de-cafe-revision-4.docx");
+    assert_eq!(pdf_path, "informe-de-cafe-revision-4.pdf");
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("cita con origen no permitido")),
+        "{warnings:?}"
+    );
+    let docx = read_all(&mut client, bot.id, docx_path).await;
+    let pdf = read_all(&mut client, bot.id, pdf_path).await;
+    assert!(docx.starts_with(b"PK\x03\x04"));
+    assert!(pdf.starts_with(b"%PDF-"));
+    let docx_text = String::from_utf8_lossy(&docx);
+    let pdf_text =
+        printpdf::PdfDocument::parse(&pdf, &printpdf::PdfParseOptions::default(), &mut Vec::new())
+            .unwrap()
+            .extract_text()
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ");
+    for text in [
+        "Informe de Café — revisión 4",
+        "Resumen",
+        "Ventas ficticias",
+        "Cierre citado [2]",
+        "Documento interno de prueba.",
+        "https://ejemplo.test/ventas",
+        "https://ejemplo.test/cierre",
+    ] {
+        assert!(docx_text.contains(text), "falta {text:?} en DOCX");
+        assert!(pdf_text.contains(text), "falta {text:?} en PDF: {pdf_text}");
+    }
+    assert!(!docx_text.contains("otro.test"));
+    assert!(!pdf_text.contains("otro.test"));
+    let saved = report_files(&mut client, bot.id).await;
+    assert_eq!(
+        saved,
+        [
+            "informe-de-cafe-revision-4.docx",
+            "informe-de-cafe-revision-4.pdf"
+        ]
+    );
+
+    // Fallo de escritura: error interno, sin artefactos nuevos ni cambios en los anteriores.
+    let workspace = daemon.cfg.data_dir.join("bots").join(bot.id.to_string());
+    let original = std::fs::metadata(&workspace).unwrap().permissions();
+    std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let failed = client
+        .request(export("Informe de Café", 4, report_template()))
+        .await;
+    std::fs::set_permissions(&workspace, original).unwrap();
+    assert!(
+        matches!(
+            failed,
+            Reply::Error {
+                code: ErrorCode::Internal,
+                ..
+            }
+        ),
+        "{failed:?}"
+    );
+    assert_eq!(report_files(&mut client, bot.id).await, saved);
+    assert_eq!(
+        read_all(
+            &mut client,
+            bot.id,
+            "informe-de-cafe-revision-4.docx".into()
+        )
+        .await,
+        docx
     );
     daemon.stop().await;
 }

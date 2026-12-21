@@ -3,11 +3,56 @@
 //! Este módulo solo define el contrato y un doble determinista en memoria para pruebas.
 //! No hace llamadas de red, no usa Microsoft Graph, OAuth ni credenciales, no escribe
 //! nada y no concede permisos reales: cuentas, selecciones y permisos son datos locales.
+//!
+//! # Concesiones
+//!
+//! El consumidor no usa el doble directamente: recibe del lado de confianza un
+//! [`OneDriveClient`] y concesiones opacas ([`OneDriveGrant`]). Solo el autorizador
+//! (`OneDriveAuthorizer`, interno del crate) las emite, y cada una queda registrada en su
+//! instancia, ligada a un ámbito (cuenta y selección) y a una operación (`List` o `Read`),
+//! con caducidad y revocación. El cliente revalida en **cada** lectura, antes de tocar el
+//! doble: instancia, registro, revocación, caducidad, operación y ámbito; después el doble
+//! comprueba que la selección siga existiendo y conceda ese permiso.
+//!
+//! Un consumidor externo no puede fabricar una concesión:
+//!
+//! ```compile_fail,E0451
+//! use omabot_proto::onedrive::OneDriveGrant;
+//! let _ = OneDriveGrant { instance: 1, nonce: 1 };
+//! ```
+//!
+//! Ni nombrar el autorizador para emitirse una:
+//!
+//! ```compile_fail,E0603
+//! use omabot_proto::onedrive::OneDriveAuthorizer;
+//! ```
+//!
+//! Ni montar un cliente sin pasar por el autorizador:
+//!
+//! ```compile_fail,E0451
+//! use omabot_proto::onedrive::{InMemoryOneDrive, OneDriveClient};
+//! let _ = OneDriveClient { shared: todo!() };
+//! ```
+//!
+//! Ni copiar una concesión para conservarla tras revocarla en otra parte:
+//!
+//! ```compile_fail,E0599
+//! use omabot_proto::onedrive::OneDriveGrant;
+//! fn copia(grant: &OneDriveGrant) -> OneDriveGrant {
+//!     grant.clone()
+//! }
+//! ```
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
 };
+
+static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
 /// Identificador local de una cuenta autorizada explícitamente.
 pub type AccountId = String;
@@ -219,6 +264,14 @@ pub enum DriveError {
     MissingPermission(Permission),
     NotAFolder,
     NotAFile,
+    /// La concesión la emitió otra instancia o no está registrada; no se distingue.
+    InvalidGrant,
+    /// La concesión fue revocada.
+    GrantRevoked,
+    /// La concesión caducó.
+    GrantExpired,
+    /// La concesión no autoriza esta operación o este ámbito (cuenta y selección).
+    GrantOutOfScope,
 }
 
 /// Los errores pueden acabar en trazas: los identificadores de cuenta, selección y
@@ -253,6 +306,10 @@ impl fmt::Debug for DriveError {
                 .finish(),
             Self::NotAFolder => f.write_str("NotAFolder"),
             Self::NotAFile => f.write_str("NotAFile"),
+            Self::InvalidGrant => f.write_str("InvalidGrant"),
+            Self::GrantRevoked => f.write_str("GrantRevoked"),
+            Self::GrantExpired => f.write_str("GrantExpired"),
+            Self::GrantOutOfScope => f.write_str("GrantOutOfScope"),
         }
     }
 }
@@ -291,6 +348,7 @@ pub struct InMemoryOneDrive {
     issued: BTreeMap<(AccountId, SelectionId, ItemId), ItemRef>,
     next_ref: u64,
     reads: usize,
+    lookups: usize,
 }
 
 impl fmt::Debug for InMemoryOneDrive {
@@ -303,6 +361,7 @@ impl fmt::Debug for InMemoryOneDrive {
             .field("issued", &"[redacted]")
             .field("next_ref", &self.next_ref)
             .field("reads", &self.reads)
+            .field("lookups", &self.lookups)
             .finish()
     }
 }
@@ -357,6 +416,28 @@ impl InMemoryOneDrive {
         self.reads
     }
 
+    /// Consultas a elementos o referencias del doble: una por operación que supera la
+    /// comprobación de cuenta, selección y permiso. Un rechazo previo no cuenta.
+    pub fn lookups(&self) -> usize {
+        self.lookups
+    }
+
+    /// Cambia los permisos vigentes de una selección (lado de confianza). Las concesiones ya
+    /// emitidas no los congelan: cada lectura los vuelve a comprobar.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set_permissions(
+        &mut self,
+        selection_id: &str,
+        permissions: impl IntoIterator<Item = Permission>,
+    ) -> Result<(), DriveError> {
+        let selection = self
+            .selections
+            .get_mut(selection_id)
+            .ok_or_else(|| DriveError::UnknownSelection(selection_id.to_owned()))?;
+        selection.permissions = permissions.into_iter().collect();
+        Ok(())
+    }
+
     fn selection(&self, scope: &Scope, needed: Permission) -> Result<&Selection, DriveError> {
         if !self.accounts.contains(&scope.account_id) {
             return Err(DriveError::UnknownAccount(scope.account_id.clone()));
@@ -372,6 +453,13 @@ impl InMemoryOneDrive {
             return Err(DriveError::MissingPermission(needed));
         }
         Ok(selection)
+    }
+
+    /// Comprueba cuenta, selección y permiso vigentes y, si pasan, cuenta la consulta.
+    fn admit(&mut self, scope: &Scope, needed: Permission) -> Result<(), DriveError> {
+        self.selection(scope, needed)?;
+        self.lookups += 1;
+        Ok(())
     }
 
     /// Resuelve una referencia solo si la emitió este mismo ámbito y sigue dentro de la selección.
@@ -451,6 +539,7 @@ impl InMemoryOneDrive {
 
 impl OneDriveReader for InMemoryOneDrive {
     fn list_selection(&mut self, scope: &Scope) -> Result<Vec<Entry>, DriveError> {
+        self.admit(scope, Permission::List)?;
         let selection = self.selection(scope, Permission::List)?;
         let roots: Vec<DriveItem> = selection
             .roots
@@ -462,6 +551,7 @@ impl OneDriveReader for InMemoryOneDrive {
     }
 
     fn list_folder(&mut self, scope: &Scope, folder: &ItemRef) -> Result<Vec<Entry>, DriveError> {
+        self.admit(scope, Permission::List)?;
         let selection = self.selection(scope, Permission::List)?;
         let parent = self.resolve(scope, selection, folder)?;
         if parent.kind != ItemKind::Folder {
@@ -479,6 +569,7 @@ impl OneDriveReader for InMemoryOneDrive {
     }
 
     fn open_selected(&mut self, scope: &Scope, item: &ItemId) -> Result<ItemRef, DriveError> {
+        self.admit(scope, Permission::Read)?;
         let selection = self.selection(scope, Permission::Read)?;
         if !selection.roots.contains(item) {
             return Err(DriveError::NotSelected);
@@ -495,6 +586,7 @@ impl OneDriveReader for InMemoryOneDrive {
     }
 
     fn read_file(&mut self, scope: &Scope, file: &ItemRef) -> Result<FileContent, DriveError> {
+        self.admit(scope, Permission::Read)?;
         let selection = self.selection(scope, Permission::Read)?;
         let item = self.resolve(scope, selection, file)?;
         if item.kind != ItemKind::File {
@@ -507,6 +599,232 @@ impl OneDriveReader for InMemoryOneDrive {
         };
         self.reads += 1;
         Ok(content)
+    }
+}
+
+/// Prueba opaca de autorización. Solo la emite el autorizador interno del crate; el
+/// consumidor no puede construirla, clonarla ni alterarla. Lo que autoriza (ámbito,
+/// operación, caducidad y revocación) vive en el registro de la instancia que la emitió.
+pub struct OneDriveGrant {
+    instance: u64,
+    nonce: u64,
+}
+
+impl fmt::Debug for OneDriveGrant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OneDriveGrant([redacted])")
+    }
+}
+
+/// Lo que autoriza una concesión emitida.
+struct GrantRecord {
+    scope: Scope,
+    operation: Permission,
+    /// Instante lógico a partir del cual la concesión ya no vale.
+    expires_at: u64,
+    revoked: bool,
+}
+
+/// Estado compartido por el autorizador (que emite y revoca) y sus clientes (que solo
+/// validan). Orden de bloqueo fijo: primero `grants`, luego `drive`.
+struct Shared {
+    instance: u64,
+    next_nonce: AtomicU64,
+    /// Reloj lógico del doble; no usa la hora del sistema para que las pruebas sean
+    /// deterministas.
+    now: AtomicU64,
+    grants: Mutex<BTreeMap<u64, GrantRecord>>,
+    drive: Mutex<InMemoryOneDrive>,
+}
+
+impl Shared {
+    fn grants(&self) -> MutexGuard<'_, BTreeMap<u64, GrantRecord>> {
+        self.grants.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn drive(&self) -> MutexGuard<'_, InMemoryOneDrive> {
+        self.drive.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// Emite, revoca y hace caducar concesiones sobre un doble. Es el lado de confianza y por
+/// eso es interno del crate: un consumidor externo no puede nombrarlo, crearlo ni pedirle
+/// concesiones. En este corte no hay cableado del daemon que lo use; solo lo usan las
+/// pruebas.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct OneDriveAuthorizer {
+    shared: Arc<Shared>,
+}
+
+impl fmt::Debug for OneDriveAuthorizer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OneDriveAuthorizer([redacted])")
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl OneDriveAuthorizer {
+    /// Crea un autorizador con su propia instancia sobre el doble. Las concesiones de otra
+    /// instancia no valen aquí, aunque el doble tenga los mismos datos.
+    pub(crate) fn new(drive: InMemoryOneDrive) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
+                next_nonce: AtomicU64::new(1),
+                now: AtomicU64::new(0),
+                grants: Mutex::new(BTreeMap::new()),
+                drive: Mutex::new(drive),
+            }),
+        }
+    }
+
+    /// Emite una concesión para una operación en un ámbito, válida durante `ttl` unidades
+    /// del reloj lógico. Solo la emite si la selección existe, es de esa cuenta y concede
+    /// hoy esa operación; si no, no registra nada.
+    pub(crate) fn authorize(
+        &self,
+        scope: &Scope,
+        operation: Permission,
+        ttl: u64,
+    ) -> Result<OneDriveGrant, DriveError> {
+        let mut grants = self.shared.grants();
+        self.shared.drive().selection(scope, operation)?;
+        let nonce = self.shared.next_nonce.fetch_add(1, Ordering::Relaxed);
+        let expires_at = self.shared.now.load(Ordering::SeqCst).saturating_add(ttl);
+        grants.insert(
+            nonce,
+            GrantRecord {
+                scope: scope.clone(),
+                operation,
+                expires_at,
+                revoked: false,
+            },
+        );
+        Ok(OneDriveGrant {
+            instance: self.shared.instance,
+            nonce,
+        })
+    }
+
+    /// Revoca una concesión de esta instancia. Las lecturas posteriores la rechazan.
+    pub(crate) fn revoke(&self, grant: &OneDriveGrant) -> Result<(), DriveError> {
+        if grant.instance != self.shared.instance {
+            return Err(DriveError::InvalidGrant);
+        }
+        let mut grants = self.shared.grants();
+        let record = grants
+            .get_mut(&grant.nonce)
+            .ok_or(DriveError::InvalidGrant)?;
+        record.revoked = true;
+        Ok(())
+    }
+
+    /// Avanza el reloj lógico; las concesiones cuyo plazo vence dejan de valer.
+    pub(crate) fn advance_clock(&self, ticks: u64) {
+        // Con el registro bloqueado, nadie valida ni emite mientras cambia el reloj.
+        let _grants = self.shared.grants();
+        let now = self.shared.now.load(Ordering::SeqCst);
+        self.shared
+            .now
+            .store(now.saturating_add(ticks), Ordering::SeqCst);
+    }
+
+    /// Acceso al doble desde el lado de confianza (sembrado, cambio de permisos y
+    /// contadores en pruebas).
+    pub(crate) fn with_drive<T>(&self, f: impl FnOnce(&mut InMemoryOneDrive) -> T) -> T {
+        f(&mut self.shared.drive())
+    }
+
+    /// Cliente para el consumidor. Valida contra el registro de esta instancia; no puede
+    /// emitir ni revocar concesiones.
+    pub(crate) fn client(&self) -> OneDriveClient {
+        OneDriveClient {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+/// Lo que recibe el consumidor: cada operación exige una concesión y la revalida, junto con
+/// el ámbito y la operación, antes de consultar el doble.
+pub struct OneDriveClient {
+    shared: Arc<Shared>,
+}
+
+impl fmt::Debug for OneDriveClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OneDriveClient([redacted])")
+    }
+}
+
+impl OneDriveClient {
+    /// Revalida la concesión y, si vale, ejecuta la operación sobre el doble sin soltar el
+    /// registro, para que una revocación no se cuele entre la validación y el acceso.
+    fn with_grant<T>(
+        &self,
+        grant: &OneDriveGrant,
+        scope: &Scope,
+        operation: Permission,
+        f: impl FnOnce(&mut InMemoryOneDrive) -> Result<T, DriveError>,
+    ) -> Result<T, DriveError> {
+        if grant.instance != self.shared.instance {
+            return Err(DriveError::InvalidGrant);
+        }
+        let grants = self.shared.grants();
+        let record = grants.get(&grant.nonce).ok_or(DriveError::InvalidGrant)?;
+        if record.revoked {
+            return Err(DriveError::GrantRevoked);
+        }
+        if self.shared.now.load(Ordering::SeqCst) >= record.expires_at {
+            return Err(DriveError::GrantExpired);
+        }
+        if record.operation != operation || record.scope != *scope {
+            return Err(DriveError::GrantOutOfScope);
+        }
+        let mut drive = self.shared.drive();
+        f(&mut drive)
+    }
+
+    /// Lista las raíces de la selección. Exige una concesión `List` del mismo ámbito.
+    pub fn list_selection(
+        &self,
+        grant: &OneDriveGrant,
+        scope: &Scope,
+    ) -> Result<Vec<Entry>, DriveError> {
+        self.with_grant(grant, scope, Permission::List, |d| d.list_selection(scope))
+    }
+
+    /// Lista una carpeta referenciada. Exige una concesión `List` del mismo ámbito.
+    pub fn list_folder(
+        &self,
+        grant: &OneDriveGrant,
+        scope: &Scope,
+        folder: &ItemRef,
+    ) -> Result<Vec<Entry>, DriveError> {
+        self.with_grant(grant, scope, Permission::List, |d| {
+            d.list_folder(scope, folder)
+        })
+    }
+
+    /// Referencia de un archivo raíz de la selección. Exige una concesión `Read`.
+    pub fn open_selected(
+        &self,
+        grant: &OneDriveGrant,
+        scope: &Scope,
+        item: &ItemId,
+    ) -> Result<ItemRef, DriveError> {
+        self.with_grant(grant, scope, Permission::Read, |d| {
+            d.open_selected(scope, item)
+        })
+    }
+
+    /// Lee un archivo referenciado. Exige una concesión `Read` del mismo ámbito.
+    pub fn read_file(
+        &self,
+        grant: &OneDriveGrant,
+        scope: &Scope,
+        file: &ItemRef,
+    ) -> Result<FileContent, DriveError> {
+        self.with_grant(grant, scope, Permission::Read, |d| d.read_file(scope, file))
     }
 }
 
@@ -1064,5 +1382,277 @@ mod tests {
         let sel = drive.selections.get("sel").unwrap();
         let x = drive.items.get(&("cuenta-a".into(), "x".into())).unwrap();
         assert!(!drive.in_selection(sel, x));
+    }
+
+    /// Accesos al doble: (consultas, lecturas de contenido, referencias emitidas).
+    fn touches(auth: &OneDriveAuthorizer) -> (usize, usize, usize) {
+        auth.with_drive(|d| (d.lookups(), d.content_reads(), d.issued_refs()))
+    }
+
+    const TTL: u64 = 10;
+
+    #[test]
+    fn grants_allow_scoped_reads_and_are_revalidated_each_time() {
+        let auth = OneDriveAuthorizer::new(drive());
+        let client = auth.client();
+        let a = scope("cuenta-a", "sel-a");
+        let list = auth.authorize(&a, Permission::List, TTL).unwrap();
+        let read = auth.authorize(&a, Permission::Read, TTL).unwrap();
+
+        let roots = client.list_selection(&list, &a).unwrap();
+        let informes = find(&roots, "Informes").reference.clone();
+        let q1 = find(&client.list_folder(&list, &a, &informes).unwrap(), "q1.txt")
+            .reference
+            .clone();
+        assert_eq!(
+            client.read_file(&read, &a, &q1).unwrap().bytes(),
+            b"trimestre uno"
+        );
+        let suelto = client.open_selected(&read, &a, &"suelto".into()).unwrap();
+        assert_eq!(
+            client.read_file(&read, &a, &suelto).unwrap().bytes(),
+            b"suelto"
+        );
+        // Cinco operaciones autorizadas, cinco consultas; dos lecturas de contenido.
+        assert_eq!(touches(&auth).0, 5);
+        assert_eq!(touches(&auth).1, 2);
+    }
+
+    #[test]
+    fn foreign_grant_never_reaches_the_double() {
+        let auth = OneDriveAuthorizer::new(drive());
+        let other = OneDriveAuthorizer::new(drive());
+        let a = scope("cuenta-a", "sel-a");
+        // Referencias reales de esta instancia, obtenidas con una concesión válida.
+        let own = auth.authorize(&a, Permission::List, TTL).unwrap();
+        let client = auth.client();
+        let roots = client.list_selection(&own, &a).unwrap();
+        let informes = find(&roots, "Informes").reference.clone();
+        let suelto = find(&roots, "suelto.txt").reference.clone();
+        let before = touches(&auth);
+
+        // Mismo ámbito, mismos datos, misma operación: pero la emitió otra instancia.
+        let foreign_list = other.authorize(&a, Permission::List, TTL).unwrap();
+        let foreign_read = other.authorize(&a, Permission::Read, TTL).unwrap();
+        assert_eq!(
+            client.list_selection(&foreign_list, &a),
+            Err(DriveError::InvalidGrant)
+        );
+        assert_eq!(
+            client.list_folder(&foreign_list, &a, &informes),
+            Err(DriveError::InvalidGrant)
+        );
+        assert_eq!(
+            client.open_selected(&foreign_read, &a, &"suelto".into()),
+            Err(DriveError::InvalidGrant)
+        );
+        assert_eq!(
+            client.read_file(&foreign_read, &a, &suelto),
+            Err(DriveError::InvalidGrant)
+        );
+        // Tampoco se puede revocar desde fuera de su instancia.
+        assert_eq!(auth.revoke(&foreign_read), Err(DriveError::InvalidGrant));
+        assert_eq!(touches(&auth), before);
+        assert_eq!(touches(&other), (0, 0, 0));
+    }
+
+    #[test]
+    fn revoked_grant_never_reaches_the_double() {
+        let auth = OneDriveAuthorizer::new(drive());
+        let client = auth.client();
+        let a = scope("cuenta-a", "sel-a");
+        let list = auth.authorize(&a, Permission::List, TTL).unwrap();
+        let read = auth.authorize(&a, Permission::Read, TTL).unwrap();
+        let roots = client.list_selection(&list, &a).unwrap();
+        let informes = find(&roots, "Informes").reference.clone();
+        let suelto = find(&roots, "suelto.txt").reference.clone();
+        assert!(client.read_file(&read, &a, &suelto).is_ok());
+
+        auth.revoke(&list).unwrap();
+        auth.revoke(&read).unwrap();
+        let before = touches(&auth);
+        assert_eq!(
+            client.list_selection(&list, &a),
+            Err(DriveError::GrantRevoked)
+        );
+        assert_eq!(
+            client.list_folder(&list, &a, &informes),
+            Err(DriveError::GrantRevoked)
+        );
+        assert_eq!(
+            client.open_selected(&read, &a, &"suelto".into()),
+            Err(DriveError::GrantRevoked)
+        );
+        assert_eq!(
+            client.read_file(&read, &a, &suelto),
+            Err(DriveError::GrantRevoked)
+        );
+        assert_eq!(touches(&auth), before);
+    }
+
+    #[test]
+    fn expired_grant_never_reaches_the_double() {
+        let auth = OneDriveAuthorizer::new(drive());
+        let client = auth.client();
+        let a = scope("cuenta-a", "sel-a");
+        let list = auth.authorize(&a, Permission::List, 2).unwrap();
+        let read = auth.authorize(&a, Permission::Read, 2).unwrap();
+        let roots = client.list_selection(&list, &a).unwrap();
+        let suelto = find(&roots, "suelto.txt").reference.clone();
+        auth.advance_clock(1);
+        assert!(client.read_file(&read, &a, &suelto).is_ok());
+
+        auth.advance_clock(1);
+        let before = touches(&auth);
+        assert_eq!(
+            client.list_selection(&list, &a),
+            Err(DriveError::GrantExpired)
+        );
+        assert_eq!(
+            client.open_selected(&read, &a, &"suelto".into()),
+            Err(DriveError::GrantExpired)
+        );
+        assert_eq!(
+            client.read_file(&read, &a, &suelto),
+            Err(DriveError::GrantExpired)
+        );
+        assert_eq!(touches(&auth), before);
+
+        // Una concesión con plazo cero nace caducada.
+        let instant = auth.authorize(&a, Permission::Read, 0).unwrap();
+        assert_eq!(
+            client.read_file(&instant, &a, &suelto),
+            Err(DriveError::GrantExpired)
+        );
+        assert_eq!(touches(&auth), before);
+    }
+
+    #[test]
+    fn wrong_operation_or_selection_never_reaches_the_double() {
+        let auth = OneDriveAuthorizer::new(read_only_drive());
+        let client = auth.client();
+        let a = scope("cuenta-a", "sel-a");
+        let list = auth.authorize(&a, Permission::List, TTL).unwrap();
+        let read = auth.authorize(&a, Permission::Read, TTL).unwrap();
+        let roots = client.list_selection(&list, &a).unwrap();
+        let informes = find(&roots, "Informes").reference.clone();
+        let suelto = find(&roots, "suelto.txt").reference.clone();
+        let before = touches(&auth);
+
+        // Operación equivocada: una concesión `List` no lee y una `Read` no lista.
+        assert_eq!(
+            client.read_file(&list, &a, &suelto),
+            Err(DriveError::GrantOutOfScope)
+        );
+        assert_eq!(
+            client.open_selected(&list, &a, &"suelto".into()),
+            Err(DriveError::GrantOutOfScope)
+        );
+        assert_eq!(
+            client.list_selection(&read, &a),
+            Err(DriveError::GrantOutOfScope)
+        );
+        assert_eq!(
+            client.list_folder(&read, &a, &informes),
+            Err(DriveError::GrantOutOfScope)
+        );
+
+        // Selección equivocada: otra selección de la misma cuenta (que también concede
+        // `Read` sobre `suelto`), otra cuenta, o la selección con la cuenta cambiada.
+        for wrong in [
+            scope("cuenta-a", "sel-a-solo-leer"),
+            scope("cuenta-a", "sel-a-solo-lista"),
+            scope("cuenta-b", "sel-b"),
+            scope("cuenta-b", "sel-a"),
+            scope("cuenta-a", "sel-inexistente"),
+        ] {
+            assert_eq!(
+                client.read_file(&read, &wrong, &suelto),
+                Err(DriveError::GrantOutOfScope)
+            );
+            assert_eq!(
+                client.open_selected(&read, &wrong, &"suelto".into()),
+                Err(DriveError::GrantOutOfScope)
+            );
+            assert_eq!(
+                client.list_selection(&list, &wrong),
+                Err(DriveError::GrantOutOfScope)
+            );
+            assert_eq!(
+                client.list_folder(&list, &wrong, &informes),
+                Err(DriveError::GrantOutOfScope)
+            );
+        }
+        assert_eq!(touches(&auth), before);
+    }
+
+    #[test]
+    fn permissions_are_rechecked_on_every_read() {
+        let auth = OneDriveAuthorizer::new(drive());
+        let client = auth.client();
+        let a = scope("cuenta-a", "sel-a");
+        let list = auth.authorize(&a, Permission::List, TTL).unwrap();
+        let read = auth.authorize(&a, Permission::Read, TTL).unwrap();
+        let roots = client.list_selection(&list, &a).unwrap();
+        let suelto = find(&roots, "suelto.txt").reference.clone();
+
+        // La persona retira `Read` de la selección tras emitir la concesión.
+        auth.with_drive(|d| d.set_permissions("sel-a", [Permission::List]))
+            .unwrap();
+        let before = touches(&auth);
+        assert_eq!(
+            client.read_file(&read, &a, &suelto),
+            Err(DriveError::MissingPermission(Permission::Read))
+        );
+        assert_eq!(
+            client.open_selected(&read, &a, &"suelto".into()),
+            Err(DriveError::MissingPermission(Permission::Read))
+        );
+        assert_eq!(touches(&auth), before);
+        assert!(client.list_selection(&list, &a).is_ok());
+
+        // Y tampoco se emite una concesión nueva para un permiso que ya no tiene.
+        assert_eq!(
+            auth.authorize(&a, Permission::Read, TTL).map(|_| ()),
+            Err(DriveError::MissingPermission(Permission::Read))
+        );
+    }
+
+    #[test]
+    fn authorizer_rejects_without_registering_grants() {
+        let auth = OneDriveAuthorizer::new(drive());
+        let cases = [
+            (scope("cuenta-a", "sel-a-solo-lista"), Permission::Read),
+            (scope("cuenta-b", "sel-a"), Permission::List),
+            (scope("cuenta-x", "sel-a"), Permission::List),
+            (scope("cuenta-a", "sel-x"), Permission::List),
+        ];
+        for (s, op) in cases {
+            assert!(auth.authorize(&s, op, TTL).is_err());
+        }
+        assert!(auth.shared.grants().is_empty());
+        assert_eq!(touches(&auth), (0, 0, 0));
+    }
+
+    #[test]
+    fn debug_redacts_grants_client_and_authorizer() {
+        let auth = OneDriveAuthorizer::new(drive());
+        let s = scope("cuenta-a", "sel-a");
+        let grant = auth.authorize(&s, Permission::Read, TTL).unwrap();
+        let client = auth.client();
+        let errors = [
+            DriveError::InvalidGrant,
+            DriveError::GrantRevoked,
+            DriveError::GrantExpired,
+            DriveError::GrantOutOfScope,
+        ];
+        let rendered = format!(
+            "{grant:?} {grant:#?} {client:?} {client:#?} {auth:?} {auth:#?} {errors:?} {errors:#?}"
+        );
+        for secret in [
+            "cuenta-a", "sel-a", "suelto", "informes", "nonce", "instance",
+        ] {
+            assert!(!rendered.contains(secret), "Debug filtró {secret}");
+        }
     }
 }

@@ -201,6 +201,51 @@ impl Hub {
         blocking(move || diffnotes::worktree_files(&dir)).await
     }
 
+    pub(crate) async fn task_markdown(
+        &self,
+        task_id: TaskId,
+        channel_id: omabot_proto::ChannelId,
+        path: String,
+    ) -> Result<String, Failure> {
+        let task = self.diff_task(task_id)?;
+        let bot_id = task
+            .assigned_bot_id
+            .ok_or_else(|| bad("la tarea no tiene un bot asignado"))?;
+        let bot = self
+            .dbx(|s| s.get_bot(bot_id))?
+            .ok_or_else(|| not_found("no existe el bot asignado"))?;
+        if bot.channel_id != Some(channel_id) {
+            return Err(bad("el canal no corresponde al bot asignado a la tarea"));
+        }
+        let dir = Self::require_worktree(&task)?;
+        blocking(move || diffnotes::read_task_markdown(&dir, &path)).await
+    }
+
+    pub(crate) async fn save_task_markdown(
+        &self,
+        task_id: TaskId,
+        channel_id: omabot_proto::ChannelId,
+        path: String,
+        content: String,
+        expected_hash: Option<String>,
+    ) -> Result<String, Failure> {
+        let task = self.diff_task(task_id)?;
+        let bot_id = task
+            .assigned_bot_id
+            .ok_or_else(|| bad("la tarea no tiene un bot asignado"))?;
+        let bot = self
+            .dbx(|s| s.get_bot(bot_id))?
+            .ok_or_else(|| not_found("no existe el bot asignado"))?;
+        if bot.channel_id != Some(channel_id) {
+            return Err(bad("el canal no corresponde al bot asignado a la tarea"));
+        }
+        let dir = Self::require_worktree(&task)?;
+        blocking(move || {
+            diffnotes::save_task_markdown(&dir, &path, &content, expected_hash.as_deref())
+        })
+        .await
+    }
+
     /// `add_diff_note`: la línea tiene que ser de un fichero del diff (no binario) y existir en
     /// ese lado.
     pub(crate) async fn add_diff_note(
@@ -685,6 +730,63 @@ mod tests {
                 || p.starts_with("target/")
                 || p.starts_with("enlace/"))
         );
+        let channel_id = hub
+            .db(|s| s.get_bot(task.assigned_bot_id.unwrap()))
+            .unwrap()
+            .unwrap()
+            .channel_id
+            .unwrap();
+        let read = |task_id, channel_id, path: &str| {
+            call(
+                &hub,
+                Request::TaskMarkdown {
+                    task_id,
+                    channel_id,
+                    path: path.into(),
+                },
+            )
+        };
+        let Reply::TaskMarkdown { content, path, .. } =
+            read(task.id, channel_id, "app/guía local.md")
+                .await
+                .unwrap()
+        else {
+            panic!("task_markdown");
+        };
+        assert_eq!(path, "app/guía local.md");
+        assert_eq!(content, "Contenido nuevo sin preparar\n");
+        assert!(read(task.id, channel_id, "../no-leer.txt").await.is_err());
+        assert!(
+            read(
+                task.id,
+                channel_id,
+                outside.path().join("no-leer.txt").to_str().unwrap()
+            )
+            .await
+            .is_err()
+        );
+        assert!(read(task.id, channel_id, "no-leer.txt").await.is_err());
+        assert_eq!(
+            read(task.id, Uuid::now_v7(), "app/guía local.md")
+                .await
+                .unwrap_err()
+                .0,
+            ErrorCode::BadRequest
+        );
+        assert_eq!(
+            read(Uuid::now_v7(), channel_id, "app/guía local.md")
+                .await
+                .unwrap_err()
+                .0,
+            ErrorCode::NotFound
+        );
+        #[cfg(unix)]
+        {
+            std::fs::write(outside.path().join("fuera.md"), "privado").unwrap();
+            std::os::unix::fs::symlink(outside.path().join("fuera.md"), wt.join("alias.md"))
+                .unwrap();
+            assert!(read(task.id, channel_id, "alias.md").await.is_err());
+        }
         assert_eq!(
             ask(Uuid::now_v7()).await.unwrap_err().0,
             ErrorCode::NotFound

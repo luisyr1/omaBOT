@@ -14,6 +14,7 @@
 mod library;
 pub use library::{BotLibrary, LibraryFile, LibraryFileRef, LibraryLink};
 pub mod airtable;
+pub mod box_files;
 pub mod goals;
 pub use goals::{GoalSpec, GoalState, TaskGoal};
 pub mod approval_stats;
@@ -331,10 +332,12 @@ pub const CAP_WEB: &str = "web";
 pub const CAP_BROWSER: &str = "browser";
 /// Solicitar el uso de una credencial por sitio, nunca su valor (#208).
 pub const CAP_VAULT: &str = "vault";
+/// Capacidad para consultar bloques Markdown de la bóveda local configurada.
+pub const CAP_LOCAL_NOTES: &str = "local_notes";
 /// Publicar páginas Markdown en los canales del bot (`page_publish`). No se concede por defecto.
 pub const CAP_PAGE_PUBLISH: &str = "page_publish";
 /// Capacidades de herramienta conocidas (las de complemento son `plugin:<id>`).
-pub const TOOL_CAPABILITIES: [&str; 15] = [
+pub const TOOL_CAPABILITIES: [&str; 16] = [
     CAP_COORDINATION,
     CAP_DEV,
     CAP_WORKER,
@@ -349,6 +352,7 @@ pub const TOOL_CAPABILITIES: [&str; 15] = [
     CAP_WEB,
     CAP_BROWSER,
     CAP_VAULT,
+    CAP_LOCAL_NOTES,
     CAP_PAGE_PUBLISH,
 ];
 /// Prefijo de las capacidades que dan acceso a un complemento.
@@ -1656,6 +1660,17 @@ pub enum Request {
         #[serde(default)]
         comments: Vec<OfficeReportComment>,
     },
+    /// Aplica una plantilla local a una revisión y guarda el par DOCX y PDF de la misma
+    /// instantánea como versiones nuevas de Biblioteca: o se guardan los dos o ninguno.
+    ExportOfficeReportTemplate {
+        bot_id: BotId,
+        title: String,
+        revision: u32,
+        markdown: String,
+        #[serde(default)]
+        allowed_origins: Vec<String>,
+        template: OfficeReportTemplate,
+    },
     /// Genera un XLSX nuevo desde CSV y lo guarda como versión de Biblioteca.
     ExportCsvXlsx {
         bot_id: BotId,
@@ -2796,6 +2811,20 @@ pub enum Request {
     TaskWorktreeFiles {
         task_id: TaskId,
     },
+    /// Lee un Markdown de una tarea para el editor; el canal debe ser el del bot asignado.
+    TaskMarkdown {
+        task_id: TaskId,
+        channel_id: ChannelId,
+        path: String,
+    },
+    /// Guarda Markdown solo si su contenido no cambió desde la lectura.
+    SaveTaskMarkdown {
+        task_id: TaskId,
+        channel_id: ChannelId,
+        path: String,
+        content: String,
+        expected_hash: Option<String>,
+    },
     /// Nota sobre una línea del diff de la tarea (la persona). → [`Reply::DiffNote`] y emite
     /// `diff_notes_changed`.
     AddDiffNote {
@@ -2967,6 +2996,25 @@ pub struct OfficeReportComment {
     pub stale: bool,
 }
 
+/// Plantilla local de informe: secciones en orden, una tabla opcional y un pie.
+/// Todo es texto local corto: sin URL, rutas, correos ni marcado.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfficeReportTemplate {
+    pub sections: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<OfficeReportTemplateTable>,
+    pub footer: String,
+}
+
+/// Tabla que la plantilla garantiza en la sección `section` (índice desde 0).
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfficeReportTemplateTable {
+    pub section: u32,
+    pub headers: Vec<String>,
+}
+
 /// Tipo de almacenamiento del punto de control de un worktree (#223).
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -3033,6 +3081,8 @@ impl Request {
                 | Request::RestoreCheckpoint { .. }
                 | Request::TaskDiff { .. }
                 | Request::TaskWorktreeFiles { .. }
+                | Request::TaskMarkdown { .. }
+                | Request::SaveTaskMarkdown { .. }
                 | Request::AddDiffNote { .. }
                 | Request::ListDiffNotes { .. }
                 | Request::SendDiffNotes { .. }
@@ -3177,6 +3227,11 @@ pub enum Reply {
         file: LibraryFileRef,
         name: String,
         size: u64,
+        warnings: Vec<String>,
+    },
+    OfficeReportTemplateSaved {
+        docx: LibraryFileRef,
+        pdf: Option<LibraryFileRef>,
         warnings: Vec<String>,
     },
     CsvXlsxSaved {
@@ -3536,6 +3591,15 @@ pub enum Reply {
     TaskWorktreeFiles {
         paths: Vec<String>,
         truncated: bool,
+    },
+    TaskMarkdown {
+        task_id: TaskId,
+        path: String,
+        content: String,
+    },
+    TaskMarkdownSaved {
+        path: String,
+        content_hash: String,
     },
     DiffNote {
         note: DiffNote,

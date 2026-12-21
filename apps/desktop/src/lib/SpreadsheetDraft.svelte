@@ -12,7 +12,20 @@
 
   let { page, channelId, onclose }: { page: ChannelPage; channelId: string; onclose: () => void } = $props();
   const sheet = extractSpreadsheet(untrack(() => page.markdown));
-  let draft: SpreadsheetDraft = $state(createSpreadsheetDraft(sheet?.source ?? '', sheet?.format ?? 'csv'));
+  const storageKey = untrack(() => `omabot.spreadsheet-draft.v1:${channelId}:${page.id}`);
+  function restoreDraft(): SpreadsheetDraft {
+    const initial = createSpreadsheetDraft(sheet?.source ?? '', sheet?.format ?? 'csv');
+    try {
+      const saved = globalThis.localStorage?.getItem(storageKey);
+      if (!saved) return initial;
+      const value = JSON.parse(saved) as Partial<SpreadsheetDraft>;
+      if (value.source !== initial.source || value.delimiter !== initial.delimiter
+        || !Array.isArray(value.rows) || !value.rows.every((row) => Array.isArray(row) && row.every((cell) => typeof cell === 'string'))
+        || !Array.isArray(value.comments) || !value.comments.every((item) => typeof item?.range === 'string' && typeof item?.note === 'string')) return initial;
+      return { ...initial, ...value } as SpreadsheetDraft;
+    } catch { return initial; }
+  }
+  let draft: SpreadsheetDraft = $state(restoreDraft());
   let range = $state('A1');
   let note = $state('');
   let notice = $state('');
@@ -20,6 +33,11 @@
   let sending = $state(false);
   let sentMessage = $state('');
   let saveFormulas = $state(false);
+  let includeChart = $state(false);
+  let chartRange = $state('A1:B3');
+  $effect(() => {
+    try { globalThis.localStorage?.setItem(storageKey, JSON.stringify(draft)); } catch { /* El borrador sigue disponible en memoria. */ }
+  });
   let formulaCount = $derived(formulaCellCount(draft.rows));
   let reviewMessage = $derived(spreadsheetReviewMessage(draft, { channelId, title: page.title }));
   let sent = $derived(isSpreadsheetReviewSent(sentMessage, reviewMessage));
@@ -46,7 +64,9 @@
 
   function download() {
     const omittedCharacters = xmlInvalidCharacterCount(draft.rows);
-    const bytes = serializeXlsx(draft.rows, { saveFormulas });
+    let bytes: Uint8Array;
+    try { bytes = serializeXlsx(draft.rows, { saveFormulas, ...(includeChart ? { chartRange } : {}) }); }
+    catch (error) { notice = error instanceof Error ? error.message : 'El rango del gráfico no es válido.'; return; }
     notice = omittedCharacters
       ? `Se omitieron ${omittedCharacters} caracteres no permitidos por XML 1.0 al crear el XLSX.`
       : '';
@@ -65,7 +85,7 @@
     <h3 id="spreadsheet-draft-heading">Revisar hoja «{page.title}»</h3>
     <button class="btn" type="button" onclick={onclose}>Cerrar revisión</button>
   </div>
-  <p class="hint">Borrador solo en memoria. Descarga una copia XLSX con datos y fórmulas compatibles; los comentarios del editor no se incluyen. Enviar al chat es una acción aparte y no guarda ni publica la página.</p>
+  <p class="hint">Borrador guardado en este dispositivo. Descarga una copia XLSX con datos y fórmulas compatibles; los comentarios del editor no se incluyen. Enviar al chat es una acción aparte y no guarda ni publica la página.</p>
   <div class="toolbar">
     <label for="sheet-range">Celda o rango</label>
     <input id="sheet-range" bind:value={range} placeholder="A1:B3" />
@@ -74,6 +94,8 @@
     <button class="btn" type="button" onclick={comment}>Anclar comentario</button>
     <label class="formula-option"><input type="checkbox" bind:checked={saveFormulas} /> Guardar fórmulas</label>
     <span aria-live="polite">{formulaCount} {formulaCount === 1 ? 'celda' : 'celdas'} con «=» {saveFormulas ? 'se escribirán como fórmulas' : 'se guardarán como texto'}</span>
+    <label class="formula-option"><input type="checkbox" bind:checked={includeChart} /> Incluir gráfico local</label>
+    {#if includeChart}<label for="chart-range">Rango del gráfico</label><input id="chart-range" bind:value={chartRange} placeholder="A1:B3" />{/if}
     <button class="btn" type="button" onclick={download}>Descargar XLSX</button>
   </div>
   {#if notice}<p role="status">{notice}</p>{/if}
@@ -108,7 +130,7 @@
   h3 { margin: 0 auto 0 0; }
   .hint { margin: 0; color: var(--muted); }
   .toolbar input { min-width: 8rem; }
-  .grid-wrap { max-width: 100%; overflow: auto; border: 1px solid var(--line); border-radius: .5rem; }
+  .grid-wrap { position: relative; max-width: 100%; overflow: auto; border: 1px solid var(--line); border-radius: .5rem; }
   table { border-collapse: collapse; width: max-content; min-width: 100%; }
   th, td { border: 1px solid var(--line); padding: .2rem; }
   th { min-width: 2rem; background: var(--panel); }

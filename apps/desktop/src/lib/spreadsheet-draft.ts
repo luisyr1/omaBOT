@@ -62,7 +62,7 @@ export function xmlInvalidCharacterCount(rows: string[][]): number {
 }
 
 /** XLSX mínimo; por defecto todo se trata como texto. */
-export function serializeXlsx(rows: string[][], options: { saveFormulas?: boolean } = {}): Uint8Array {
+export function serializeXlsx(rows: string[][], options: { saveFormulas?: boolean; chartRange?: string } = {}): Uint8Array {
   const xml = escapeXml10;
   const columnName = (index: number) => {
     let name = '';
@@ -75,14 +75,45 @@ export function serializeXlsx(rows: string[][], options: { saveFormulas?: boolea
       ? `<c r="${ref}"><f>${xml(value.slice(1))}</f></c>`
       : `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${xml(value)}</t></is></c>`;
   }).join('')}</row>`).join('')}</sheetData></worksheet>`;
+  const chart = options.chartRange ? chartParts(rows, options.chartRange) : null;
   const files: [string, string][] = [
-    ['[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>'],
+    ['[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>${chart ? '<Override PartName="/xl/charts/chart1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>' : ''}</Types>`],
     ['_rels/.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'],
     ['xl/workbook.xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Hoja1" sheetId="1" r:id="rId1"/></sheets></workbook>'],
     ['xl/_rels/workbook.xml.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>'],
-    ['xl/worksheets/sheet1.xml', sheet],
+    ['xl/worksheets/sheet1.xml', chart ? `${sheet.replace('</worksheet>', '<drawing r:id="rId1"/></worksheet>').replace('<worksheet ', '<worksheet xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ')}` : sheet],
+    ...(chart ? [['xl/worksheets/_rels/sheet1.xml.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>'], ['xl/drawings/drawing1.xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><xdr:twoCellAnchor><xdr:from><xdr:col>4</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>12</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>18</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="2" name="Gráfico local"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="rId1"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>'], ['xl/drawings/_rels/drawing1.xml.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart1.xml"/></Relationships>'], ['xl/charts/chart1.xml', chart]] as [string, string][] : []),
   ];
   return serializeStoredZip(files);
+}
+
+function chartParts(rows: string[][], range: string): string {
+  const columnIndex = (name: string) => [...name].reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0) - 1;
+  const match = /^([A-Z]+)([1-9]\d*):([A-Z]+)([1-9]\d*)$/.exec(range.trim().toUpperCase());
+  if (!match) throw new Error('El rango del gráfico debe tener formato A1:B3.');
+  const [, left, topText, right, bottomText] = match;
+  const firstCol = columnIndex(left); const lastCol = columnIndex(right);
+  const firstRow = Number(topText); const lastRow = Number(bottomText);
+  if (firstCol >= lastCol || firstRow >= lastRow || lastRow > rows.length || lastCol >= (rows[0]?.length ?? 0)) throw new Error('El rango del gráfico debe incluir categorías y datos dentro de la tabla.');
+  const categories = `'Hoja1'!$${left}$${firstRow + 1}:$${left}$${lastRow}`;
+  const series = Array.from({ length: lastCol - firstCol }, (_, offset) => {
+    let c = firstCol + offset + 2; let letters = '';
+    while (c) { letters = String.fromCharCode(65 + (c - 1) % 26) + letters; c = Math.floor((c - 1) / 26); }
+    const values = rows.slice(firstRow, lastRow).map((row) => row[firstCol + offset + 1] ?? '');
+    const decimalNumber = /^[+-]?(?:\d+(?:[.,]\d+)?|[.,]\d+)$/;
+    const thousandsGroup = /^[+-]?\d+[.,]\d{3}$/;
+    const points = values.flatMap((value, index) => {
+      const trimmed = value.trim();
+      if (!decimalNumber.test(trimmed) || thousandsGroup.test(trimmed)) return [];
+      const numeric = Number(trimmed.replace(',', '.'));
+      return Number.isFinite(numeric) ? [{ index, value: numeric, category: rows[firstRow + index]?.[firstCol] ?? '' }] : [];
+    });
+    if (!points.length) throw new Error('Cada serie del gráfico debe contener al menos un número decimal válido.');
+    const valueCache = points.map(({ index, value }) => `<c:pt idx="${index}"><c:v>${value}</c:v></c:pt>`).join('');
+    const categoryCache = points.map(({ index, category }) => `<c:pt idx="${index}"><c:v>${escapeXml10(category)}</c:v></c:pt>`).join('');
+    return `<c:ser><c:idx val="${offset}"/><c:order val="${offset}"/><c:tx><c:strRef><c:f>'Hoja1'!$${letters}$${firstRow}</c:f><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>${escapeXml10(rows[firstRow - 1]?.[firstCol + offset + 1] ?? '')}</c:v></c:pt></c:strCache></c:strRef></c:tx><c:cat><c:strRef><c:f>${categories}</c:f><c:strCache><c:ptCount val="${points.length}"/>${categoryCache}</c:strCache></c:strRef></c:cat><c:val><c:numRef><c:f>'Hoja1'!$${letters}$${firstRow + 1}:$${letters}$${lastRow}</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="${points.length}"/>${valueCache}</c:numCache></c:numRef></c:val></c:ser>`;
+  }).join('');
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:layout/><c:barChart><c:barDir val="col"/><c:grouping val="clustered"/>${series}<c:axId val="1"/><c:axId val="2"/></c:barChart><c:catAx><c:axId val="1"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:axPos val="b"/><c:crossAx val="2"/></c:catAx><c:valAx><c:axId val="2"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:axPos val="l"/><c:crossAx val="1"/></c:valAx></c:plotArea><c:plotVisOnly val="1"/></c:chart></c:chartSpace>`;
 }
 
 export function createSpreadsheetDraft(source: string, format: 'csv' | 'tsv'): SpreadsheetDraft {

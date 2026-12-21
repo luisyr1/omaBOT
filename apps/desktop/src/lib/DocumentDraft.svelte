@@ -54,6 +54,43 @@
   let exportError = $state('');
   let exportedFile: { path: string; format: 'DOCX' | 'PDF' } | null = $state(null);
   let exportedPair: { docx: string; pdf: string } | null = $state(null);
+  let templateDialog = $state(false);
+  let selectedTemplate = $state('informe');
+  const reportTemplates = [
+    { id: 'informe', name: 'Informe', sections: ['Resumen', 'Análisis', 'Conclusiones'], footer: 'Informe preparado desde la revisión indicada.' },
+    { id: 'ejecutivo', name: 'Resumen ejecutivo', sections: ['Resumen ejecutivo', 'Hallazgos', 'Acciones'], footer: 'Resumen ejecutivo · OmaBOT' },
+  ];
+  const currentTemplate = $derived(reportTemplates.find((item) => item.id === selectedTemplate) ?? reportTemplates[0]);
+
+  async function exportTemplatedReport() {
+    if (!botId) return;
+    exporting = true;
+    templateDialog = false;
+    exportNotice = '';
+    exportError = '';
+    exportedFile = null;
+    exportedPair = null;
+    try {
+      // Congela una sola revisión; el DOCX queda disponible aunque falle el PDF.
+      const inputs = reportExportInputs({ botId, title: page.title, revision: draft.baseVersion, markdown: draft.markdown, comments: draft.comments });
+      const result = await api.exportOfficeReportTemplate({
+        ...inputs.pdf,
+        template: { sections: currentTemplate.sections, footer: currentTemplate.footer },
+      });
+      if (result.pdf && result.docx.source === 'workspace' && result.pdf.source === 'workspace') {
+        exportedPair = { docx: result.docx.path, pdf: result.pdf.path };
+      } else if (result.docx.source === 'workspace') {
+        exportedFile = { path: result.docx.path, format: 'DOCX' };
+      }
+      exportNotice = result.pdf
+        ? `DOCX y PDF de la revisión ${inputs.pdf.revision} guardados con «${currentTemplate.name}» en la Biblioteca.${result.warnings.length ? ` ${result.warnings.join(' ')}` : ''}`
+        : `DOCX de la revisión ${inputs.pdf.revision} guardado con «${currentTemplate.name}» en la Biblioteca; no se generó el PDF.${result.warnings.length ? ` ${result.warnings.join(' ')}` : ''}`;
+    } catch (e) {
+      exportError = `No se guardó la pareja DOCX/PDF. El borrador sigue intacto. ${String(e)}`;
+    } finally {
+      exporting = false;
+    }
+  }
 
   async function exportReport(format: 'DOCX' | 'PDF') {
     if (!botId) return;
@@ -255,6 +292,9 @@
   {/if}
 
   <div class="send">
+    <button class="btn" type="button" onclick={() => { templateDialog = true; }} disabled={exporting || !botId}>
+      Exportar con plantilla…
+    </button>
     <button class="btn" type="button" onclick={exportPairedReport} disabled={exporting || !botId} aria-busy={exporting}>
       {exporting ? 'Exportando…' : 'Exportar revisión a DOCX y PDF'}
     </button>
@@ -262,6 +302,28 @@
       {sending ? 'Enviando…' : sendError ? 'Reintentar envío' : 'Enviar cambios al chat'}
     </button>
   </div>
+  {#if templateDialog}
+    <section class="proposal" aria-labelledby="report-template-heading">
+      <h4 id="report-template-heading">Elegir plantilla de informe</h4>
+      <label for="report-template">Plantilla</label>
+      <select id="report-template" bind:value={selectedTemplate}>
+        {#each reportTemplates as template (template.id)}<option value={template.id}>{template.name}</option>{/each}
+      </select>
+      <div class="hint" aria-live="polite">
+        <strong>Vista previa</strong>
+        <p>{page.title} · revisión {draft.baseVersion}</p>
+        <ol>{#each currentTemplate.sections as section}<li>{section}</li>{/each}</ol>
+        <p>{currentTemplate.footer}</p>
+        <p>Contenido: {draft.markdown.slice(0, 180)}{draft.markdown.length > 180 ? '…' : ''}</p>
+      </div>
+      <div class="send">
+        <button class="btn" type="button" onclick={() => { templateDialog = false; }}>Cancelar</button>
+        <button class="btn" type="button" onclick={exportTemplatedReport} disabled={exporting || !botId} aria-busy={exporting}>
+          Exportar DOCX y PDF
+        </button>
+      </div>
+    </section>
+  {/if}
   <div class="send">
     <button class="btn" type="button" onclick={() => exportReport('DOCX')} disabled={exporting || !botId} aria-busy={exporting}>
       {exporting ? 'Exportando…' : 'Exportar revisión a DOCX'}

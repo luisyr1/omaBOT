@@ -6901,6 +6901,56 @@
       ],
       "type": "object"
     },
+    "OfficeReportTemplate": {
+      "description": "Plantilla local de informe: secciones en orden, una tabla opcional y un pie. Todo es texto local corto: sin URL, rutas, correos ni marcado.",
+      "properties": {
+        "footer": {
+          "type": "string"
+        },
+        "sections": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "table": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/OfficeReportTemplateTable"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "footer",
+        "sections"
+      ],
+      "type": "object"
+    },
+    "OfficeReportTemplateTable": {
+      "description": "Tabla que la plantilla garantiza en la sección `section` (índice desde 0).",
+      "properties": {
+        "headers": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "section": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "headers",
+        "section"
+      ],
+      "type": "object"
+    },
     "OmittedCase": {
       "properties": {
         "name": {
@@ -8225,6 +8275,41 @@
             "file",
             "name",
             "size",
+            "type",
+            "warnings"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "docx": {
+              "$ref": "#/definitions/LibraryFileRef"
+            },
+            "pdf": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/LibraryFileRef"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "enum": [
+                "office_report_template_saved"
+              ],
+              "type": "string"
+            },
+            "warnings": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "docx",
             "type",
             "warnings"
           ],
@@ -10088,6 +10173,55 @@
         },
         {
           "properties": {
+            "content": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "task_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "task_markdown"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "content",
+            "path",
+            "task_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "content_hash": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "task_markdown_saved"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "content_hash",
+            "path",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
             "note": {
               "$ref": "#/definitions/DiffNote"
             },
@@ -11682,6 +11816,51 @@
             "bot_id",
             "markdown",
             "revision",
+            "title",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Aplica una plantilla local a una revisión y guarda el par DOCX y PDF de la misma instantánea como versiones nuevas de Biblioteca: o se guardan los dos o ninguno.",
+          "properties": {
+            "allowed_origins": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "bot_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "markdown": {
+              "type": "string"
+            },
+            "revision": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "template": {
+              "$ref": "#/definitions/OfficeReportTemplate"
+            },
+            "title": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "export_office_report_template"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "bot_id",
+            "markdown",
+            "revision",
+            "template",
             "title",
             "type"
           ],
@@ -16207,6 +16386,74 @@
             }
           },
           "required": [
+            "task_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Lee un Markdown de una tarea para el editor; el canal debe ser el del bot asignado.",
+          "properties": {
+            "channel_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "task_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "task_markdown"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "channel_id",
+            "path",
+            "task_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Guarda Markdown solo si su contenido no cambió desde la lectura.",
+          "properties": {
+            "channel_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "content": {
+              "type": "string"
+            },
+            "expected_hash": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "path": {
+              "type": "string"
+            },
+            "task_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "save_task_markdown"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "channel_id",
+            "content",
+            "path",
             "task_id",
             "type"
           ],

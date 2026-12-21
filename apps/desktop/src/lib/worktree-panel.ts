@@ -35,3 +35,22 @@ const commandTools = new Set(['bash', 'shell', 'command_execution', 'exec_comman
 export function isCommandOutput(entry: TimelineEntry): boolean {
   return entry.kind === 'tool' && entry.source === 'engine' && commandTools.has(entry.tool.toLowerCase());
 }
+
+/** Clave del borrador local de un Markdown de la tarea. */
+export function markdownDraftKey(taskId: string, path: string): string {
+  return `omabot-task-md:${taskId}:${path}`;
+}
+
+/**
+ * Tras guardar, borra el borrador solo si sigue siendo exactamente lo enviado: si se editó
+ * o se abrió otro fichero mientras la petición estaba pendiente, el borrador se conserva.
+ */
+export function clearSavedDraft(
+  storage: Pick<Storage, 'getItem' | 'removeItem'> | undefined,
+  key: string,
+  sent: string,
+): boolean {
+  if (!storage || storage.getItem(key) !== sent) return false;
+  storage.removeItem(key);
+  return true;
+}

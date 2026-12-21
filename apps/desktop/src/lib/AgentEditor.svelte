@@ -54,6 +54,7 @@
     CAP_REVIEW,
     CAP_SECRETS,
     CAP_VAULT,
+    CAP_LOCAL_NOTES,
     CAP_SKILLS,
     CAP_WORKER,
     EFFORT_LABELS,
@@ -1106,6 +1107,12 @@
               () => toggleCap(CAP_VAULT),
               'Usar la bóveda de logins',
               'Puede pedir el uso de un login por sitio sin ver su valor. Tú apruebas cada uso salvo concesión explícita en Bóveda.',
+            )}
+            {@render toggle(
+              capabilities.includes(CAP_LOCAL_NOTES),
+              () => toggleCap(CAP_LOCAL_NOTES),
+              'Consultar notas locales',
+              'Lee bloques Markdown de la bóveda configurada en el daemon. Las rutas quedan bajo esa raíz, no se siguen enlaces simbólicos y el contenido se marca como no fiable.',
             )}
             {@render toggle(
               capabilities.includes(CAP_BACKGROUND),

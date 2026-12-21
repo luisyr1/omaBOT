@@ -3596,6 +3596,27 @@ impl Hub {
                 let (paths, truncated) = self.task_worktree_files(task_id).await?;
                 Reply::TaskWorktreeFiles { paths, truncated }
             }
+            Request::TaskMarkdown {
+                task_id,
+                channel_id,
+                path,
+            } => Reply::TaskMarkdown {
+                task_id,
+                path: path.clone(),
+                content: self.task_markdown(task_id, channel_id, path).await?,
+            },
+            Request::SaveTaskMarkdown {
+                task_id,
+                channel_id,
+                path,
+                content,
+                expected_hash,
+            } => {
+                let content_hash = self
+                    .save_task_markdown(task_id, channel_id, path.clone(), content, expected_hash)
+                    .await?;
+                Reply::TaskMarkdownSaved { path, content_hash }
+            }
             Request::AddDiffNote {
                 task_id,
                 path,
@@ -3761,6 +3782,21 @@ impl Hub {
                 revision,
                 &markdown,
                 &allowed_origins,
+            )?,
+            Request::ExportOfficeReportTemplate {
+                bot_id,
+                title,
+                revision,
+                markdown,
+                allowed_origins,
+                template,
+            } => self.export_office_report_template(
+                bot_id,
+                &title,
+                revision,
+                &markdown,
+                &allowed_origins,
+                template,
             )?,
             Request::ExportCsvXlsx { bot_id, title, csv } => {
                 self.export_csv_xlsx(bot_id, &title, &csv)?

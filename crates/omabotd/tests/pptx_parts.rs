@@ -201,6 +201,10 @@ fn el_grafico_nativo_incluye_datos_y_libro_editable() {
     assert!(sheet.contains("<c r=\"B2\"><v>12.5</v></c>"));
     assert!(sheet.contains("<c r=\"B3\"><v>8.25</v></c>"));
     assert!(!sheet.contains("<c r=\"B4\"><v>"));
+    assert!(sheet.contains("<c r=\"C2\" t=\"inlineStr\"><is><t>conjunto ficticio A</t></is></c>"));
+    assert!(sheet.contains("<c r=\"D2\" t=\"inlineStr\"><is><t>mayo de 2026</t></is></c>"));
+    assert!(sheet.contains("<c r=\"C4\" t=\"inlineStr\"><is><t>conjunto ficticio A</t></is></c>"));
+    assert!(sheet.contains("<c r=\"D4\" t=\"inlineStr\"><is><t>mayo de 2026</t></is></c>"));
 }
 
 #[test]

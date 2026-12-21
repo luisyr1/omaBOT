@@ -67,7 +67,7 @@ test('DocumentDraft: edición, ancla, envío único y eco fake con teclado en we
     ]`), ['Markdown del borrador', 'Nota sobre el texto seleccionado'], 'los campos tienen etiquetas visibles');
 
     await execute(`const editor=document.querySelector('#document-draft-text');
-      editor.value='Intro alfa beta.\\nAñadida.';
+      editor.value='Intro alfa beta [^1].\\n\\n[^1]: https://ejemplo.test/fuente\\nAñadida.';
       editor.dispatchEvent(new Event('input',{bubbles:true}));
       editor.focus(); editor.setSelectionRange(6,10);`);
     await key('\uE004'); // Tab al campo de nota.
@@ -85,9 +85,58 @@ test('DocumentDraft: edición, ancla, envío único y eco fake con teclado en we
     assert.equal(await execute('return document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true,
       'la vista de 480 px no desborda horizontalmente');
     await execute('location.reload()');
-    await waitUntil(() => execute(`return document.querySelector('#document-draft-text')?.value === 'Intro alfa beta.\\nAñadida.'`));
+    await waitUntil(() => execute(`return document.querySelector('#document-draft-text')?.value === 'Intro alfa beta [^1].\\n\\n[^1]: https://ejemplo.test/fuente\\nAñadida.'`));
     assert.equal(await execute('return document.querySelector(".comments")?.textContent.includes("Aclarar este punto")'), true,
       'la recarga recupera el texto y el comentario anclado del almacenamiento local');
+
+    assert.equal(await execute("return [...document.querySelectorAll('button')].some(b=>b.textContent.includes('Exportar revisión a DOCX y PDF'))"), true,
+      'la pantalla presenta una acción explícita para ambos formatos');
+    await execute("[...document.querySelectorAll('button')].find(b=>b.textContent.includes('Exportar revisión a DOCX y PDF')).click()");
+    await waitUntil(() => execute('return window.__documentDraftTest.exports.length === 2'));
+    const paired = await execute('return window.__documentDraftTest.exports');
+    assert.deepEqual(paired.map((call: any) => call.format), ['DOCX', 'PDF']);
+    assert.equal(paired[0].input.revision, 5);
+    assert.equal(paired[1].input.revision, 5, 'ambos formatos conservan la revisión fuente');
+    assert.equal(paired[0].input.markdown, paired[1].input.markdown, 'los dos reciben el mismo borrador revisado');
+    assert.deepEqual(paired[0].input.allowedOrigins, ['https://ejemplo.test']);
+    assert.deepEqual(paired[1].input.allowedOrigins, paired[0].input.allowedOrigins, 'ambos reciben las mismas citas permitidas');
+    assert.equal(paired[0].input.comments[0].quote, 'alfa', 'DOCX conserva la cita comentada');
+    assert.ok(await execute('return document.body.textContent.includes("guardados en la Biblioteca")'), 'el éxito anuncia las versiones de Biblioteca');
+    assert.deepEqual(await execute('return window.__documentDraftTest.library'), ['/biblioteca/informe.docx', '/biblioteca/informe.pdf'],
+      'la Biblioteca guarda el par completo');
+    assert.equal(await execute('return [...document.querySelectorAll("button")].some(b=>b.textContent.includes("Abrir DOCX") || b.textContent.includes("Abrir PDF"))'), true,
+      'solo el par completo queda disponible para abrir');
+
+    // Fallo de PDF tras un DOCX guardado: el DOCX queda en la Biblioteca (no hay guardado atómico),
+    // pero el par no se marca completo y no se ofrece abrirlo como pareja.
+    await execute('window.__documentDraftTest.clearLibrary()');
+    await execute('window.__documentDraftTest.failPdf()');
+    await execute("[...document.querySelectorAll('button')].find(b=>b.textContent.includes('Exportar revisión a DOCX y PDF')).click()");
+    await waitUntil(() => execute('return document.body.textContent.includes("La pareja DOCX/PDF no se ha completado")'));
+    assert.deepEqual(await execute('return window.__documentDraftTest.library'), ['/biblioteca/informe.docx'],
+      'tras el fallo de PDF la Biblioteca contiene el DOCX y no contiene el PDF');
+    assert.equal(await execute('return [...document.querySelectorAll("button")].some(b=>b.textContent.includes("Abrir DOCX") || b.textContent.includes("Abrir PDF"))'), false,
+      'el fallo no marca como completada una pareja parcial');
+    assert.equal(await execute('return window.__documentDraftTest.exports.length'), 4, 'cada exportación requiere una acción explícita');
+
+    await execute("[...document.querySelectorAll('button')].find(b=>b.textContent.includes('Exportar con plantilla')).click()");
+    assert.equal(await execute('return document.querySelector("#report-template-heading")?.textContent.trim()'), 'Elegir plantilla de informe');
+    assert.equal(await execute('return document.body.textContent.includes("Documento de prueba · revisión 5")'), true,
+      'la vista previa identifica título y revisión actuales');
+    await execute("[...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Cancelar').click()");
+    assert.equal(await execute('return window.__documentDraftTest.exports.length'), 4, 'cancelar no genera archivos');
+    assert.equal(await execute('return window.__documentDraftTest.library.length'), 1, 'cancelar no deja artefactos nuevos');
+    await execute("[...document.querySelectorAll('button')].find(b=>b.textContent.includes('Exportar con plantilla')).click()");
+    await execute("const s=document.querySelector('#report-template'); s.value='ejecutivo'; s.dispatchEvent(new Event('change',{bubbles:true}))");
+    assert.equal(await execute('return document.body.textContent.includes("Hallazgos")'), true, 'cambiar plantilla actualiza la vista previa');
+    await execute("[...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Exportar DOCX y PDF').click()");
+    await waitUntil(() => execute('return window.__documentDraftTest.exports.length === 5'));
+    const templated = await execute('return window.__documentDraftTest.exports[4]');
+    assert.equal(templated.format, 'TEMPLATE');
+    assert.equal(templated.input.revision, 5);
+    assert.equal(templated.input.markdown, paired[0].input.markdown, 'plantilla y ambos formatos usan el mismo borrador');
+    assert.deepEqual(templated.input.template.sections, ['Resumen ejecutivo', 'Hallazgos', 'Acciones']);
+    assert.equal(await execute('return document.body.textContent.includes("guardados con «Resumen ejecutivo»")'), true);
 
     await execute("document.querySelector('#send-review-button').focus()");
     await key('\uE007');
@@ -98,8 +147,8 @@ test('DocumentDraft: edición, ancla, envío único y eco fake con teclado en we
     const payload = JSON.parse(actual[0].text);
     assert.equal(payload.version, 2);
     assert.equal(payload.document_id, 'documento-prueba');
-    assert.equal(payload.base_text, 'Intro alfa beta.\n');
-    assert.equal(payload.edited_text, 'Intro alfa beta.\nAñadida.');
+    assert.equal(payload.base_text, 'Intro alfa beta [^1].\n\n[^1]: https://ejemplo.test/fuente\n');
+    assert.equal(payload.edited_text, 'Intro alfa beta [^1].\n\n[^1]: https://ejemplo.test/fuente\nAñadida.');
     assert.equal(payload.comments[0].quote, 'alfa');
 
     await execute("document.querySelector('[aria-labelledby=\"document-proposal-heading\"] button').focus()");

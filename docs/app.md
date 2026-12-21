@@ -44,19 +44,45 @@ propuesto lo deja en conflicto, que aceptar o rechazar actualiza el borrador y q
 permite volver atrás. Para web, deja el daemon falso en marcha y abre el cliente con
 `cd apps/desktop && npm run dev`; usa el mismo canal y repite los pasos.
 
-La prueba de navegador usa el fixture `document-draft.html` con contenido ficticio y valida la
-recuperación tras recargar, el envío único al canal de origen, los controles de teclado y el no
-desbordamiento horizontal a 480 px; no
-usa datos personales. Si se adjunta una captura manual al PR, usa ese mismo fixture o contenido
-ficticio y comprueba antes de adjuntarla que no muestra rutas, nombres ni mensajes reales.
+La prueba de navegador `cd apps/desktop && node tests/document-draft.browser.ts` usa el fixture
+`document-draft.html` con contenido ficticio y cubre solo `DocumentDraft` (revisión Markdown):
+recuperación tras recargar, envío único al canal de origen, controles de teclado y desbordamiento
+horizontal a 480 px. No valida `SpreadsheetDraft` ni usa datos personales. Si se adjunta una captura
+manual al PR de Markdown, usa ese mismo fixture o contenido ficticio y comprueba antes que no
+muestra rutas, nombres ni mensajes reales.
 
 La pantalla usa `textarea`, `input` y botones nativos con etiquetas asociadas. El recorrido se
 puede hacer con Tab, Mayús+Tab, flechas de selección y Intro/Espacio; no abre rutas del equipo ni
 permite redirigir el mensaje a otro canal.
 
-La prueba automatizada del componente real y el puente fake es `cd apps/desktop && node tests/document-draft.browser.ts`;
+## Revisión local de hojas de cálculo
+
+En **Páginas del canal**, abre una página cuyo Markdown tenga un bloque `csv` o `tsv` con una
+tabla, por ejemplo `Concepto,Coste,Total\nServicio,10,=B2*2`, y pulsa **Revisar hoja**. La pantalla
+esperada es una tabla con campos editables, controles para anclar una nota a `C2` o a un rango como
+`A1:B2`, y los botones **Descargar XLSX** y **Enviar cambios al chat**. Cambiar una celda y añadir
+comentarios no envía mensajes ni modifica la página. **Enviar cambios al chat** manda una sola
+revisión al canal abierto; no hay selector de destino ni envío a servicios externos.
+
+El editor consume y devuelve los datos tabulares CSV/TSV del bloque de la página, en línea con el
+flujo de libros CSV/XLSX de #924. Descarga una copia nueva: nunca sobrescribe el origen. Como el
+formato CSV/TSV no distingue una fórmula de texto que empieza por `=`, el XLSX guarda esos valores
+como texto por defecto. Marca **Guardar fórmulas** para emitirlos como fórmulas; revisa el recuento
+visible antes de descargar. Esta opción solo afecta a la copia descargada, no al envío al chat.
+
+Para crear un gráfico local, marca **Incluir gráfico local** e indica un rectángulo con encabezados,
+categorías en la primera columna y al menos una serie adicional, por ejemplo `A1:B4`. El gráfico
+vincula sus encabezados, categorías y valores únicamente a esas celdas del XLSX; un rango inválido
+se rechaza antes de descargar. No usa servicios externos. La prueba focalizada abre el paquete OOXML
+y comprueba las referencias, las series y que el gráfico no añade fórmulas a la hoja.
+Las series admiten decimales con punto o coma; los valores mixtos o ambiguos, hexadecimales y con
+separador de miles quedan como texto en la hoja y se omiten del gráfico.
+
+La prueba browser `tests/spreadsheet-draft.browser.ts` cubre edición, comentarios, restauración, exportación y la vista a 480 px; no hay captura visual de esta pantalla.
+Comprueba manualmente el recorrido descrito arriba en escritorio o web. La prueba
+`cd apps/desktop && node tests/document-draft.browser.ts` cubre únicamente el borrador Markdown;
 necesita Chromium, ChromeDriver y permiso para abrir un puerto local. Si el entorno bloquea el
-puerto, la prueba se marca omitida y se puede seguir el recorrido manual anterior en escritorio y web.
+puerto, esa prueba se marca omitida.
 
 ## Arrancarla
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { posix } from 'node:path';
 import test from 'node:test';
-import { addSlideComment, createPresentationDraft, createPresentationSender, editSlideText, isCommentStale, presentationReviewPayload, reorderSlides } from '../src/lib/presentation-draft.ts';
+import { addSlideComment, canSendPresentationReview, createPresentationDraft, createPresentationSender, editSlideText, isCommentStale, presentationReviewPayload, presentationStorageKey, reorderSlides, removeSlideComment, reanchorSlideComment, restorePresentationDraft, stalePresentationComments } from '../src/lib/presentation-draft.ts';
 import { serializePptx } from '../src/lib/presentation-pptx.ts';
 
 function readStoredZip(bytes: Uint8Array): Map<string, string> {
@@ -164,6 +164,45 @@ test('comentarios siguen IDs y texto citado, quedan obsoletos al editar y sobrev
   const reordered = reorderSlides(edited);
   assert.equal(reordered.comments[0].slideId, 'slide-results');
   assert.equal(isCommentStale(reordered, reordered.comments[0]), true);
+  assert.deepEqual(stalePresentationComments(reordered), [reordered.comments[0]]);
+  assert.equal(canSendPresentationReview(reordered), false);
+  const freshReordered = reorderSlides(commented);
+  assert.deepEqual(stalePresentationComments(freshReordered), []);
+  assert.equal(canSendPresentationReview(freshReordered), true);
+  assert.equal(freshReordered.comments[0].slideId, 'slide-results', 'reordenar no reasigna el anclaje');
+});
+
+test('comentarios obsoletos se re-anclan explícitamente o se eliminan antes de habilitar envío', () => {
+  const original = addSlideComment(createPresentationDraft(), 'slide-results', 'reach', 'Revisar el cambio');
+  const stale = editSlideText(original, 'slide-results', 'reach', 'CTR: 5 % · Conversión por clic: 10 %');
+  const comment = stale.comments[0];
+  assert.equal(canSendPresentationReview(stale), false);
+
+  const invalidTarget = reanchorSlideComment(stale, comment.id, 'slide-results', 'missing-element');
+  assert.equal(invalidTarget, stale, 'un destino inexistente no reasigna el comentario');
+  const reanchored = reanchorSlideComment(stale, comment.id, 'slide-results', 'reach');
+  assert.equal(reanchored.comments[0].quote, 'CTR: 5 % · Conversión por clic: 10 %');
+  assert.equal(reanchored.comments[0].slideId, 'slide-results');
+  assert.equal(reanchored.comments[0].elementId, 'reach');
+  assert.equal(canSendPresentationReview(reanchored), true);
+
+  const removed = removeSlideComment(stale, comment.id);
+  assert.deepEqual(removed.comments, []);
+  assert.equal(canSendPresentationReview(removed), true);
+});
+
+test('eliminar y añadir comentarios no reutiliza un ID que siga ocupado', () => {
+  const first = addSlideComment(createPresentationDraft(), 'slide-results', 'reach', 'Primer comentario');
+  const second = addSlideComment(first, 'slide-results', 'response', 'Segundo comentario');
+  const afterRemoval = removeSlideComment(second, 'comment-1');
+  const withThird = addSlideComment(afterRemoval, 'slide-results', 'reach', 'Tercer comentario');
+  assert.deepEqual(withThird.comments.map(comment => comment.id), ['comment-2', 'comment-3']);
+  assert.equal(new Set(withThird.comments.map(comment => comment.id)).size, withThird.comments.length);
+
+  const reanchored = reanchorSlideComment(withThird, 'comment-3', 'slide-results', 'response');
+  assert.deepEqual(reanchored.comments.find(comment => comment.id === 'comment-2'), withThird.comments[0], 're-anclar no modifica el comentario vecino');
+  const afterThirdRemoval = removeSlideComment(reanchored, 'comment-3');
+  assert.deepEqual(afterThirdRemoval.comments, [withThird.comments[0]], 'eliminar por ID conserva el otro comentario');
 });
 
 test('payload único y reintento conserva ID idempotente; destino indisponible no duplica', async () => {
@@ -178,4 +217,82 @@ test('payload único y reintento conserva ID idempotente; destino indisponible n
   assert.equal(sent.length, 1);
   assert.match(sent[0], /fake-id/);
   assert.equal(sent[0].includes('chat-explicito'), false);
+});
+
+test('el borrador y sus comentarios persisten localmente; un raw inválido vuelve al borrador inicial', () => {
+  const commented = editSlideText(addSlideComment(createPresentationDraft(), 'slide-results', 'reach', 'Revisar la cifra'), 'slide-results', 'reach', 'CTR: 5 %');
+  const restored = restorePresentationDraft(JSON.stringify(commented));
+  assert.deepEqual(restored, commented);
+  assert.equal(restored.comments.length, 1);
+  assert.equal(isCommentStale(restored, restored.comments[0]), true);
+  assert.deepEqual(restorePresentationDraft(null), createPresentationDraft());
+  assert.deepEqual(restorePresentationDraft('{no es json'), createPresentationDraft());
+  assert.deepEqual(restorePresentationDraft(JSON.stringify({ slides: 'roto' })), createPresentationDraft());
+  const dropped = restorePresentationDraft(JSON.stringify({ ...commented, comments: [...commented.comments, { id: 'x', slideId: 3 }] }));
+  assert.equal(dropped.comments.length, 1);
+  // Formas anidadas malformadas: deben volver al borrador inicial y no romper la vista.
+  const malformed = [
+    { ...commented, slides: [{ ...commented.slides[0], elements: [null] }, ...commented.slides.slice(1)] },
+    { ...commented, slides: [{ ...commented.slides[0], elements: [{ id: 'title' }] }, ...commented.slides.slice(1)] },
+    { ...commented, chart: { ...commented.chart, points: null } },
+    { ...commented, chart: { ...commented.chart, points: [{ label: 'CTR', value: '4', numerator: 40, denominator: 1000 }] } },
+    { ...commented, chart: { ...commented.chart, report: null } },
+    { ...commented, chart: { ...commented.chart, report: { ...commented.chart.report, clicks: 'muchos' } } },
+    { ...commented, slides: [null, ...commented.slides.slice(1)] },
+    { ...commented, slides: [{ ...commented.slides[0], elements: [{ id: 'title', text: 5 }] }, ...commented.slides.slice(1)] },
+    { ...commented, chart: { ...commented.chart, points: [null] } },
+    // Claves repetidas o vacías: el componente las usa en {#each}, así que vuelven al borrador inicial.
+    { ...commented, slides: [commented.slides[0], { ...commented.slides[1], id: commented.slides[0].id }, ...commented.slides.slice(2)] },
+    { ...commented, slides: [{ ...commented.slides[0], elements: [...commented.slides[0].elements, { ...commented.slides[0].elements[0] }] }, ...commented.slides.slice(1)] },
+    { ...commented, slides: [{ ...commented.slides[0], id: '' }, ...commented.slides.slice(1)] },
+    { ...commented, chart: { ...commented.chart, points: [commented.chart.points[0], { ...commented.chart.points[0], value: 9 }] } },
+    { ...commented, chart: { ...commented.chart, points: [{ ...commented.chart.points[0], label: ' ' }] } },
+  ];
+  for (const value of malformed) assert.deepEqual(restorePresentationDraft(JSON.stringify(value)), createPresentationDraft());
+  // Duplicados de IDs de diapositiva y de elemento: evitan claves Svelte repetidas y vuelven al borrador inicial.
+  const repeatedSlide = { ...commented, slides: [commented.slides[0], { ...commented.slides[1], id: commented.slides[0].id }, ...commented.slides.slice(2)] };
+  const repeatedElement = { ...commented, slides: [{ ...commented.slides[0], elements: [commented.slides[0].elements[0], { ...commented.slides[0].elements[1], id: commented.slides[0].elements[0].id }] }, ...commented.slides.slice(1)] };
+  assert.deepEqual(restorePresentationDraft(JSON.stringify(repeatedSlide)), createPresentationDraft(), 'ID de diapositiva duplicado');
+  assert.deepEqual(restorePresentationDraft(JSON.stringify(repeatedElement)), createPresentationDraft(), 'ID de elemento duplicado');
+  // Un comentario repetido se descarta; el primero se conserva y los demás no se ven afectados.
+  const twice = { ...commented, comments: [...commented.comments, { ...commented.comments[0], note: 'duplicado' }] };
+  const deduped = restorePresentationDraft(JSON.stringify(twice));
+  assert.equal(deduped.comments.length, 1);
+  assert.equal(deduped.comments[0].note, commented.comments[0].note);
+  assert.equal(presentationStorageKey('chat-1'), 'omabot.presentation-draft.chat-1');
+});
+
+test('el payload único ancla cada comentario a su diapositiva y elemento, una sola vez en el envío', async () => {
+  const draft = addSlideComment(addSlideComment(createPresentationDraft(), 'slide-intro', 'title', 'Revisar el título'), 'slide-proposals', 'measure', 'Confirmar la frecuencia');
+  const payload = presentationReviewPayload(draft);
+  const parsed = JSON.parse(payload) as { comments: { slideId: string; elementId: string; stale: boolean }[] };
+  assert.deepEqual(parsed.comments.map(({ slideId, elementId, stale }) => ({ slideId, elementId, stale })), [
+    { slideId: 'slide-intro', elementId: 'title', stale: false },
+    { slideId: 'slide-proposals', elementId: 'measure', stale: false },
+  ]);
+  const sent: { channel: string; message: string }[] = [];
+  const sender = createPresentationSender(async (channel, message) => { sent.push({ channel, message }); }, () => 'id-unico');
+  // Una sola acción explícita: un único envío al chat elegido, con los anclajes dentro.
+  assert.equal((await sender.send('chat-actual', payload)).ok, true);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].channel, 'chat-actual');
+  assert.equal(sent[0].message, payload);
+  assert.equal(sent[0].message.split('"slideId": "slide-intro"').length - 1, 1);
+  assert.equal(sent[0].message.split('"elementId": "measure"').length - 1, 1);
+});
+
+test('un reintento tras fallo reutiliza el clientId y el backend deja una sola revisión aceptada', async () => {
+  const payload = presentationReviewPayload(addSlideComment(createPresentationDraft(), 'slide-intro', 'title', 'Revisar el título'));
+  // Modelo del backend: acepta cada clientId una vez y descarta los repetidos.
+  const accepted = new Map<string, string>();
+  let failNext = true;
+  const sender = createPresentationSender(async (_channel, message, clientId) => {
+    if (failNext) { failNext = false; throw Error('red caída'); }
+    if (!accepted.has(clientId)) accepted.set(clientId, message);
+  }, () => 'cliente-1');
+  assert.equal((await sender.send('chat-actual', payload)).ok, false);
+  assert.equal((await sender.send('chat-actual', payload)).ok, true);
+  assert.equal((await sender.send('chat-actual', payload)).ok, true);
+  assert.equal(accepted.size, 1);
+  assert.equal([...accepted.values()][0], payload);
 });

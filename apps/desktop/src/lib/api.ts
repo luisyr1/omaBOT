@@ -268,6 +268,13 @@ export const api = {
     type: 'export_office_report_pdf', bot_id: input.botId, title: input.title, revision: input.revision,
     markdown: input.markdown, allowed_origins: input.allowedOrigins ?? [],
   }),
+  exportOfficeReportTemplate: (input: {
+    botId: string; title: string; revision: number; markdown: string; allowedOrigins?: string[];
+    template: { sections: string[]; table?: { section: number; headers: string[] }; footer: string };
+  }) => request<{ docx: LibraryFileRef; pdf: LibraryFileRef | null; warnings: string[] }>({
+    type: 'export_office_report_template', bot_id: input.botId, title: input.title, revision: input.revision,
+    markdown: input.markdown, allowed_origins: input.allowedOrigins ?? [], template: input.template,
+  }),
   botLibraryBytes: (botId: string, file: LibraryFileRef) => invoke<ArrayBuffer>('bot_library_bytes', { botId, file }),
   openBotLibraryFile: (botId: string, file: LibraryFileRef) => invoke<void>('open_bot_library_file', { botId, file }),
   attachmentBytes: (id: string) => invoke<ArrayBuffer>('attachment_bytes', { id }),
@@ -640,6 +647,12 @@ export const api = {
   /** Rutas que Git ve en el árbol de trabajo de una tarea. */
   taskWorktreeFiles: (taskId: string) =>
     request<{ paths: string[]; truncated: boolean }>({ type: 'task_worktree_files', task_id: taskId }),
+  /** Lee un documento Markdown en la carpeta de la tarea; el daemon valida la ruta. */
+  taskMarkdown: (taskId: string, channelId: string, path: string) =>
+    request<{ path: string; content: string }>({ type: 'task_markdown', task_id: taskId, channel_id: channelId, path }),
+  /** Guarda una revisión si el hash leído sigue vigente; conserva el borrador ante conflicto. */
+  saveTaskMarkdown: (taskId: string, channelId: string, path: string, content: string, expectedHash?: string) =>
+    request<{ path: string; content_hash: string }>({ type: 'save_task_markdown', task_id: taskId, channel_id: channelId, path, content, expected_hash: expectedHash }),
   /** Puntos previos a los turnos de escritura de la tarea. */
   checkpoints: async (taskId: string) => (await request<{ checkpoints: Checkpoint[] }>({ type: 'list_checkpoints', task_id: taskId })).checkpoints,
   previewCheckpoint: (taskId: string, checkpointId: string) => request<CheckpointPreview>({ type: 'preview_checkpoint', task_id: taskId, checkpoint_id: checkpointId }),
@@ -710,7 +723,6 @@ export const api = {
   setRoutineEnabled: (id: string, enabled: boolean) =>
     decisions.run([`routine:${id}`], async () =>
       (await request<{ routine: Routine }>({ type: 'set_routine_enabled', id, enabled })).routine),
-  /** Para el turno en curso de un bot (y los que tenga en cola). Devuelve los cancelados. */
   /** Para a un bot (o a todos) en cascada (#358). */
   stop: async (botId: string | null) =>
     (await request<{ stop: StopSummary }>(botId ? { type: 'stop', bot_id: botId } : { type: 'stop', all: true })).stop,
@@ -719,8 +731,10 @@ export const api = {
   /** Retoma una tarea parada (#358). */
   checkTaskResume: (taskId: string) => request({ type: 'check_task_resume', task_id: taskId }),
   resumeTask: async (taskId: string) => (await request<{ task: Task }>({ type: 'resume_task', task_id: taskId })).task,
-  cancelTurn: async (botId: string) =>
-    (await request<{ turn_ids: string[] }>({ type: 'cancel_turn', bot_id: botId })).turn_ids,
+  /** Cancela un turno (#86): con `turn_id`, ese turno (su id es el de su respuesta); con
+   * `bot_id`, el turno en curso del bot y los que tenga en cola. Devuelve los cancelados. */
+  cancelTurn: async (target: { bot_id?: string; turn_id?: string }) =>
+    (await request<{ turn_ids: string[] }>({ type: 'cancel_turn', ...target })).turn_ids,
 };
 
 export function onDaemonEvent(cb: (e: DaemonEvent) => void): Promise<UnlistenFn> {

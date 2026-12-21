@@ -1,19 +1,48 @@
 <script lang="ts">
   import { api } from './api';
   import { newClientId } from './chat';
-  import { addSlideComment, createPresentationDraft, createPresentationSender, editSlideText, isCommentStale, presentationReviewPayload, reorderSlides, type PresentationDraft } from './presentation-draft';
+  import { untrack } from 'svelte';
+  import { addSlideComment, canSendPresentationReview, createPresentationDraft, createPresentationSender, editSlideText, isCommentStale, presentationReviewPayload, presentationStorageKey, reorderSlides, removeSlideComment, reanchorSlideComment, restorePresentationDraft, stalePresentationComments, type PresentationDraft } from './presentation-draft';
   import { serializePptx } from './presentation-pptx';
   let { channelId, onclose }: { channelId: string; onclose: () => void } = $props();
-  let draft: PresentationDraft = $state(createPresentationDraft());
+  // El borrador y sus comentarios se guardan en el almacenamiento local de esta conversación.
+  const storageKey = presentationStorageKey(untrack(() => channelId));
+  function readLocalDraft(): PresentationDraft {
+    try { return restorePresentationDraft(globalThis.localStorage?.getItem(storageKey) ?? null); }
+    catch { return createPresentationDraft(); }
+  }
+  let draft: PresentationDraft = $state(readLocalDraft());
+  $effect(() => {
+    try { globalThis.localStorage?.setItem(storageKey, JSON.stringify(draft)); }
+    catch { /* Si el perfil no permite almacenamiento, el borrador sigue disponible mientras la vista está abierta. */ }
+  });
   let selected = $state('title');
   let note = $state('');
   let status = $state('');
   let sentMessage = $state('');
   let sending = $state(false);
   let payload = $derived(presentationReviewPayload(draft));
+  let staleComments = $derived(stalePresentationComments(draft));
+  let reanchorTargets = $state<Record<string, string>>({});
   const sender = createPresentationSender((channel, message, clientId) => api.sendMessage(channel, message, [], 'queue', { clientId }), () => newClientId());
   function comment(slideId: string) { const next = addSlideComment(draft, slideId, selected, note); if (next !== draft) { draft = next; note = ''; status = 'Comentario guardado en el borrador local.'; } }
-  async function send() { sending = true; const result = await sender.send(channelId, payload); sending = false; status = result.ok ? 'Revisión enviada al chat elegido.' : `No se pudo enviar; el borrador sigue aquí. ${result.error}`; if (result.ok) sentMessage = payload; }
+  function reanchor(commentId: string) {
+    const target = reanchorTargets[commentId];
+    const separator = target?.indexOf(':') ?? -1;
+    if (separator < 1) return;
+    const next = reanchorSlideComment(draft, commentId, target.slice(0, separator), target.slice(separator + 1));
+    if (next !== draft) { draft = next; reanchorTargets = { ...reanchorTargets, [commentId]: '' }; status = 'Comentario re-anclado al texto vigente.'; }
+  }
+  function removeComment(commentId: string) {
+    draft = removeSlideComment(draft, commentId);
+    status = 'Comentario eliminado del borrador local.';
+  }
+  async function send() {
+    if (!canSendPresentationReview(draft)) { status = 'Hay comentarios con referencias obsoletas. Corrige o elimina esos comentarios antes de enviar.'; return; }
+    sending = true; const message = payload; const result = await sender.send(channelId, message); sending = false;
+    status = result.ok ? 'Revisión enviada al chat elegido.' : `No se pudo enviar; el borrador sigue aquí. ${result.error}`;
+    if (result.ok) sentMessage = message;
+  }
   function downloadPptx() {
     const bytes = serializePptx(draft); const buffer = new ArrayBuffer(bytes.byteLength); new Uint8Array(buffer).set(bytes);
     const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' });
@@ -23,7 +52,7 @@
 </script>
 <section class="presentation" aria-labelledby="presentation-heading">
   <header><h3 id="presentation-heading">Borrador sintético de presentación</h3><button class="btn" onclick={onclose}>Cerrar</button></header>
-  <p class="hint">Borrador local con cifras ficticias. Edita el guion y expórtalo como PPTX con un gráfico editable; editar no envía cambios al chat.</p>
+  <p class="hint">Borrador local con cifras ficticias. Los comentarios y ediciones se guardan en este navegador; editar o comentar no envía nada al chat. Solo «Enviar revisión al chat» envía una vez la revisión con los anclajes. Revisa el borrador en la misma ventana de la conversación (no se ha comprobado en pantalla de 480 px ni con teclado).</p>
   <div class="actions"><button class="btn" onclick={() => (draft = reorderSlides(draft))}>Reordenar diapositivas</button><button class="btn primary" onclick={downloadPptx}>Descargar PPTX editable</button></div>
   {#each draft.slides as slide (slide.id)}
     <article><div class="preview" aria-label={`Vista previa 16:9: ${slide.title}`}><h2>{slide.title}</h2>{#each slide.elements as element (element.id)}<p>{element.text}</p>{/each}</div>
@@ -38,7 +67,31 @@
       {#each draft.comments.filter(item => item.slideId === slide.id) as item (item.id)}<p class:stale={isCommentStale(draft, item)}><strong>{isCommentStale(draft, item) ? 'Referencia obsoleta' : 'Comentario'}:</strong> “{item.quote}” — {item.note} ({item.elementId})</p>{/each}
     </article>
   {/each}
-  <button class="btn primary" onclick={send} disabled={sending || sentMessage === payload}>{sending ? 'Enviando…' : 'Enviar revisión al chat'}</button>
+  {#if staleComments.length}
+    <section aria-labelledby="stale-comments-heading">
+      <h4 id="stale-comments-heading">Resolver comentarios obsoletos</h4>
+      <p>Elige explícitamente un elemento vigente para re-anclar cada comentario o elimínalo. El envío seguirá bloqueado hasta resolverlos todos.</p>
+      {#each staleComments as item (item.id)}
+        <div class="stale-resolution">
+          <p><strong>“{item.quote}”</strong> — {item.note}</p>
+          <label>Nuevo anclaje
+            <select value={reanchorTargets[item.id] ?? ''} onchange={(event) => (reanchorTargets[item.id] = event.currentTarget.value)}>
+              <option value="">Elige diapositiva y elemento</option>
+              {#each draft.slides as targetSlide (targetSlide.id)}
+                {#each targetSlide.elements as targetElement (targetElement.id)}
+                  <option value={`${targetSlide.id}:${targetElement.id}`}>{targetSlide.title} · {targetElement.id}: {targetElement.text}</option>
+                {/each}
+              {/each}
+            </select>
+          </label>
+          <button class="btn" type="button" onclick={() => reanchor(item.id)} disabled={!reanchorTargets[item.id]}>Re-anclar comentario</button>
+          <button class="btn" type="button" onclick={() => removeComment(item.id)}>Eliminar comentario</button>
+        </div>
+      {/each}
+    </section>
+  {/if}
+  <button class="btn primary" onclick={send} disabled={sending || sentMessage === payload || !canSendPresentationReview(draft)}>{sending ? 'Enviando…' : 'Enviar revisión al chat'}</button>
+  {#if staleComments.length}<p role="alert">No se puede enviar: {staleComments.length} comentario(s) tienen una referencia obsoleta. El anclaje conserva su diapositiva y elemento originales.</p>{/if}
   {#if status}<p role="status">{status}</p>{/if}
 </section>
-<style>.presentation{display:grid;gap:.8rem}.presentation header,.actions{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.5rem}.presentation article{border:1px solid var(--line);border-radius:.5rem;padding:1rem}.presentation label{display:grid;gap:.3rem;margin:.5rem 0}.presentation input,.presentation select,.presentation textarea{max-width:40rem}.hint{color:var(--muted)}.stale{color:var(--warning,#a65b00)}.preview{aspect-ratio:16/9;max-width:48rem;margin:auto;padding:5%;display:flex;flex-direction:column;justify-content:center;overflow:hidden;border:1px solid var(--line);border-radius:.4rem;background:var(--surface,#fff);color:var(--text,#222);overflow-wrap:anywhere}.preview h2{font-size:clamp(1rem,3vw,2rem);margin:0 0 1rem}.preview p{font-size:clamp(.75rem,1.7vw,1.2rem);margin:.35rem 0}.chart-preview{max-width:48rem;margin:1rem auto;padding:1rem;border:1px solid var(--line);border-radius:.4rem}.chart-preview figcaption,.chart-preview li{display:flex;align-items:center;justify-content:space-between;gap:1rem}.chart-preview ul{list-style:none;padding:0}.chart-preview li{margin:.5rem 0}.chart-preview meter{flex:1;max-width:18rem}</style>
+<style>.presentation{display:grid;gap:.8rem}.presentation header,.actions{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.5rem}.presentation article,.stale-resolution{border:1px solid var(--line);border-radius:.5rem;padding:1rem}.presentation label{display:grid;gap:.3rem;margin:.5rem 0}.presentation input,.presentation select,.presentation textarea{max-width:40rem}.hint{color:var(--muted)}.stale{color:var(--warning,#a65b00)}.preview{aspect-ratio:16/9;max-width:48rem;margin:auto;padding:5%;display:flex;flex-direction:column;justify-content:center;overflow:hidden;border:1px solid var(--line);border-radius:.4rem;background:var(--surface,#fff);color:var(--text,#222);overflow-wrap:anywhere}.preview h2{font-size:clamp(1rem,3vw,2rem);margin:0 0 1rem}.preview p{font-size:clamp(.75rem,1.7vw,1.2rem);margin:.35rem 0}.chart-preview{max-width:48rem;margin:1rem auto;padding:1rem;border:1px solid var(--line);border-radius:.4rem}.chart-preview figcaption,.chart-preview li{display:flex;align-items:center;justify-content:space-between;gap:1rem}.chart-preview ul{list-style:none;padding:0}.chart-preview li{margin:.5rem 0}.chart-preview meter{flex:1;max-width:18rem}</style>

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
   addSheetComment, createSpreadsheetDraft, createSpreadsheetSender, editCell, extractSpreadsheet,
@@ -7,6 +8,7 @@ import {
 } from '../src/lib/spreadsheet-draft.ts';
 
 const source = 'Concepto,Coste,Total\nServicio,10,=B2*2';
+const component = readFileSync(new URL('../src/lib/SpreadsheetDraft.svelte', import.meta.url), 'utf8');
 
 function readStoredZip(bytes: Uint8Array): Map<string, string> {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -40,6 +42,51 @@ test('solo opt-in emite fórmulas y el recuento incluye celdas no vacías con pr
   const xml = readStoredZip(serializeXlsx(rows, { saveFormulas: true })).get('xl/worksheets/sheet1.xml')!;
   assert.equal((xml.match(/<f>/g) ?? []).length, 3);
   assert.match(xml, /<f>1\+1<\/f>/);
+});
+
+test('el gráfico OOXML usa únicamente el rango tabular solicitado y no añade fórmulas a la hoja', () => {
+  const files = readStoredZip(serializeXlsx([['Etiqueta', 'Ventas', 'Ajena'], ['Ene', '12', '=1+1'], ['Feb', '18', '99'], ['Fuera', '500', '700']], { chartRange: 'A1:B3' }));
+  const chart = files.get('xl/charts/chart1.xml')!;
+  const sheet = files.get('xl/worksheets/sheet1.xml')!;
+  assert.match(chart, /<c:f>'Hoja1'!\$A\$2:\$A\$3<\/c:f>/);
+  assert.match(chart, /<c:f>'Hoja1'!\$B\$2:\$B\$3<\/c:f>/);
+  assert.match(chart, /<c:numCache><c:formatCode>General<\/c:formatCode><c:ptCount val="2"\/><c:pt idx="0"><c:v>12<\/c:v><\/c:pt><c:pt idx="1"><c:v>18<\/c:v><\/c:pt><\/c:numCache>/);
+  assert.match(chart, /<c:strCache><c:ptCount val="2"\/><c:pt idx="0"><c:v>Ene<\/c:v><\/c:pt><c:pt idx="1"><c:v>Feb<\/c:v><\/c:pt><\/c:strCache>/);
+  assert.doesNotMatch(chart, /C[1-4]|A4|B4|500|700/);
+  assert.equal((chart.match(/<c:ser>/g) ?? []).length, 1);
+  assert.doesNotMatch(sheet, /<f>/);
+  assert.match(sheet, /=1\+1/);
+  assert.equal(files.has('xl/worksheets/_rels/sheet1.xml.rels'), true);
+});
+
+test('rechaza rangos de gráfico malformados o fuera de la tabla', () => {
+  const rows = [['Etiqueta', 'Ventas'], ['Ene', '12']];
+  assert.throws(() => serializeXlsx(rows, { chartRange: 'A1:B3' }), /dentro de la tabla/);
+  assert.throws(() => serializeXlsx(rows, { chartRange: 'A1;B2' }), /formato A1:B3/);
+  assert.throws(() => serializeXlsx([['Etiqueta', 'Ventas'], ['Ene', '0x10']], { chartRange: 'A1:B2' }), /al menos un número/);
+});
+
+test('cacha decimales con punto y coma, excluye texto ambiguo y conserva sus valores en la hoja', () => {
+  const rows = [
+    ['Etiqueta', 'Ventas'], ['Punto', '1.25'], ['Coma', '1,25'], ['Mixto punto-coma', '1.2,5'],
+    ['Mixto coma-punto', '1,2.5'], ['Hexadecimal', '0x10'], ['Miles coma', '1,234'], ['Miles punto', '1.234'], ['Miles largo coma', '1234,567'], ['Miles largo punto', '1234.567'],
+    ['Decimal incompleto punto', '1.'], ['Decimal incompleto coma', '1,'],
+  ];
+  const files = readStoredZip(serializeXlsx(rows, { chartRange: 'A1:B12' }));
+  const chart = files.get('xl/charts/chart1.xml')!;
+  const sheet = files.get('xl/worksheets/sheet1.xml')!;
+  assert.match(chart, /<c:numCache><c:formatCode>General<\/c:formatCode><c:ptCount val="2"\/><c:pt idx="0"><c:v>1\.25<\/c:v><\/c:pt><c:pt idx="1"><c:v>1\.25<\/c:v><\/c:pt><\/c:numCache>/);
+  assert.match(chart, /<c:strCache><c:ptCount val="2"\/><c:pt idx="0"><c:v>Punto<\/c:v><\/c:pt><c:pt idx="1"><c:v>Coma<\/c:v><\/c:pt><\/c:strCache>/);
+  assert.match(chart, /<c:v>Ventas<\/c:v><\/c:pt><\/c:strCache>/);
+  const numericCache = chart.match(/<c:numCache>[\s\S]*?<\/c:numCache>/)?.[0] ?? '';
+  const stringCaches = [...chart.matchAll(/<c:strCache>[\s\S]*?<\/c:strCache>/g)].map(([cache]) => cache).join('');
+  for (const value of ['1234,567', '1234.567']) {
+    assert.doesNotMatch(numericCache, new RegExp(value.replace('.', '\\.'), 'g'));
+    assert.doesNotMatch(stringCaches, new RegExp(value.replace('.', '\\.'), 'g'));
+  }
+  assert.doesNotMatch(chart, /<\/pt>/);
+  assert.doesNotMatch(chart, /Mixto punto-coma|Mixto coma-punto|Hexadecimal|Miles coma|Miles punto|Miles largo|Decimal incompleto|0x10|1,234|1\.234|1234,567|1234\.567|1,</);
+  for (const value of ['1.2,5', '1,2.5', '0x10', '1,234', '1.234', '1234,567', '1234.567', '1.', '1,']) assert.ok(sheet.includes(`<t xml:space="preserve">${value}</t>`));
 });
 
 test('omite controles XML 1.0, cuenta omisiones y no produce esos caracteres en el XML', () => {
@@ -87,6 +134,15 @@ test('edita celdas y ancla comentarios a una celda o rango', () => {
     ['C2', '¿Confirmar el cálculo?'], ['A1:B2', 'Revisar encabezados y coste'],
   ]);
   assert.equal(addSheetComment(draft, 'ZZ0', 'No válido'), draft);
+});
+
+test('el label accesible queda contenido en el scroll horizontal de la tabla', () => {
+  assert.match(component, /<div class="grid-wrap">\s*<table>[\s\S]*?<label class="sr-only"/,
+    'las etiquetas accesibles de celdas pertenecen al contenedor desplazable');
+  assert.match(component, /\.grid-wrap\s*\{[^}]*position:\s*relative;[^}]*max-width:\s*100%;[^}]*overflow:\s*auto;/,
+    'el scroll container limita la posición absoluta de la etiqueta al ancho disponible');
+  assert.match(component, /\.sr-only\s*\{[^}]*position:\s*absolute;[^}]*clip:\s*rect\(0, 0, 0, 0\);/,
+    'la etiqueta permanece accesible y no se pinta fuera de la cuadrícula');
 });
 
 test('envía un único mensaje al canal; el doble clic y el reintento conservan la idempotencia', async () => {
