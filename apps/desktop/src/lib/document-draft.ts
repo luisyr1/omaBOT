@@ -174,13 +174,13 @@ export function saveVersion(draft: DocumentDraft, label: string, at: number = Da
 /**
  * Vuelve a una versión guardada: recupera su texto, sus comentarios con los anclajes y
  * desfases que tenían y su propuesta (los cambios aceptados después vuelven a estar
- * pendientes). Antes guarda el estado actual, así que la vuelta atrás también se deshace.
+ * pendientes). Guarda el estado actual y la restauración como versiones nuevas.
  */
 export function restoreVersion(draft: DocumentDraft, id: number, at: number = Date.now()): DocumentDraft {
   const version = draft.history.find((item) => item.id === id);
   if (!version || sameState(draft, version)) return draft;
   const saved = saveVersion(draft, `Antes de volver a «${version.label}»`, at);
-  return { ...saved, markdown: version.markdown, comments: version.comments, proposal: version.proposal };
+  return saveVersion({ ...saved, markdown: version.markdown, comments: version.comments, proposal: version.proposal }, `Restaurada «${version.label}»`, at);
 }
 
 /** Posición de la aparición `occurrence` de `quote` en `text`, o -1 si no existe. */
@@ -226,6 +226,21 @@ export function addComment(draft: DocumentDraft, start: number, end: number, not
 
 export function removeComment(draft: DocumentDraft, id: number): DocumentDraft {
   return { ...draft, comments: draft.comments.filter((comment) => comment.id !== id) };
+}
+
+/** Reancla un comentario a una selección vigente del Markdown actual. */
+export function reanchorComment(draft: DocumentDraft, id: number, start: number, end: number): DocumentDraft {
+  const from = Math.max(0, Math.min(start, end));
+  const to = Math.min(draft.markdown.length, Math.max(start, end));
+  const quote = draft.markdown.slice(from, to);
+  if (!quote.trim()) return draft;
+  let found = false;
+  const comments = draft.comments.map((comment) => {
+    if (comment.id !== id) return comment;
+    found = true;
+    return { ...comment, quote, start: from, occurrence: occurrenceAt(draft.markdown, quote, from), stale: false };
+  });
+  return found ? { ...draft, comments } : draft;
 }
 
 /** [from, oldEnd) del texto antiguo pasa a ser [from, newEnd) del nuevo. */

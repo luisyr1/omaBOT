@@ -467,7 +467,8 @@ impl Hub {
                     // Sin red se guarda igual; la conexión dirá si funciona.
                     tracing::warn!(
                         pasarela = kind.as_str(),
-                        "no se pudo comprobar el token: {e}"
+                        error = ?e.kind,
+                        "no se pudo comprobar el token"
                     );
                     None
                 }
@@ -627,7 +628,7 @@ impl Hub {
             )));
         }
         lock(&self.gateways.bot_menus).remove(&(kind, chat.to_owned()));
-        tracing::info!(pasarela = kind.as_str(), chat, "chat desemparejado");
+        tracing::info!(pasarela = kind.as_str(), "chat desemparejado");
         self.touch_attention();
         self.emit_gateway(kind);
         Ok(self.gateway_reply(kind))
@@ -757,7 +758,7 @@ impl Hub {
             commands.push(("avisos", "Novedades: agrupados, todos o importantes"));
         }
         if let Err(e) = gw.set_commands(&commands).await {
-            tracing::debug!(pasarela = kind.as_str(), "no se pudo publicar el menú: {e}");
+            tracing::debug!(pasarela = kind.as_str(), error = ?e.kind, "no se pudo publicar el menú");
         }
         let mut backoff = Duration::from_secs(1);
         // Telegram usa un cursor ordenado. Los sockets entregan identificadores opacos y
@@ -815,7 +816,7 @@ impl Hub {
                 Err(e) => {
                     let wait = match e.kind {
                         GatewayErrorKind::Unauthorized => {
-                            tracing::warn!(pasarela = kind.as_str(), "{e}: pasarela parada");
+                            tracing::warn!(pasarela = kind.as_str(), error = ?e.kind, "pasarela parada");
                             self.set_conn(kind, GatewayState::Error, Some(e.detail));
                             return;
                         }
@@ -833,7 +834,7 @@ impl Hub {
                             wait
                         }
                     };
-                    tracing::debug!(pasarela = kind.as_str(), espera_s = wait.as_secs(), "{e}");
+                    tracing::debug!(pasarela = kind.as_str(), error = ?e.kind, espera_s = wait.as_secs(), "falló el sondeo de la pasarela");
                     tokio::time::sleep(wait).await;
                 }
             }
@@ -884,8 +885,8 @@ impl Hub {
         }
         tracing::info!(
             pasarela = kind.as_str(),
-            remitente = %sender.id,
-            chat = %chat.id,
+            remitente = "[oculto]",
+            chat = "[oculto]",
             motivo = reason,
             "remitente no autorizado: ignorado"
         );
@@ -1055,7 +1056,7 @@ impl Hub {
         }
         self.persist_receipt(receipt.with_outcome("completada"))
             .await;
-        tracing::info!(pasarela = kind.as_str(), chat = %chat.id, persona = %sender.id, "chat emparejado");
+        tracing::info!(pasarela = kind.as_str(), "chat emparejado");
         self.emit_gateway(kind);
         let target = self.chat_bot_name(&row);
         let text = format!(
@@ -1405,7 +1406,7 @@ impl Hub {
         std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
         let attachment = self.files.import(&path).map_err(|(_, e)| e)?;
         self.save_attachment(&attachment).map_err(|(_, e)| e)?;
-        tracing::info!(id = %attachment.id, size = attachment.size, "adjunto recibido por la pasarela");
+        tracing::info!(size = attachment.size, "adjunto recibido por la pasarela");
         Ok(attachment.id)
     }
 
@@ -1473,7 +1474,8 @@ impl Hub {
         if let Err(e) = gw.answer_button(callback_id, &ack).await {
             tracing::debug!(
                 pasarela = kind.as_str(),
-                "no se pudo contestar al botón: {e}"
+                error = ?e.kind,
+                "no se pudo contestar al botón"
             );
         }
     }
@@ -2065,7 +2067,8 @@ impl Hub {
                     if let Err(e) = TextOrigin::Draft.edit(gw, &chat, &r, out).await {
                         tracing::debug!(
                             pasarela = kind.as_str(),
-                            "no se pudo editar el borrador: {e}"
+                            error = ?e.kind,
+                            "no se pudo editar el borrador"
                         );
                     }
                 }
@@ -2084,7 +2087,8 @@ impl Hub {
                     Err(e) => {
                         tracing::debug!(
                             pasarela = kind.as_str(),
-                            "no se pudo mandar el borrador: {e}"
+                            error = ?e.kind,
+                            "no se pudo mandar el borrador"
                         )
                     }
                 },
@@ -2472,7 +2476,8 @@ impl Hub {
             if let Err(e) = origin.edit(gw, &chat, &r, out).await {
                 tracing::debug!(
                     pasarela = kind.as_str(),
-                    "no se pudo cerrar la tarjeta: {e}"
+                    error = ?e.kind,
+                    "no se pudo cerrar la tarjeta"
                 );
             }
         }

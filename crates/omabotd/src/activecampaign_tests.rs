@@ -6,6 +6,65 @@ use crate::activecampaign::{
     TagRef,
 };
 
+#[test]
+fn debug_redacts_activecampaign_records_and_payloads() {
+    let sentinel = "SENTINEL_CAMPAIGN_935";
+    let values = [
+        format!(
+            "{:?}",
+            List {
+                reference: list_ref(sentinel),
+                title: sentinel.into()
+            }
+        ),
+        format!(
+            "{:?}",
+            Tag {
+                reference: tag_ref(sentinel),
+                name: sentinel.into()
+            }
+        ),
+        format!(
+            "{:?}",
+            Contact {
+                reference: contact_ref(sentinel),
+                email: Some(sentinel.into()),
+                first_name: sentinel.into(),
+                last_name: sentinel.into()
+            }
+        ),
+        format!(
+            "{:?}",
+            CampaignDraft {
+                reference: DraftRef::new(sentinel).unwrap(),
+                subject: sentinel.into(),
+                body: sentinel.into()
+            }
+        ),
+        format!(
+            "{:?}",
+            DraftPayload {
+                subject: sentinel.into(),
+                body: sentinel.into()
+            }
+        ),
+    ];
+    for value in values {
+        assert!(!value.contains(sentinel), "{value}");
+    }
+    let debug = format!(
+        "{:?}",
+        List {
+            reference: list_ref(sentinel),
+            title: "título".into()
+        }
+    );
+    assert!(
+        debug.contains("title_bytes: 7") && debug.contains("ListRef([oculto])"),
+        "{debug}"
+    );
+}
+
 fn account(id: &str) -> AccountRef {
     AccountRef::new(id).unwrap()
 }

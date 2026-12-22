@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "team": "lanzar-campana",
+  "bots": [
+    {
+      "name": "Campañas y redes",
+      "template": "writer",
+      "engine": "default"
+    },
+    {
+      "name": "Contactos y CRM",
+      "template": "analyst",
+      "engine": "default"
+    },
+    {
+      "name": "Métricas y SEO",
+      "template": "analyst",
+      "engine": "default"
+    }
+  ],
+  "skills": [
+    {
+      "name": "lanzar-campana",
+      "description": "Prepara las piezas, la lista de contactos y las métricas de una campaña. Úsala al lanzar una campaña.",
+      "body": "1. Parte de la ficha de marca y del objetivo que te pasen.\n2. Redacta tres piezas cortas con el tono pedido.\n3. Depura la lista de contactos: quita duplicados y filas sin consentimiento.\n4. Resume las métricas de la campaña y qué cambiarías.\n5. No publiques ni envíes nada: deja la entrega para que la persona decida.\n"
+    }
+  ]
+}

@@ -998,6 +998,28 @@ mod tests {
     }
 
     #[test]
+    fn revoked_grant_rejects_retry_after_lost_write_response() {
+        let (mut store, account, _) = fixture();
+        let auth = ZendeskAuthorizer::default();
+        let g = grant(&mut store, &account, Scope::Group("soporte".into()), ALL);
+        let original_count = store.ticket_count();
+        store.inject_fault(WriteFault::LoseResponseAfterCommit);
+
+        assert_eq!(
+            store.create_ticket(&g, draft("r-revocado", "soporte")),
+            Err(ZendeskError::ResponseLost)
+        );
+        assert_eq!(store.ticket_count(), original_count + 1);
+
+        auth.revoke(&mut store, &g);
+        assert_eq!(
+            store.create_ticket(&g, draft("r-revocado", "soporte")),
+            Err(ZendeskError::InvalidGrant)
+        );
+        assert_eq!(store.ticket_count(), original_count + 1);
+    }
+
+    #[test]
     fn invalid_drafts_leave_no_ticket_comment_or_reservation() {
         let (mut store, account, [t1, ..]) = fixture();
         let g = grant(&mut store, &account, Scope::Group("soporte".into()), ALL);

@@ -345,7 +345,15 @@ mod tests {
         assert_eq!(home_var(ENGINE_CLAUDE), Some("CLAUDE_CONFIG_DIR"));
         assert_eq!(home_var(ENGINE_CODEX), Some("CODEX_HOME"));
         assert_eq!(home_var(ENGINE_CODEX_APP), Some("CODEX_HOME"));
-        for e in ["grok", "ollama", "openai-compat", "acp", "hermes", "fake"] {
+        for e in [
+            "grok",
+            "ollama",
+            "openai-compat",
+            "acp",
+            "hermes",
+            "opencode",
+            "fake",
+        ] {
             assert!(!supports_isolation(e), "{e}");
         }
     }

@@ -137,11 +137,21 @@ pub enum Permission {
     Read,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Metadata {
     pub reference: FileRef,
     pub name: String,
     pub is_folder: bool,
+}
+
+impl fmt::Debug for Metadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Metadata")
+            .field("reference", &"[oculto]")
+            .field("name", &"[oculto]")
+            .field("is_folder", &self.is_folder)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -651,6 +661,114 @@ mod tests {
             "contenido ficticio"
         );
         assert_eq!(counter.lookups(), 1);
+    }
+
+    /// Simulación local de `List` sin concesión: rechaza antes de consultar el doble y
+    /// sus representaciones `Debug` no revelan cuenta, referencia, nombre ni contenido.
+    /// No prueba Dropbox real, OAuth ni permisos de la API del proveedor.
+    #[test]
+    fn listing_without_permission_is_rejected_without_effects_or_debug_leaks() {
+        let account_id = account("cuenta-centinela");
+        let file_ref = "referencia-centinela";
+        let mut db = InMemoryDropbox::new();
+        db.insert_account(&account_id);
+        db.insert_file(
+            &account_id,
+            file_ref,
+            "nombre-centinela.txt",
+            Some("contenido-centinela".into()),
+        )
+        .unwrap();
+        let effects = db.effect_counter();
+        let db_debug = format!("{db:?}");
+        let auth = DropboxAuthorizer::new([(
+            account_id.clone(),
+            file_ref.to_string(),
+            vec![Permission::Read],
+        )]);
+        let client = auth.client(db);
+
+        let denied = auth
+            .authorize(&account_id, [file_ref.to_string()], Permission::List)
+            .unwrap_err();
+        assert_eq!(denied, AccessError::PermissionDenied);
+        assert_eq!(auth.registry.grants.lock().unwrap().len(), 0);
+        assert_eq!(effects.lookups(), 0, "la denegación no llega al doble");
+
+        let debug = format!("{db_debug} {client:?} {denied:?}");
+        for sentinel in [
+            "cuenta-centinela",
+            "referencia-centinela",
+            "nombre-centinela.txt",
+            "contenido-centinela",
+        ] {
+            assert!(!debug.contains(sentinel), "Debug filtró {sentinel}");
+        }
+
+        let list_auth = DropboxAuthorizer::new([(
+            account_id.clone(),
+            file_ref.to_string(),
+            vec![Permission::List],
+        )]);
+        let mut listed_db = InMemoryDropbox::new();
+        listed_db.insert_account(&account_id);
+        listed_db
+            .insert_file(
+                &account_id,
+                file_ref,
+                "nombre-centinela.txt",
+                Some("contenido-centinela".into()),
+            )
+            .unwrap();
+        let listed_client = list_auth.client(listed_db);
+        let list_grant = list_auth
+            .authorize(&account_id, [file_ref.to_string()], Permission::List)
+            .unwrap();
+        let metadata = listed_client.list(&list_grant, &account_id).unwrap();
+        let listed_debug = format!("{metadata:?}");
+        for sentinel in ["referencia-centinela", "nombre-centinela.txt"] {
+            assert!(
+                !listed_debug.contains(sentinel),
+                "Debug de Metadata filtró {sentinel}"
+            );
+        }
+    }
+
+    #[test]
+    fn un_archivo_local_no_acredita_lectura_sin_concesion_registrada() {
+        let auth = authorizer();
+        let file_ref = "ref-opaca-a";
+        let db = double();
+        assert!(db.accounts["cuenta-a"].files.contains_key(file_ref));
+        let counter = db.effect_counter();
+        let client = auth.client(db);
+
+        // El archivo existe en el doble; una prueba local de existencia no emite una
+        // concesión registrada por el autorizador.
+        let unregistered = DropboxGrant {
+            instance: auth.registry.instance,
+            nonce: 0,
+        };
+        assert_eq!(
+            client.read(&unregistered, &account("cuenta-a"), file_ref),
+            Err(AccessError::InvalidGrant)
+        );
+        assert_eq!(
+            counter.lookups(),
+            0,
+            "el rechazo ocurre antes de leer el doble"
+        );
+
+        let debug = format!("{client:?} {unregistered:?}");
+        for sensitive in [
+            "cuenta-a",
+            "ref-opaca-a",
+            "contenido ficticio",
+            "informe.txt",
+            "persona@example.invalid",
+        ] {
+            assert!(!debug.contains(sensitive), "Debug filtró {sensitive}");
+        }
     }
 
     #[test]

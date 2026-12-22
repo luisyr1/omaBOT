@@ -111,6 +111,17 @@
   }
   const dispatches = $derived(chatDispatches(store.chatDispatches, store.channel?.bot_id, store.front?.id, store.current === 'general'));
   const rows = $derived(chatRows(store.thread, dispatches));
+  let packTrialCard = $state<HTMLElement>();
+  $effect(() => {
+    const trial = store.packTrial;
+    if (!trial || trial.channel_id !== store.channel?.id) return;
+    void tick().then(() => {
+      if (store.packTrial === trial && store.channel?.id === trial.channel_id) {
+        packTrialCard?.scrollIntoView({ block: 'nearest' });
+        packTrialCard?.focus();
+      }
+    });
+  });
   const dispatchStatus = {
     running: 'En curso', done: 'Terminado', blocked: 'Bloqueado', failed: 'Fallido',
     missing: 'Sin informe', cancelled: 'Cancelado',
@@ -1554,6 +1565,16 @@
           {/if}
         </div>
       {/each}
+      {#if store.packTrial && store.packTrial.channel_id === store.channel?.id}
+        <article class="pack-trial-result" aria-label="Ejemplo fijo · datos simulados" tabindex="-1" bind:this={packTrialCard}>
+          <p><b>Ejemplo fijo · datos simulados</b> · {store.packTrial.pack} · {store.packTrial.bot}</p>
+          <p><b>Encargo:</b> {store.packTrial.request}</p>
+          <ul>{#each store.packTrial.material as item (item)}<li>{item}</li>{/each}</ul>
+          <p><b>Entrega de muestra:</b> {store.packTrial.result}</p>
+          <p class="hint">No se envió ningún mensaje ni se usaron el motor, la red, cuentas, rutinas o permisos.</p>
+          <button type="button" class="qlink" onclick={() => (store.packTrial = null)}>Cerrar resultado</button>
+        </article>
+      {/if}
       {#each store.channelQuestions as q (q.id)}
         <QuestionCard question={q} />
       {/each}
@@ -2103,6 +2124,21 @@
     max-width: calc(var(--chat-width) + 2 * var(--chat-gutter));
     margin: 0 auto;
   }
+
+  .pack-trial-result {
+    align-self: center;
+    width: calc(100% - 2 * var(--chat-gutter));
+    max-width: var(--chat-width);
+    margin: 12px auto;
+    padding: 14px 16px;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    background: var(--surface);
+    overflow-wrap: anywhere;
+  }
+  .pack-trial-result p { margin: 0 0 8px; }
+  .pack-trial-result ul { margin: 0 0 8px; padding-inline-start: 20px; }
+  .pack-trial-result .hint { color: var(--muted); font-size: 13px; }
   .bubble {
     min-width: 0;
     max-width: 100%;

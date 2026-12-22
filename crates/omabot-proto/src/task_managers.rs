@@ -3,13 +3,16 @@
 //! No implementa cuentas, red, credenciales, invitaciones ni cambios de permisos. Los
 //! identificadores de los destinos y las personas tienen significado solo en este módulo.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 pub type AgreementId = String;
 pub type RemoteTaskId = String;
 
 /// Los destinos se identifican con IDs estables; los nombres sirven solo para mostrarlos.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Destination {
     Asana {
         space_id: String,
@@ -29,12 +32,35 @@ pub enum Destination {
         columns: Vec<ColumnRef>,
     },
 }
+impl fmt::Debug for Destination {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Asana { .. } => f.write_str("Asana([oculto])"),
+            Self::Trello { .. } => f.write_str("Trello([oculto])"),
+            Self::ClickUp { .. } => f.write_str("ClickUp([oculto])"),
+            Self::Monday { columns, .. } => f
+                .debug_struct("Monday")
+                .field("ids", &"[oculto]")
+                .field("columns", &columns.len())
+                .finish(),
+        }
+    }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ColumnRef {
     pub id: String,
     pub name: String,
     pub kind: ColumnKind,
+}
+impl fmt::Debug for ColumnRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ColumnRef")
+            .field("id", &"[oculto]")
+            .field("name", &"[oculto]")
+            .field("kind", &self.kind)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,7 +72,7 @@ pub enum ColumnKind {
     Number,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Agreement {
     pub id: AgreementId,
     pub title: String,
@@ -57,8 +83,24 @@ pub struct Agreement {
     pub destination: Destination,
     pub custom_fields: BTreeMap<String, String>,
 }
+impl fmt::Debug for Agreement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Agreement")
+            .field("id", &"[oculto]")
+            .field("title_bytes", &self.title.len())
+            .field(
+                "description_bytes",
+                &self.description.as_ref().map(String::len),
+            )
+            .field("assignee", &self.assignee.as_ref().map(|_| "[presente]"))
+            .field("due_date", &self.due_date.as_ref().map(|_| "[presente]"))
+            .field("destination", &self.destination)
+            .field("custom_fields", &self.custom_fields.len())
+            .finish()
+    }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Rejection {
     NotApproved,
     UnknownDestination,
@@ -70,38 +112,89 @@ pub enum Rejection {
     StaleColumn(String),
     ProviderFailure,
 }
+impl fmt::Debug for Rejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotApproved => f.write_str("NotApproved"),
+            Self::UnknownDestination => f.write_str("UnknownDestination"),
+            Self::AmbiguousAssignee => f.write_str("AmbiguousAssignee"),
+            Self::AssigneeOutsideDestination => f.write_str("AssigneeOutsideDestination"),
+            Self::ArchivedList => f.write_str("ArchivedList"),
+            Self::MissingRequiredField(_) => f.write_str("MissingRequiredField([oculto])"),
+            Self::InvalidDate => f.write_str("InvalidDate"),
+            Self::StaleColumn(_) => f.write_str("StaleColumn([oculto])"),
+            Self::ProviderFailure => f.write_str("ProviderFailure"),
+        }
+    }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Outcome {
     Created { task_id: RemoteTaskId },
     Rejected(Rejection),
     NeedsAssignee,
     NeedsApproval,
 }
+impl fmt::Debug for Outcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Created { .. } => f.write_str("Created { task_id: [oculto] }"),
+            Self::Rejected(reason) => f.debug_tuple("Rejected").field(reason).finish(),
+            Self::NeedsAssignee => f.write_str("NeedsAssignee"),
+            Self::NeedsApproval => f.write_str("NeedsApproval"),
+        }
+    }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Preview {
     Ready,
     Rejected(Rejection),
     NeedsAssignee,
 }
+impl fmt::Debug for Preview {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ready => f.write_str("Ready"),
+            Self::Rejected(reason) => f.debug_tuple("Rejected").field(reason).finish(),
+            Self::NeedsAssignee => f.write_str("NeedsAssignee"),
+        }
+    }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TaskLink {
     pub agreement_id: AgreementId,
     pub task_id: RemoteTaskId,
 }
+impl fmt::Debug for TaskLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TaskLink")
+            .field("agreement_id", &"[oculto]")
+            .field("task_id", &"[oculto]")
+            .finish()
+    }
+}
 
 /// Decisión explícita de la persona para un acuerdo concreto.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AgreementDecision {
     pub agreement_id: AgreementId,
     pub accepted: bool,
     /// Instantánea exacta que la persona revisó; cualquier cambio exige confirmar de nuevo.
     pub agreement: Agreement,
 }
+impl fmt::Debug for AgreementDecision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AgreementDecision")
+            .field("agreement_id", &"[oculto]")
+            .field("accepted", &self.accepted)
+            .field("agreement", &"[oculto]")
+            .finish()
+    }
+}
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct InMemoryTaskManagers {
     pub asana_destinations: BTreeSet<(String, String, String)>,
     /// Nombre visible y pertenencia por ID del proyecto destino.
@@ -113,6 +206,24 @@ pub struct InMemoryTaskManagers {
     pub fail_next: BTreeSet<AgreementId>,
     links: BTreeMap<AgreementId, TaskLink>,
     outcomes: BTreeMap<AgreementId, Outcome>,
+}
+impl fmt::Debug for InMemoryTaskManagers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InMemoryTaskManagers")
+            .field("asana_destinations", &self.asana_destinations.len())
+            .field("asana_people", &self.asana_people.len())
+            .field("trello_lists", &self.trello_lists.len())
+            .field(
+                "clickup_required_fields",
+                &self.clickup_required_fields.len(),
+            )
+            .field("monday_groups", &self.monday_groups.len())
+            .field("monday_columns", &self.monday_columns.len())
+            .field("fail_next", &self.fail_next.len())
+            .field("links", &self.links.len())
+            .field("outcomes", &self.outcomes.len())
+            .finish()
+    }
 }
 
 impl InMemoryTaskManagers {
@@ -333,6 +444,148 @@ fn valid_date(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_redacts_task_manager_content_and_ids() {
+        let sentinel = "SENTINEL_TASK_935";
+        let destination = Destination::Monday {
+            board_id: sentinel.into(),
+            group_id: sentinel.into(),
+            columns: vec![ColumnRef {
+                id: sentinel.into(),
+                name: sentinel.into(),
+                kind: ColumnKind::Person,
+            }],
+        };
+        let agreement = Agreement {
+            id: sentinel.into(),
+            title: sentinel.into(),
+            description: Some(sentinel.into()),
+            assignee: Some(sentinel.into()),
+            due_date: Some(sentinel.into()),
+            destination: destination.clone(),
+            custom_fields: BTreeMap::from([(sentinel.into(), sentinel.into())]),
+        };
+        let values = [
+            format!("{destination:?}"),
+            format!(
+                "{:?}",
+                Destination::Asana {
+                    space_id: sentinel.into(),
+                    project_id: sentinel.into(),
+                    section_id: sentinel.into()
+                }
+            ),
+            format!(
+                "{:?}",
+                Destination::Trello {
+                    board_id: sentinel.into(),
+                    list_id: sentinel.into()
+                }
+            ),
+            format!(
+                "{:?}",
+                Destination::ClickUp {
+                    list_id: sentinel.into()
+                }
+            ),
+            format!(
+                "{:?}",
+                ColumnRef {
+                    id: sentinel.into(),
+                    name: sentinel.into(),
+                    kind: ColumnKind::Text
+                }
+            ),
+            format!("{agreement:?}"),
+            format!("{:?}", Rejection::MissingRequiredField(sentinel.into())),
+            format!("{:?}", Rejection::StaleColumn(sentinel.into())),
+            format!(
+                "{:?}",
+                Outcome::Created {
+                    task_id: sentinel.into()
+                }
+            ),
+            format!(
+                "{:?}",
+                Preview::Rejected(Rejection::StaleColumn(sentinel.into()))
+            ),
+            format!(
+                "{:?}",
+                TaskLink {
+                    agreement_id: sentinel.into(),
+                    task_id: sentinel.into()
+                }
+            ),
+            format!(
+                "{:?}",
+                AgreementDecision {
+                    agreement_id: sentinel.into(),
+                    accepted: true,
+                    agreement
+                }
+            ),
+        ];
+        for value in values {
+            assert!(!value.contains(sentinel), "{value}");
+        }
+        assert_eq!(
+            format!(
+                "{:?}",
+                Destination::Asana {
+                    space_id: sentinel.into(),
+                    project_id: sentinel.into(),
+                    section_id: sentinel.into()
+                }
+            ),
+            "Asana([oculto])"
+        );
+        assert_eq!(
+            format!(
+                "{:?}",
+                Destination::Trello {
+                    board_id: sentinel.into(),
+                    list_id: sentinel.into()
+                }
+            ),
+            "Trello([oculto])"
+        );
+        assert_eq!(
+            format!(
+                "{:?}",
+                Destination::ClickUp {
+                    list_id: sentinel.into()
+                }
+            ),
+            "ClickUp([oculto])"
+        );
+        let mut manager = InMemoryTaskManagers::default();
+        manager
+            .asana_people
+            .push((sentinel.into(), sentinel.into(), sentinel.into()));
+        manager.fail_next.insert(sentinel.into());
+        let debug = format!("{manager:?}");
+        assert!(
+            !debug.contains(sentinel) && debug.contains("asana_people: 1"),
+            "{debug}"
+        );
+        let debug = format!(
+            "{:?}",
+            Destination::Monday {
+                board_id: sentinel.into(),
+                group_id: sentinel.into(),
+                columns: vec![ColumnRef {
+                    id: sentinel.into(),
+                    name: sentinel.into(),
+                    kind: ColumnKind::Date
+                }]
+            }
+        );
+        assert!(
+            debug.contains("Monday") && debug.contains("columns: 1"),
+            "{debug}"
+        );
+    }
 
     fn agreement(id: &str, destination: Destination, assignee: Option<&str>) -> Agreement {
         Agreement {

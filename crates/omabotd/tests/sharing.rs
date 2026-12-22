@@ -37,11 +37,22 @@ async fn preview(client: &mut Client, raw: &str) -> (ShareDocument, String, Vec<
 }
 
 async fn apply(client: &mut Client, raw: &str, id: &str, grants: Vec<ShareGrant>) -> Reply {
+    apply_with_origin(client, raw, id, grants, None).await
+}
+
+async fn apply_with_origin(
+    client: &mut Client,
+    raw: &str,
+    id: &str,
+    grants: Vec<ShareGrant>,
+    origin: Option<omabot_proto::sharing::PackOrigin>,
+) -> Reply {
     client
         .request(Request::ImportTemplate {
             document: raw.into(),
             preview_id: id.into(),
             grants,
+            origin,
         })
         .await
 }
@@ -568,4 +579,401 @@ async fn openai_assistant_wire_format_keeps_only_name_and_instructions() {
     assert!(warnings.iter().any(|w| w.contains("Code Interpreter")));
     let out = serde_json::to_string(&document).unwrap();
     assert!(!out.contains("no-trasladar-el-recurso") && !out.contains("medir_islotes"));
+}
+
+/// Los paquetes de ejemplo de la app (#927) son plantillas v1: se instalan una vez, sin
+/// capacidades ni rutinas, y la segunda instalación se bloquea sin tocar lo ya creado.
+#[tokio::test]
+async fn example_packs_install_once_without_capabilities_or_routines() {
+    let dir = TempDir::new("paquetes-ejemplo");
+    let f = FakeForges::default();
+    let d = TestDaemon::start(&dir.0, &f, |_| {});
+    let mut c = Client::connect(&d.cfg).await;
+    for (raw, team, skill, count) in [
+        (
+            include_str!("../../../apps/desktop/src/lib/packs/morning.json"),
+            "preparar-manana",
+            "preparar-manana",
+            1,
+        ),
+        (
+            include_str!("../../../apps/desktop/src/lib/packs/campaign.json"),
+            "lanzar-campana",
+            "lanzar-campana",
+            3,
+        ),
+    ] {
+        let before = bots(&mut c).await.len();
+        let (doc, id, warnings, blocked) = preview(&mut c, raw).await;
+        assert!(!blocked && warnings.is_empty(), "{team}: {warnings:?}");
+        assert_eq!(doc.team.as_deref(), Some(team));
+        let Reply::TemplateImported { bots: ids, .. } = apply(&mut c, raw, &id, vec![]).await
+        else {
+            panic!("{team}: instalación");
+        };
+        assert_eq!(ids.len(), count);
+        let all = bots(&mut c).await;
+        assert_eq!(all.len(), before + count);
+        for id in &ids {
+            let bot = all.iter().find(|b| b.id == *id).unwrap();
+            assert!(bot.capabilities.is_empty(), "{}", bot.name);
+            let Reply::Routines { routines } =
+                c.request(Request::ListRoutines { bot_id: Some(*id) }).await
+            else {
+                panic!("rutinas");
+            };
+            assert!(routines.is_empty(), "{}", bot.name);
+        }
+        let Reply::Skills { skills } = c.request(Request::ListSkills { bot_id: None }).await else {
+            panic!("biblioteca");
+        };
+        assert!(skills.iter().any(|s| s.name == skill));
+
+        let (_, again, warnings, blocked) = preview(&mut c, raw).await;
+        assert!(blocked, "{team}: {warnings:?}");
+        assert!(matches!(
+            apply(&mut c, raw, &again, vec![]).await,
+            Reply::Error {
+                code: ErrorCode::Forbidden,
+                ..
+            }
+        ));
+        assert_eq!(bots(&mut c).await, all);
+    }
+}
+
+/// Un perfil con un bot propio que se llama como el del paquete: el paquete no se instala y
+/// las instrucciones editadas de ese bot no cambian.
+#[tokio::test]
+async fn example_pack_does_not_touch_a_preexisting_bot_with_the_same_name() {
+    let dir = TempDir::new("paquete-colision");
+    let f = FakeForges::default();
+    let d = TestDaemon::start(&dir.0, &f, |_| {});
+    let mut c = Client::connect(&d.cfg).await;
+    let own = c.create_bot("correo y agenda", &[]).await;
+    assert!(matches!(
+        c.request(Request::PutBotFile {
+            bot_id: own.id,
+            name: BOT_FILE_AGENTS.into(),
+            content: "Instrucciones editadas por la persona.".into(),
+        })
+        .await,
+        Reply::BotFile { .. }
+    ));
+    let before = bots(&mut c).await;
+    let raw = include_str!("../../../apps/desktop/src/lib/packs/morning.json");
+    let (_, id, warnings, blocked) = preview(&mut c, raw).await;
+    assert!(blocked, "{warnings:?}");
+    assert!(matches!(
+        apply(&mut c, raw, &id, vec![]).await,
+        Reply::Error {
+            code: ErrorCode::Forbidden,
+            ..
+        }
+    ));
+    let after = bots(&mut c).await;
+    assert_eq!(after, before);
+    let mine = after.iter().find(|b| b.id == own.id).unwrap();
+    assert_eq!(
+        mine.instructions.as_deref(),
+        Some("Instrucciones editadas por la persona.")
+    );
+}
+
+fn pack(name: &str) -> Option<omabot_proto::sharing::PackOrigin> {
+    Some(omabot_proto::sharing::PackOrigin {
+        pack: name.into(),
+        version: 1,
+    })
+}
+
+/// Con procedencia queda registrado lo creado, y solo eso, con una huella que cambia si la
+/// persona lo edita. Sin ella no se registra nada.
+#[tokio::test]
+async fn pack_origin_records_only_what_the_import_created() {
+    let dir = TempDir::new("paquete-procedencia");
+    let f = FakeForges::default();
+    let d = TestDaemon::start(&dir.0, &f, |_| {});
+    let mut c = Client::connect(&d.cfg).await;
+    let items = |name: &str| {
+        omabot_store::Store::open(&d.cfg.data_dir)
+            .unwrap()
+            .pack_items(name)
+            .unwrap()
+    };
+
+    let morning = include_str!("../../../apps/desktop/src/lib/packs/morning.json");
+    let (_, id, ..) = preview(&mut c, morning).await;
+    let Reply::TemplateImported {
+        bots: created,
+        channel,
+        warnings,
+    } = apply_with_origin(&mut c, morning, &id, vec![], pack("preparar-manana")).await
+    else {
+        panic!("instalación");
+    };
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let registered = items("preparar-manana");
+    let count = |kind: &str| registered.iter().filter(|i| i.kind == kind).count();
+    // El bot, su conversación directa, el canal del equipo y la skill.
+    assert_eq!(
+        (count("bot"), count("channel"), count("skill")),
+        (1, 2, 1),
+        "{registered:?}"
+    );
+    let team = channel.unwrap().to_string();
+    assert!(registered.iter().any(|i| i.reference == team));
+
+    // Recién instalado, la huella coincide con lo que hay; editado, deja de coincidir.
+    let hash = |kind: &str| {
+        let item = registered.iter().find(|i| i.kind == kind).unwrap();
+        item.installed_hash.clone()
+    };
+    let bot = |all: Vec<omabot_proto::Bot>| all.into_iter().find(|b| b.id == created[0]).unwrap();
+    let installed = bot(bots(&mut c).await);
+    assert_eq!(omabot_store::pack_bot_hash(&installed), hash("bot"));
+    let Reply::Skill { skill } = c
+        .request(Request::GetSkill {
+            name: "preparar-manana".into(),
+            file: None,
+        })
+        .await
+    else {
+        panic!("skill");
+    };
+    assert_eq!(
+        omabot_store::pack_skill_hash("preparar-manana", &skill.info.description, &skill.body),
+        hash("skill")
+    );
+    assert!(matches!(
+        c.request(Request::PutBotFile {
+            bot_id: created[0],
+            name: BOT_FILE_AGENTS.into(),
+            content: "Editado por la persona.".into(),
+        })
+        .await,
+        Reply::BotFile { .. }
+    ));
+    let edited = bot(bots(&mut c).await);
+    assert_ne!(omabot_store::pack_bot_hash(&edited), hash("bot"));
+
+    // Al retirar el bot desaparece su fila, y solo la suya.
+    assert!(matches!(
+        c.request(Request::DeleteBot {
+            id: created[0],
+            new_front: None,
+        })
+        .await,
+        Reply::Done
+    ));
+    let left = items("preparar-manana");
+    assert!(left.iter().all(|i| i.kind != "bot"), "{left:?}");
+    assert_eq!(left.len(), registered.len() - 1);
+
+    // Una skill que ya existía no pasa a ser del paquete, y sin procedencia no hay registro.
+    assert!(matches!(
+        c.request(Request::CreateSkill {
+            name: "lanzar-campana".into(),
+            description: "Propia".into(),
+            body: "Texto de la persona.".into(),
+            overwrite: false,
+        })
+        .await,
+        Reply::Skill { .. }
+    ));
+    let campaign = include_str!("../../../apps/desktop/src/lib/packs/campaign.json");
+    let (_, id, _, blocked) = preview(&mut c, campaign).await;
+    if !blocked {
+        apply_with_origin(&mut c, campaign, &id, vec![], pack("lanzar-campana")).await;
+    }
+    assert!(items("lanzar-campana").iter().all(|i| i.kind != "skill"));
+}
+
+#[tokio::test]
+async fn imports_without_origin_or_with_an_invalid_one_record_nothing() {
+    let dir = TempDir::new("paquete-sin-procedencia");
+    let f = FakeForges::default();
+    let d = TestDaemon::start(&dir.0, &f, |_| {});
+    let mut c = Client::connect(&d.cfg).await;
+    let raw = include_str!("../../../apps/desktop/src/lib/packs/morning.json");
+    let (_, id, ..) = preview(&mut c, raw).await;
+    let before = bots(&mut c).await.len();
+    for bad in [
+        omabot_proto::sharing::PackOrigin {
+            pack: "../fuera".into(),
+            version: 1,
+        },
+        omabot_proto::sharing::PackOrigin {
+            pack: "preparar-manana".into(),
+            version: 0,
+        },
+    ] {
+        let reply = apply_with_origin(&mut c, raw, &id, vec![], Some(bad)).await;
+        assert!(matches!(reply, Reply::Error { .. }), "{reply:?}");
+    }
+    assert_eq!(bots(&mut c).await.len(), before);
+    assert!(matches!(
+        apply(&mut c, raw, &id, vec![]).await,
+        Reply::TemplateImported { .. }
+    ));
+    let store = omabot_store::Store::open(&d.cfg.data_dir).unwrap();
+    assert!(store.pack_items("preparar-manana").unwrap().is_empty());
+
+    // Una petición de un cliente anterior, sin `origin`, se sigue leyendo.
+    let old: Request = serde_json::from_value(json!({
+        "type": "import_template", "document": raw, "preview_id": id, "grants": []
+    }))
+    .unwrap();
+    assert!(matches!(old, Request::ImportTemplate { origin: None, .. }));
+}
+
+#[tokio::test]
+async fn deleting_pack_skill_removes_its_ownership_record() {
+    let dir = TempDir::new("paquete-skill-borrada");
+    let f = FakeForges::default();
+    let d = TestDaemon::start(&dir.0, &f, |_| {});
+    let mut c = Client::connect(&d.cfg).await;
+    let raw = include_str!("../../../apps/desktop/src/lib/packs/morning.json");
+    let (_, id, ..) = preview(&mut c, raw).await;
+    assert!(matches!(
+        apply_with_origin(&mut c, raw, &id, vec![], pack("preparar-manana")).await,
+        Reply::TemplateImported { .. }
+    ));
+    assert!(
+        omabot_store::Store::open(&d.cfg.data_dir)
+            .unwrap()
+            .pack_items("preparar-manana")
+            .unwrap()
+            .iter()
+            .any(|i| i.kind == "skill")
+    );
+    assert!(matches!(
+        c.request(Request::DeleteSkill {
+            name: "preparar-manana".into()
+        })
+        .await,
+        Reply::Done
+    ));
+    assert!(
+        omabot_store::Store::open(&d.cfg.data_dir)
+            .unwrap()
+            .pack_items("preparar-manana")
+            .unwrap()
+            .iter()
+            .all(|i| i.kind != "skill")
+    );
+}
+
+#[tokio::test]
+async fn pack_removal_preview_reports_reasons_without_removing_resources() {
+    let dir = TempDir::new("vista-previa-retirada");
+    let f = FakeForges::default();
+    let d = TestDaemon::start(&dir.0, &f, |_| {});
+    let mut c = Client::connect(&d.cfg).await;
+    assert!(matches!(
+        c.request(Request::PreviewPackRemoval {
+            pack: "no-instalado".into(),
+        })
+        .await,
+        Reply::Error {
+            code: ErrorCode::NotFound,
+            message,
+            ..
+        } if message.contains("instalación registrada")
+    ));
+    let raw = include_str!("../../../apps/desktop/src/lib/packs/morning.json");
+    let (_, id, ..) = preview(&mut c, raw).await;
+    let Reply::TemplateImported {
+        bots: installed_bots,
+        channel: Some(team_channel),
+        ..
+    } = apply_with_origin(&mut c, raw, &id, vec![], pack("preparar-manana")).await
+    else {
+        panic!("instalación");
+    };
+
+    assert!(matches!(
+        c.request(Request::PutBotFile {
+            bot_id: installed_bots[0],
+            name: BOT_FILE_AGENTS.into(),
+            content: "Instrucciones editadas por la persona.".into(),
+        })
+        .await,
+        Reply::BotFile { .. }
+    ));
+    let outsider = c.create_bot("Bot ajeno", &[]).await;
+    assert!(matches!(
+        c.request(Request::SetBotSkills {
+            bot_id: outsider.id,
+            skills: vec!["preparar-manana".into()],
+        })
+        .await,
+        Reply::Skills { .. }
+    ));
+    assert!(matches!(
+        c.request(Request::UpdateChannel {
+            channel: team_channel.to_string(),
+            name: None,
+            description: None,
+            members: Some(vec![outsider.id]),
+            instructions: None,
+            workdir: None,
+            reply_mode: None,
+            max_bot_replies: None,
+        })
+        .await,
+        Reply::Channel { .. }
+    ));
+
+    // Deja el registro de instalación para que la vista previa informe que ya no existe.
+    std::fs::remove_dir_all(d.cfg.data_dir.join("skills/preparar-manana")).unwrap();
+    let before = omabot_store::Store::open(&d.cfg.data_dir)
+        .unwrap()
+        .pack_items("preparar-manana")
+        .unwrap();
+    let Reply::PackRemovalPreview { items, .. } = c
+        .request(Request::PreviewPackRemoval {
+            pack: "preparar-manana".into(),
+        })
+        .await
+    else {
+        panic!("vista previa");
+    };
+    let by_name = |name: &str| items.iter().find(|item| item.name == name).unwrap();
+    assert_eq!(
+        by_name("Correo y agenda").retention,
+        Some(omabot_proto::PackRetention::Edited)
+    );
+    assert_eq!(
+        by_name("#preparar-manana").retention,
+        Some(omabot_proto::PackRetention::Shared)
+    );
+    assert_eq!(
+        by_name("preparar-manana").retention,
+        Some(omabot_proto::PackRetention::Missing)
+    );
+    assert!(
+        items
+            .iter()
+            .any(|item| item.kind == "channel" && item.retention.is_none())
+    );
+    assert!(
+        items
+            .iter()
+            .all(|item| item.retention.is_some() == item.retention_reason.is_some())
+    );
+    assert_eq!(
+        omabot_store::Store::open(&d.cfg.data_dir)
+            .unwrap()
+            .pack_items("preparar-manana")
+            .unwrap(),
+        before,
+        "consultar la vista previa no borra filas de propiedad"
+    );
+    assert!(
+        bots(&mut c)
+            .await
+            .iter()
+            .any(|bot| bot.id == installed_bots[0])
+    );
 }

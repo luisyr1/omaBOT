@@ -443,15 +443,15 @@ async fn casos_acp(motor: &dyn Engine, raiz: &Path) {
         espera_exito(&recoger(motor, turno).await, texto, SESION);
         assert_eq!(dir.join("llamada").exists(), pregunta, "{caso}");
     }
-    // Sin una opción de rechazo que elegir, se cancela el turno: nunca se permite.
+    // Sin una opción de rechazo, el agente recibe la denegación y puede continuar el turno.
     for (prompt, pregunta) in [
         ("otra-sesion", false),
         ("sin-lista", false),
         ("sin-rechazo", true),
     ] {
         let (dir, turno) = turno_acp(raiz, prompt, prompt, "allow");
-        espera_error(&recoger(motor, turno).await);
-        assert!(dir.join("cancelacion-confirmada").exists(), "{prompt}");
+        espera_exito(&recoger(motor, turno).await, "denegado con motivo", SESION);
+        assert!(!dir.join("cancelacion-confirmada").exists(), "{prompt}");
         assert_eq!(dir.join("llamada").exists(), pregunta, "{prompt}");
     }
 

@@ -37,7 +37,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::review::{ReviewOrigin, review_check};
-use super::{Failure, Hub, TurnId, bad, lock, not_found};
+use super::{Failure, Hub, TurnId, TurnStatus, bad, lock, not_found};
 use crate::config::NoticeTurns;
 
 /// Variable con los fallos seguidos que se consienten por tarea (`0`: sin límite).
@@ -47,6 +47,17 @@ pub(crate) const MAX_SUMMARY: usize = 4000;
 pub(crate) const MAX_NEXT: usize = 1000;
 /// Tamaño máximo del resultado estructurado de un informe (#364).
 pub(crate) const MAX_RESULT_BYTES: usize = 16 * 1024;
+/// Tiempo seguido sin ningún turno del bot para avisar de que su intento está atascado. Es mayor
+/// que lo que tardan los controles que el daemon pasa entre dos turnos.
+const IDLE_DISPATCH_NOTICE_MS: i64 = 20 * 60 * 1000;
+const IDLE_DISPATCH_TICK: Duration = Duration::from_secs(30);
+
+/// Desde cuándo está parado un intento y si ya se ha avisado.
+#[derive(Debug, Clone, Copy)]
+struct IdleDispatch {
+    since_ms: i64,
+    notified: bool,
+}
 
 fn dispatch_context(task: &Task, prompt: String) -> String {
     let mut context = format!(
@@ -78,14 +89,23 @@ pub(crate) enum WorkerTurnEnd {
 }
 
 /// Estado del despacho en memoria.
+pub(super) type ReviewHead = (String, String, Option<String>);
+
 pub(crate) struct DispatchSettings {
     max_attempts: AtomicU32,
     /// Turnos que alguien espera ahora con `bot_await_turn` (y cuántos lo esperan).
     awaited: Mutex<HashMap<TurnId, usize>>,
     /// Turno del recordatorio de cada intento: hasta que acabe, no se da por perdido.
     reminders: Mutex<HashMap<Uuid, TurnId>>,
+    /// Encargar una tarea y cerrar su intento van de uno en uno: si no, el intento podría
+    /// cerrarse justo cuando le entra un turno nuevo.
+    assigning: Mutex<()>,
+    /// Intentos abiertos cuyo bot no tiene ningún turno ahora mismo.
+    idle: Mutex<HashMap<Uuid, IdleDispatch>>,
     /// Origen fijado al encargar la revisión. Sin él se omite el historial.
     pub(super) review_origins: Mutex<HashMap<Uuid, ReviewOrigin>>,
+    /// Cabecera, rama de destino y merge-base mostrados en el último `pr_diff` de cada encargo.
+    pub(super) review_heads: Mutex<HashMap<Uuid, ReviewHead>>,
     /// Se avisa cada vez que un bot pregunta al Coordinador (`bot_await_turn` vuelve antes).
     pub(crate) asks: Notify,
     /// Despierta las esperas que pueden haber cambiado de plazo tras un escalado.
@@ -108,7 +128,10 @@ impl DispatchSettings {
             max_attempts: AtomicU32::new(max),
             awaited: Mutex::new(HashMap::new()),
             reminders: Mutex::new(HashMap::new()),
+            assigning: Mutex::new(()),
+            idle: Mutex::new(HashMap::new()),
             review_origins: Mutex::new(HashMap::new()),
+            review_heads: Mutex::new(HashMap::new()),
             asks: Notify::new(),
             deadline_changed: Notify::new(),
         }
@@ -172,6 +195,88 @@ fn quoted(text: &str) -> String {
 }
 
 impl Hub {
+    /// Arranca la vigilancia de intentos atascados: abiertos, pero sin ningún turno de su bot.
+    pub(crate) fn spawn_idle_dispatch_watch(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(IDLE_DISPATCH_TICK);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let Some(hub) = weak.upgrade() else { return };
+                if let Err(e) = hub.idle_dispatch_tick(now_ms()) {
+                    tracing::warn!("no se pudieron revisar intentos sin turno: {e}");
+                }
+            }
+        })
+    }
+
+    /// Avisa una vez por parada de cada intento que lleva [`IDLE_DISPATCH_NOTICE_MS`] seguidos
+    /// sin turno. Cuenta el tiempo parado, no el que lleva abierto: un intento largo que está
+    /// entre dos turnos no está atascado. Devuelve cuántos avisos ha dado.
+    fn idle_dispatch_tick(self: &Arc<Self>, now: i64) -> Result<usize, String> {
+        let open = self
+            .db(|s| s.open_dispatches())
+            .map_err(|e| e.to_string())?;
+        let busy: std::collections::HashSet<BotId> = lock(&self.turns)
+            .values()
+            .filter(|turn| {
+                matches!(
+                    &*turn.status.borrow(),
+                    TurnStatus::Running | TurnStatus::Queued
+                )
+            })
+            .map(|turn| turn.bot_id)
+            .collect();
+        let due: Vec<Dispatch> = {
+            let mut idle = lock(&self.dispatch.idle);
+            // Cerrar el intento o empezar otro turno pone la cuenta a cero.
+            idle.retain(|id, _| {
+                open.iter()
+                    .any(|d| d.id == *id && !busy.contains(&d.bot_id))
+            });
+            open.into_iter()
+                .filter(|d| !busy.contains(&d.bot_id))
+                .filter(|d| {
+                    let entry = idle.entry(d.id).or_insert(IdleDispatch {
+                        since_ms: now,
+                        notified: false,
+                    });
+                    !entry.notified && now.saturating_sub(entry.since_ms) >= IDLE_DISPATCH_NOTICE_MS
+                })
+                .collect()
+        };
+        let mut sent = 0;
+        for dispatch in due {
+            let Some(to) = self.dispatcher_of(&dispatch) else {
+                continue;
+            };
+            let task = self.db(|s| s.get_task(dispatch.task_id)).ok().flatten();
+            let title = task.as_ref().map_or("?", |t| t.title.as_str());
+            let text = format!(
+                "El intento {} de la tarea «{title}» ({}) sigue abierto, pero {} lleva 20 minutos \
+                 sin ningún turno en marcha ni en cola. Si el trabajo sigue pendiente, vuelve a \
+                 encargárselo con esa tarea; si ya no hace falta, cierra el intento con \
+                 task_cancel_dispatch.",
+                dispatch.attempt,
+                dispatch.task_id,
+                self.bot_name(dispatch.bot_id)
+            );
+            let wake = self.config.notice_turns != NoticeTurns::None
+                && (to.is_front || to.capabilities.iter().any(|c| c == CAP_COORDINATION));
+            if let Err(e) = self.post_notice(&to, text, wake) {
+                tracing::warn!(dispatch = %dispatch.id, bot = %to.id,
+                    "no se pudo avisar del intento sin turno: {e}");
+                continue;
+            }
+            if let Some(entry) = lock(&self.dispatch.idle).get_mut(&dispatch.id) {
+                entry.notified = true;
+            }
+            sent += 1;
+        }
+        Ok(sent)
+    }
+
     /// Fallos seguidos que se consienten por tarea (`0`: sin límite).
     pub(crate) fn dispatch_max_attempts(&self) -> u32 {
         self.dispatch.max_attempts.load(Ordering::Relaxed)
@@ -186,6 +291,89 @@ impl Hub {
         self.dbx(|s| s.get_task(task))?
             .ok_or_else(|| not_found(format!("no existe la tarea {task}")))?;
         self.dbx(|s| s.list_dispatches(task))
+    }
+
+    /// Cierra desde coordinación el intento de una tarea, siempre que su turno no esté activo
+    /// ni esperando en la cola. El motivo queda guardado junto al autor en el resumen del intento.
+    pub(crate) fn cancel_task_dispatch(
+        &self,
+        task_id: TaskId,
+        by: &Bot,
+        reason: &str,
+    ) -> Result<Dispatch, Failure> {
+        let _assigning = lock(&self.dispatch.assigning);
+        let task = self
+            .dbx(|s| s.get_task(task_id))?
+            .ok_or_else(|| not_found(format!("no existe la tarea {task_id}")))?;
+        let dispatch = self
+            .dbx(|s| s.open_dispatches_of_task(task_id))?
+            .into_iter()
+            .find(|d| d.kind == DispatchKind::Work)
+            .ok_or_else(|| {
+                bad(format!(
+                    "la tarea «{}» no tiene un intento abierto",
+                    task.title
+                ))
+            })?;
+        if let Some(status) = self.active_turn_of_dispatch(&dispatch) {
+            return Err((
+                ErrorCode::Conflict,
+                format!(
+                    "no se puede cerrar el intento de «{}»: tiene un turno {}",
+                    task.title,
+                    if status == TurnStatus::Queued {
+                        "en cola"
+                    } else {
+                        "en ejecución"
+                    }
+                ),
+            ));
+        }
+        let cards = self.questions_of_dispatch(dispatch.id);
+        let summary = format!("Cancelado por {}: {}", by.name, reason.trim());
+        let closed = self
+            .close_dispatch(
+                &dispatch,
+                DispatchState::Cancelled,
+                Some(&summary),
+                None,
+                None,
+            )
+            .ok_or_else(|| {
+                (
+                    ErrorCode::Conflict,
+                    "el intento ya se cerró; vuelve a consultar su estado".into(),
+                )
+            })?;
+        // Nadie va a leer ya la respuesta a lo que preguntó ese intento.
+        self.close_task_cards(&[dispatch.bot_id], &[], &cards);
+        tracing::info!(task = %task_id, dispatch = %closed.id, by = %by.id, "intento cerrado desde coordinación");
+        Ok(closed)
+    }
+
+    /// Turno del bot, en marcha o en cola, que sigue trabajando en la tarea del intento. No basta
+    /// con el que lo abrió: las correcciones de una revisión llegan en turnos posteriores.
+    fn active_turn_of_dispatch(&self, dispatch: &Dispatch) -> Option<TurnStatus> {
+        let active: Vec<_> = lock(&self.turns)
+            .iter()
+            .filter(|(_, turn)| turn.bot_id == dispatch.bot_id)
+            .map(|(id, turn)| (*id, turn.task_scope, turn.status.borrow().clone()))
+            .filter(|(_, _, status)| matches!(status, TurnStatus::Running | TurnStatus::Queued))
+            .collect();
+        let (traced_turn, traced_task) = self.turn_of(dispatch.bot_id);
+        active
+            .into_iter()
+            .find(|(id, scope, _)| {
+                let task = match scope {
+                    Some(scope) => *scope,
+                    None => (traced_turn == Some(*id))
+                        .then_some(traced_task)
+                        .flatten()
+                        .or_else(|| self.resolve_turn_task(dispatch.bot_id, *id)),
+                };
+                dispatch.turn_id == Some(*id) || task == Some(dispatch.task_id)
+            })
+            .map(|(_, _, status)| status)
     }
 
     /// Intento abierto de un bot, si tiene.
@@ -246,6 +434,7 @@ impl Hub {
         prompt: String,
         report_schema: Option<serde_json::Value>,
     ) -> Result<(TurnId, Dispatch, bool), Failure> {
+        let _assigning = lock(&self.dispatch.assigning);
         if self.goal_active(task_id) || self.bot_has_goal(target.id) {
             return Err((
                 ErrorCode::Conflict,
@@ -496,8 +685,16 @@ impl Hub {
             }
         };
         if !self.turn_matches_dispatch(bot.id, &d) {
-            return Err(bad(
-                "el intento abierto no corresponde a la tarea de este turno",
+            let task = self
+                .dbx(|s| s.get_task(d.task_id))?
+                .map(|task| format!("«{}» ({})", task.title, task.id))
+                .unwrap_or_else(|| d.task_id.to_string());
+            return Err((
+                ErrorCode::Conflict,
+                format!(
+                    "tienes abierto el intento {} de la tarea {task}, pero este turno corresponde a otra tarea. No lo cierres desde este turno: espera un turno de esa tarea o pide al Coordinador que la reasigne a otro bot o a la persona, lo que cierra el intento; devolverla a la cola no lo cierra",
+                    d.attempt
+                ),
             ));
         }
         let d = self.check_report_result(&d, status, result)?;
@@ -643,6 +840,7 @@ impl Hub {
     fn publish_dispatch_closed(&self, closed: &Dispatch, in_turn: Option<TurnId>) {
         lock(&self.dispatch.reminders).remove(&closed.id);
         lock(&self.dispatch.review_origins).remove(&closed.id);
+        lock(&self.dispatch.review_heads).remove(&closed.id);
         if let Some(turn) = in_turn
             && let Some(t) = lock(&self.turns).get_mut(&turn)
         {
@@ -1177,6 +1375,66 @@ mod tests {
     use serde_json::{Value, json};
 
     #[tokio::test]
+    async fn cancel_waits_for_an_assignment_in_progress() {
+        let (hub, coordi, worker, task) = setup();
+        let (turn, _, _) = hub
+            .dispatch_task(&coordi, &worker, task.id, "Trabajo fake".into(), None)
+            .unwrap();
+        hub.set_turn(turn, TurnStatus::Done { text: "fin".into() });
+
+        // Con un encargo a medias, el cierre espera y ve el turno que acaba de entrar.
+        let assigning = lock(&hub.dispatch.assigning);
+        let cancel = {
+            let (hub, coordi) = (hub.clone(), coordi.clone());
+            std::thread::spawn(move || hub.cancel_task_dispatch(task.id, &coordi, "atascado"))
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!cancel.is_finished());
+        let later = hub.new_turn(worker.id);
+        hub.bind_turn_task(later, Some(task.id));
+        hub.set_turn(later, TurnStatus::Queued);
+        drop(assigning);
+
+        let (code, _) = cancel.join().unwrap().unwrap_err();
+        assert_eq!(code, ErrorCode::Conflict);
+        assert!(hub.open_dispatch(worker.id).is_some());
+    }
+
+    #[tokio::test]
+    async fn stuck_dispatch_is_noticed_once_after_twenty_idle_minutes() {
+        const MIN: i64 = 60 * 1000;
+        let (hub, coordi, worker, task) = setup();
+        let (turn, dispatch, _) = hub
+            .dispatch_task(&coordi, &worker, task.id, "Trabajo fake".into(), None)
+            .unwrap();
+        let start = dispatch.started_at_ms;
+        let tick = |minutes: i64| hub.idle_dispatch_tick(start + minutes * MIN).unwrap();
+
+        // Una hora trabajando no es estar atascado, ni lo es la pausa entre dos turnos.
+        hub.set_turn(turn, TurnStatus::Running);
+        assert_eq!(tick(60), 0);
+        hub.set_turn(turn, TurnStatus::Done { text: "fin".into() });
+        assert_eq!(tick(61), 0);
+        assert_eq!(tick(75), 0);
+        // Otro turno pone la cuenta a cero, aunque solo espere en la cola.
+        let later = hub.new_turn(worker.id);
+        hub.set_turn(later, TurnStatus::Queued);
+        assert_eq!(tick(80), 0);
+        hub.set_turn(later, TurnStatus::Done { text: "fin".into() });
+        assert_eq!(tick(82), 0);
+        assert_eq!(tick(101), 0);
+        assert_eq!(tick(102), 1);
+        assert_eq!(tick(103), 0, "un aviso por parada, no uno por ciclo");
+        assert_eq!(tick(300), 0);
+
+        // Cerrado el intento, no queda nada que vigilar.
+        hub.cancel_task_dispatch(task.id, &coordi, "atascado")
+            .unwrap();
+        assert_eq!(tick(400), 0);
+        assert!(lock(&hub.dispatch.idle).is_empty());
+    }
+
+    #[tokio::test]
     async fn worktree_scope_dispatch_and_correction_in_both_orders() {
         use crate::worktrees::tests::Repo;
         use std::{fs, time::Duration};
@@ -1293,8 +1551,10 @@ mod tests {
                             None,
                             None,
                         ),
-                        Err((omabot_proto::ErrorCode::BadRequest, message))
-                            if message.contains("no corresponde a la tarea de este turno")
+                        Err((omabot_proto::ErrorCode::Conflict, message))
+                            if message.contains(&format!("intento {}", dispatch.attempt))
+                                && message.contains(&dispatch.task_id.to_string())
+                                && message.contains("la reasigne a otro bot o a la persona")
                     ));
 
                     // Sin task_id en la traza ni en el ámbito, solo el dispatch ligado a
@@ -1375,6 +1635,112 @@ mod tests {
             })
             .unwrap();
         (hub, coordi, worker, task)
+    }
+
+    #[tokio::test]
+    async fn coordinator_can_cancel_dispatch_without_turn_and_keeps_assignment() {
+        let (hub, coordi, worker, task) = setup();
+        let (turn, dispatch, _) = hub
+            .dispatch_task(&coordi, &worker, task.id, "Trabajo fake".into(), None)
+            .unwrap();
+        hub.set_turn(turn, TurnStatus::Done { text: "fin".into() });
+        let closed = hub
+            .cancel_task_dispatch(task.id, &coordi, "ya no hace falta")
+            .unwrap();
+        assert_eq!(closed.id, dispatch.id);
+        assert_eq!(closed.state, DispatchState::Cancelled);
+        assert_eq!(
+            closed.summary.as_deref(),
+            Some(format!("Cancelado por {}: ya no hace falta", coordi.name).as_str())
+        );
+        assert_eq!(
+            hub.get_task_for_tool(task.id).unwrap().assigned_bot_id,
+            Some(worker.id)
+        );
+    }
+
+    #[tokio::test]
+    async fn coordinator_cannot_cancel_dispatch_with_running_turn() {
+        let (hub, coordi, worker, task) = setup();
+        let (turn, _, _) = hub
+            .dispatch_task(&coordi, &worker, task.id, "Trabajo fake".into(), None)
+            .unwrap();
+        hub.set_turn(turn, TurnStatus::Running);
+        let error = hub
+            .cancel_task_dispatch(task.id, &coordi, "parar")
+            .unwrap_err();
+        assert!(error.1.contains("en ejecución"), "{error:?}");
+        assert!(hub.open_dispatch(worker.id).is_some());
+    }
+
+    #[tokio::test]
+    async fn coordinator_cannot_cancel_dispatch_with_queued_turn() {
+        let (hub, coordi, worker, task) = setup();
+        let (turn, _, _) = hub
+            .dispatch_task(&coordi, &worker, task.id, "Trabajo fake".into(), None)
+            .unwrap();
+        hub.set_turn(turn, TurnStatus::Queued);
+        let error = hub
+            .cancel_task_dispatch(task.id, &coordi, "parar")
+            .unwrap_err();
+        assert!(error.1.contains("en cola"), "{error:?}");
+        assert!(hub.open_dispatch(worker.id).is_some());
+    }
+
+    #[tokio::test]
+    async fn coordinator_cannot_cancel_dispatch_while_a_later_turn_works_on_it() {
+        let (hub, coordi, worker, task) = setup();
+        let (first, _, _) = hub
+            .dispatch_task(&coordi, &worker, task.id, "Trabajo fake".into(), None)
+            .unwrap();
+        hub.set_turn(first, TurnStatus::Done { text: "fin".into() });
+        // Corrige una revisión: mismo intento, otro turno.
+        let later = hub.new_turn(worker.id);
+        hub.bind_turn_task(later, Some(task.id));
+        for status in [TurnStatus::Queued, TurnStatus::Running] {
+            hub.set_turn(later, status);
+            assert!(hub.cancel_task_dispatch(task.id, &coordi, "parar").is_err());
+            assert!(hub.open_dispatch(worker.id).is_some());
+        }
+        hub.set_turn(later, TurnStatus::Done { text: "fin".into() });
+        assert!(hub.cancel_task_dispatch(task.id, &coordi, "parar").is_ok());
+    }
+
+    #[tokio::test]
+    async fn turn_for_another_task_does_not_block_dispatch_cancellation() {
+        let (hub, coordi, worker, task) = setup();
+        let (turn, _, _) = hub
+            .dispatch_task(&coordi, &worker, task.id, "Trabajo fake".into(), None)
+            .unwrap();
+        hub.set_turn(turn, TurnStatus::Done { text: "fin".into() });
+        // El mismo bot atiende otra tarea: es el caso que dejaba el intento sin salida (#1528).
+        let other_turn = hub.new_turn(worker.id);
+        let other_task = hub
+            .create_task(Task {
+                id: TaskId::nil(),
+                title: "Otra tarea".into(),
+                description: None,
+                state: TaskState::Assigned,
+                repo: None,
+                issue_number: None,
+                assigned_bot_id: Some(worker.id),
+                worktree_path: None,
+                branch: None,
+                pr_number: None,
+                head_sha: None,
+                created_by_bot_id: None,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                waiting_for_check: None,
+                note: None,
+            })
+            .unwrap();
+        hub.bind_turn_task(other_turn, Some(other_task.id));
+        hub.set_turn(other_turn, TurnStatus::Running);
+        let closed = hub
+            .cancel_task_dispatch(task.id, &coordi, "ya no hace falta")
+            .unwrap();
+        assert_eq!(closed.state, DispatchState::Cancelled);
     }
 
     async fn call(hub: &Arc<Hub>, bot: &Bot, tool: &str, args: Value) -> Reply {

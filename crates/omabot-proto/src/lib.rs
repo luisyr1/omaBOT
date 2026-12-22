@@ -36,19 +36,24 @@ pub const MAX_BULK_ANSWERS: usize = 100;
 pub mod gateways;
 pub mod groups;
 pub mod handoff;
+pub mod holded_csv;
 pub mod hubspot;
+pub mod invoice_reconciliation;
 pub mod jira_service_management;
 pub mod links;
 pub mod memory;
 pub mod merge;
 pub mod nextcloud;
 pub mod notion;
+pub mod odoo_csv;
 pub mod onedrive;
 pub mod ownership;
 pub mod paths;
+pub mod planner;
 pub mod profile;
 pub mod questions;
 pub mod queue;
+pub mod quipu_csv;
 pub mod receipts;
 pub mod rounds;
 pub mod routines;
@@ -66,6 +71,7 @@ pub mod tasks;
 pub mod timeline;
 pub mod tools;
 pub mod transport;
+pub mod trello;
 pub mod update;
 pub mod usage;
 pub mod vault;
@@ -2019,6 +2025,12 @@ pub enum Request {
         document: String,
         preview_id: String,
         grants: Vec<sharing::ShareGrant>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<sharing::PackOrigin>,
+    },
+    /// Vista previa de los recursos de un paquete que se podrían retirar, sin modificarlos.
+    PreviewPackRemoval {
+        pack: String,
     },
     /// `channel` admite nombre (`general` o `#general`) o UUID. `attachments`: adjuntos ya
     /// subidos con [`Request::UploadAttachment`] y aún sin mensaje. Con adjuntos, `text`
@@ -3337,6 +3349,11 @@ pub enum Reply {
         channel: Option<ChannelId>,
         warnings: Vec<String>,
     },
+    /// Recursos registrados y motivo de conservación; `retention: None` indica elegible.
+    PackRemovalPreview {
+        pack: String,
+        items: Vec<PackRemovalPreviewItem>,
+    },
     Templates {
         templates: Vec<BotTemplate>,
         groups: Vec<TemplateGroup>,
@@ -3850,6 +3867,37 @@ pub enum Reply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         keyring_status: Option<KeyringStatus>,
     },
+}
+
+/// Por qué se conserva un recurso al retirar su paquete.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackRetention {
+    /// Ya no existe.
+    Missing,
+    /// La persona lo ha cambiado desde que se instaló.
+    Edited,
+    /// Lo usa otro paquete o un bot ajeno a este.
+    Shared,
+    /// Motivo de un daemon más nuevo: el cliente enseña `retention_reason`.
+    #[serde(other)]
+    Other,
+}
+
+/// Un recurso registrado que se evaluó para la vista previa de retirada de un paquete.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackRemovalPreviewItem {
+    pub kind: String,
+    pub reference: String,
+    pub name: String,
+    /// Sin motivo, el recurso se puede retirar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention: Option<PackRetention>,
+    /// El mismo motivo, listo para enseñarlo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_reason: Option<String>,
 }
 
 #[cfg_attr(test, derive(schemars::JsonSchema))]

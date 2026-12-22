@@ -37,7 +37,7 @@ esas dos peticiones. Ver [Control de acceso](nucleo.md#control-de-acceso).
 | `ToolHost`: une lo anterior, prepara el turno y atiende `tool_list` / `tool_call` | `crates/omabotd/src/tools/mod.rs` |
 | `omabot_ping` | `crates/omabotd/src/tools/ping.rs` |
 | `bot_*` (crear, listar, escribir, esperar turno, transcripción) | `crates/omabotd/src/tools/bots.rs` |
-| `task_create`, `task_update`, `task_list`, `task_start` | `crates/omabotd/src/tools/tasks.rs` |
+| `task_create`, `task_update`, `task_list`, `task_start`, `task_cancel_dispatch` | `crates/omabotd/src/tools/tasks.rs` |
 | Worktrees de git por tarea | `crates/omabotd/src/worktrees.rs` |
 | `issue_create`, `pr_status` | `crates/omabotd/src/tools/forge.rs` |
 | `issue_next`, `issue_assign` y el selector | `crates/omabotd/src/tools/assign.rs`, `crates/omabotd/src/assign.rs` |
@@ -266,6 +266,7 @@ escriben queda a su nombre.
 | `task_note` | `text` (hasta 500 caracteres), `task_id?` (por defecto, la de su intento o su tarea activa) | la tarea con su nota de progreso (`data.task.note`). No lanza turnos ni avisa a nadie (#363); sin `coordination`, solo en sus tareas |
 | `task_list` | `state?`, `assigned_bot?` | las tareas, de la más reciente a la más antigua |
 | `task_start` | `task_id`, `repo_path`, `base?` | la tarea (`in_progress`, con `worktree_path` y `branch`) y el worktree (`data.worktree`: ruta, rama, commit base, cachés clonadas, `includes` y `setup`) |
+| `task_cancel_dispatch` | `task_id`, `reason` | cierra como cancelado el intento de trabajo abierto de la tarea, con quién y por qué. Se niega si el bot tiene en marcha o en cola un turno de esa tarea. La tarea sigue asignada al mismo bot; sus preguntas pendientes caducan |
 | `issue_create` | `title`, `context`, `todo`, `acceptance`, y opcionales `notes`, `depends_on`, `labels`, `repo`, `plugin` | la issue creada (número, URL, etiquetas) |
 | `plan_issues` | `plan` (lista de issues), y opcionales `confirm` (`true`), `question_id`, `repo`, `plugin`, `timeout_s` | las issues creadas con enlaces, o `pending`/`declined`/`expired` sin crear nada |
 | `issue_next` | `limit?` (5; máx. 50), `repo?`, `plugin?` | las candidatas del selector en orden, las descartadas con su motivo y los bots programadores libres |
@@ -697,9 +698,11 @@ Para el PR del encargo de revisión activo, `pr_diff` incluye también las revis
 publicadas de cualquier commit, sin borradores. Cada línea JSON indica `id`, `author`,
 `commit_id`, `state` (`approve`, `request_changes` o `comment`) y `body`.
 
-`pr_diff` usa el diff del worktree (el de `task_diff`, #311): lo confirmado y lo que no. Si el
-programador ha empujado, coincide con el del PR; si el `HEAD` del worktree no es la cabecera
-del PR, `pr_review` lo avisa. Sin worktree, el revisor lee el diff en la forja.
+`pr_diff` calcula el diff entre la base y la cabecera exacta que informa la forja. No incluye
+cambios locales sin confirmar. Si la cabecera no está disponible en el clon local, no sustituye
+ese contenido por el worktree. `pr_review` comprueba que la cabecera siga siendo la misma que se
+mostró en el último `pr_diff` del encargo y rechaza la publicación si avanzó. Las notas locales
+de `omabot notas TAREA diff` siguen usando el diff del worktree (`task_diff`, #311).
 
 ## Herramientas del bot programador (`dev`)
 

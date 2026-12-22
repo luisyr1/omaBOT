@@ -751,7 +751,7 @@ fn search_report_exports_stable_private_formula_safe_tasks() {
     assert!(task_rows[0].contains("el título o la descripción podrían no responder a la consulta"));
     assert!(task_rows[0].contains("revisar título y descripción"));
     assert!(task_rows[0].contains("CTR actual frente a la mediana del segmento"));
-    assert!(task_rows[0].ends_with("2027-01-14\""));
+    assert!(task_rows[0].ends_with("2027-01-14\",\"ctr_bajo\""));
     assert_eq!(
         std::fs::metadata(&first_output)
             .unwrap()

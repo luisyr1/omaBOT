@@ -90,6 +90,9 @@ pub const ENGINE_OLLAMA: &str = "ollama";
 pub const ENGINE_ACP: &str = "acp";
 /// Hermes Agent por ACP (`hermes-acp`).
 pub const ENGINE_HERMES: &str = "hermes";
+/// opencode por ACP (`opencode acp`): agente con herramientas para modelos de API propios,
+/// compatibles con OpenAI o locales.
+pub const ENGINE_OPENCODE: &str = "opencode";
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 

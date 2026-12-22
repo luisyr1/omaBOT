@@ -1021,6 +1021,7 @@ const COORDINATION_TOOLS: &[&str] = &[
     "routine_wait",
     "routine_wait_cancel",
     "suggestion_propose",
+    "task_cancel_dispatch",
     "task_create",
     "task_list",
     "task_note",
@@ -1551,6 +1552,7 @@ async fn acp_engine_permission_goes_through_omabot_approvals() {
             program: "/bin/sh".into(),
             args: vec![doble.into()],
             inherit_env: Vec::new(),
+            model: None,
         });
     });
     acp_permission_is_answered_from_the_inbox(d).await;
@@ -1658,6 +1660,7 @@ async fn an_acp_agent_cannot_call_the_approval_tool_itself() {
             program: "/bin/sh".into(),
             args: args.into(),
             inherit_env: Vec::new(),
+            model: None,
         });
     });
     let work = d.cfg.data_dir.parent().unwrap().join("trabajo");
@@ -1768,6 +1771,7 @@ async fn acp_withdrawn_permission_cannot_be_approved_later() {
             program: "/bin/sh".into(),
             args: args.into(),
             inherit_env: Vec::new(),
+            model: None,
         });
     });
     let mut c = Client::connect(&d.cfg).await;
@@ -1831,6 +1835,7 @@ async fn acp_engine_permission_follows_the_bot_rules() {
             program: "/bin/sh".into(),
             args: vec![doble.into()],
             inherit_env: Vec::new(),
+            model: None,
         });
     });
     let mut c = Client::connect(&d.cfg).await;

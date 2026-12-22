@@ -3,7 +3,7 @@ import test from 'node:test';
 import {
   MAX_DRAFT_VERSIONS, MAX_MESSAGE_TEXT, acceptAllHunks, acceptHunk, addComment, citationOrigins, clearProposal, createDraft,
   createReviewSender, diffLines, editDraft, editHunk, expectedReplies, extractProposal, findOccurrence, isCurrentVersion,
-  loadProposal, markSent, occurrenceAt, rejectAllHunks, rejectHunk, removeComment, replyForReview, restoreVersion,
+  loadProposal, markSent, occurrenceAt, rejectAllHunks, rejectHunk, removeComment, reanchorComment, replyForReview, restoreVersion,
   reportExportInputs, reviewMessage, reviewPayloadBytes, reviewTooLarge, saveVersion,
   draftStorageKey, restoreDraft,
 } from '../src/lib/document-draft.ts';
@@ -92,6 +92,20 @@ test('un comentario desfasado no se reasigna a otra coincidencia ni revive', () 
   assert.equal(draft.comments[0].stale, true);
   draft = editDraft(draft, 'uno dos uno');
   assert.equal(draft.comments[0].stale, true, 'volver a escribir el texto no lo reancla');
+});
+
+test('reancla explícitamente un comentario desfasado al fragmento seleccionado', () => {
+  let draft = createDraft({ id: 'p', version: 1, markdown: 'uno dos uno' });
+  draft = addComment(draft, ...select(draft.markdown, 'uno', 1), 'aclarar');
+  draft = editDraft(draft, 'uno dos');
+  const stale = draft.comments[0];
+  assert.equal(stale.stale, true);
+  assert.equal(reanchorComment(draft, stale.id, 0, 0), draft, 'una selección vacía no altera el comentario');
+  draft = editDraft(draft, 'uno dos tres');
+  draft = reanchorComment(draft, stale.id, ...select(draft.markdown, 'tres', 0));
+  assert.deepEqual(draft.comments[0], {
+    ...stale, quote: 'tres', start: 8, occurrence: 0, stale: false,
+  });
 });
 
 test('una selección vacía o sin nota no añade comentario', () => {
@@ -514,14 +528,18 @@ test('volver atrás guarda antes el estado actual, así que la vuelta atrás se 
   draft = restoreVersion(draft, 1, 5);
   assert.equal(draft.markdown, page.markdown);
   assert.deepEqual(draft.comments, [], 'la versión inicial no tenía comentarios');
-  const undo = draft.history[draft.history.length - 1];
-  assert.equal(undo.label, 'Antes de volver a «Versión 3 de la página»');
-  assert.equal(undo.at, 5);
+  const beforeRestore = draft.history.find((version) => version.label === 'Antes de volver a «Versión 3 de la página»')!;
+  const restored = draft.history[draft.history.length - 1];
+  assert.equal(beforeRestore.at, 5);
+  assert.equal(restored.label, 'Restaurada «Versión 3 de la página»');
+  assert.equal(restored.at, 5);
+  assert.equal(restored.markdown, page.markdown, 'la restauración queda como una versión nueva');
+  assert.equal(draft.history.length, 3, 'se conservan el origen, el estado previo y la restauración');
 
-  draft = restoreVersion(draft, undo.id, 6);
+  draft = restoreVersion(draft, beforeRestore.id, 6);
   assert.equal(draft.markdown, before.markdown);
   assert.deepEqual(draft.comments, before.comments, 'el comentario y su ancla vuelven');
-  assert.equal(restoreVersion(draft, undo.id, 7), draft, 'volver a la versión actual no hace nada');
+  assert.equal(restoreVersion(draft, draft.history[draft.history.length - 1].id, 7), draft, 'volver a la versión actual no hace nada');
   assert.equal(restoreVersion(draft, 99, 7), draft, 'una versión que no existe no cambia nada');
   assert.equal(draft.pageId, 'pagina-1');
   assert.equal(draft.baseVersion, 3, 'la página de partida no cambia');

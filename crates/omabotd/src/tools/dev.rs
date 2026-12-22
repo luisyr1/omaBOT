@@ -107,7 +107,18 @@ pub(crate) async fn task_check_mode(hub: &Hub, bot: &Bot, task: &Task, path: &Pa
         let base = tokio::task::spawn_blocking(move || devgit::check_task_branch(&wt, &branch))
             .await
             .ok()?
-            .ok()??;
+            .ok()?;
+        let base = match base {
+            Some(base) => base,
+            None => {
+                let path = path.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    devgit::remote_default_branch_for_checks(&path).ok()
+                })
+                .await
+                .ok()??
+            }
+        };
         let (forge, plugin, _) = hub.forge_for_pr(bot, None).await.ok()?;
         let repo = task
             .repo
@@ -416,8 +427,28 @@ fn task_sync_base() -> Tool {
             );
             let issue = task.issue_number;
             let remote_branch = branch.clone();
+            let pr_base = if let Some(number) = task.pr_number {
+                let (forge, plugin, _) =
+                    ctx.hub.forge_for_pr(&ctx.bot, None).await.map_err(fail)?;
+                let repo = crate::tools::forge::repo_for(task.repo.clone(), &plugin)?;
+                let pr = tokio::time::timeout(FORGE_TIMEOUT, forge.get_pull_request(&repo, number))
+                    .await
+                    .map_err(|_| "se agotó el plazo al leer el PR asociado a la tarea".to_owned())?
+                    .map_err(|e| format!("no se pudo leer el PR asociado a la tarea: {e}"))?;
+                match pr.state {
+                    ResourceState::Open if pr.head == branch => Some(pr.base),
+                    ResourceState::Open => {
+                        return Err(
+                            "el PR abierto asociado no apunta a la rama de esta tarea".into()
+                        );
+                    }
+                    ResourceState::Closed => None,
+                }
+            } else {
+                None
+            };
             let sync = blocking(move || {
-                devgit::sync_base(
+                devgit::sync_base_with_pr_base(
                     &path,
                     &branch,
                     &devgit::SyncAuthor {
@@ -426,6 +457,7 @@ fn task_sync_base() -> Tool {
                         engine: &engine,
                     },
                     credential.as_ref(),
+                    pr_base.as_deref(),
                 )
             })
             .await
@@ -1491,7 +1523,13 @@ fn task_check() -> Tool {
             let ci = mode == PrCiMode::Ci;
             let run = ctx
                 .hub
-                .run_task_checks(&task, &path, turn, ci)
+                .run_task_checks_deduplicated(
+                    &task,
+                    &path,
+                    turn,
+                    ci,
+                    fingerprint.clone().map(|fp| check_fingerprint(fp, ci)),
+                )
                 .await
                 .ok_or("se canceló el control: el turno o la tarea ya no siguen activos")??;
             if let Some(fp) = fingerprint {
@@ -1530,6 +1568,7 @@ fn task_check() -> Tool {
 }
 
 /// Resultado de pasar los controles.
+#[derive(Clone)]
 pub(crate) struct CheckRun {
     pub ok: bool,
     pub rust_deferred: bool,
@@ -1698,6 +1737,7 @@ pub(crate) fn check_fingerprint(content: String, ci: bool) -> String {
     if ci { format!("ci:{content}") } else { content }
 }
 
+#[cfg(test)]
 pub(crate) async fn run_checks_with_timeout(
     worktree: &Path,
     jobs: usize,
@@ -1705,6 +1745,27 @@ pub(crate) async fn run_checks_with_timeout(
     execution_id: Option<&str>,
     ci: bool,
     timeout: Duration,
+) -> Result<CheckRun, String> {
+    run_checks_with_timeout_observed(
+        worktree,
+        jobs,
+        low_priority,
+        execution_id,
+        ci,
+        timeout,
+        || {},
+    )
+    .await
+}
+
+pub(crate) async fn run_checks_with_timeout_observed(
+    worktree: &Path,
+    jobs: usize,
+    low_priority: bool,
+    execution_id: Option<&str>,
+    ci: bool,
+    timeout: Duration,
+    on_spawn: impl FnOnce(),
 ) -> Result<CheckRun, String> {
     use std::process::Stdio;
     use tokio::io::AsyncReadExt;
@@ -1768,6 +1829,7 @@ pub(crate) async fn run_checks_with_timeout(
     let (mut child, mut group) = execution
         .spawn(command)
         .map_err(|e| format!("no se pudo ejecutar {CHECK_SCRIPT}: {e}"))?;
+    on_spawn();
     let missing = || format!("faltan tuberías de {CHECK_SCRIPT}");
     let mut stdout = child.stdout.take().ok_or_else(missing)?;
     let mut stderr = child.stderr.take().ok_or_else(missing)?;

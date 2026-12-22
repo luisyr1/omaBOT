@@ -6,8 +6,8 @@
 //!   la revisión con `bot_send {bot, task_id}`: se abre un intento de **revisión**
 //!   ([`DispatchKind::Review`]) en el revisor, la tarea pasa a `in_review` y el prompt de
 //!   sistema del revisor lleva el contexto del PR ([`Hub::review_section`]).
-//! - **Lectura.** `pr_diff` le da el diff del worktree de la tarea (el de `task_diff`, #311),
-//!   el estado del PR y de su CI y la issue enlazada, todo lo de fuera como datos.
+//! - **Lectura.** `pr_diff` le da el diff de la cabecera publicada del PR, el estado del PR y
+//!   de su CI y la issue enlazada, todo lo de fuera como datos.
 //! - **Publicación.** `pr_review` publica **una** revisión con el complemento de forja del
 //!   revisor (su `plugin:<id>`, su cuenta): `comment` o `request_changes`, con comentarios en
 //!   línea. **Nunca** `approve`: la aprobación que cuenta para fusionar es de una persona
@@ -552,7 +552,7 @@ impl Hub {
         data
     }
 
-    /// Diff (si la tarea tiene worktree), PR, CI, revisiones e issue enlazada, para `pr_diff`.
+    /// Diff publicado del PR, CI, revisiones e issue enlazada, para `pr_diff`.
     pub(crate) async fn review_context(
         &self,
         reviewer: &Bot,
@@ -575,6 +575,8 @@ impl Hub {
             .filter(|d| d.kind == DispatchKind::Review && d.task_id == task_id)
             .map(|d| d.id);
         let mut history = None;
+        let mut reviewed_head = None;
+        let mut reviewed_base = None;
         // PR, CI e issue, con la forja del revisor (si no puede, se dice y se sigue).
         if task.pr_number.is_some() {
             match self
@@ -585,6 +587,8 @@ impl Hub {
                     match forge_call("leer el PR", forge.get_pull_request(&repo, number)).await {
                         Ok(pr) => {
                             parts.push(pr_line(&repo, &pr));
+                            reviewed_head = Some(pr.head_sha.clone());
+                            reviewed_base = Some(format!("origin/{}", pr.base));
                             let authorized = attempt.is_some_and(|id| {
                                 lock(&self.dispatch.review_origins)
                                     .get(&id)
@@ -654,22 +658,52 @@ impl Hub {
         } else {
             parts.push("La tarea aún no tiene PR.".into());
         }
-        // El diff del worktree.
-        let diff = match self.task_diff(task.id).await {
-            Ok(d) => {
-                let (text, cut) = redact::clip(&render_diff(&d), MAX_DIFF_CHARS);
-                data.push_str("## Diff (número de línea del lado nuevo)\n");
-                data.push_str(&defang(&self.redact(&text)));
-                if cut {
-                    data.push_str("\n(Recortado: el resto, en la forja.)");
+        // El diff se calcula con las referencias explícitas de la forja. El estado local del
+        // worktree no entra en el resultado, aunque tenga cambios sin confirmar.
+        let diff = match (reviewed_head.as_deref(), task.worktree_path.as_deref()) {
+            (Some(head), Some(path)) if !head.is_empty() => {
+                let dir = std::path::PathBuf::from(path);
+                let head = head.to_owned();
+                let base_ref = reviewed_base
+                    .clone()
+                    .unwrap_or_else(|| "origin/main".into());
+                match tokio::task::spawn_blocking(move || {
+                    crate::diffnotes::published_diff(&dir, task.id, &base_ref, &head)
+                })
+                .await
+                {
+                    Err(e) => {
+                        parts.push(format!("Sin diff publicado ({e})."));
+                        None
+                    }
+                    Ok(result) => match result {
+                        Ok(d) => {
+                            let (text, cut) = redact::clip(&render_diff(&d), MAX_DIFF_CHARS);
+                            data.push_str("## Diff (número de línea del lado nuevo)\n");
+                            data.push_str(&defang(&self.redact(&text)));
+                            if cut {
+                                data.push_str("\n(Recortado: el resto, en la forja.)");
+                            }
+                            Some(d)
+                        }
+                        Err(e) => {
+                            parts.push(format!("Sin diff publicado ({e})."));
+                            None
+                        }
+                    },
                 }
-                Some(d)
             }
-            Err((_, e)) => {
-                parts.push(format!("Sin diff del worktree ({e}): léelo en la forja."));
+            _ => {
+                parts.push(
+                    "Sin diff publicado: falta una cabecera disponible o worktree local.".into(),
+                );
                 None
             }
         };
+        if let (Some(id), Some(head), Some(base)) = (attempt, reviewed_head, reviewed_base) {
+            lock(&self.dispatch.review_heads)
+                .insert(id, (head, base, diff.as_ref().map(|d| d.base_sha.clone())));
+        }
         // El intento puede haberse cerrado o sustituido durante cualquiera de las esperas.
         if let Some(history) = history
             && self.open_dispatch(reviewer.id).map(|d| d.id) == attempt
@@ -744,6 +778,27 @@ impl Hub {
         if pr.merged || pr.state != ResourceState::Open {
             return Err(format!("el PR #{number} ya no está abierto"));
         }
+        if let Some(id) = task.as_ref().and_then(|t| {
+            self.open_dispatch(reviewer.id)
+                .filter(|d| d.kind == DispatchKind::Review && d.task_id == t.id)
+                .map(|d| d.id)
+        }) && let Some((head, base, _)) = lock(&self.dispatch.review_heads).get(&id).cloned()
+        {
+            if head != pr.head_sha {
+                return Err(format!(
+                    "la cabecera del PR avanzó desde pr_diff ({} → {}): vuelve a leer el diff nuevo",
+                    short(&head),
+                    short(&pr.head_sha)
+                ));
+            }
+            // Solo el nombre: la punta de la base avanza sin que cambie el diff del PR.
+            if base != format!("origin/{}", pr.base) {
+                return Err(
+                    "la rama de destino del PR cambió desde pr_diff: vuelve a leer el diff nuevo"
+                        .into(),
+                );
+            }
+        }
         let mut warnings = Vec::new();
         let mut action = req.action;
 
@@ -800,18 +855,32 @@ impl Hub {
 
         // Los comentarios que no caen en el diff van al texto general.
         let diff = match &task {
-            Some(t) if t.worktree_path.is_some() => self.task_diff(t.id).await.ok(),
+            Some(t) if t.worktree_path.is_some() && !pr.head_sha.is_empty() => {
+                let dir = std::path::PathBuf::from(t.worktree_path.as_deref().unwrap_or_default());
+                let base_ref = format!("origin/{}", pr.base);
+                let task_id = t.id;
+                let head_sha = pr.head_sha.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::diffnotes::published_diff(&dir, task_id, &base_ref, &head_sha)
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+            }
             _ => None,
         };
-        if let Some(d) = &diff
-            && !pr.head_sha.is_empty()
-            && d.head_sha != pr.head_sha
+        if let Some(id) = task.as_ref().and_then(|t| {
+            self.open_dispatch(reviewer.id)
+                .filter(|d| d.kind == DispatchKind::Review && d.task_id == t.id)
+                .map(|d| d.id)
+        }) && let Some((_, _, Some(expected_base_sha))) =
+            lock(&self.dispatch.review_heads).get(&id).cloned()
+            && diff.as_ref().map(|d| d.base_sha.as_str()) != Some(expected_base_sha.as_str())
         {
-            warnings.push(format!(
-                "el worktree está en {} y el PR en {}: comprueba que revisas lo publicado",
-                short(&d.head_sha),
-                short(&pr.head_sha)
-            ));
+            return Err(
+                "la base efectiva del diff del PR cambió desde pr_diff: vuelve a leer el diff nuevo"
+                    .into(),
+            );
         }
         let lines = diff.as_ref().map(commentable);
         let clip_body = |s: &str, max: usize| self.redact(&redact::clip(s.trim(), max).0);
@@ -916,6 +985,7 @@ mod tests {
     use crate::hub::lock;
     use crate::plugins::ForgeFactory;
     use crate::tools::{err_result, ok_result};
+    use crate::worktrees::tests::{Repo, git_in};
 
     const PIXEL_TOKEN: &str = "token-de-pixel";
     const REVI_TOKEN: &str = "token-de-revi";
@@ -3370,6 +3440,143 @@ mod tests {
     #[tokio::test]
     async fn pr_diff_skips_reviews_on_another_server() {
         check_review_origin_on_reopen(AuthorPluginChange::DuringReview).await;
+    }
+
+    #[tokio::test]
+    async fn pr_review_rejects_head_advanced_since_pr_diff() {
+        let t = team().await;
+        let forge = Fake(t.forges.0.clone(), "pixel-bot");
+        let repo = "equipo/proyecto".parse().unwrap();
+        let pr = forge.get_pull_request(&repo, 7).await.unwrap();
+        lock(&t.forges.0).ci_pr = Some(pr.clone());
+        let _held = hold_turns(&t.hub, &t.revi).await;
+        assign_review(&t);
+        t.hub
+            .review_context(&t.revi, t.task.id, None)
+            .await
+            .unwrap();
+        lock(&t.forges.0).ci_pr.as_mut().unwrap().head_sha = "cambio-cabecera".into();
+        let error = err_result(
+            call(
+                &t.hub,
+                &t.revi,
+                "pr_review",
+                review_args(&t.task, "comment"),
+            )
+            .await,
+        );
+        assert!(error.contains("avanzó desde pr_diff"), "{error}");
+
+        let mut retargeted = pr;
+        retargeted.base = "otra-rama".into();
+        lock(&t.forges.0).ci_pr = Some(retargeted);
+        let error = err_result(
+            call(
+                &t.hub,
+                &t.revi,
+                "pr_review",
+                review_args(&t.task, "comment"),
+            )
+            .await,
+        );
+        assert!(error.contains("rama de destino"), "{error}");
+        assert!(lock(&t.forges.0).submitted.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pr_review_rejects_changed_merge_base_with_same_head_and_base_branch() {
+        let t = team().await;
+        let (forge, repo_ref) = ci_fixture(&t).await;
+        let repo = Repo::new();
+        git_in(
+            repo.path(),
+            &["update-ref", "refs/remotes/origin/main", "main"],
+        );
+        let root = tempfile::tempdir().unwrap();
+        let created =
+            crate::worktrees::create(root.path(), repo.path(), t.task.id, "Saludo", Some("main"))
+                .unwrap();
+        std::fs::write(created.path.join("publicado.txt"), "cabecera del PR\n").unwrap();
+        git_in(&created.path, &["add", "publicado.txt"]);
+        git_in(&created.path, &["commit", "-qm", "publicado"]);
+        let head = git_in(&created.path, &["rev-parse", "HEAD"]);
+        t.hub
+            .update_task(t.task.id, |task| {
+                task.worktree_path = Some(created.path.to_string_lossy().into_owned());
+                task.branch = Some(created.branch.clone());
+            })
+            .unwrap();
+        let mut pr = forge.get_pull_request(&repo_ref, 7).await.unwrap();
+        pr.head = created.branch;
+        pr.head_sha = head.clone();
+        lock(&t.forges.0).ci_pr = Some(pr);
+        let _held = hold_turns(&t.hub, &t.revi).await;
+        assign_review(&t);
+        t.hub
+            .review_context(&t.revi, t.task.id, None)
+            .await
+            .unwrap();
+
+        git_in(
+            repo.path(),
+            &["update-ref", "refs/remotes/origin/main", &head],
+        );
+        let error = err_result(
+            call(
+                &t.hub,
+                &t.revi,
+                "pr_review",
+                review_args(&t.task, "comment"),
+            )
+            .await,
+        );
+        assert!(error.contains("base efectiva del diff"), "{error}");
+        let seen = lock(&t.forges.0);
+        assert!(seen.submitted.is_empty());
+        let pr = seen.ci_pr.as_ref().unwrap();
+        assert_eq!(pr.head_sha, head);
+        assert_eq!(pr.base, "main");
+    }
+
+    #[tokio::test]
+    async fn pr_diff_uses_published_head_while_task_diff_keeps_local_changes() {
+        let t = team().await;
+        let (forge, repo_ref) = ci_fixture(&t).await;
+        let repo = Repo::new();
+        git_in(
+            repo.path(),
+            &["update-ref", "refs/remotes/origin/main", "main"],
+        );
+        let root = tempfile::tempdir().unwrap();
+        let created =
+            crate::worktrees::create(root.path(), repo.path(), t.task.id, "Saludo", Some("main"))
+                .unwrap();
+        std::fs::write(created.path.join("publicado.txt"), "cabecera del PR\n").unwrap();
+        git_in(&created.path, &["add", "publicado.txt"]);
+        git_in(&created.path, &["commit", "-qm", "publicado"]);
+        let head = git_in(&created.path, &["rev-parse", "HEAD"]);
+        std::fs::write(created.path.join("local.txt"), "solo en worktree\n").unwrap();
+        t.hub
+            .update_task(t.task.id, |task| {
+                task.worktree_path = Some(created.path.to_string_lossy().into_owned());
+                task.branch = Some(created.branch.clone());
+            })
+            .unwrap();
+        let mut pr = forge.get_pull_request(&repo_ref, 7).await.unwrap();
+        pr.head = created.branch;
+        pr.head_sha = head;
+        lock(&t.forges.0).ci_pr = Some(pr);
+        assign_review(&t);
+
+        let (text, _) = t
+            .hub
+            .review_context(&t.revi, t.task.id, None)
+            .await
+            .unwrap();
+        assert!(text.contains("publicado.txt"), "{text}");
+        assert!(!text.contains("local.txt"), "{text}");
+        let local = t.hub.task_diff(t.task.id).await.unwrap();
+        assert!(local.files.iter().any(|file| file.path == "local.txt"));
     }
 
     #[tokio::test]

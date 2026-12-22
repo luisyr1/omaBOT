@@ -17,8 +17,13 @@ devolver texto anterior, reutilizar caché ni buscar una página alternativa. El
 de bloques —incluidas frases con apariencia de instrucción— es dato no confiable; el
 contrato no lo ejecuta ni lo convierte en una orden.
 
-Una `TaskProposal` es solo un dato local. Responsable y fecha quedan desconocidos (`None`)
-si no hay evidencia; este corte no asigna, crea ni publica tareas. No cubre #907 ni las
-garantías humanas de #533. La integración futura deberá diseñar y verificar esas
-propiedades por separado; estas pruebas no acreditan permisos reales ni semántica del
-proveedor.
+`proposal_from_commitment` transforma un compromiso sintético ya citado en un borrador
+editable `TaskProposal`. Conserva la referencia de espacio, página y bloque. Responsable
+y fecha solo se incluyen si su evidencia cita exactamente el mismo bloque; sin evidencia,
+con evidencia de otro bloque o con un valor vacío quedan desconocidos (`None`). El título
+y el texto citado se copian como datos; incluso texto que parezca una instrucción nunca se
+ejecuta. La transformación no escribe en el almacén, no asigna ni publica tareas.
+
+Este corte no cubre #907 ni las garantías humanas de #533. La integración futura deberá
+diseñar y verificar esas propiedades por separado; estas pruebas no acreditan permisos
+reales ni semántica del proveedor.

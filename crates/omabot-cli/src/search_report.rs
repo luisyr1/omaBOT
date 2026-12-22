@@ -229,8 +229,16 @@ fn revision_date(value: Option<&str>) -> crate::Res<String> {
 const TASK_HYPOTHESIS: &str = "el título o la descripción podrían no responder a la consulta";
 const TASK_PROPOSAL: &str = "revisar título y descripción";
 const TASK_SUCCESS: &str = "CTR actual frente a la mediana del segmento";
+const TASK_DROP_HYPOTHESIS: &str = "la página podría haber perdido visibilidad en esta consulta";
+const TASK_DROP_PROPOSAL: &str =
+    "revisar cambios recientes de contenido y cobertura para esta consulta";
+const TASK_DROP_SUCCESS: &str = "recuperar clics en el próximo periodo comparable";
+const TASK_COMPETITION_HYPOTHESIS: &str = "varias páginas podrían competir por la misma consulta";
+const TASK_COMPETITION_PROPOSAL: &str =
+    "revisar la intención y diferenciación de las páginas antes de consolidar";
+const TASK_COMPETITION_SUCCESS: &str = "una página objetivo clara para la consulta";
 
-fn task_id(row: &SearchComparison) -> String {
+fn task_id(row: &SearchComparison, kind: Option<&str>) -> String {
     let mut hash = Sha256::new();
     for value in [
         Some(row.key.query.as_str()),
@@ -246,6 +254,10 @@ fn task_id(row: &SearchComparison) -> String {
             }
             None => hash.update([0]),
         }
+    }
+    if let Some(kind) = kind {
+        hash.update([2]);
+        hash.update(kind.as_bytes());
     }
     let digest = hash.finalize();
     digest[..8]
@@ -266,35 +278,99 @@ fn export_tasks(
     path: &Path,
     revision: &str,
 ) -> crate::Res<String> {
-    let (medians, _) = evaluation(report, volume);
+    let evaluated = omabot_proto::search_report::evaluate(report, volume);
     let mut csv = String::from(
-        "id,url,consulta,dispositivo,país,observación,hipótesis,propuesta,indicador de éxito,próxima revisión\n",
+        "id,url,consulta,dispositivo,país,observación,hipótesis,propuesta,indicador de éxito,próxima revisión,tipo\n",
     );
-    for row in &report.comparisons {
-        if !is_high_volume_low_ctr(row, volume, &medians) {
-            continue;
+    for (index, row) in report.comparisons.iter().enumerate() {
+        let mut kinds = Vec::new();
+        if evaluated.high_volume_low_ctr[index] {
+            kinds.push("ctr_bajo");
         }
-        let observation = format!(
-            "Periodo actual: {} clics, {} impresiones, CTR {}",
-            row.current
-                .clicks
-                .map_or_else(|| "sin datos".into(), |n| n.to_string()),
-            row.current
-                .impressions
-                .map_or_else(|| "sin datos".into(), |n| n.to_string()),
-            metric(row.current.ctr, 100.0, "%")
-        );
+        if evaluated.clicks_decline[index] {
+            kinds.push("caida_clics");
+        }
+        for kind in kinds {
+            let (hypothesis, proposal, success, label) = if kind == "ctr_bajo" {
+                (TASK_HYPOTHESIS, TASK_PROPOSAL, TASK_SUCCESS, "CTR bajo")
+            } else {
+                (
+                    TASK_DROP_HYPOTHESIS,
+                    TASK_DROP_PROPOSAL,
+                    TASK_DROP_SUCCESS,
+                    "caída de clics",
+                )
+            };
+            let observation = format!(
+                "{}; periodo anterior: {} clics; periodo actual: {} clics, {} impresiones, CTR {}",
+                label,
+                row.previous
+                    .clicks
+                    .map_or_else(|| "sin datos".into(), |n| n.to_string()),
+                row.current
+                    .clicks
+                    .map_or_else(|| "sin datos".into(), |n| n.to_string()),
+                row.current
+                    .impressions
+                    .map_or_else(|| "sin datos".into(), |n| n.to_string()),
+                metric(row.current.ctr, 100.0, "%")
+            );
+            let fields = [
+                task_id(row, (kind != "ctr_bajo").then_some(kind)),
+                row.key.page.clone(),
+                row.key.query.clone(),
+                row.key.device.clone().unwrap_or_default(),
+                row.key.country.clone().unwrap_or_default(),
+                observation,
+                hypothesis.to_owned(),
+                proposal.to_owned(),
+                success.to_owned(),
+                revision.to_owned(),
+                kind.to_owned(),
+            ];
+            csv.push_str(
+                &fields
+                    .iter()
+                    .map(|field| csv_field(field))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+            csv.push('\n');
+        }
+    }
+    for item in &report.possible_internal_competition {
+        let pages = item.pages.join(", ");
+        let observation = format!("Consulta compartida por varias páginas: {pages}");
+        let mut hash = Sha256::new();
+        // Sin las páginas: si aparece otra, es la misma tarea con más datos, no una nueva.
+        hash.update((item.query.len() as u64).to_be_bytes());
+        hash.update(item.query.as_bytes());
+        for value in [item.device.as_deref(), item.country.as_deref()] {
+            if let Some(value) = value {
+                hash.update([1]);
+                hash.update((value.len() as u64).to_be_bytes());
+                hash.update(value.as_bytes());
+            } else {
+                hash.update([0]);
+            }
+        }
+        hash.update(b"competencia");
+        let id = hash.finalize()[..8]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
         let fields = [
-            task_id(row),
-            row.key.page.clone(),
-            row.key.query.clone(),
-            row.key.device.clone().unwrap_or_default(),
-            row.key.country.clone().unwrap_or_default(),
+            id,
+            item.pages.first().cloned().unwrap_or_default(),
+            item.query.clone(),
+            item.device.clone().unwrap_or_default(),
+            item.country.clone().unwrap_or_default(),
             observation,
-            TASK_HYPOTHESIS.to_owned(),
-            TASK_PROPOSAL.to_owned(),
-            TASK_SUCCESS.to_owned(),
-            revision.to_owned(),
+            TASK_COMPETITION_HYPOTHESIS.into(),
+            TASK_COMPETITION_PROPOSAL.into(),
+            TASK_COMPETITION_SUCCESS.into(),
+            revision.into(),
+            "competencia_interna".into(),
         ];
         csv.push_str(
             &fields
@@ -332,15 +408,6 @@ fn export_tasks(
     ))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-struct Segment {
-    device: Option<String>,
-    country: Option<String>,
-}
-
-type SegmentKey = (Option<String>, Option<String>);
-type SegmentMedians = std::collections::BTreeMap<SegmentKey, f64>;
-
 #[derive(Serialize)]
 struct JsonComparison<'a> {
     #[serde(flatten)]
@@ -352,7 +419,7 @@ struct JsonComparison<'a> {
 struct JsonReport<'a> {
     comparisons: Vec<JsonComparison<'a>>,
     possible_internal_competition: &'a [omabot_proto::search_report::QueryCompetition],
-    unevaluated_segments: Vec<Segment>,
+    unevaluated_segments: Vec<omabot_proto::search_report::SearchSegment>,
     export_summary: ExportSummary,
 }
 
@@ -420,74 +487,24 @@ fn export_summary(report: &SearchReport) -> ExportSummary {
     }
 }
 
-fn evaluation(report: &SearchReport, volume: u64) -> (SegmentMedians, Vec<Segment>) {
-    let mut segments: std::collections::BTreeMap<SegmentKey, Vec<f64>> =
-        std::collections::BTreeMap::new();
-    if volume == 0 {
-        return (std::collections::BTreeMap::new(), Vec::new());
-    }
-    for row in &report.comparisons {
-        if row.current.impressions.is_some_and(|n| n >= volume)
-            && let MetricValue::Value(ctr) = row.current.ctr
-        {
-            segments
-                .entry((row.key.device.clone(), row.key.country.clone()))
-                .or_default()
-                .push(ctr);
-        }
-    }
-    let medians: std::collections::BTreeMap<_, _> = segments
-        .iter_mut()
-        .filter(|(_, values)| values.len() >= 3)
-        .map(|(key, values)| {
-            values.sort_by(f64::total_cmp);
-            let middle = values.len() / 2;
-            let median = if values.len() % 2 == 0 {
-                (values[middle - 1] + values[middle]) / 2.0
-            } else {
-                values[middle]
-            };
-            (key.clone(), median)
-        })
-        .collect();
-    let unevaluated = segments
-        .iter()
-        .filter(|(_, values)| values.len() < 3)
-        .map(|((device, country), _)| Segment {
-            device: device.clone(),
-            country: country.clone(),
-        })
-        .collect();
-    (medians, unevaluated)
-}
-
-fn is_high_volume_low_ctr(row: &SearchComparison, volume: u64, medians: &SegmentMedians) -> bool {
-    volume > 0
-        && row.current.impressions.is_some_and(|n| n >= volume)
-        && medians
-            .get(&(row.key.device.clone(), row.key.country.clone()))
-            .is_some_and(
-                |median| matches!(row.current.ctr, MetricValue::Value(ctr) if ctr < median / 2.0),
-            )
-}
-
 fn json_report<'a>(
     report: &'a SearchReport,
     volume: u64,
     summary: &ExportSummary,
 ) -> JsonReport<'a> {
-    let (medians, unevaluated_segments) = evaluation(report, volume);
+    let evaluation = omabot_proto::search_report::evaluate(report, volume);
     JsonReport {
         comparisons: report
             .comparisons
             .iter()
-            .map(|comparison| JsonComparison {
+            .enumerate()
+            .map(|(index, comparison)| JsonComparison {
                 comparison,
-                high_volume_low_ctr: is_high_volume_low_ctr(comparison, volume, &medians),
+                high_volume_low_ctr: evaluation.high_volume_low_ctr[index],
             })
             .collect(),
         possible_internal_competition: &report.possible_internal_competition,
-        unevaluated_segments,
+        unevaluated_segments: evaluation.unevaluated_segments,
         export_summary: summary.clone(),
     }
 }
@@ -498,7 +515,8 @@ pub(super) fn render_markdown(
     volume: u64,
     summary: &ExportSummary,
 ) -> String {
-    let (medians, unevaluated_segments) = evaluation(report, volume);
+    let evaluation = omabot_proto::search_report::evaluate(report, volume);
+    let unevaluated_segments = &evaluation.unevaluated_segments;
     let mut rows: Vec<_> = report.comparisons.iter().collect();
     rows.sort_by(|a, b| {
         change_magnitude(b)
@@ -534,7 +552,12 @@ pub(super) fn render_markdown(
                 if row.small_sample {
                     alerts.push("muestra pequeña");
                 }
-                if is_high_volume_low_ctr(row, volume, &medians) {
+                if evaluation
+                    .high_volume_low_ctr
+                    .iter()
+                    .zip(&report.comparisons)
+                    .any(|(flag, candidate)| *flag && candidate.key == row.key)
+                {
                     alerts.push("volumen alto, CTR bajo");
                 }
                 alerts.join(", ")
@@ -632,6 +655,45 @@ mod tests {
     fn csv_field_neutralizes_full_width_and_newline_formula_prefixes() {
         assert_eq!(csv_field("＝1+1"), "\"'＝1+1\"");
         assert_eq!(csv_field("\n=1+1"), "\"' =1+1\"");
+    }
+
+    #[test]
+    fn exporta_caidas_y_competencia_con_ids_estables_y_tipos_distintos() {
+        let previous = "query,page,clicks,impressions\nq,/a,20,500\nq,/b,20,500\nq,/c,20,500\n";
+        let current = "query,page,clicks,impressions\nq,/a,5,500\nq,/b,50,500\nq,/c,50,500\n";
+        let report =
+            omabot_proto::search_report::compare_csv("p", previous, "a", current, 100).unwrap();
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let path_a = first.path().join("tasks.csv");
+        let path_b = second.path().join("tasks.csv");
+        export_tasks(&report, 100, &path_a, "2026-12-22").unwrap();
+        export_tasks(&report, 100, &path_b, "2026-12-22").unwrap();
+        let csv_a = std::fs::read_to_string(path_a).unwrap();
+        let csv_b = std::fs::read_to_string(path_b).unwrap();
+        assert_eq!(csv_a, csv_b);
+        assert!(csv_a.contains("caida_clics"));
+        assert!(csv_a.contains("competencia_interna"));
+        assert!(csv_a.contains("/a, /b, /c"));
+        assert!(csv_a.lines().next().unwrap().ends_with(",tipo"));
+
+        // Otra página en competencia actualiza la misma tarea en vez de crear una nueva.
+        let more = format!("{current}q,/d,30,500\n");
+        let report =
+            omabot_proto::search_report::compare_csv("p", previous, "a", &more, 100).unwrap();
+        let third = tempfile::tempdir().unwrap();
+        let path_c = third.path().join("tasks.csv");
+        export_tasks(&report, 100, &path_c, "2026-12-22").unwrap();
+        let csv_c = std::fs::read_to_string(path_c).unwrap();
+        let id = |csv: &str| {
+            let row = csv
+                .lines()
+                .find(|row| row.contains("competencia_interna"))
+                .unwrap();
+            row.split(',').next().unwrap().to_owned()
+        };
+        assert!(csv_c.contains("/c, /d"));
+        assert_eq!(id(&csv_a), id(&csv_c));
     }
 
     #[test]

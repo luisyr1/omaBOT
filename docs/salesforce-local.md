@@ -9,3 +9,7 @@ cuenta y selección. Sus representaciones `Debug` están redactadas.
 Este corte no implementa integración con Salesforce: no realiza llamadas API ni de red, no usa
 OAuth ni credenciales y no escribe datos. El doble solo debe construirse con datos sintéticos;
 el contrato todavía no autentica usuarios ni reemplaza una política de autorización de producción.
+La prueba local de permisos comprueba que tanto listar como leer requieren su permiso explícito;
+no demuestra comportamiento frente al servicio real, paginación, cuotas ni fallos de red. Los
+tipos actuales no contienen importes; `Debug` oculta los identificadores de cuenta y selección,
+las referencias y los campos de registro en formato compacto y alternativo.

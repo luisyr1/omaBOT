@@ -17,7 +17,7 @@ aplicación de escritorio no forma parte de este corte.
   comprueba. El ámbito y los permisos se guardan
   dentro del doble, no en la selección: clonarla no amplía nada, y una selección
   emitida por otra instancia se rechaza (`UnknownSelection`). Su `Debug` muestra solo
-  un identificador (`mmsel-N`), sin cuenta, equipo, canales ni permisos.
+  el marcador `<redactado>`, sin identificador, cuenta, equipo, canales ni permisos.
 - **Permisos independientes.** `Permissions::READ` permite leer canales y mensajes;
   `Permissions::POST`, publicar. Uno no implica el otro, y un rechazo no deja efectos.
   Los permisos son valores de solo lectura: no se pueden modificar una vez creados.
@@ -25,10 +25,10 @@ aplicación de escritorio no forma parte de este corte.
   mismo nombre son ámbitos distintos. Un canal no seleccionado y uno que no existe dan
   el mismo error (`ChannelUnavailable`), para no revelar canales ajenos. El error no
   repite el nombre del canal.
-- **Depuración sin datos.** El `Debug` de `PostView`, `PostDraft` y de los tipos
-  internos (mensajes guardados, concesiones y ámbitos) está redactado: no imprime
-  texto, autor, cuenta, equipo, canal, clave de cliente ni id remoto; solo las
-  referencias opacas. Una prueba con valores centinela lo comprueba.
+- **Depuración sin datos.** El `Debug` de `PostView`, `PostDraft`, `PostRef`, `Cursor`
+  y de los tipos internos (mensajes guardados, concesiones y ámbitos) está redactado:
+  no imprime texto, autor, cuenta, equipo, canal, clave de cliente ni IDs o cursores.
+  Una prueba con valores centinela cubre también las referencias.
 - **Referencias opacas.** Los mensajes se identifican con un `PostRef` que no contiene
   el id remoto, la cuenta, el equipo ni el canal. Una referencia de otra cuenta, otro
   equipo, un canal fuera de la selección o inventada da siempre `UnknownReference`.

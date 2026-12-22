@@ -560,6 +560,102 @@ mod tests {
     }
 
     #[test]
+    fn fake_pdf_converter_saves_docx_and_pdf_without_touching_previous_versions() {
+        let temp = tempfile::tempdir().unwrap();
+        let origins = vec!["https://ejemplo.test".to_owned()];
+        let first =
+            export_with_template(temp.path(), &template(), "Informe", 3, SOURCE, &origins).unwrap();
+        let first_docx = std::fs::read(temp.path().join(&first.docx)).unwrap();
+        let first_pdf = std::fs::read(temp.path().join(first.pdf.as_ref().unwrap())).unwrap();
+
+        let mut fake_pdf = Vec::new();
+        let mut converter_saw_template = false;
+        let second = export_with_pdf_converter(
+            temp.path(),
+            &template(),
+            "Informe",
+            3,
+            SOURCE,
+            &origins,
+            |report| {
+                converter_saw_template = report
+                    .sections
+                    .iter()
+                    .any(|section| section.heading == "Resumen");
+                fake_pdf = super::super::pdf_bytes(report).unwrap();
+                Ok(fake_pdf.clone())
+            },
+        )
+        .unwrap();
+
+        assert!(converter_saw_template);
+        assert_eq!(second.docx, "informe-revision-3-v2.docx");
+        assert_eq!(second.pdf.as_deref(), Some("informe-revision-3-v2.pdf"));
+        assert_eq!(
+            std::fs::read(temp.path().join(&second.docx)).unwrap()[..2],
+            [b'P', b'K']
+        );
+        assert_eq!(
+            std::fs::read(temp.path().join(second.pdf.as_ref().unwrap())).unwrap(),
+            fake_pdf
+        );
+        assert!(fake_pdf.starts_with(b"%PDF-"));
+        assert!(pdf_text(&fake_pdf).contains("Informe — revisión 3"));
+        assert_eq!(
+            std::fs::read(temp.path().join(&first.docx)).unwrap(),
+            first_docx
+        );
+        assert_eq!(
+            std::fs::read(temp.path().join(first.pdf.unwrap())).unwrap(),
+            first_pdf
+        );
+    }
+
+    #[test]
+    fn missing_pdf_converter_keeps_docx_and_previous_versions() {
+        let temp = tempfile::tempdir().unwrap();
+        let origins = vec!["https://ejemplo.test".to_owned()];
+        let first =
+            export_with_template(temp.path(), &template(), "Informe", 3, SOURCE, &origins).unwrap();
+        let first_docx = std::fs::read(temp.path().join(&first.docx)).unwrap();
+        let first_pdf = std::fs::read(temp.path().join(first.pdf.as_ref().unwrap())).unwrap();
+
+        let result = export_with_pdf_converter(
+            temp.path(),
+            &template(),
+            "Informe",
+            3,
+            SOURCE,
+            &origins,
+            |_| {
+                let error = std::io::Error::from(std::io::ErrorKind::NotFound);
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+                Err(error)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(result.docx, "informe-revision-3-v2.docx");
+        assert_eq!(result.pdf, None);
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("No se generó el PDF"))
+        );
+        assert!(temp.path().join(&result.docx).is_file());
+        assert!(!temp.path().join("informe-revision-3-v2.pdf").exists());
+        assert_eq!(
+            std::fs::read(temp.path().join(first.docx)).unwrap(),
+            first_docx
+        );
+        assert_eq!(
+            std::fs::read(temp.path().join(first.pdf.unwrap())).unwrap(),
+            first_pdf
+        );
+    }
+
+    #[test]
     fn failed_pdf_conversion_keeps_docx_previous_versions_and_concurrent_pdf() {
         let temp = tempfile::tempdir().unwrap();
         let source_path = temp.path().join("fuente.md");
@@ -572,6 +668,7 @@ mod tests {
         let before = dir_names(temp.path());
 
         let mut docx_seen_by_converter = false;
+        let mut partial_pdf = Vec::new();
         let concurrent_pdf = temp.path().join("informe-revision-3-v2.pdf");
         let result = export_with_pdf_converter(
             temp.path(),
@@ -585,6 +682,10 @@ mod tests {
                 docx_seen_by_converter = temp.path().join("informe-revision-3-v2.docx").is_file();
                 std::fs::write(&concurrent_pdf, b"PDF valido concurrente").unwrap();
                 assert!(report.title.contains("Informe"));
+                // El conversor alcanzó a producir datos, pero falla antes de devolverlos.
+                // Como el PDF solo se publica después de recibir el resultado completo,
+                // estos bytes parciales no deben aparecer como una versión exportada.
+                partial_pdf.extend_from_slice(b"%PDF-1.7\ncontenido incompleto");
                 Err(std::io::Error::other("fallo inyectado del PDF"))
             },
         )
@@ -593,6 +694,10 @@ mod tests {
         assert!(
             docx_seen_by_converter,
             "el conversor se invoca después de guardar el DOCX"
+        );
+        assert!(
+            partial_pdf.starts_with(b"%PDF-"),
+            "el fake produjo una salida parcial"
         );
         assert_eq!(result.docx, "informe-revision-3-v2.docx");
         assert_eq!(result.pdf, None);

@@ -1,10 +1,14 @@
 //! Exportación por lista positiva e importación previa a cualquier efecto (#204).
 
-use std::{collections::BTreeSet, sync::LazyLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
+};
 
 use omabot_proto::{
     BOT_FILE_AGENTS, BOT_FILE_SOUL, Bot, BotSpec, DEFAULT_CHANNEL, ErrorCode, Event,
-    MAX_BOT_SKILLS, PLUGIN_CAPABILITY_PREFIX, Reply, TOOL_CAPABILITIES, now_ms,
+    MAX_BOT_SKILLS, PLUGIN_CAPABILITY_PREFIX, PackRemovalPreviewItem, PackRetention, Reply,
+    TOOL_CAPABILITIES, now_ms,
     routines::{
         MAX_ROUTINES_PER_BOT, MIN_ROUTINE_INTERVAL_MS, Routine, RoutineSpec, RoutineTrigger,
     },
@@ -17,7 +21,7 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{Failure, Hub, bad, identity_failure, lock, trimmed};
+use super::{Failure, Hub, bad, identity_failure, lock, not_found, trimmed};
 use crate::{injection, redact};
 
 static PATHS: LazyLock<Regex> = LazyLock::new(|| {
@@ -190,6 +194,97 @@ impl Review {
 }
 
 impl Hub {
+    pub(crate) fn preview_pack_removal(&self, pack: &str) -> Result<Reply, Failure> {
+        if !self.dbx(|store| store.pack_is_installed(pack))? {
+            return Err(not_found(format!(
+                "el paquete «{pack}» no tiene una instalación registrada"
+            )));
+        }
+        let registered = self.dbx(|store| store.pack_items(pack))?;
+        let mut current_hashes = Vec::new();
+        let mut names = BTreeMap::new();
+        for item in &registered {
+            match item.kind.as_str() {
+                "bot" => {
+                    if let Ok(id) = item.reference.parse::<omabot_proto::BotId>()
+                        && let Some(bot) = self.dbx(|store| store.get_bot(id))?
+                    {
+                        current_hashes.push((
+                            item.kind.clone(),
+                            item.reference.clone(),
+                            omabot_store::pack_bot_hash(&bot),
+                        ));
+                        names.insert((item.kind.clone(), item.reference.clone()), bot.name);
+                    }
+                }
+                "channel" => {
+                    if let Some(channel) = self.dbx(|store| store.find_channel(&item.reference))? {
+                        current_hashes.push((
+                            item.kind.clone(),
+                            item.reference.clone(),
+                            omabot_store::pack_channel_hash(&channel),
+                        ));
+                        names.insert(
+                            (item.kind.clone(), item.reference.clone()),
+                            format!("#{}", channel.name),
+                        );
+                    }
+                }
+                "skill" => {
+                    if let Ok(skill) = self.get_skill(&item.reference) {
+                        current_hashes.push((
+                            item.kind.clone(),
+                            item.reference.clone(),
+                            omabot_store::pack_skill_hash(
+                                &skill.info.name,
+                                &skill.info.description,
+                                &skill.body,
+                            ),
+                        ));
+                        names.insert((item.kind.clone(), item.reference.clone()), skill.info.name);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let preview = self.dbx(|store| store.preview_pack_removal(pack, &current_hashes))?;
+        let items = preview
+            .into_iter()
+            .map(|entry| {
+                let key = (entry.item.kind.clone(), entry.item.reference.clone());
+                let name = names
+                    .remove(&key)
+                    .unwrap_or_else(|| entry.item.reference.clone());
+                let (retention, reason) = match entry.retention {
+                    None => (None, None),
+                    Some(omabot_store::PackItemRetention::Missing) => (
+                        Some(PackRetention::Missing),
+                        Some("Ya no existe: lo has borrado o ha desaparecido."),
+                    ),
+                    Some(omabot_store::PackItemRetention::Edited) => (
+                        Some(PackRetention::Edited),
+                        Some("Lo has cambiado desde que se instaló."),
+                    ),
+                    Some(omabot_store::PackItemRetention::Shared) => (
+                        Some(PackRetention::Shared),
+                        Some("Lo usa otro paquete o un bot que no es de este."),
+                    ),
+                };
+                PackRemovalPreviewItem {
+                    kind: entry.item.kind,
+                    reference: entry.item.reference,
+                    name,
+                    retention,
+                    retention_reason: reason.map(str::to_owned),
+                }
+            })
+            .collect();
+        Ok(Reply::PackRemovalPreview {
+            pack: pack.to_owned(),
+            items,
+        })
+    }
+
     fn share_bot(&self, bot: Bot, warnings: &mut Vec<String>) -> Result<SharedBot, Failure> {
         let mut routines = Vec::new();
         for r in self.list_routines(Some(bot.id))? {
@@ -614,6 +709,7 @@ impl Hub {
         raw: &str,
         id: &str,
         grants: &[ShareGrant],
+        origin: Option<&omabot_proto::sharing::PackOrigin>,
     ) -> Result<Reply, Failure> {
         let _guard = lock(&self.config_lock);
         let Review {
@@ -632,6 +728,17 @@ impl Hub {
                 ErrorCode::Forbidden,
                 "la plantilla está bloqueada; revisa los avisos de la vista previa".into(),
             ));
+        }
+        if let Some(origin) = origin {
+            if origin.version < 1 {
+                return Err(bad("la versión del paquete debe ser al menos 1"));
+            }
+            crate::skills::validate_new(
+                &origin.pack,
+                "Paquete de ejemplo",
+                "Instalación del paquete.",
+            )
+            .map_err(bad)?;
         }
         let mut specs: Vec<_> = document.bots.iter().map(bot_spec).collect();
         for grant in grants {
@@ -665,7 +772,8 @@ impl Hub {
             })
             .collect::<Result<_, Failure>>()?;
 
-        let copies = self.dbx(|s| s.import_template(staged, document.team.as_deref()))?;
+        let copies =
+            self.dbx(|s| s.import_template(staged, document.team.as_deref(), origin, id))?;
         let mut warnings = Vec::new();
         let mut ids = Vec::new();
         for (bot, channel) in copies.bots {
@@ -705,10 +813,32 @@ impl Hub {
                 ));
             } else {
                 match self.dbx(|s| s.skill_is_assigned(&skill.name)) {
-                    Ok(false)
-                        if self
-                            .create_skill(&skill.name, &skill.description, &skill.body, false)
-                            .is_ok() => {}
+                    Ok(false) => {
+                        match self.create_skill(&skill.name, &skill.description, &skill.body, false)
+                        {
+                            // Tras crearla: si el registro falla, queda sin dueño y se conserva.
+                            Ok(saved) => {
+                                let hash = omabot_store::pack_skill_hash(
+                                    &skill.name,
+                                    &saved.info.description,
+                                    &saved.body,
+                                );
+                                if let Some(install) = &copies.install_id
+                                    && self
+                                        .dbx(|s| s.register_pack_skill(install, &skill.name, &hash))
+                                        .is_err()
+                                {
+                                    warnings.push(format!(
+                                        "La skill «{}» se ha instalado, pero no consta que venga \
+                                         del paquete.",
+                                        skill.name
+                                    ));
+                                }
+                            }
+                            Err(_) => warnings
+                                .push(format!("No se pudo guardar la skill «{}».", skill.name)),
+                        }
+                    }
                     Ok(true) => warnings.push(format!(
                         "No se ha instalado la skill «{}»: su nombre ya está asignado a otro bot.",
                         skill.name

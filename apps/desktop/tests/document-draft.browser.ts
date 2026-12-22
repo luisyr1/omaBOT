@@ -58,6 +58,16 @@ test('DocumentDraft: edición, ancla, envío único y eco fake con teclado en we
     const key = async (value: string) => command('POST', '/actions', {
       actions: [{ type: 'key', id: 'keyboard', actions: [{ type: 'keyDown', value }, { type: 'keyUp', value }] }],
     });
+    const selectWithKeyboard = async (value: string, count: number) => command('POST', '/actions', {
+      actions: [{ type: 'key', id: 'keyboard', actions: [
+        { type: 'keyDown', value: '\uE008' },
+        ...Array.from({ length: count }).flatMap(() => [
+          { type: 'keyDown', value },
+          { type: 'keyUp', value },
+        ]),
+        { type: 'keyUp', value: '\uE008' },
+      ] }],
+    });
     await command('POST', '/url', { url: `http://127.0.0.1:${appPort}/tests/fixtures/document-draft.html` });
     await waitUntil(() => execute('return !!document.querySelector("#document-draft-text")'));
 
@@ -66,10 +76,18 @@ test('DocumentDraft: edición, ancla, envío único y eco fake con teclado en we
       document.querySelector('#document-draft-note').labels[0].textContent.trim(),
     ]`), ['Markdown del borrador', 'Nota sobre el texto seleccionado'], 'los campos tienen etiquetas visibles');
 
+    await command('POST', '/window/rect', { width: 480, height: 800 });
+    await execute('window.dispatchEvent(new Event("resize"))');
+    assert.equal(await execute('return document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true,
+      'la pantalla del borrador no desborda horizontalmente a 480 px');
+
     await execute(`const editor=document.querySelector('#document-draft-text');
       editor.value='Intro alfa beta [^1].\\n\\n[^1]: https://ejemplo.test/fuente\\nAñadida.';
       editor.dispatchEvent(new Event('input',{bubbles:true}));
-      editor.focus(); editor.setSelectionRange(6,10);`);
+      editor.focus(); editor.setSelectionRange(11,11);`);
+    await selectWithKeyboard('\uE014', 4); // Mayús + flecha derecha: selecciona «beta».
+    assert.equal(await execute('return document.querySelector("#document-draft-text").value.slice(document.querySelector("#document-draft-text").selectionStart, document.querySelector("#document-draft-text").selectionEnd)'), 'beta',
+      'la selección del comentario se puede crear con el teclado');
     await key('\uE004'); // Tab al campo de nota.
     assert.equal(await execute('return document.activeElement.id'), 'document-draft-note');
     const note = await find('#document-draft-note');
@@ -79,11 +97,8 @@ test('DocumentDraft: edición, ancla, envío único y eco fake con teclado en we
     await key('\uE007'); // Intro activa el control nativo.
     await waitUntil(() => execute('return document.querySelector(".comments")?.textContent.includes("Aclarar este punto")'));
     assert.equal(await execute('return window.__documentDraftTest.calls.length'), 0, 'editar y comentar no envían nada');
-
-    await command('POST', '/window/rect', { width: 480, height: 800 });
-    await execute('window.dispatchEvent(new Event("resize"))');
     assert.equal(await execute('return document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true,
-      'la vista de 480 px no desborda horizontalmente');
+      'editar y comentar con Tab e Intro sigue disponible a 480 px');
     await execute('location.reload()');
     await waitUntil(() => execute(`return document.querySelector('#document-draft-text')?.value === 'Intro alfa beta [^1].\\n\\n[^1]: https://ejemplo.test/fuente\\nAñadida.'`));
     assert.equal(await execute('return document.querySelector(".comments")?.textContent.includes("Aclarar este punto")'), true,
@@ -100,7 +115,7 @@ test('DocumentDraft: edición, ancla, envío único y eco fake con teclado en we
     assert.equal(paired[0].input.markdown, paired[1].input.markdown, 'los dos reciben el mismo borrador revisado');
     assert.deepEqual(paired[0].input.allowedOrigins, ['https://ejemplo.test']);
     assert.deepEqual(paired[1].input.allowedOrigins, paired[0].input.allowedOrigins, 'ambos reciben las mismas citas permitidas');
-    assert.equal(paired[0].input.comments[0].quote, 'alfa', 'DOCX conserva la cita comentada');
+    assert.equal(paired[0].input.comments[0].quote, 'beta', 'DOCX conserva la cita seleccionada con el teclado');
     assert.ok(await execute('return document.body.textContent.includes("guardados en la Biblioteca")'), 'el éxito anuncia las versiones de Biblioteca');
     assert.deepEqual(await execute('return window.__documentDraftTest.library'), ['/biblioteca/informe.docx', '/biblioteca/informe.pdf'],
       'la Biblioteca guarda el par completo');
@@ -149,13 +164,31 @@ test('DocumentDraft: edición, ancla, envío único y eco fake con teclado en we
     assert.equal(payload.document_id, 'documento-prueba');
     assert.equal(payload.base_text, 'Intro alfa beta [^1].\n\n[^1]: https://ejemplo.test/fuente\n');
     assert.equal(payload.edited_text, 'Intro alfa beta [^1].\n\n[^1]: https://ejemplo.test/fuente\nAñadida.');
-    assert.equal(payload.comments[0].quote, 'alfa');
+    assert.equal(payload.comments[0].quote, 'beta', 'el envío conserva el fragmento seleccionado con el teclado');
 
     await execute("document.querySelector('[aria-labelledby=\"document-proposal-heading\"] button').focus()");
     await key('\uE007');
-    await waitUntil(() => execute('return document.body.textContent.includes("La propuesta coincide con el texto enviado")'));
+    await waitUntil(() => execute('return document.querySelectorAll(".hunks > li").length === 2'));
     assert.equal(await execute('return document.querySelector("#document-draft-text").value'), payload.edited_text,
-      'la respuesta eco del fake se muestra como propuesta y no pisa el borrador');
+      'la respuesta modificada del fake se muestra como propuesta y no pisa el borrador');
+    assert.deepEqual(await execute('return [...document.querySelectorAll(".hunks > li")].map(li=>li.textContent.includes("Pendiente"))'),
+      [true, true], 'la respuesta fake trae dos cambios pendientes e independientes');
+    await execute('document.querySelector(".hunks > li:first-child button").click()');
+    await waitUntil(() => execute('return document.querySelector(".hunks > li:first-child")?.textContent.includes("Aceptado")'));
+    assert.equal(await execute('return document.querySelector("#document-draft-text").value'),
+      payload.edited_text.replace('Intro alfa beta', 'Inicio alfa beta'), 'aceptar el primer cambio actualiza solo ese tramo del borrador');
+    await execute('document.querySelector(".hunks > li:last-child button:last-child").click()');
+    await waitUntil(() => execute('return document.querySelector(".hunks > li:last-child")?.textContent.includes("Rechazado")'));
+    const finalDraft = payload.edited_text.replace('Intro alfa beta', 'Inicio alfa beta');
+    assert.equal(await execute('return document.querySelector("#document-draft-text").value'), finalDraft,
+      'el cambio rechazado no se aplica al borrador final');
+    const saved = await execute('return JSON.parse(localStorage.getItem("omabot.document-draft.v1:canal-origen:documento-prueba"))');
+    assert.deepEqual(saved.history.slice(-2).map((version: any) => version.label),
+      ['Antes de aceptar el cambio 1', 'Antes de rechazar el cambio 2'], 'el historial registra ambas transiciones');
+    assert.deepEqual(saved.history.slice(-2).map((version: any) => version.markdown),
+      [payload.edited_text, finalDraft], 'el historial conserva el borrador previo a cada transición');
+    assert.equal(saved.markdown, finalDraft);
+    assert.equal(await execute('return document.querySelector(".hunks > li:last-child")?.textContent.includes("Rechazado")'), true);
     assert.equal(await execute('return window.__documentDraftTest.calls.length'), 1, 'leer la respuesta no reenvía nada');
     assert.equal(await execute('return document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true,
       'la vista web no desborda horizontalmente');

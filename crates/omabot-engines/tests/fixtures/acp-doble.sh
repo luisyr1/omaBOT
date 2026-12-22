@@ -34,10 +34,8 @@ resolver() {
         *'"optionId":"si"'*) trozo permitido; fin end_turn ;;
         *'"optionId":"no"'*) trozo denegado; fin end_turn ;;
         *'"outcome":"cancelled"'*)
-            read -r cancelacion
-            case "$cancelacion" in *'"method":"session/cancel"'*) ;; *) exit 79 ;; esac
-            printf '%s\n' ok > cancelacion-confirmada
-            fin cancelled ;;
+            trozo 'denegado con motivo'
+            fin end_turn ;;
         *) exit 78 ;;
     esac
 }
@@ -85,6 +83,21 @@ case "$peticion" in
 esac
 
 read -r peticion
+# Elegir el modelo de la ficha (opción `model` de la sesión): se guarda el elegido; uno que
+# el agente no tiene se rechaza.
+case "$peticion" in
+    *'"method":"session/set_config_option"'*)
+        case "$peticion" in *'"configId":"model"'*) ;; *) exit 85 ;; esac
+        case "$peticion" in
+            *'"value":"proveedor/inexistente"'*)
+                printf '{"jsonrpc":"2.0","id":5,"error":{"code":-32602,"message":"modelo desconocido"}}\n'
+                read -r peticion || exit 0
+                exit 84 ;;
+        esac
+        printf '%s\n' "$peticion" > modelo-elegido
+        responder 5 '{"configOptions":[]}'
+        read -r peticion ;;
+esac
 case "$peticion" in *'"method":"session/prompt"'*) ;; *) exit 86 ;; esac
 case "$peticion" in
     *'normal","type":"text"'* | *'duplicado","type":"text"'*)
@@ -142,7 +155,12 @@ case "$peticion" in
         resolver ;;
     *'otra-sesion","type":"text"'*) pedir ajena "$llamada" "[$no,$si]"; resolver ;;
     *'sin-lista","type":"text"'*) pedir "$s" "$llamada" '"si"'; resolver ;;
-    *'sin-rechazo","type":"text"'*) pedir "$s" "$llamada" "[$siempre]"; resolver ;;
+    *'sin-rechazo","type":"text"'*)
+        pedir "$s" "$llamada" "[$siempre]"
+        read -r respuesta
+        case "$respuesta" in *'"outcome":"cancelled"'*) ;; *) exit 78 ;; esac
+        trozo 'denegado con motivo'
+        fin end_turn ;;
     # La orden solo en el título, o en un campo que no se conoce: no se pregunta.
     *'solo-titulo","type":"text"'*)
         pedir "$s" '{"toolCallId":"t1","title":"git status","kind":"execute"}' "[$no,$si]"

@@ -47,11 +47,31 @@ const PATH_KEYS: [&str; 2] = ["file_path", "path"];
 const SOURCE_KEYS: [&str; 3] = ["source", "file_path", "path"];
 const TARGET_KEYS: [&str; 5] = ["destination", "new_path", "newPath", "target", "to"];
 /// Nombres de «lo que había» y «lo que queda» en un cambio. Valen los dos de una misma pareja.
-const CHANGE_KEYS: [(&str, &str); 4] = [
+const CHANGE_KEYS: [(&str, &str); 5] = [
     ("old_string", "new_string"),
     ("old_text", "new_text"),
     ("oldText", "newText"),
+    ("oldString", "newString"),
     ("old_str", "new_str"),
+];
+/// Nombres de «cambiar todas las veces» en un cambio.
+const REPLACE_ALL_KEYS: [&str; 2] = ["replace_all", "replaceAll"];
+
+/// Nombre de la herramienta que algunos agentes (opencode) añaden a la llamada, fuera de ACP, y
+/// el tipo con el que tiene que casar. Un nombre que no está aquí se deniega: el agente ejecuta
+/// la herramienta que dice `name`, y omaBOT solo comprueba la que dice `kind`.
+const TOOL_NAMES: [(&str, &str); 11] = [
+    ("shell", "execute"),
+    ("bash", "execute"),
+    ("read", "read"),
+    ("edit", "edit"),
+    ("write", "edit"),
+    ("multiedit", "edit"),
+    ("grep", "search"),
+    ("glob", "search"),
+    ("list", "search"),
+    ("webfetch", "fetch"),
+    ("websearch", "fetch"),
 ];
 
 const UNKNOWN_KIND: Denial = "ese tipo de herramienta no existe en ACP v1";
@@ -152,7 +172,8 @@ fn raw_fields(kind: &str) -> Result<Vec<&'static str>, Denial> {
         "delete" => PATH_KEYS.to_vec(),
         "move" => [&SOURCE_KEYS[..], &TARGET_KEYS].concat(),
         "search" => vec!["pattern", "glob", "path"],
-        "fetch" => vec!["url", "prompt", "query"],
+        // `format` y `timeout`: los de opencode, que no cambian adónde se va.
+        "fetch" => vec!["url", "prompt", "query", "format", "timeout"],
         "think" | "switch_mode" | "other" => {
             return Err(
                 "ese tipo de herramienta no dice qué haría de forma que se pueda comprobar",
@@ -170,6 +191,7 @@ pub fn permission_request(params: &Value, cwd: &Path) -> Result<AcpRequest, Deni
         params.get("toolCall").ok_or("no dice qué herramienta es")?,
         &[
             "toolCallId",
+            "name",
             "kind",
             "status",
             "title",
@@ -191,6 +213,11 @@ pub fn permission_request(params: &Value, cwd: &Path) -> Result<AcpRequest, Deni
         return Err("pide permiso para algo que ya ha terminado");
     }
     let kind = text(&call, "kind")?.ok_or("no dice de qué tipo es")?;
+    if let Some(name) = text(&call, "name")?
+        && !TOOL_NAMES.contains(&(name, kind))
+    {
+        return Err("el nombre de la herramienta no casa con su tipo");
+    }
     let raw = match call.get("rawInput") {
         None => Fields::new(),
         Some(Value::Object(raw)) => {
@@ -209,7 +236,13 @@ pub fn permission_request(params: &Value, cwd: &Path) -> Result<AcpRequest, Deni
 
     let operation = match kind {
         "execute" => {
-            if !locations.is_empty() || !content.diffs.is_empty() {
+            // opencode declara como sitios el directorio donde se ejecuta y los que nombra la
+            // orden. Son solo pistas: lo que se juzga es el texto de la orden en el directorio de
+            // la sesión. Valen los de dentro de la sesión; uno de fuera no se acepta.
+            let here = resolve_path(cwd, ".")?;
+            if locations.iter().any(|p| !Path::new(p).starts_with(&here))
+                || !content.diffs.is_empty()
+            {
                 return Err("una orden no puede traer además ficheros");
             }
             notes.push(text(&raw, "description")?);
@@ -514,7 +547,7 @@ impl Change<'_> {
 
 /// Campos de un cambio suelto.
 fn change_fields() -> Vec<&'static str> {
-    let mut fields = vec!["replace_all"];
+    let mut fields = REPLACE_ALL_KEYS.to_vec();
     fields.extend(CHANGE_KEYS.iter().flat_map(|(old, new)| [*old, *new]));
     fields
 }
@@ -530,11 +563,19 @@ fn change(fields: &Fields) -> Result<Change<'_>, Denial> {
     let (Some(old), Some(new)) = (text(fields, old)?, text(fields, new)?) else {
         return Err(UNCLEAR_CHANGE);
     };
-    let all = match fields.get("replace_all") {
-        None => false,
-        Some(Value::Bool(all)) => *all,
-        Some(_) => return Err("un argumento no es del tipo esperado"),
-    };
+    let mut all = None;
+    for key in REPLACE_ALL_KEYS {
+        let this = match fields.get(key) {
+            None => continue,
+            Some(Value::Bool(this)) => *this,
+            Some(_) => return Err("un argumento no es del tipo esperado"),
+        };
+        if all.is_some_and(|all| all != this) {
+            return Err("los argumentos se contradicen");
+        }
+        all = Some(this);
+    }
+    let all = all.unwrap_or(false);
     // Sin lo que había, cada agente entiende una cosa: crear, añadir o vaciar.
     if old.is_empty() {
         return Err(UNCLEAR_CHANGE);
@@ -623,6 +664,13 @@ fn edit(
 }
 
 fn fetch(raw: &Fields) -> Result<AcpOperation, Denial> {
+    numbers(raw, &["timeout"])?;
+    if !matches!(
+        text(raw, "format")?,
+        None | Some("text" | "markdown" | "html")
+    ) {
+        return Err("un argumento no es del tipo esperado");
+    }
     if let Some(query) = text(raw, "query")? {
         if raw.len() > 1 {
             return Err("los argumentos se contradicen");

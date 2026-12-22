@@ -226,10 +226,15 @@ impl fmt::Debug for BrevoGrant {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct ContactList {
     pub reference: ListRef,
     pub name: String,
+}
+impl fmt::Debug for ContactList {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ContactList([redacted])")
+    }
 }
 
 /// Contacto de una lista. Su `Debug` no muestra ningún dato personal.
@@ -269,12 +274,22 @@ pub enum CampaignStatus {
     Draft,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct CampaignDraft {
     pub reference: DraftRef,
     pub list: ListRef,
     pub subject: String,
     pub status: CampaignStatus,
+}
+impl fmt::Debug for CampaignDraft {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CampaignDraft")
+            .field("reference", &"[redacted]")
+            .field("list", &"[redacted]")
+            .field("subject", &"[redacted]")
+            .field("status", &self.status)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

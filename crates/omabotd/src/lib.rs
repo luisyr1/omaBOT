@@ -40,7 +40,6 @@ mod floor;
 pub mod freshdesk;
 pub mod gateway;
 pub mod google_calendar;
-pub mod holded_csv;
 mod hub;
 mod identity;
 mod injection;

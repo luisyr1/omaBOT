@@ -420,6 +420,30 @@ pub fn task_diff(dir: &Path, task_id: TaskId) -> Result<TaskDiff, String> {
     c.args(["status", "--porcelain"]);
     let uncommitted = run_text(c)?.lines().count() as u32;
 
+    diff_commits(
+        dir,
+        task_id,
+        base_ref,
+        base_sha,
+        tree,
+        head_sha,
+        uncommitted,
+        &objects,
+    )
+}
+
+/// Calcula y materializa el diff entre la base resuelta y el árbol/commit exacto indicado.
+#[allow(clippy::too_many_arguments)]
+fn diff_commits(
+    dir: &Path,
+    task_id: TaskId,
+    base_ref: String,
+    base_sha: String,
+    target: String,
+    head_sha: String,
+    uncommitted: u32,
+    objects: &Path,
+) -> Result<TaskDiff, String> {
     let diff_args = |c: &mut Command| {
         c.args([
             "diff",
@@ -430,9 +454,9 @@ pub fn task_diff(dir: &Path, task_id: TaskId) -> Result<TaskDiff, String> {
             "-U3",
         ])
         .arg(&base_sha)
-        .arg(&tree);
+        .arg(&target);
     };
-    let mut c = git_diff_cmd(dir, &objects);
+    let mut c = git_diff_cmd(dir, objects);
     diff_args(&mut c);
     c.args(["--numstat", "-z"]);
     let stats = parse_numstat(&run_diff(c)?);
@@ -475,13 +499,13 @@ pub fn task_diff(dir: &Path, task_id: TaskId) -> Result<TaskDiff, String> {
     let mut sections = Vec::new();
     if !wanted.is_empty() {
         if all_fit {
-            let mut c = git_diff_cmd(dir, &objects);
+            let mut c = git_diff_cmd(dir, objects);
             diff_args(&mut c);
             sections = parse_patch(&String::from_utf8_lossy(&run_diff(c)?));
         } else {
             let pathspecs: Vec<_> = wanted.iter().map(|(_, s)| *s).collect();
             for batch in pathspec_batches(&pathspecs) {
-                let mut c = git_diff_cmd(dir, &objects);
+                let mut c = git_diff_cmd(dir, objects);
                 diff_args(&mut c);
                 c.env("GIT_LITERAL_PATHSPECS", "1").arg("--");
                 for s in batch {
@@ -541,11 +565,53 @@ pub fn task_diff(dir: &Path, task_id: TaskId) -> Result<TaskDiff, String> {
         base_ref,
         base_sha,
         head_sha,
-        diff_id: tree,
+        diff_id: target,
         uncommitted,
         files,
         truncated,
     })
+}
+
+/// Diff del contenido publicado de un PR. Los dos extremos son commits explícitos: no se
+/// inspecciona el índice ni el árbol de trabajo (las notas locales siguen usando `task_diff`).
+pub fn published_diff(
+    dir: &Path,
+    task_id: TaskId,
+    base_ref: &str,
+    head_sha: &str,
+) -> Result<TaskDiff, String> {
+    require_git_root(dir)?;
+    let mut c = git(dir);
+    c.args(["cat-file", "-e"])
+        .arg(format!("{head_sha}^{{commit}}"));
+    if run_text(c).is_err() {
+        return Err(format!(
+            "la cabecera publicada {} no está disponible localmente; no se muestra el worktree",
+            &head_sha[..head_sha.len().min(7)]
+        ));
+    }
+    let mut c = git(dir);
+    c.args(["merge-base", base_ref, head_sha]);
+    let base_sha = run_text(c)
+        .map_err(|_| format!("no se pudo resolver la base {base_ref} con la cabecera publicada"))?;
+    let mut c = git(dir);
+    c.args([
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "objects",
+    ]);
+    let objects = PathBuf::from(run_text(c)?);
+    diff_commits(
+        dir,
+        task_id,
+        base_ref.to_owned(),
+        base_sha,
+        head_sha.to_owned(),
+        head_sha.to_owned(),
+        0,
+        &objects,
+    )
 }
 
 /// Rutas relativas presentes en el worktree, sin recorrer destinos de enlaces.
@@ -1309,6 +1375,86 @@ mod tests {
         let d2 = task_diff(&wt, uuid::Uuid::nil()).unwrap();
         assert_ne!(d.diff_id, d2.diff_id);
         assert_eq!(d.head_sha, d2.head_sha);
+    }
+
+    #[test]
+    fn published_diff_ignores_dirty_worktree_and_reports_missing_head() {
+        let repo = Repo::new();
+        std::fs::write(repo.path().join("archivo.txt"), "base\n").unwrap();
+        git_in(repo.path(), &["add", "."]);
+        git_in(repo.path(), &["commit", "-qm", "base"]);
+        let (_root, wt) = worktree(&repo);
+        std::fs::write(wt.join("archivo.txt"), "publicado\n").unwrap();
+        git_in(&wt, &["commit", "-qam", "publicado"]);
+        let head = git_in(&wt, &["rev-parse", "HEAD"]);
+        std::fs::write(wt.join("archivo.txt"), "worktree sin confirmar\n").unwrap();
+        std::fs::write(wt.join("local.txt"), "solo local\n").unwrap();
+
+        let d = published_diff(&wt, uuid::Uuid::nil(), "main", &head).unwrap();
+        assert_eq!(d.head_sha, head);
+        assert_eq!(d.uncommitted, 0);
+        assert_eq!(
+            d.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            ["archivo.txt"]
+        );
+        assert!(
+            d.files[0]
+                .hunks
+                .iter()
+                .flat_map(|h| &h.lines)
+                .any(|line| line.text.contains("publicado"))
+        );
+        assert!(
+            !d.files[0]
+                .hunks
+                .iter()
+                .flat_map(|h| &h.lines)
+                .any(|line| line.text.contains("worktree sin confirmar"))
+        );
+
+        let error = published_diff(&wt, uuid::Uuid::nil(), "main", &"f".repeat(40)).unwrap_err();
+        assert!(error.contains("no está disponible localmente"), "{error}");
+    }
+
+    #[test]
+    fn published_diff_preserves_renamed_file_status() {
+        let repo = Repo::new();
+        std::fs::write(
+            repo.path().join("anterior.txt"),
+            "uno\ndos\ntres\ncuatro\ncinco\nseis\nsiete\nocho\n",
+        )
+        .unwrap();
+        git_in(repo.path(), &["add", "."]);
+        git_in(repo.path(), &["commit", "-qm", "base"]);
+        let (_root, wt) = worktree(&repo);
+        git_in(&wt, &["mv", "anterior.txt", "nuevo.txt"]);
+        std::fs::write(
+            wt.join("nuevo.txt"),
+            "uno\ndos\ntres\ncuatro\ncinco\nseis\nsiete\nnuevo contenido\n",
+        )
+        .unwrap();
+        let large: String = (0..MAX_DIFF_LINES + 1)
+            .map(|line| format!("línea {line}\n"))
+            .collect();
+        std::fs::write(wt.join("a-grande.txt"), large).unwrap();
+        git_in(&wt, &["add", "."]);
+        git_in(&wt, &["commit", "-qm", "renombra"]);
+        let head = git_in(&wt, &["rev-parse", "HEAD"]);
+
+        let diff = published_diff(&wt, uuid::Uuid::nil(), "main", &head).unwrap();
+        let renamed = file(&diff, "nuevo.txt");
+        assert_eq!(renamed.status, DiffFileStatus::Renamed);
+        assert_eq!(renamed.old_path.as_deref(), Some("anterior.txt"));
+        assert!(renamed.hunks.iter().flat_map(|h| &h.lines).any(|line| {
+            line.kind == HunkLineKind::Add && line.text.contains("nuevo contenido")
+        }));
+        assert!(
+            renamed
+                .hunks
+                .iter()
+                .flat_map(|h| &h.lines)
+                .any(|line| { line.kind == HunkLineKind::Del && line.text.contains("ocho") })
+        );
     }
 
     #[test]

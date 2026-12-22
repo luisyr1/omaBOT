@@ -229,18 +229,24 @@ pub struct SyncAuthor<'a> {
     pub engine: &'a str,
 }
 
+#[cfg(test)]
 pub fn sync_base(
     dir: &Path,
     branch: &str,
     author: &SyncAuthor<'_>,
     credential: Option<&Credential>,
 ) -> Result<BaseSync, String> {
-    let base = check_task_branch(dir, branch)?.ok_or("la tarea no tiene rama base registrada")?;
-    let source = format!("refs/heads/{base}");
-    let target = format!("refs/remotes/{REMOTE}/{base}");
-    let mut c = git(dir);
-    c.args(["check-ref-format", &source]);
-    run(c).map_err(|_| "la rama base registrada no es válida")?;
+    sync_base_with_pr_base(dir, branch, author, credential, None)
+}
+
+pub fn sync_base_with_pr_base(
+    dir: &Path,
+    branch: &str,
+    author: &SyncAuthor<'_>,
+    credential: Option<&Credential>,
+    pr_base: Option<&str>,
+) -> Result<BaseSync, String> {
+    let registered_base = check_task_branch(dir, branch)?;
 
     for state in [
         "MERGE_HEAD",
@@ -263,6 +269,24 @@ pub fn sync_base(
         );
     }
     let askpass = askpass_for(dir, credential)?;
+    let should_register_base = pr_base.is_some() || registered_base.is_none();
+    let base = if let Some(base) = pr_base {
+        base.to_owned()
+    } else if let Some(base) = registered_base {
+        base
+    } else {
+        remote_default_branch(dir, askpass.as_ref())?
+    };
+    let source = format!("refs/heads/{base}");
+    let target = format!("refs/remotes/{REMOTE}/{base}");
+    let mut c = git(dir);
+    c.args(["check-ref-format", &source]);
+    run(c).map_err(|_| "la rama base registrada no es válida")?;
+    if should_register_base {
+        let mut c = git(dir);
+        c.args(["config", &format!("branch.{branch}.omabotbase"), &base]);
+        run(c).map_err(|e| format!("no se pudo registrar la rama base {base}: {e}"))?;
+    }
     let remote = sync_remote_branch(dir, branch, author, askpass.as_ref())?;
     if let RemoteSync::Conflicts { files } = &remote {
         return Ok(BaseSync {
@@ -307,6 +331,39 @@ pub fn sync_base(
             conflicts: Vec::new(),
         },
     })
+}
+
+/// Determina por red la rama por defecto que anuncia el remoto.
+pub(crate) fn remote_default_branch_for_checks(dir: &Path) -> Result<String, String> {
+    remote_default_branch(dir, None)
+}
+
+/// Lee la rama por defecto que anuncia el remoto. No usa `origin/HEAD`, que puede estar
+/// ausente o desactualizado en el clon local.
+fn remote_default_branch(dir: &Path, askpass: Option<&Askpass>) -> Result<String, String> {
+    let mut c = git(dir);
+    c.args(["ls-remote", "--symref", REMOTE, "HEAD"]);
+    if let Some(askpass) = askpass {
+        askpass.apply(&mut c);
+    }
+    let output = run_heavy(c, "git-ls-remote")
+        .map_err(|e| format!("no se pudo determinar la base desde {REMOTE}: {e}"))?;
+    let reference = output
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("ref: ")
+                .and_then(|line| line.strip_suffix("\tHEAD"))
+        })
+        .ok_or_else(|| {
+            format!("{REMOTE} no anuncia una rama por defecto; no se puede recuperar la base")
+        })?;
+    let branch = reference
+        .strip_prefix("refs/heads/")
+        .ok_or_else(|| format!("la referencia por defecto de {REMOTE} no es una rama"))?;
+    let mut c = git(dir);
+    c.args(["check-ref-format", &format!("refs/heads/{branch}")]);
+    run(c).map_err(|_| "la rama por defecto del remoto no es válida".to_owned())?;
+    Ok(branch.to_owned())
 }
 
 /// `git fetch` de una sola referencia, sin `+`: si la remota se reescribió, falla.
@@ -1428,6 +1485,83 @@ pub(crate) mod tests {
         assert_eq!(pushed.commit, None);
         assert_eq!(pushed.head_sha, head);
         assert_eq!(git_in(remote, &["rev-parse", branch]), head);
+    }
+
+    #[test]
+    fn sync_recovers_missing_base_from_current_remote_default_branch() {
+        let s = Setup::new();
+        let wt = &s.wt.path;
+        let branch = &s.wt.branch;
+        let repo = s.repo.path();
+        let remote = s.remote.path();
+        git_in(
+            repo,
+            &["config", "--unset", &format!("branch.{branch}.omabotbase")],
+        );
+
+        // La base avanza tras crear el worktree: la sincronización debe leer origin/HEAD.
+        std::fs::write(repo.join("base-vigente"), "main actualizado\n").unwrap();
+        git_in(repo, &["add", "base-vigente"]);
+        git_in(repo, &["commit", "-qm", "Avanza main"]);
+        git_in(repo, &["push", "-q", "origin", "main"]);
+        let expected = git_in(remote, &["rev-parse", "main"]);
+
+        let sync = sync_base(wt, branch, &AUTHOR, None).unwrap();
+        assert_eq!(sync.base, "main");
+        assert_eq!(
+            crate::worktrees::base_branch_of(wt, branch).as_deref(),
+            Some("main")
+        );
+        assert_eq!(git_in(wt, &["rev-parse", "HEAD^2"]), expected);
+        assert!(sync.merge_commit.is_some());
+        assert!(!sync.merge_pending);
+    }
+
+    #[test]
+    fn sync_prefers_open_pr_base_to_remote_default_branch() {
+        let s = Setup::new();
+        let wt = &s.wt.path;
+        let branch = &s.wt.branch;
+        let repo = s.repo.path();
+        let remote = s.remote.path();
+        assert_eq!(
+            crate::worktrees::base_branch_of(wt, branch).as_deref(),
+            Some("main")
+        );
+        git_in(repo, &["switch", "-qc", "release"]);
+        std::fs::write(repo.join("release-base"), "base del PR\n").unwrap();
+        git_in(repo, &["add", "release-base"]);
+        git_in(repo, &["commit", "-qm", "Avanza release"]);
+        git_in(repo, &["push", "-q", "origin", "release"]);
+        let expected = git_in(remote, &["rev-parse", "release"]);
+        git_in(repo, &["switch", "-q", "main"]);
+
+        let sync = sync_base_with_pr_base(wt, branch, &AUTHOR, None, Some("release")).unwrap();
+        assert_eq!(sync.base, "release");
+        assert_eq!(
+            crate::worktrees::base_branch_of(wt, branch).as_deref(),
+            Some("release")
+        );
+        assert_eq!(git_in(wt, &["rev-parse", "HEAD^2"]), expected);
+        assert!(sync.merge_commit.is_some());
+        assert!(!sync.merge_pending);
+    }
+
+    #[test]
+    fn sync_does_not_register_invalid_pr_base() {
+        let s = Setup::new();
+        let wt = &s.wt.path;
+        let branch = &s.wt.branch;
+        git_in(
+            s.repo.path(),
+            &["config", "--unset", &format!("branch.{branch}.omabotbase")],
+        );
+
+        let error =
+            sync_base_with_pr_base(wt, branch, &AUTHOR, None, Some("bad..base")).unwrap_err();
+
+        assert!(error.contains("no es válida"), "{error}");
+        assert_eq!(crate::worktrees::base_branch_of(wt, branch), None);
     }
 
     const AUTHOR: SyncAuthor<'static> = SyncAuthor {

@@ -5,9 +5,34 @@
 //! doctests `compile_fail` del módulo.
 
 use super::{
-    AccountId, BrevoAuthorizer, BrevoError, CampaignStatus, Contact, ContactList, ContactRef,
-    DraftRequest, ListRef, MemoryBrevo, Permission, Selection,
+    AccountId, BrevoAuthorizer, BrevoError, CampaignDraft, CampaignStatus, Contact, ContactList,
+    ContactRef, DraftRef, DraftRequest, ListRef, MemoryBrevo, Permission, Selection,
 };
+
+#[test]
+fn debug_redacts_list_and_campaign_content() {
+    let dump = format!(
+        "{:?} {:?}",
+        ContactList {
+            reference: list("list-sentinel"),
+            name: "name-sentinel".into()
+        },
+        CampaignDraft {
+            reference: DraftRef("draft-sentinel".into()),
+            list: list("list-sentinel"),
+            subject: "subject-sentinel".into(),
+            status: CampaignStatus::Draft
+        }
+    );
+    for sentinel in [
+        "list-sentinel",
+        "name-sentinel",
+        "draft-sentinel",
+        "subject-sentinel",
+    ] {
+        assert!(!dump.contains(sentinel), "leaked {sentinel}: {dump}");
+    }
+}
 
 fn account(name: &str) -> AccountId {
     AccountId::new(name).unwrap()

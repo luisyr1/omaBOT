@@ -179,7 +179,7 @@ const FILLER = new Set(fold(
 const words = (text: string) => fold(text).split(/[^\p{L}\p{N}]+/u).filter(Boolean);
 
 /** Todas las palabras útiles tienen que empezar alguna del complemento, sin tildes ni plural. */
-export function matchesTask(query: string, entry: Complement): boolean {
+export function matchesTask(query: string, entry: Pick<Complement, 'title' | 'blurb' | 'tasks'>): boolean {
   const asked = words(query);
   const useful = asked.filter((word) => !FILLER.has(word));
   const searchable = words(`${entry.title} ${entry.blurb} ${entry.tasks}`);

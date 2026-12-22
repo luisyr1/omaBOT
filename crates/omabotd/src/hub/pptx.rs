@@ -261,8 +261,10 @@ fn chart_frame() -> String {
 fn table_cell(text: &str, header: bool) -> String {
     let fill = if header { "DCE6F1" } else { "FFFFFF" };
     let bold = if header { " b=\"1\"" } else { "" };
+    // Color de texto explícito: el estilo de tabla pone la cabecera en blanco,
+    // ilegible sobre el fondo claro.
     format!(
-        "<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:pPr/><a:r><a:rPr lang=\"es-ES\" sz=\"1100\"{bold}/><a:t>{}</a:t></a:r><a:endParaRPr lang=\"es-ES\"/></a:p></a:txBody><a:tcPr><a:solidFill><a:srgbClr val=\"{fill}\"/></a:solidFill></a:tcPr></a:tc>",
+        "<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p><a:pPr/><a:r><a:rPr lang=\"es-ES\" sz=\"1100\"{bold}><a:solidFill><a:srgbClr val=\"172B4D\"/></a:solidFill></a:rPr><a:t>{}</a:t></a:r><a:endParaRPr lang=\"es-ES\"/></a:p></a:txBody><a:tcPr><a:solidFill><a:srgbClr val=\"{fill}\"/></a:solidFill></a:tcPr></a:tc>",
         esc(text)
     )
 }
@@ -286,7 +288,7 @@ fn results_table(p: &Presentation) -> String {
         let value = match (&result.value, &result.unit) {
             (Some(value), Some(unit)) if !unit.is_empty() => format!("{value} {unit}"),
             (Some(value), _) => value.clone(),
-            (None, Some(unit)) if !unit.is_empty() => format!("Sin dato {unit}"),
+            // Sin valor no se muestra la unidad: «Sin dato €» parece una cantidad.
             (None, _) => "Sin dato".into(),
         };
         let cells = [
@@ -368,7 +370,7 @@ fn chart_xml(p: &Presentation) -> String {
         .map(|(i, r)| format!("<c:pt idx=\"{i}\"><c:v>{}</c:v></c:pt>", esc(&r.label)))
         .collect::<String>();
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><c:lang val=\"es-ES\"/><c:chart><c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang=\"es-ES\"/><a:t>{chart_title}</a:t></a:r></a:p></c:rich></c:tx></c:title><c:plotArea><c:layout/><c:barChart><c:barDir val=\"col\"/><c:grouping val=\"clustered\"/><c:varyColors val=\"0\"/><c:ser><c:idx val=\"0\"/><c:order val=\"0\"/><c:tx><c:v>Valor</c:v></c:tx><c:cat><c:strRef><c:f>'Datos'!$A$2:$A${}</c:f><c:strCache><c:ptCount val=\"{}\"/>{labels}</c:strCache></c:strRef></c:cat><c:val><c:numRef><c:f>'Datos'!$B$2:$B${}</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val=\"{}\"/>{rows}</c:numCache></c:numRef></c:val></c:ser><c:axId val=\"123456\"/><c:axId val=\"123457\"/></c:barChart><c:catAx><c:axId val=\"123456\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:axPos val=\"b\"/><c:crossAx val=\"123457\"/></c:catAx><c:valAx><c:axId val=\"123457\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:axPos val=\"l\"/><c:crossAx val=\"123456\"/></c:valAx></c:plotArea><c:legend><c:legendPos val=\"b\"/></c:legend><c:plotVisOnly val=\"1\"/></c:chart><c:externalData r:id=\"rId1\"><c:autoUpdate val=\"0\"/></c:externalData></c:chartSpace>",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><c:lang val=\"es-ES\"/><c:chart><c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang=\"es-ES\"/><a:t>{chart_title}</a:t></a:r></a:p></c:rich></c:tx></c:title><c:plotArea><c:layout/><c:barChart><c:barDir val=\"col\"/><c:grouping val=\"clustered\"/><c:varyColors val=\"0\"/><c:ser><c:idx val=\"0\"/><c:order val=\"0\"/><c:tx><c:v>Valor</c:v></c:tx><c:spPr><a:solidFill><a:srgbClr val=\"0052CC\"/></a:solidFill></c:spPr><c:invertIfNegative val=\"0\"/><c:cat><c:strRef><c:f>'Datos'!$A$2:$A${}</c:f><c:strCache><c:ptCount val=\"{}\"/>{labels}</c:strCache></c:strRef></c:cat><c:val><c:numRef><c:f>'Datos'!$B$2:$B${}</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val=\"{}\"/>{rows}</c:numCache></c:numRef></c:val></c:ser><c:axId val=\"123456\"/><c:axId val=\"123457\"/></c:barChart><c:catAx><c:axId val=\"123456\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:axPos val=\"b\"/><c:crossAx val=\"123457\"/></c:catAx><c:valAx><c:axId val=\"123457\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:axPos val=\"l\"/><c:crossAx val=\"123456\"/></c:valAx></c:plotArea><c:legend><c:legendPos val=\"b\"/></c:legend><c:plotVisOnly val=\"1\"/></c:chart><c:externalData r:id=\"rId1\"><c:autoUpdate val=\"0\"/></c:externalData></c:chartSpace>",
         p.results.len() + 1,
         p.results.len(),
         p.results.len() + 1,
@@ -484,12 +486,13 @@ fn slide_xml(p: &Presentation, kind: SlideKind) -> String {
         fill: Some("0052CC"),
     }));
     let title = format!("{} — {}", p.title, kind.title());
+    let title_font_size = title_font_size(title.chars().count());
     shapes.push_str(&shape(Shape {
         id: 3,
         name: "Título",
         text: &title,
         bounds: [610000, 350000, 10972800, 1100000],
-        font_size: 2800,
+        font_size: title_font_size,
         color: "172B4D",
         fill: None,
     }));
@@ -524,6 +527,20 @@ fn slide_xml(p: &Presentation, kind: SlideKind) -> String {
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><p:sld xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"><p:cSld><p:spTree>{shapes}</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>"
     )
 }
+
+fn title_font_size(title_len: usize) -> u32 {
+    const CHARS_AT_28: usize = 48;
+    const BOX_HEIGHT_TENTHS: usize = 830;
+    (10..=28usize)
+        .rev()
+        .find(|size| {
+            let per_line = CHARS_AT_28 * 28 / size;
+            title_len.div_ceil(per_line) * size * 12 <= BOX_HEIGHT_TENTHS
+        })
+        .unwrap_or(10) as u32
+        * 100
+}
+
 fn slide_rels(n: usize) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide\" Target=\"../notesSlides/notesSlide{n}.xml\"/></Relationships>"
@@ -548,4 +565,26 @@ fn notes_rels(n: usize) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"../slides/slide{n}.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesMaster\" Target=\"../notesMasters/notesMaster1.xml\"/></Relationships>"
     )
+}
+
+#[cfg(test)]
+mod title_layout_tests {
+    use super::title_font_size;
+
+    #[test]
+    fn titulos_de_una_a_222_letras_caben_sin_invadir_el_cuerpo() {
+        let mut previous_size = u32::MAX;
+        for title_len in 1..=222 {
+            let font_size = title_font_size(title_len) as usize / 100;
+            let per_line = 48 * 28 / font_size;
+            let estimated_height_tenths = title_len.div_ceil(per_line) * font_size * 12;
+
+            assert!(estimated_height_tenths <= 830);
+            assert!(font_size as u32 * 100 <= previous_size);
+            if title_len <= 96 {
+                assert_eq!(font_size, 28);
+            }
+            previous_size = font_size as u32 * 100;
+        }
+    }
 }

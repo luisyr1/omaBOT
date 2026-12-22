@@ -210,3 +210,43 @@ async fn exporta_pptx_valido_a_biblioteca_y_conserva_versiones_anteriores() {
             .any(|window| window == second_marker)
     );
 }
+
+#[tokio::test]
+async fn ajusta_titulos_largos_y_conserva_acentos_y_valores_ausentes() {
+    let dir = TempDir::new("pptx-titulo-largo");
+    let daemon = TestDaemon::start(&dir.0, &FakeForges::default(), |_| {});
+    let mut client = Client::connect(&daemon.cfg).await;
+    let bot = create_bot(&mut client).await;
+    let mut deck = presentation("Objetivo ficticio");
+    deck.title = "Á".repeat(100);
+    deck.results[0].value = None;
+    deck.results[0].unit = Some("%".into());
+
+    let Reply::PptxSaved {
+        file: LibraryFileRef::Workspace { path },
+        ..
+    } = client
+        .request(Request::ExportPptx {
+            bot_id: bot.id,
+            presentation: deck,
+            order: Vec::new(),
+        })
+        .await
+    else {
+        panic!("no se guardó el PPTX")
+    };
+    let bytes = read_all(&mut client, bot.id, path).await;
+    let title_slide =
+        String::from_utf8(stored_entry(&bytes, "ppt/slides/slide1.xml").to_vec()).unwrap();
+    assert!(title_slide.contains("ÁÁÁ"));
+    assert!(title_slide.contains("sz=\"2400\""));
+    assert!(title_slide.contains("x=\"610000\" y=\"350000\""));
+    assert!(title_slide.contains("cx=\"10972800\" cy=\"1100000\""));
+    assert!(title_slide.contains("x=\"760000\" y=\"1900000\""));
+
+    let results_slide =
+        String::from_utf8(stored_entry(&bytes, "ppt/slides/slide2.xml").to_vec()).unwrap();
+    assert!(results_slide.contains("Sin dato"));
+    assert!(!results_slide.contains("Sin dato %"));
+    assert!(results_slide.contains("Conversión"));
+}

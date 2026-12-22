@@ -1334,12 +1334,20 @@ el bot principal.
   Los permisos `plugin:…` solo se muestran como referencia: no se conceden ni se
   conectan aunque exista el mismo complemento en destino.
 
-El daemon ofrece `export_template`, `preview_template` e `import_template` en el
-socket. Los clientes leen y guardan el fichero, sin darle al daemon una ruta local.
+El daemon ofrece `export_template`, `preview_template`, `import_template` y
+`preview_pack_removal` en el socket. Los clientes leen y guardan el fichero, sin darle
+al daemon una ruta local.
 El daemon vuelve a validar el documento y comprueba la huella y la selección antes
 de escribir. Bots, canales y rutinas se crean en una transacción. Si falla la escritura
 de una skill o un fichero de identidad, se informa en el resultado. No hay migración
 de esquema.
+
+`preview_pack_removal {pack}` es de solo lectura y solo admite paquetes con una
+instalación registrada. Devuelve cada recurso con su tipo, referencia y nombre visible;
+sin `retention` podría retirarse; si no, `retention` vale `missing`, `edited` o `shared`
+y `retention_reason` lo explica con una frase para la persona. Si la huella actual no coincide,
+falta el recurso o se comparte con otra instalación o con bots externos, devuelve el motivo
+para conservarlo. La consulta no borra ni modifica recursos.
 
 #### Convertir agentes de otros productos (#205)
 
@@ -1870,6 +1878,14 @@ imputárselo al bot. Sin programador asignado, el Coordinador recibe un aviso de
 cabecera y motivo, también al recibir un evento autenticado de CI sobre esa cabecera.
 Si el guion no conoce `OMABOT_CHECK_LIGHT`, ejecuta sus controles habituales.
 `scripts/dev.sh` activa este modo por defecto.
+
+En los controles locales al final de un turno, si falla la ronda y hay un mensaje de una
+persona o de otro bot vinculado a esa tarea esperando en la cola del programador, el resultado
+no suma un intento ni puede agotar el límite. La cola se vuelve a consultar antes de marcar
+fallida la tarea, y esa decisión se serializa con el alta de nuevos mensajes en la cola.
+Al liberar el turno, entrega primero esa indicación para que el siguiente turno pueda aplicarla.
+Sin mensajes pendientes, se conserva el límite de tres fallos seguidos
+(`OMABOT_DEV_CHECK_ATTEMPTS` por defecto).
 
 #### Cola de controles locales (#456)
 
@@ -5521,6 +5537,7 @@ vive en memoria: reiniciar el daemon lo anula.
 | `OMABOT_CLAUDE_ENV` / `OMABOT_CODEX_ENV` / `OMABOT_GROK_ENV` | sin fijar (nombres adicionales del entorno del daemon, separados por comas, para el motor indicado) |
 | `OMABOT_ACP_COMMAND` / `_ARGS` / `_ENV` | sin fijar (agente del motor `acp`: ruta o nombre en el `PATH`, argumentos separados por espacios y variables de entorno, separadas por comas, que hereda además de las básicas) |
 | `OMABOT_HERMES_COMMAND` / `_ENV` | `hermes-acp` / ninguna (preset `hermes` del motor ACP) |
+| `OMABOT_OPENCODE_COMMAND` / `_ENV` | `opencode` / ninguna (preset `opencode` del motor ACP; siempre hereda `OPENCODE_CONFIG`) |
 | `OMABOT_ENGINE_MAX_CONCURRENT` | `4` (turnos simultáneos por motor HTTP, de 1 a 64; se lee una vez) |
 | `OMABOT_IDLE_SLEEP_MIN` | `15` (minutos sin actividad para que la mascota descanse; `0` lo desactiva). Un mensaje la despierta. Tras fusionar su PR o entregar un encargo válido, celebra cuatro segundos al quedar libre. No cambia la disponibilidad del bot. |
 | `OMABOT_USAGE_LIMIT_WAITS` | `3` (veces que un turno espera al reinicio del límite de uso de la suscripción; `0`: el turno falla como antes) |
@@ -5550,6 +5567,7 @@ fragmentos de texto y un evento final `Done` o `Error`.
 | `openai`, `openrouter`, `xai` | El mismo motor HTTP con URL del proveedor por defecto. Requieren modelo y clave. |
 | `acp` | **Experimental.** Cualquier agente que hable ACP v1 por stdio (`OMABOT_ACP_COMMAND`). Ver [Motores ACP](#motores-acp). |
 | `hermes` | **Experimental.** Preset del motor ACP para Hermes Agent (`hermes-acp`). Solo aparece en el catálogo si está instalado. |
+| `opencode` | **Experimental.** Preset del motor ACP para opencode (`opencode acp`): da órdenes, ficheros, navegador y herramientas de omaBOT a modelos de API propios (compatibles con OpenAI o locales). Ver [opencode](#opencode-modelos-propios-con-herramientas). |
 | `fake` | Motor de pruebas. La feature de Cargo `debug-engine` lo incluye en el catálogo y en la fábrica. |
 
 `detect_engines().await` devuelve fichas `EngineInfo` serializables para la UI con
@@ -6074,6 +6092,28 @@ y su cuenta. Conviene una instancia de desarrollo aparte (`scripts/dev.sh`):
 
 Si una petición se deniega sin llegar a la bandeja, el motivo está en la línea de tiempo del bot
 («petición de permiso denegada sin preguntar»).
+
+#### opencode: modelos propios con herramientas
+
+El motor `openai-compat` (y `ollama`, `lm-studio`) solo conversa: no recibe herramientas, ni
+las de omaBOT (navegador, memoria, tareas) ni órdenes o ficheros. Para que un modelo de API propio
+trabaje como los demás bots, el preset `opencode` lo usa a través de opencode por ACP:
+
+- **Proveedores y modelos** se declaran en el fichero de opencode que nombra `OPENCODE_CONFIG`
+  (proveedor `@ai-sdk/openai-compatible` con su `baseURL`). Un modelo sin visión necesita
+  `"modalities": {"input": ["text"]}`: si no, la imagen de `browser_screenshot` le llega y la API
+  rechaza el turno.
+- **El modelo de la ficha del bot**, con la forma `proveedor/modelo` de opencode, se elige en cada
+  sesión con `session/set_config_option`. Si opencode no lo tiene, el turno falla: no se usa otro.
+- **Permisos.** Con `"permission": {"edit": "ask", "bash": "ask", "webfetch": "ask"}` las
+  ediciones, órdenes y descargas pasan por la bandeja de omaBOT como las de los demás motores. Lo
+  que opencode no pregunta (leer, buscar) lo hace solo. opencode añade `name` a la llamada; se
+  admite solo si casa con su `kind` (`shell`/`bash` con `execute`, `edit`/`write` con `edit`…), y
+  en una orden puede declarar como sitios el directorio de la sesión y los de dentro que nombre la
+  orden (son pistas: se juzga el texto de la orden); uno de fuera deniega la petición. Una
+  denegación corta el turno entero de opencode, no solo esa orden.
+- **Resultados de herramientas.** opencode enseña al modelo `structuredContent` cuando lo hay, y
+  no el texto: por eso los datos estructurados de omaBOT llevan también `text`.
 
 ```sh
 OMABOT_ENGINE=hermes omabotd                           # Hermes para los bots `default`

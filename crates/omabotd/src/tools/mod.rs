@@ -387,6 +387,22 @@ impl ToolHost {
                         format!("herramienta desconocida: {name}"),
                     )
                 })?;
+                // Un turno cancelado (reasignación de su tarea, parar, apagado; #1402) ya no
+                // actúa: lo que llegue tarde, mientras muere el motor, se rechaza sin ejecutarse.
+                if let Some(turn) = self.tokens.turn(&token)
+                    && hub.turn_stopping(turn)
+                {
+                    tracing::info!(bot = %bot.id, tool = %name, turn = %turn,
+                        "llamada de un turno cancelado rechazada");
+                    return Ok(Reply::ToolResult {
+                        text: format!(
+                            "{name} no se ejecuta: este turno se ha cancelado (la tarea se ha \
+                             reasignado o lo han parado). No sigas con el trabajo."
+                        ),
+                        data: None,
+                        is_error: true,
+                    });
+                }
                 let round = self.tokens.is_round(&token);
                 let adapter = self.tokens.is_adapter(&token);
                 let allowed = if name == APPROVAL_PROMPT_TOOL {

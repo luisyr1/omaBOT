@@ -240,6 +240,7 @@ fn import(path: &str, args: &[String]) -> Res<()> {
             document: data,
             preview_id: id.into(),
             grants,
+            origin: None,
         },
     };
     match Conn::open()?.request(req)? {

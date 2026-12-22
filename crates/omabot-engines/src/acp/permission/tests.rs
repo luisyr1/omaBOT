@@ -208,7 +208,7 @@ fn anything_else_is_denied() {
         json!({"kind": "execute", "rawInput": {"command": " "}}),
         json!({"kind": "execute", "rawInput": {"command": "ls\u{1b}[2K"}}),
         json!({"kind": "execute", "rawInput": {"command": "ls", "cmd": "rm x"}}),
-        json!({"kind": "execute", "rawInput": {"command": "ls"}, "locations": [{"path": "x"}]}),
+        json!({"kind": "execute", "rawInput": {"command": "ls"}, "locations": [{"path": "/x"}]}),
         json!({"kind": "execute", "rawInput": {"command": "ls"}, "rawOutput": "x"}),
         json!({"kind": "execute", "rawInput": {"command": "ls"}, "status": "completed"}),
         json!({"kind": "edit", "rawInput": {"path": "x", "file_path": "y", "content": ""}}),
@@ -561,4 +561,79 @@ fn an_unsure_own_mcp_call_is_denied() {
         own_tool_call(&own_call(|_| {}), &[]),
         Some(Err("ese servidor MCP no lo ha dado omaBOT"))
     );
+}
+
+/// Formas que manda opencode (`opencode acp`), copiadas de una sesión real: añade `name` a la
+/// llamada, declara el directorio en las órdenes y usa `oldString`/`newString`.
+#[test]
+fn opencode_shapes_are_understood() {
+    let (_dir, cwd) = workdir();
+    let here = cwd.to_str().unwrap();
+    let at = |path: &str| format!("{here}/{path}");
+    std::fs::write(cwd.join("hola.txt"), "hola").unwrap();
+    for (call, expected) in [
+        (
+            json!({"name": "shell", "title": "cat hola.txt", "kind": "execute",
+                "status": "pending", "locations": [{"path": here}],
+                "rawInput": {"command": "cat hola.txt", "cwd": here}}),
+            ("Bash", json!({"command": "cat hola.txt"})),
+        ),
+        (
+            // La orden nombra un subdirectorio de la sesión y opencode lo declara como sitio.
+            json!({"name": "shell", "title": "ls sub", "kind": "execute", "status": "pending",
+                "locations": [{"path": here}, {"path": at("sub")}],
+                "rawInput": {"command": format!("ls {here}/sub"), "cwd": here}}),
+            ("Bash", json!({"command": format!("ls {here}/sub")})),
+        ),
+        (
+            json!({"name": "edit", "title": "hola.txt", "kind": "edit", "status": "pending",
+                "locations": [{"path": at("hola.txt")}],
+                "rawInput": {"path": "hola.txt", "oldString": "hola", "newString": "adiós",
+                    "replaceAll": false},
+                "content": [{"type": "diff", "path": at("hola.txt"), "oldText": "hola",
+                    "newText": "adiós"}]}),
+            (
+                "Edit",
+                json!({"file_path": at("hola.txt"), "old_string": "hola",
+                    "new_string": "adiós"}),
+            ),
+        ),
+        (
+            json!({"name": "webfetch", "kind": "fetch",
+                "rawInput": {"url": "https://example.com/", "format": "markdown",
+                    "timeout": 30}}),
+            ("WebFetch", json!({"url": "https://example.com/"})),
+        ),
+    ] {
+        let request = check(&cwd, call.clone()).unwrap_or_else(|e| panic!("{call}: {e}"));
+        assert_eq!(
+            (request.operation.tool, request.operation.input),
+            expected,
+            "{call}"
+        );
+    }
+}
+
+#[test]
+fn an_opencode_name_must_match_its_kind() {
+    let (_dir, cwd) = workdir();
+    let here = cwd.to_str().unwrap();
+    for call in [
+        // El agente ejecutaría `shell` aunque diga que es una lectura.
+        json!({"name": "shell", "kind": "read", "rawInput": {"path": "x"}}),
+        json!({"name": "task", "kind": "execute", "rawInput": {"command": "ls"}}),
+        json!({"name": 3, "kind": "execute", "rawInput": {"command": "ls"}}),
+        // Un sitio de fuera de la sesión no vale para una orden.
+        json!({"name": "shell", "kind": "execute", "locations": [{"path": "/etc"}],
+            "rawInput": {"command": "ls", "cwd": here}}),
+        json!({"name": "shell", "kind": "execute", "locations": [{"path": "../fuera"}],
+            "rawInput": {"command": "ls", "cwd": here}}),
+        // Las dos formas de «todas las veces» tienen que decir lo mismo.
+        json!({"name": "edit", "kind": "edit", "rawInput": {"path": "x", "oldString": "a",
+            "newString": "b", "replaceAll": true, "replace_all": false}}),
+        json!({"name": "webfetch", "kind": "fetch",
+            "rawInput": {"url": "https://example.com/", "format": "pdf"}}),
+    ] {
+        assert!(check(&cwd, call.clone()).is_err(), "{call}");
+    }
 }

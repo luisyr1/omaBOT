@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { api } from './api';
   import DocumentDraft from './DocumentDraft.svelte';
   import SpreadsheetDraft from './SpreadsheetDraft.svelte';
   import PresentationDraft from './PresentationDraft.svelte';
+  import CampaignReview from './CampaignReview.svelte';
   import { store } from './store.svelte';
   import { extractSpreadsheet } from './spreadsheet-draft';
   import { renderPageMarkdown } from './markdown';
@@ -17,6 +18,7 @@
   let error = $state('');
   let reviewing = $state(false);
   let presentationDemo = $state(false);
+  let campaignDemo = $state(false);
   let isSpreadsheet = $derived(!!page && !!extractSpreadsheet(page.markdown));
   let botId = $derived(store.channels.find((channel) => channel.id === channelId)?.bot_id);
 
@@ -41,16 +43,32 @@
     });
   }
 
-  function open(id: string) {
-    return load(async () => {
+  // Con teclado, el botón pulsado desaparece al abrir, cerrar o volver: el foco va al título
+  // de lo que se muestra en vez de perderse en el `body`.
+  let listHeading: HTMLElement | undefined = $state();
+  let pageHeading: HTMLElement | undefined = $state();
+  async function focusAfterChange(target: () => HTMLElement | undefined) {
+    await tick();
+    target()?.focus();
+  }
+
+  async function open(id: string) {
+    await load(async () => {
       page = await api.getChannelPage(channelId, id);
       reviewing = false;
     });
+    await focusAfterChange(() => pageHeading);
+  }
+
+  function closeReview() {
+    reviewing = false;
+    void focusAfterChange(() => pageHeading ?? listHeading);
   }
 
   function back() {
     page = null;
     reviewing = false;
+    void focusAfterChange(() => listHeading);
     void list();
   }
 
@@ -64,8 +82,9 @@
 
 <section class="pages" aria-labelledby="channel-pages-heading" aria-busy={busy}>
   <div class="page-header">
-    <h2 id="channel-pages-heading">Páginas del canal</h2>
+    <h2 id="channel-pages-heading" tabindex="-1" bind:this={listHeading}>Páginas del canal</h2>
     <button class="btn" type="button" onclick={() => (presentationDemo = true)}>Probar borrador de presentación</button>
+    <button class="btn" type="button" onclick={() => (campaignDemo = true)}>Revisar campaña multicanal</button>
     {#if page}
       <button class="btn" type="button" onclick={back} disabled={busy}>Volver a la lista</button>
       {#if !reviewing}
@@ -83,18 +102,19 @@
 
   {#if busy}<p role="status">Cargando páginas…</p>{/if}
   {#if presentationDemo}<PresentationDraft {channelId} onclose={() => (presentationDemo = false)} />{/if}
+  {#if campaignDemo}<CampaignReview {channelId} onclose={() => (campaignDemo = false)} />{/if}
   {#if error}<p role="alert">{error}</p>{/if}
   {#if page && reviewing}
     {#key page.id}
       {#if isSpreadsheet}
-        <SpreadsheetDraft {page} {channelId} onclose={() => (reviewing = false)} />
+        <SpreadsheetDraft {page} {channelId} onclose={closeReview} />
       {:else}
-        <DocumentDraft {page} {channelId} {botId} onclose={() => (reviewing = false)} />
+        <DocumentDraft {page} {channelId} {botId} onclose={closeReview} />
       {/if}
     {/key}
   {:else if page}
     <article>
-      <h3>{page.title}</h3>
+      <h3 tabindex="-1" bind:this={pageHeading}>{page.title}</h3>
       <p class="version">Revisión {page.version}</p>
       <div class="markdown">{@html renderPageMarkdown(page.markdown)}</div>
     </article>

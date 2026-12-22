@@ -119,7 +119,7 @@ const STOPPABLE: [TaskState; 3] = [
 
 impl Hub {
     /// ¿Se ha pedido cancelar el turno `id`?
-    pub(super) fn turn_stopping(&self, id: TurnId) -> bool {
+    pub(crate) fn turn_stopping(&self, id: TurnId) -> bool {
         lock(&self.turns)
             .get(&id)
             .is_some_and(|t| *t.cancel.borrow())

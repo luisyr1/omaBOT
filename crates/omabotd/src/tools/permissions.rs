@@ -50,6 +50,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
             "task_update",
             "task_list",
             "task_start",
+            "task_cancel_dispatch",
             "task_note",
             "issue_create",
             "issue_update",

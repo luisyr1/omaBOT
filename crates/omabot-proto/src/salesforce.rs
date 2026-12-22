@@ -339,6 +339,15 @@ mod tests {
         let (account, selection, record) = fixture();
         let mut db =
             InMemorySalesforce::new([(account.clone(), selection.clone(), record.clone())]);
+        let no_list = db.authorize(
+            account.clone(),
+            selection.clone(),
+            Permissions {
+                list: false,
+                read: true,
+            },
+        );
+        assert_eq!(db.list(&no_list), Err(SalesforceError::PermissionDenied));
         let denied = db.authorize(
             account.clone(),
             selection.clone(),
@@ -352,17 +361,28 @@ mod tests {
             db.read(&denied, &refs[0]),
             Err(SalesforceError::PermissionDenied)
         );
-        let allowed = db.authorize(account, selection, permissions());
+        let allowed = db.authorize(account.clone(), selection.clone(), permissions());
         assert_eq!(
             db.read(&allowed, &refs[0]).unwrap().name,
             "Cuenta de prueba"
         );
-        let debug = format!("{denied:?} {:?} {:?} {:?}", refs[0], record, db);
-        let alternate_debug = format!("{denied:#?} {:#?} {record:#?} {db:#?}", refs[0]);
+        let debug = format!(
+            "{no_list:?} {denied:?} {:?} {:?} {:?} {:?} {:?}",
+            refs[0], account, selection, record, db
+        );
+        let alternate_debug = format!(
+            "{no_list:#?} {denied:#?} {:#?} {account:#?} {selection:#?} {record:#?} {db:#?}",
+            refs[0]
+        );
         for output in [debug, alternate_debug] {
-            assert!(!output.contains("synthetic"));
-            assert!(!output.contains("Cuenta de prueba"));
-            assert!(!output.contains("demo"));
+            for sentinel in [
+                "synthetic-account",
+                "synthetic-selection",
+                "Cuenta de prueba",
+                "demo",
+            ] {
+                assert!(!output.contains(sentinel), "se filtró {sentinel}");
+            }
         }
     }
 

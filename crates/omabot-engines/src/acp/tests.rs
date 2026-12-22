@@ -158,6 +158,31 @@ async fn permission_goes_through_the_omabot_approval_tool() {
     }
 }
 
+struct Denied(&'static str);
+
+impl AcpApproval for Denied {
+    fn decide(&self, _: AcpPermission) -> BoxFuture<'_, AcpDecision> {
+        Box::pin(async move { AcpDecision::deny(self.0) })
+    }
+}
+
+#[tokio::test]
+async fn denial_without_reject_option_explains_scope_and_keeps_turn_running() {
+    let (_dir, engine, turn) = setup("", "sin-rechazo");
+    let engine = engine.with_approval(Arc::new(Denied(
+        "Edit denegado: la ruta queda fuera del worktree autorizado",
+    )));
+    let events = collect(&engine, turn).await;
+    assert_eq!(events.last(), Some(&done("denegado con motivo")));
+    assert!(
+        events.iter().any(|event| matches!(event,
+            EngineEvent::Notice { kind, detail }
+                if kind == NOTICE_DENIED && detail.contains("fuera del worktree autorizado")
+        )),
+        "{events:?}"
+    );
+}
+
 struct Pending(Arc<Notify>);
 
 impl AcpApproval for Pending {
@@ -370,4 +395,41 @@ fn needs_an_absolute_program() {
         .terminal_command(&crate::TerminalSession::default())
         .unwrap_err();
     assert!(err.contains("ACP"), "{err}");
+}
+
+/// opencode (#motor `opencode`): el modelo de la ficha se elige en la sesión antes del prompt,
+/// y si el agente no lo tiene el turno acaba con un error, no con otro modelo.
+#[tokio::test]
+async fn the_model_of_the_bot_is_chosen_in_the_session() {
+    let (dir, mut engine, turn) = setup("", "normal");
+    engine.model = Some("proveedor/modelo".into());
+    assert_eq!(
+        collect(&engine, turn).await,
+        [session(), EngineEvent::Delta("Hola".into()), done("Hola")]
+    );
+    let chosen = std::fs::read_to_string(dir.path().join("modelo-elegido")).unwrap();
+    let chosen: Value = serde_json::from_str(&chosen).unwrap();
+    assert_eq!(chosen["method"], "session/set_config_option");
+    assert_eq!(
+        chosen["params"],
+        json!({"sessionId": "sesion-sintetica", "configId": "model", "value": "proveedor/modelo"})
+    );
+
+    let (_dir, mut engine, turn) = setup("", "normal");
+    engine.model = Some("proveedor/inexistente".into());
+    let events = collect(&engine, turn).await;
+    assert!(
+        matches!(events.last(), Some(EngineEvent::Error(e)) if e.contains("modelo")),
+        "{events:?}"
+    );
+    assert!(!events.iter().any(|e| matches!(e, EngineEvent::Done { .. })));
+}
+
+#[test]
+fn the_opencode_preset_takes_the_model_and_its_config() {
+    let config = AcpConfig::opencode(Some("ms/qwen".into()));
+    assert_eq!(config.args, ["acp"]);
+    assert_eq!(config.model.as_deref(), Some("ms/qwen"));
+    assert!(config.inherit_env.iter().any(|v| v == "OPENCODE_CONFIG"));
+    assert_eq!(AcpConfig::opencode(Some("  ".into())).model, None);
 }

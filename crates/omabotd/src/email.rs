@@ -4,15 +4,23 @@
 //! El transporte IMAP/SMTP, la gestión de credenciales y la activación del correo como canal
 //! quedan para un cambio posterior; aquí no se abre ninguna conexión ni se envía correo.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Identidad opaca de una cuenta. La carpeta siempre se combina con esta identidad.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct AccountId(String);
+impl fmt::Debug for AccountId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AccountId([redacted])")
+    }
+}
 
 impl AccountId {
     pub fn new(value: impl Into<String>) -> Result<Self, String> {
@@ -25,10 +33,18 @@ impl AccountId {
 }
 
 /// Buzón concreto; evita mezclar mensajes de cuentas o carpetas distintas.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Mailbox {
     pub account: AccountId,
     pub folder: String,
+}
+impl fmt::Debug for Mailbox {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Mailbox")
+            .field("account", &"[redacted]")
+            .field("folder", &"[redacted]")
+            .finish()
+    }
 }
 
 impl Mailbox {
@@ -42,7 +58,7 @@ impl Mailbox {
 }
 
 /// Metadatos de un mensaje. Su contenido siempre es dato externo no fiable.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmailMessage {
     pub mailbox: Mailbox,
     pub uid_validity: u64,
@@ -53,6 +69,20 @@ pub struct EmailMessage {
     pub body_text: String,
     /// Estado observado al consultar; leer un mensaje no lo modifica.
     pub is_read: bool,
+}
+impl fmt::Debug for EmailMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EmailMessage")
+            .field("mailbox", &"[redacted]")
+            .field("uid_validity", &"[redacted]")
+            .field("uid", &"[redacted]")
+            .field("thread_id", &"[redacted]")
+            .field("subject", &"[redacted]")
+            .field("from", &"[redacted]")
+            .field("body_text", &"[redacted]")
+            .field("is_read", &self.is_read)
+            .finish()
+    }
 }
 
 /// Interfaz que implementa un transporte IMAP. `read` debe ser una lectura sin marcar leído.
@@ -98,7 +128,7 @@ impl MailboxSelection {
 }
 
 /// Borrador local; su creación no necesita ni invoca SMTP.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmailDraft {
     pub id: String,
     pub account: AccountId,
@@ -109,9 +139,23 @@ pub struct EmailDraft {
     pub subject: String,
     pub body: String,
 }
+impl fmt::Debug for EmailDraft {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EmailDraft")
+            .field("id", &"[redacted]")
+            .field("account", &"[redacted]")
+            .field("from", &"[redacted]")
+            .field("to", &"[redacted]")
+            .field("cc", &"[redacted]")
+            .field("bcc", &"[redacted]")
+            .field("subject", &"[redacted]")
+            .field("body", &"[redacted]")
+            .finish()
+    }
+}
 
 /// Campos que aporta la herramienta al crear un borrador local.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewEmailDraft {
     pub account: AccountId,
     pub from: String,
@@ -120,6 +164,19 @@ pub struct NewEmailDraft {
     pub bcc: Vec<String>,
     pub subject: String,
     pub body: String,
+}
+impl fmt::Debug for NewEmailDraft {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewEmailDraft")
+            .field("account", &"[redacted]")
+            .field("from", &"[redacted]")
+            .field("to", &"[redacted]")
+            .field("cc", &"[redacted]")
+            .field("bcc", &"[redacted]")
+            .field("subject", &"[redacted]")
+            .field("body", &"[redacted]")
+            .finish()
+    }
 }
 
 /// Almacén local de borradores. No hay método de envío en este contrato.
@@ -165,6 +222,49 @@ impl LocalDrafts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_redacts_message_and_draft_sentinels() {
+        let value = EmailMessage {
+            mailbox: Mailbox::new(
+                AccountId::new("account-sentinel").unwrap(),
+                "folder-sentinel",
+            )
+            .unwrap(),
+            uid_validity: 17,
+            uid: 18,
+            thread_id: "thread-sentinel".into(),
+            subject: "subject-sentinel".into(),
+            from: "person-sentinel@example.test".into(),
+            body_text: "body-sentinel".into(),
+            is_read: false,
+        };
+        let dump = format!(
+            "{value:?} {:?}",
+            EmailDraft {
+                id: "id-sentinel".into(),
+                account: value.mailbox.account.clone(),
+                from: value.from.clone(),
+                to: vec!["to-sentinel".into()],
+                cc: vec![],
+                bcc: vec![],
+                subject: value.subject.clone(),
+                body: value.body_text.clone()
+            }
+        );
+        for sentinel in [
+            "account-sentinel",
+            "folder-sentinel",
+            "thread-sentinel",
+            "subject-sentinel",
+            "person-sentinel",
+            "body-sentinel",
+            "id-sentinel",
+            "to-sentinel",
+        ] {
+            assert!(!dump.contains(sentinel), "leaked {sentinel}: {dump}");
+        }
+    }
 
     #[derive(Default)]
     struct FakeImap {

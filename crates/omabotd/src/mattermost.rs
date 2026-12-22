@@ -38,8 +38,9 @@
 //! ```
 //!
 //! El `Debug` de los tipos que llevan contenido (mensajes, borradores, concesiones,
-//! ámbitos) está redactado: no imprime texto, autor, cuenta, equipo, canal ni clave de
-//! cliente, para que un registro de depuración no filtre conversaciones.
+//! ámbitos, referencias y cursores) está redactado: no imprime texto, autor, cuenta,
+//! equipo, canal, clave de cliente ni IDs opacos, para que un registro de depuración
+//! no filtre conversaciones.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -89,7 +90,8 @@ pub struct Selection {
 
 impl fmt::Debug for Selection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Selection(mmsel-{})", self.id)
+        let _ = self.id;
+        f.write_str("Selection(<redactado>)")
     }
 }
 
@@ -158,8 +160,14 @@ fn scope(account: &str, team: &str, channel: &str) -> Scope {
 }
 
 /// Referencia opaca a un mensaje. No revela su id remoto, cuenta, equipo ni canal.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 pub struct PostRef(String);
+
+impl fmt::Debug for PostRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PostRef(<redactado>)")
+    }
+}
 
 impl PostRef {
     pub fn as_str(&self) -> &str {
@@ -173,8 +181,14 @@ impl PostRef {
 }
 
 /// Cursor opaco de lectura, ligado a un canal concreto de una cuenta y equipo.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Cursor(String);
+
+impl fmt::Debug for Cursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Cursor(<redactado>)")
+    }
+}
 
 impl Cursor {
     pub fn as_str(&self) -> &str {
@@ -708,10 +722,23 @@ mod tests {
             Err(MattermostError::ChannelUnavailable)
         );
         // El Debug no expone cuenta, equipo, canales ni permisos.
-        let debug = format!("{foreign:?}");
-        assert!(debug.starts_with("Selection(mmsel-"));
-        for hidden in ["cuenta", "equipo", "general", "read", "post"] {
-            assert!(!debug.contains(hidden), "{debug}");
+        let sentinel = selection(&mut issuer, "cuenta-sentinel", &["canal-sentinel"], RW);
+        let sentinel_id = sentinel.id.to_string();
+        let hidden = [
+            "mmsel-",
+            sentinel_id.as_str(),
+            "cuenta-sentinel",
+            "equipo-sentinel",
+            "canal-sentinel",
+            "read",
+            "post",
+        ];
+        let debug = format!("{sentinel:?}");
+        let pretty_debug = format!("{sentinel:#?}");
+        for output in [&debug, &pretty_debug] {
+            for value in hidden {
+                assert!(!output.contains(value), "{output}");
+            }
         }
     }
 
@@ -1044,8 +1071,7 @@ mod tests {
             assert!(!output.contains(SENTINEL), "{output}");
             assert!(!output.contains("remote-"), "{output}");
         }
-        // Lo que sí se ve son las referencias opacas, útiles para depurar.
-        assert!(outputs[2].contains("mmref-"), "{}", outputs[2]);
+        assert!(outputs[2].contains(REDACTED), "{}", outputs[2]);
         assert!(outputs[4].contains(REDACTED), "{}", outputs[4]);
     }
 }

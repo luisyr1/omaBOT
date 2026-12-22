@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "team": "preparar-manana",
+  "bots": [
+    {
+      "name": "Correo y agenda",
+      "template": "organizer",
+      "engine": "default"
+    }
+  ],
+  "skills": [
+    {
+      "name": "preparar-manana",
+      "description": "Ordena el correo y la agenda del día y propone respuestas breves. Úsala al empezar la mañana.",
+      "body": "1. Lee los correos y las citas que te pasen en el mensaje.\n2. Señala el plazo más cercano y quién lo espera.\n3. Propón un borrador de respuesta corto para lo urgente.\n4. Sugiere un hueco libre si hace falta una reunión.\n5. No envíes nada: deja los borradores para que la persona decida.\n"
+    }
+  ]
+}

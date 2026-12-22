@@ -115,7 +115,7 @@ impl fmt::Debug for RequestRef {
 }
 
 /// Resumen de una solicitud para el consumidor: sin IDs del proveedor.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RequestView {
     pub reference: RequestRef,
     pub summary: String,
@@ -123,20 +123,39 @@ pub struct RequestView {
     pub request_type: String,
     pub service_desk: String,
 }
+impl fmt::Debug for RequestView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RequestView([redacted])")
+    }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CommentView {
     pub author: String,
     pub body: String,
     pub visibility: CommentVisibility,
 }
+impl fmt::Debug for CommentView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CommentView")
+            .field("author", &"[redacted]")
+            .field("body", &"[redacted]")
+            .field("visibility", &self.visibility)
+            .finish()
+    }
+}
 
 /// Solicitud completa: solo incluye los comentarios que la concesión permite ver.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RequestDetail {
     pub view: RequestView,
     pub description: String,
     pub comments: Vec<CommentView>,
+}
+impl fmt::Debug for RequestDetail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RequestDetail([redacted])")
+    }
 }
 
 /// Errores del contrato. Ninguno lleva IDs del proveedor ni datos de la solicitud.
@@ -220,14 +239,19 @@ pub trait JsmCommenter {
     ) -> Result<CommentView, JsmError>;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct StoredComment {
     author: String,
     body: String,
     visibility: CommentVisibility,
 }
+impl fmt::Debug for StoredComment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("StoredComment([redacted])")
+    }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct StoredRequest {
     account_id: AccountId,
     service_desk_id: String,
@@ -238,13 +262,23 @@ struct StoredRequest {
     request_type: String,
     comments: Vec<StoredComment>,
 }
+impl fmt::Debug for StoredRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("StoredRequest([redacted])")
+    }
+}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct GrantRecord {
     account_id: AccountId,
     selection_id: String,
     service_desk_ids: BTreeSet<String>,
     permissions: BTreeSet<JsmPermission>,
+}
+impl fmt::Debug for GrantRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GrantRecord([redacted])")
+    }
 }
 
 /// Doble determinista en memoria. No se conecta a nada ni guarda fuera de memoria.
@@ -586,6 +620,39 @@ impl JsmCommenter for InMemoryJsm {
 mod tests {
     use super::*;
 
+    #[test]
+    fn debug_redacts_request_and_comment_content() {
+        let dump = format!(
+            "{:?} {:?}",
+            RequestView {
+                reference: RequestRef {
+                    instance: 1,
+                    authorization_id: 2,
+                    seq: 3
+                },
+                summary: "summary-sentinel".into(),
+                status: "status-sentinel".into(),
+                request_type: "type-sentinel".into(),
+                service_desk: "desk-sentinel".into()
+            },
+            CommentView {
+                author: "author-sentinel".into(),
+                body: "body-sentinel".into(),
+                visibility: CommentVisibility::Internal
+            }
+        );
+        for sentinel in [
+            "summary-sentinel",
+            "status-sentinel",
+            "type-sentinel",
+            "desk-sentinel",
+            "author-sentinel",
+            "body-sentinel",
+        ] {
+            assert!(!dump.contains(sentinel), "leaked {sentinel}: {dump}");
+        }
+    }
+
     const PROVIDER_IDS: [&str; 5] = ["SD-PRIV-1", "SD-PRIV-2", "OPS-PRIV-9", "DESK-10", "DESK-20"];
 
     fn fixture() -> InMemoryJsm {
@@ -770,6 +837,43 @@ mod tests {
         );
         assert_eq!(jsm.revoke(&forged), Err(JsmError::InvalidGrant));
         assert_eq!(snapshot(&jsm), before);
+    }
+
+    #[test]
+    fn comentario_interno_sin_permiso_se_rechaza_sin_efectos_ni_filtraciones_debug() {
+        let mut jsm = fixture();
+        let grant = jsm
+            .authorize(
+                "cuenta-a",
+                "sel",
+                desks(&["DESK-10"]),
+                perms(&[JsmPermission::ReadRequests, JsmPermission::AddPublicComment]),
+            )
+            .unwrap();
+        let reference = jsm.list_requests("cuenta-a", &grant).unwrap()[0]
+            .reference
+            .clone();
+        let before = snapshot(&jsm);
+        let private_content = "contenido-interno-centinela";
+
+        assert_eq!(
+            jsm.add_comment(
+                "cuenta-a",
+                &grant,
+                &reference,
+                private_content,
+                CommentVisibility::Internal,
+            ),
+            Err(JsmError::PermissionDenied(
+                JsmPermission::AddInternalComment
+            ))
+        );
+        assert_eq!(snapshot(&jsm), before);
+
+        let debug = format!("{jsm:?} {grant:?} {reference:?}");
+        for sentinel in ["cuenta-a", "SD-PRIV-1", private_content] {
+            assert!(!debug.contains(sentinel), "se filtra {sentinel} en Debug");
+        }
     }
 
     #[test]

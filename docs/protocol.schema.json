@@ -6991,6 +6991,96 @@
       ],
       "type": "object"
     },
+    "PackOrigin": {
+      "additionalProperties": false,
+      "description": "Procedencia opcional de un paquete local de ejemplo.\n\nLa declara el cliente y no concede nada: solo etiqueta lo que crea esa importación.",
+      "properties": {
+        "pack": {
+          "type": "string"
+        },
+        "version": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "pack",
+        "version"
+      ],
+      "type": "object"
+    },
+    "PackRemovalPreviewItem": {
+      "description": "Un recurso registrado que se evaluó para la vista previa de retirada de un paquete.",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "reference": {
+          "type": "string"
+        },
+        "retention": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PackRetention"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Sin motivo, el recurso se puede retirar."
+        },
+        "retention_reason": {
+          "description": "El mismo motivo, listo para enseñarlo.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "name",
+        "reference"
+      ],
+      "type": "object"
+    },
+    "PackRetention": {
+      "description": "Por qué se conserva un recurso al retirar su paquete.",
+      "oneOf": [
+        {
+          "description": "Ya no existe.",
+          "enum": [
+            "missing"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "La persona lo ha cambiado desde que se instaló.",
+          "enum": [
+            "edited"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Lo usa otro paquete o un bot ajeno a este.",
+          "enum": [
+            "shared"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Motivo de un daemon más nuevo: el cliente enseña `retention_reason`.",
+          "enum": [
+            "other"
+          ],
+          "type": "string"
+        }
+      ]
+    },
     "PermissionMode": {
       "description": "Modo #448 de los permisos sin regla. Sin ajuste, se aplica Automático.",
       "enum": [
@@ -8862,6 +8952,32 @@
             "bots",
             "type",
             "warnings"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Recursos registrados y motivo de conservación; `retention: None` indica elegible.",
+          "properties": {
+            "items": {
+              "items": {
+                "$ref": "#/definitions/PackRemovalPreviewItem"
+              },
+              "type": "array"
+            },
+            "pack": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "pack_removal_preview"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "items",
+            "pack",
+            "type"
           ],
           "type": "object"
         },
@@ -13576,6 +13692,16 @@
               },
               "type": "array"
             },
+            "origin": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/PackOrigin"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "preview_id": {
               "type": "string"
             },
@@ -13590,6 +13716,25 @@
             "document",
             "grants",
             "preview_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Vista previa de los recursos de un paquete que se podrían retirar, sin modificarlos.",
+          "properties": {
+            "pack": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "preview_pack_removal"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "pack",
             "type"
           ],
           "type": "object"

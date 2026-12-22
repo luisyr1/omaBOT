@@ -17,11 +17,14 @@
 En la pantalla **Revisión del documento**, pulsa **Exportar con plantilla…**. El diálogo
 muestra el título, la revisión, una muestra del borrador y las secciones/pie de la
 plantilla elegida. Cambiar entre **Informe** y **Resumen ejecutivo** actualiza esa
-vista previa. **Cancelar** cierra el diálogo sin exportar ni crear archivos; confirmar
-guarda DOCX y PDF juntos desde la misma instantánea, y la confirmación indica la
-plantilla y revisión. La vista previa es una previsualización textual de estructura,
-no una imagen paginada de los documentos finales. No se incluye captura: la prueba de
-navegador verifica la pantalla, el cambio de plantilla y que cancelar no cree artefactos.
+vista previa. **Cancelar** cierra el diálogo sin exportar ni crear archivos. En éxito,
+la pantalla confirma que DOCX y PDF se guardaron y ofrece **Abrir DOCX** y **Abrir PDF**.
+Si falla la conversión PDF o su guardado, el DOCX queda en la Biblioteca, la pantalla
+muestra «DOCX de la revisión N guardado con «plantilla» en la Biblioteca; no se generó
+el PDF.» y ofrece **Abrir DOCX**; no presenta la exportación como pareja completa.
+La vista previa es una previsualización textual de estructura, no una imagen paginada
+de los documentos finales. No se incluye captura: para la comprobación visual hay que
+mirar **Revisión del documento** y verificar el aviso anterior y el botón **Abrir DOCX**.
 
 Pruebas automáticas:
 

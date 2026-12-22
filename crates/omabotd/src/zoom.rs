@@ -3,9 +3,28 @@
 //! `MemoryZoom` no contiene transporte ni configuración de credenciales. La autorización
 //! fija cuenta y selección; las referencias opacas solo son válidas dentro de ella.
 
+//! Los consumidores reciben un cliente y una concesión ya emitida. Solo el autorizador
+//! interno del crate puede crear selecciones o concesiones.
+//!
+//! ```compile_fail
+//! use omabotd::zoom::Selection;
+//! let _ = Selection { account: "cuenta".into(), issuer: 1, scope: 1, meetings: vec![] };
+//! ```
+//!
+//! ```compile_fail
+//! use omabotd::zoom::ZoomGrant;
+//! let _ = ZoomGrant { issuer: 1, nonce: 1 };
+//! ```
+//!
+//! ```compile_fail
+//! use omabotd::zoom::{MemoryZoom, ZoomAuthorizer};
+//! let _ = ZoomAuthorizer::new();
+//! ```
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 static NEXT_ISSUER: AtomicU64 = AtomicU64::new(1);
 
@@ -45,17 +64,11 @@ impl fmt::Debug for MeetingRef {
 
 impl fmt::Debug for MeetingMetadata {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("MeetingMetadata")
-            .field("reference", &self.reference)
-            .field("topic", &self.topic)
-            .field("start_time", &self.start_time)
-            .field("duration_minutes", &self.duration_minutes)
-            .finish()
+        formatter.write_str("MeetingMetadata([oculto])")
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Selection {
     account: String,
     issuer: u64,
@@ -63,16 +76,34 @@ pub struct Selection {
     meetings: Vec<MeetingRef>,
 }
 
+impl fmt::Debug for Selection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Selection([oculta])")
+    }
+}
+
+/// Concesión opaca emitida por el autorizador interno.
+pub struct ZoomGrant {
+    issuer: u64,
+    nonce: u64,
+}
+
+impl fmt::Debug for ZoomGrant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ZoomGrant([oculta])")
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Permissions {
+    list_meetings: bool,
+}
+
 impl Selection {
     /// Referencias selladas que se emitieron para esta selección.
     pub fn references(&self) -> &[MeetingRef] {
         &self.meetings
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Permissions {
-    pub list_meetings: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -89,6 +120,115 @@ pub struct MemoryZoom {
     next_reference: u64,
     next_selection: u64,
     issuer: u64,
+}
+
+impl fmt::Debug for MemoryZoom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MemoryZoom([oculto])")
+    }
+}
+
+struct GrantScope {
+    account: String,
+    selection: Selection,
+    permissions: Permissions,
+}
+struct Registry {
+    issuer: u64,
+    next: AtomicU64,
+    grants: Mutex<BTreeMap<u64, GrantScope>>,
+}
+
+/// Lado de confianza; no forma parte de la API externa.
+pub(crate) struct ZoomAuthorizer {
+    registry: Arc<Registry>,
+}
+
+impl fmt::Debug for ZoomAuthorizer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ZoomAuthorizer([oculto])")
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl ZoomAuthorizer {
+    pub(crate) fn new() -> Self {
+        Self {
+            registry: Arc::new(Registry {
+                issuer: NEXT_ISSUER.fetch_add(1, Ordering::Relaxed),
+                next: AtomicU64::new(1),
+                grants: Mutex::new(BTreeMap::new()),
+            }),
+        }
+    }
+    pub(crate) fn authorize(
+        &self,
+        memory: &mut MemoryZoom,
+        account: &str,
+        seeds: &[MeetingSeed],
+        permissions: Permissions,
+    ) -> Result<(ZoomClient, ZoomGrant), ZoomError> {
+        let selection = memory.select(account, seeds.iter().cloned())?;
+        let nonce = self.registry.next.fetch_add(1, Ordering::Relaxed);
+        self.registry
+            .grants
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                nonce,
+                GrantScope {
+                    account: account.into(),
+                    selection,
+                    permissions,
+                },
+            );
+        Ok((
+            ZoomClient {
+                registry: Arc::clone(&self.registry),
+                memory: Arc::new(Mutex::new(memory.clone_for_client())),
+            },
+            ZoomGrant {
+                issuer: self.registry.issuer,
+                nonce,
+            },
+        ))
+    }
+}
+
+/// Consumidor de lectura: cada operación vuelve a validar concesión y selección.
+pub struct ZoomClient {
+    registry: Arc<Registry>,
+    memory: Arc<Mutex<MemoryZoom>>,
+}
+
+impl ZoomClient {
+    pub fn list(
+        &self,
+        grant: &ZoomGrant,
+        account: &str,
+    ) -> Result<Vec<MeetingMetadata>, ZoomError> {
+        if grant.issuer != self.registry.issuer {
+            return Err(ZoomError::InvalidReference);
+        }
+        let grants = self
+            .registry
+            .grants
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let scope = grants
+            .get(&grant.nonce)
+            .ok_or(ZoomError::InvalidReference)?;
+        if scope.account != account {
+            return Err(ZoomError::InvalidReference);
+        }
+        if !scope.permissions.list_meetings {
+            return Err(ZoomError::PermissionDenied);
+        }
+        self.memory
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .list(&scope.selection, scope.permissions)
+    }
 }
 
 struct MeetingRecord {
@@ -110,6 +250,28 @@ impl Default for MemoryZoom {
 }
 
 impl MemoryZoom {
+    fn clone_for_client(&self) -> Self {
+        Self {
+            meetings: self
+                .meetings
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        MeetingRecord {
+                            topic: v.topic.clone(),
+                            start_time: v.start_time.clone(),
+                            duration_minutes: v.duration_minutes,
+                        },
+                    )
+                })
+                .collect(),
+            selected: self.selected.clone(),
+            next_reference: self.next_reference,
+            next_selection: self.next_selection,
+            issuer: self.issuer,
+        }
+    }
     pub fn add_meeting(
         &mut self,
         account: impl Into<String>,
@@ -130,7 +292,7 @@ impl MemoryZoom {
     }
 
     /// Autoriza una selección compuesta por referencias emitidas por este doble y cuenta.
-    pub fn select(
+    fn select(
         &mut self,
         account: impl Into<String>,
         meetings: impl IntoIterator<Item = MeetingSeed>,
@@ -169,7 +331,7 @@ impl MemoryZoom {
         })
     }
 
-    pub fn list(
+    fn list(
         &self,
         selection: &Selection,
         permissions: Permissions,
@@ -195,7 +357,8 @@ impl MemoryZoom {
     }
 
     /// Validación explícita de una referencia antes de una operación que la consuma.
-    pub fn validate_reference(
+    #[cfg(test)]
+    fn validate_reference(
         &self,
         selection: &Selection,
         reference: &MeetingRef,
@@ -270,6 +433,89 @@ mod tests {
         assert_eq!(
             other_double.select("acct-a", [selected]),
             Err(ZoomError::InvalidReference)
+        );
+    }
+
+    #[test]
+    fn authorized_client_revalidates_scope_and_redacts_debug() {
+        let mut memory = MemoryZoom::default();
+        let seed = memory.add_meeting("cuenta-ficticia", "TOPIC_SENTINEL", "TIME_SENTINEL", 73);
+        let authorizer = ZoomAuthorizer::new();
+        let (client, grant) = authorizer
+            .authorize(&mut memory, "cuenta-ficticia", &[seed], allow())
+            .unwrap();
+        assert_eq!(
+            client.list(&grant, "otra-cuenta"),
+            Err(ZoomError::InvalidReference)
+        );
+        let selection = authorizer
+            .registry
+            .grants
+            .lock()
+            .unwrap()
+            .get(&grant.nonce)
+            .unwrap()
+            .selection
+            .clone();
+        let output = format!(
+            "{grant:?} {:?} {:?} {:?} {:?}",
+            authorizer,
+            memory,
+            selection,
+            client.list(&grant, "cuenta-ficticia").unwrap()
+        );
+        assert!(!output.contains("TOPIC_SENTINEL"));
+        assert!(!output.contains("TIME_SENTINEL"));
+        assert!(!output.contains("cuenta-ficticia"));
+        assert!(!output.contains("73"));
+        assert!(!format!("{grant:?}").contains(&grant.nonce.to_string()));
+    }
+
+    #[test]
+    fn authorized_client_rejects_grant_without_list_permission() {
+        let mut memory = MemoryZoom::default();
+        let seed = memory.add_meeting("acct", "TOPIC", "TIME", 30);
+        let authorizer = ZoomAuthorizer::new();
+        let (client, grant) = authorizer
+            .authorize(
+                &mut memory,
+                "acct",
+                &[seed],
+                Permissions {
+                    list_meetings: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            client.list(&grant, "acct"),
+            Err(ZoomError::PermissionDenied)
+        );
+    }
+
+    #[test]
+    fn authorized_client_revalidates_current_permission_on_each_read() {
+        let mut memory = MemoryZoom::default();
+        let seed = memory.add_meeting("acct", "TOPIC", "TIME", 30);
+        let authorizer = ZoomAuthorizer::new();
+        let (client, grant) = authorizer
+            .authorize(&mut memory, "acct", &[seed], allow())
+            .unwrap();
+
+        assert_eq!(client.list(&grant, "acct").unwrap().len(), 1);
+        authorizer
+            .registry
+            .grants
+            .lock()
+            .unwrap()
+            .get_mut(&grant.nonce)
+            .unwrap()
+            .permissions = Permissions {
+            list_meetings: false,
+        };
+
+        assert_eq!(
+            client.list(&grant, "acct"),
+            Err(ZoomError::PermissionDenied)
         );
     }
 }

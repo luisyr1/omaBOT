@@ -10,14 +10,27 @@ use std::{
 };
 static NEXT_ACCOUNT: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Project {
     pub name: String,
 }
-#[derive(Clone, Debug, Eq, PartialEq)]
+impl fmt::Debug for Project {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Project([redacted])")
+    }
+}
+#[derive(Clone, Eq, PartialEq)]
 pub struct Task {
     pub title: String,
     pub completed: bool,
+}
+impl fmt::Debug for Task {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Task")
+            .field("title", &"[redacted]")
+            .field("completed", &self.completed)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -293,6 +306,21 @@ mod tests {
         assert!(!debug.contains("asana-project-private"));
         assert!(!debug.contains("asana-task-private"));
         assert_eq!(db.grant_read(&s, false), None);
+    }
+    #[test]
+    fn project_and_task_debug_redact_content() {
+        let dump = format!(
+            "{:?} {:?}",
+            Project {
+                name: "project-sentinel".into()
+            },
+            Task {
+                title: "task-sentinel".into(),
+                completed: true
+            }
+        );
+        assert!(!dump.contains("project-sentinel"));
+        assert!(!dump.contains("task-sentinel"));
     }
     #[test]
     fn grants_and_references_cannot_cross_selection() {

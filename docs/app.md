@@ -35,7 +35,13 @@ Para ver un conflicto, carga una propuesta, edita en el borrador una zona que co
 sus cambios y comprueba que ese cambio aparece **En conflicto**, explica por qué no se aplica y no
 se puede aceptar; sí se puede rechazar. Para probar el historial, guarda una versión, acepta o
 rechaza un cambio y pulsa **Volver a esta versión**: se restaura el borrador, la propuesta y sus
-comentarios, y el estado anterior queda como una revisión nueva del historial local.
+comentarios. El historial conserva tanto el estado anterior como una entrada nueva para la
+restauración, que también se puede volver a seleccionar.
+
+Si una edición cambia el texto de una cita comentada, el comentario queda marcado como
+desfasado y no se mueve por su cuenta. Selecciona un fragmento vigente en el campo Markdown
+y pulsa **Reanclar a la selección del borrador** junto a ese comentario: la cita visible se
+actualiza y deja de estar desfasada. Una selección vacía no cambia el comentario.
 
 En escritorio y web se puede hacer el recorrido entero con teclado: Tab y Mayús+Tab recorren
 campos y botones, Inicio/Mayús+Fin selecciona texto para comentar, y Intro o Espacio activa el
@@ -44,12 +50,14 @@ propuesto lo deja en conflicto, que aceptar o rechazar actualiza el borrador y q
 permite volver atrás. Para web, deja el daemon falso en marcha y abre el cliente con
 `cd apps/desktop && npm run dev`; usa el mismo canal y repite los pasos.
 
-La prueba de navegador `cd apps/desktop && node tests/document-draft.browser.ts` usa el fixture
-`document-draft.html` con contenido ficticio y cubre solo `DocumentDraft` (revisión Markdown):
-recuperación tras recargar, envío único al canal de origen, controles de teclado y desbordamiento
-horizontal a 480 px. No valida `SpreadsheetDraft` ni usa datos personales. Si se adjunta una captura
-manual al PR de Markdown, usa ese mismo fixture o contenido ficticio y comprueba antes que no
-muestra rutas, nombres ni mensajes reales.
+La pantalla **Revisar «título de la página»** contiene el campo Markdown, la nota sobre la selección,
+**Comentar selección** y las acciones de revisión. A 480 px se espera que estos controles se apilen
+sin desplazamiento horizontal y sigan accesibles con Tab, Mayús+Tab e Intro. La prueba de navegador
+`cd apps/desktop && node tests/document-draft.browser.ts` usa el fixture `document-draft.html` con
+contenido ficticio y verifica comentario por teclado a 480 px, recuperación tras recargar, envío único
+al canal de origen y ausencia de desbordamiento. No valida `SpreadsheetDraft` ni usa datos personales.
+Si se adjunta una captura manual al PR de Markdown, usa ese mismo fixture o contenido ficticio y
+comprueba antes que no muestra rutas, nombres ni mensajes reales.
 
 La pantalla usa `textarea`, `input` y botones nativos con etiquetas asociadas. El recorrido se
 puede hacer con Tab, Mayús+Tab, flechas de selección y Intro/Espacio; no abre rutas del equipo ni

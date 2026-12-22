@@ -311,7 +311,10 @@ fn engine_blocker(checks: &[DoctorCheck], front: &DoctorFrontEngine) -> Option<D
     let mut conclusion = missing_step(&id, detail, Some(step), guide);
     // Estas CLI no dicen si hay sesión: si no falla nada más, solo queda probarlas.
     if front.status == EngineStatus::Unchecked
-        && matches!(front.engine.as_str(), "grok" | "hermes" | "acp")
+        && matches!(
+            front.engine.as_str(),
+            "grok" | "hermes" | "opencode" | "acp"
+        )
         && !checks
             .iter()
             .any(|c| c.critical && c.status == DoctorStatus::Failed)
@@ -905,7 +908,7 @@ mod tests {
     #[test]
     fn conclusion_is_almost_ready_when_the_cli_cannot_report_its_session() {
         let unchecked = |id: &str| front(id, "cli", EngineStatus::Unchecked);
-        for id in ["grok", "hermes", "acp"] {
+        for id in ["grok", "hermes", "opencode", "acp"] {
             let c = conclude(&healthy(), Some(&unchecked(id)));
             assert_eq!((c.title.as_str(), c.ready), ("Casi listo", false));
             assert_eq!(c.blocker, Some(format!("engine.{id}")));

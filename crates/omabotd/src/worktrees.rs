@@ -514,6 +514,23 @@ pub fn create_with<S: AsRef<str>>(
         }
     }
     .filter(|b| *b != branch);
+    // Una tarea puede arrancar de un SHA detached. Solo asociamos la rama por defecto
+    // cuando el SHA está contenido en ella; no inventamos una base para otros commits.
+    let base_branch = base_branch.or_else(|| {
+        let mut c = git(&repo);
+        c.args(["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"]);
+        let candidates = run(c)
+            .ok()
+            .and_then(|head| head.strip_prefix("origin/").map(str::to_owned))
+            .into_iter()
+            .chain(std::iter::once("main".to_owned()));
+        candidates.into_iter().find(|candidate| {
+            let remote_ref = format!("refs/remotes/origin/{candidate}");
+            let mut c = git(&repo);
+            c.args(["merge-base", "--is-ancestor", &base_sha, &remote_ref]);
+            run(c).is_ok()
+        })
+    });
     if let Some(b) = &base_branch {
         let mut c = git(&repo);
         c.args(["config", &format!("branch.{branch}.omabotbase"), b]);
@@ -707,6 +724,23 @@ pub(crate) fn dirty_count(path: &Path) -> Result<u32, String> {
     let mut c = git(path);
     c.args(["status", "--porcelain"]);
     Ok(run(c)?.lines().count() as u32)
+}
+
+/// Salida de `git status --short` (una línea por fichero con cambios sin confirmar). A
+/// diferencia de [`run`], no recorta el principio: la primera columna dice si está preparado.
+pub(crate) fn status_short(path: &Path) -> Result<String, String> {
+    let mut c = git(path);
+    c.args(["status", "--short", "--untracked-files=all"]);
+    let out = c
+        .output()
+        .map_err(|e| format!("no se pudo ejecutar git status: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git status falló: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_owned())
 }
 
 /// Rama actual del worktree (vacía con el `HEAD` suelto o si no es un worktree).
@@ -1346,6 +1380,44 @@ pub(crate) mod tests {
             cleanup(&wt.path, Some(&wt.branch)).unwrap(),
             Cleanup::Missing
         );
+    }
+
+    #[test]
+    fn detached_sha_registers_remote_default_only_when_it_contains_the_sha() {
+        let repo = Repo::new();
+        repo.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        repo.git(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ]);
+        let sha = repo.git(&["rev-parse", "HEAD"]);
+        let root = tempfile::tempdir().unwrap();
+        let wt = create(
+            root.path(),
+            repo.path(),
+            TaskId::now_v7(),
+            "SHA",
+            Some(&sha),
+        )
+        .unwrap();
+        assert_eq!(wt.base_branch.as_deref(), Some("main"));
+
+        repo.git(&["checkout", "-q", "--orphan", "fuera"]);
+        repo.git(&["rm", "-q", "-rf", "."]);
+        std::fs::write(repo.path().join("fuera.txt"), "fuera").unwrap();
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-q", "-m", "fuera"]);
+        let outside = repo.git(&["rev-parse", "HEAD"]);
+        let wt = create(
+            root.path(),
+            repo.path(),
+            TaskId::now_v7(),
+            "Fuera",
+            Some(&outside),
+        )
+        .unwrap();
+        assert_eq!(wt.base_branch, None);
     }
 
     #[test]

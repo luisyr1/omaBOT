@@ -2,13 +2,74 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
-  addSheetComment, createSpreadsheetDraft, createSpreadsheetSender, editCell, extractSpreadsheet,
+  addSheetComment, createSpreadsheetDraft, createSpreadsheetSender, editCell, extractSpreadsheet, persistSpreadsheetDraft,
+  decideSheetProposal, spreadsheetProposal,
+  readSpreadsheetProposal, sheetProposalStatusLabel,
+  restoreSpreadsheetRevision, sanitizeSpreadsheetRevisions, SPREADSHEET_HISTORY_LIMIT,
   formulaCellCount, isSpreadsheetReviewSent,
   parseDelimited, serializeDelimited, serializeXlsx, spreadsheetReviewMessage, xmlInvalidCharacterCount,
 } from '../src/lib/spreadsheet-draft.ts';
 
 const source = 'Concepto,Coste,Total\nServicio,10,=B2*2';
 const component = readFileSync(new URL('../src/lib/SpreadsheetDraft.svelte', import.meta.url), 'utf8');
+
+test('acepta cada celda propuesta por separado, rechaza sin alterar y conserva historial restaurable', () => {
+  const original = createSpreadsheetDraft('Concepto,Coste\nServicio,10', 'csv');
+  const changes = spreadsheetProposal(original.rows, [['Concepto', 'Coste'], ['Servicio', '12']]);
+  assert.equal(changes.length, 1);
+  const rejected = decideSheetProposal(original, changes, changes[0].id, false);
+  assert.equal(rejected.draft.rows[1][1], '10');
+  assert.equal(rejected.draft.revisions.length, 0);
+  assert.equal(rejected.changes[0].status, 'rejected');
+
+  const accepted = decideSheetProposal(original, changes, changes[0].id, true);
+  assert.equal(accepted.draft.rows[1][1], '12');
+  assert.equal(accepted.draft.revisions.length, 1);
+  assert.equal(accepted.changes[0].status, 'accepted');
+  const restored = restoreSpreadsheetRevision(accepted.draft, accepted.draft.revisions[0].id);
+  assert.equal(restored.rows[1][1], '10');
+  assert.equal(restored.revisions.length, 2);
+});
+
+test('aceptar y rechazar propuestas no llaman al emisor del chat', () => {
+  const original = createSpreadsheetDraft('A,B\nuno,dos', 'csv');
+  const changes = spreadsheetProposal(original.rows, [['A', 'B'], ['uno', 'tres']]);
+  let sends = 0;
+  const sender = createSpreadsheetSender(async () => { sends += 1; return {}; }, () => 'id');
+  const rejected = decideSheetProposal(original, changes, changes[0].id, false);
+  assert.equal(rejected.draft.rows[1][1], 'dos');
+  assert.equal(rejected.changes[0].status, 'rejected');
+  const accepted = decideSheetProposal(original, changes, changes[0].id, true);
+  assert.equal(accepted.draft.rows[1][1], 'tres');
+  assert.equal(accepted.changes[0].status, 'accepted');
+  assert.equal(typeof sender.send, 'function');
+  assert.equal(sends, 0);
+});
+
+test('valida el pegado sin bloque por estructura y columnas de la hoja actual', () => {
+  assert.deepEqual(readSpreadsheetProposal('Concepto,Coste\nServicio,12\nExtra,8', ',', false, 2, 2), [['Concepto', 'Coste'], ['Servicio', '12'], ['Extra', '8']]);
+  assert.equal(readSpreadsheetProposal('Frase, con varias, comas', ',', false, 2, 2), null);
+  assert.equal(readSpreadsheetProposal('No, lo tengo', ',', false, 2, 2), null);
+  assert.equal(readSpreadsheetProposal('No puedo extraer una tabla', ',', false, 2, 2), null);
+  assert.equal(readSpreadsheetProposal('Solo una columna\nCon otra fila', ',', false, 1, 2), null);
+  assert.equal(readSpreadsheetProposal('  ', ',', false, 2, 2), null);
+  assert.equal(readSpreadsheetProposal('Concepto,Coste\nServicio,12', ',', true, 2, 2), null);
+});
+
+test('muestra en español aceptación, rechazo y conflicto por celda editada', () => {
+  const original = createSpreadsheetDraft('Concepto,Coste\nServicio,10', 'csv');
+  const changes = spreadsheetProposal(original.rows, [['Concepto', 'Coste'], ['Servicio', '12']]);
+  const accepted = decideSheetProposal(original, changes, changes[0].id, true);
+  const rejected = decideSheetProposal(original, changes, changes[0].id, false);
+  assert.equal(sheetProposalStatusLabel(accepted.changes[0].status), 'aceptado');
+  assert.equal(sheetProposalStatusLabel(rejected.changes[0].status), 'rechazado');
+
+  const edited = editCell(original, 1, 1, '11');
+  const conflict = decideSheetProposal(edited, changes, changes[0].id, true);
+  assert.equal(conflict.changes[0].status, 'conflict');
+  assert.equal(sheetProposalStatusLabel(conflict.changes[0].status), 'la celda ha cambiado desde la propuesta: revísala a mano');
+  assert.equal(conflict.draft.rows[1][1], '11');
+});
 
 function readStoredZip(bytes: Uint8Array): Map<string, string> {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -179,4 +240,54 @@ test('envía un único mensaje al canal; el doble clic y el reintento conservan 
   assert.equal(calls[1].clientId, calls[2].clientId, 'el reintento conserva el mismo idempotency key');
   results[2].resolve('queued');
   assert.deepEqual(await retried, { ok: true, accepted: 'queued' });
+});
+test('el historial local restaura una revisión como estado nuevo y conserva los estados posteriores', () => {
+  const original = createSpreadsheetDraft('nombre,valor\nA,1', 'csv');
+  const edited = editCell(original, 1, 1, '2');
+  const restored = restoreSpreadsheetRevision(edited, edited.revisions[0].id);
+
+  assert.equal(edited.rows[1][1], '2');
+  assert.equal(restored.rows[1][1], '1');
+  assert.equal(restored.revisions.length, 2);
+  assert.equal(restored.revisions[1].rows[1][1], '2');
+});
+
+test('limita a 20 revisiones tanto al editar como al restaurar', () => {
+  let draft = createSpreadsheetDraft(Array.from({ length: SPREADSHEET_HISTORY_LIMIT + 2 }, () => '0').join('\n'), 'csv');
+  for (let index = 1; index <= SPREADSHEET_HISTORY_LIMIT + 2; index += 1) draft = editCell(draft, index - 1, 0, String(index));
+  assert.equal(draft.revisions.length, SPREADSHEET_HISTORY_LIMIT);
+
+  const restored = restoreSpreadsheetRevision(draft, draft.revisions[0].id);
+  assert.equal(restored.revisions.length, SPREADSHEET_HISTORY_LIMIT);
+  assert.equal(restored.rows[2][0], '0');
+  assert.equal(restored.revisions.at(-1)?.label, 'Estado anterior a la restauración');
+});
+
+test('si falla el guardado completo, conserva borrador y comentarios sin revisiones', () => {
+  const draft = addSheetComment(editCell(createSpreadsheetDraft(source, 'csv'), 1, 1, '12'), 'B2', 'Revisar');
+  const writes: string[] = [];
+  const storage = { setItem: (_key: string, value: string) => {
+    writes.push(value);
+    if (writes.length === 1) throw new Error('cuota llena');
+  } };
+
+  persistSpreadsheetDraft(() => storage, 'hoja', draft);
+  assert.equal(writes.length, 2);
+  const saved = JSON.parse(writes[1]);
+  assert.equal(saved.rows[1][1], '12');
+  assert.equal(saved.comments[0].note, 'Revisar');
+  assert.deepEqual(saved.revisions, []);
+});
+
+test('valida revisiones persistidas y avanza el siguiente id sobre el máximo válido', () => {
+  const valid = { id: 8, label: 'Válida', rows: [['a', '1']] };
+  const result = sanitizeSpreadsheetRevisions([
+    valid,
+    { id: '9', label: 'Id incorrecto', rows: [['b']] },
+    { id: 10, label: 10, rows: [['c']] },
+    { id: 11, label: 'Celda no textual', rows: [['d', 1]] },
+  ], 2);
+
+  assert.deepEqual(result.revisions, [valid]);
+  assert.equal(result.nextRevisionId, 9);
 });

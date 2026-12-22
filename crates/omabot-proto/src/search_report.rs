@@ -52,6 +52,95 @@ pub struct SearchReport {
     pub possible_internal_competition: Vec<QueryCompetition>,
 }
 
+/// Caída mínima para señalarla: por debajo, una bajada es ruido normal entre periodos.
+pub const DECLINE_MIN_RELATIVE: f64 = 0.2;
+pub const DECLINE_MIN_CLICKS: u64 = 5;
+
+/// Evaluaciones derivadas del informe que pueden compartir los clientes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchEvaluation {
+    pub high_volume_low_ctr: Vec<bool>,
+    pub clicks_decline: Vec<bool>,
+    pub unevaluated_segments: Vec<SearchSegment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct SearchSegment {
+    pub device: Option<String>,
+    pub country: Option<String>,
+}
+
+/// Evalúa CTR frente a la mediana de su segmento y caídas de clics comparables.
+/// Una caída cuenta si pierde al menos [`DECLINE_MIN_CLICKS`] clics y una proporción de
+/// [`DECLINE_MIN_RELATIVE`]. Se omite en muestras pequeñas y si falta un periodo.
+pub fn evaluate(report: &SearchReport, volume: u64) -> SearchEvaluation {
+    let mut segments: BTreeMap<(Option<String>, Option<String>), Vec<f64>> = BTreeMap::new();
+    if volume > 0 {
+        for row in &report.comparisons {
+            if row.current.impressions.is_some_and(|n| n >= volume)
+                && let MetricValue::Value(ctr) = row.current.ctr
+            {
+                segments
+                    .entry((row.key.device.clone(), row.key.country.clone()))
+                    .or_default()
+                    .push(ctr);
+            }
+        }
+    }
+    let medians: BTreeMap<_, _> = segments
+        .iter_mut()
+        .filter(|(_, values)| values.len() >= 3)
+        .map(|(key, values)| {
+            values.sort_by(f64::total_cmp);
+            let middle = values.len() / 2;
+            let median = if values.len() % 2 == 0 {
+                (values[middle - 1] + values[middle]) / 2.0
+            } else {
+                values[middle]
+            };
+            (key.clone(), median)
+        })
+        .collect();
+    let unevaluated_segments = segments
+        .iter()
+        .filter(|(_, values)| values.len() < 3)
+        .map(|((device, country), _)| SearchSegment {
+            device: device.clone(),
+            country: country.clone(),
+        })
+        .collect();
+    let high_volume_low_ctr = report
+        .comparisons
+        .iter()
+        .map(|row| {
+            volume > 0
+                && row.current.impressions.is_some_and(|n| n >= volume)
+                && medians
+                    .get(&(row.key.device.clone(), row.key.country.clone()))
+                    .is_some_and(|median| {
+                        matches!(row.current.ctr, MetricValue::Value(ctr) if ctr < median / 2.0)
+                    })
+        })
+        .collect();
+    let clicks_decline = report
+        .comparisons
+        .iter()
+        .map(|row| {
+            !row.small_sample
+                && matches!(row.clicks_change_relative, MetricValue::Value(change) if change <= -DECLINE_MIN_RELATIVE)
+                && matches!(
+                    (row.previous.clicks, row.current.clicks),
+                    (Some(before), Some(after)) if before.saturating_sub(after) >= DECLINE_MIN_CLICKS
+                )
+        })
+        .collect();
+    SearchEvaluation {
+        high_volume_low_ctr,
+        clicks_decline,
+        unevaluated_segments,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CsvReportError(pub String);
 
@@ -532,5 +621,55 @@ mod tests {
             report.possible_internal_competition[0].pages,
             ["https://example.com/a", "https://example.com/d"]
         );
+    }
+
+    #[test]
+    fn evalua_caida_comparable_mediana_y_omite_muestra_pequena_o_periodo_ausente() {
+        let previous = csv(
+            "q,https://example.com/a,20,500,desktop,ES\nq,https://example.com/b,10,500,desktop,ES\nq,https://example.com/c,10,500,desktop,ES\n",
+        );
+        let current = csv(
+            "q,https://example.com/a,10,500,desktop,ES\nq,https://example.com/b,10,500,desktop,ES\nq,https://example.com/c,10,500,desktop,ES\nq,https://example.com/d,1,10,desktop,ES\n",
+        );
+        let report = compare_csv("p", &previous, "a", &current, 100).unwrap();
+        let evaluation = evaluate(&report, 100);
+        let index = report
+            .comparisons
+            .iter()
+            .position(|row| row.key.page.ends_with("/a"))
+            .unwrap();
+        assert_eq!(
+            report.comparisons[index].clicks_change_relative,
+            MetricValue::Value(-0.5)
+        );
+        assert!(evaluation.clicks_decline[index]);
+        let small = report
+            .comparisons
+            .iter()
+            .position(|row| row.key.page.ends_with("/d"))
+            .unwrap();
+        assert!(!evaluation.clicks_decline[small]);
+
+        // Una bajada leve, o de muy pocos clics, no es una caída.
+        for (before, after, expected) in [(1000, 999, false), (4, 1, false), (100, 80, true)] {
+            let report = compare_csv(
+                "p",
+                &csv(&format!(
+                    "q,https://example.com/a,{before},5000,desktop,ES\n"
+                )),
+                "a",
+                &csv(&format!(
+                    "q,https://example.com/a,{after},5000,desktop,ES\n"
+                )),
+                100,
+            )
+            .unwrap();
+            assert_eq!(
+                evaluate(&report, 100).clicks_decline,
+                [expected],
+                "{before} a {after}"
+            );
+        }
+        assert!(!evaluation.high_volume_low_ctr[small]);
     }
 }

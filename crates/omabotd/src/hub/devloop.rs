@@ -15,10 +15,11 @@
 //!   tarea pasa a `failed`, se avisa al Coordinador (el bot principal) con la salida y al bot
 //!   sin turno. El worktree se conserva.
 //!
-//! Para no repetir controles sobre lo mismo se guarda la huella del contenido del worktree
-//! ([`devgit::content_fingerprint`]): si no ha cambiado desde la última ronda, se reutiliza su
-//! resultado (en rojo, un turno sin cambios cuenta como otro fallo). `task_check` apunta aquí
-//! su resultado, pero sus fallos no cuentan: son el bot iterando dentro de su turno.
+//! Para evitar repetir controles verdes sobre lo mismo se guarda la huella del contenido del
+//! worktree ([`devgit::content_fingerprint`]): si no ha cambiado desde la última ronda, se
+//! reutiliza el resultado verde. Los resultados rojos se vuelven a ejecutar para comprobar si
+//! el fallo persiste antes de sumar otro intento. `task_check` apunta aquí su resultado, pero
+//! sus fallos no cuentan: son el bot iterando dentro de su turno.
 //!
 //! El estado vive en memoria: al reiniciar el daemon, el contador empieza de cero.
 
@@ -296,7 +297,11 @@ impl Hub {
         let ci = mode == devtools::PrCiMode::Ci;
         let fingerprint = devtools::check_fingerprint(fingerprint, ci);
         let prev = self.dev_loop.record(task.id);
-        let same = prev.as_ref().filter(|r| r.fingerprint == fingerprint);
+        // Los rojos se vuelven a ejecutar aunque el contenido no haya cambiado: una
+        // falla transitoria no debe sumar otro intento por reutilizar el resultado anterior.
+        let same = prev
+            .as_ref()
+            .filter(|r| r.fingerprint == fingerprint && r.ok);
         let (ok, output, rust_deferred) = match same {
             Some(r) if r.ok && (r.ready || task.pr_number.is_none() || ci) => {
                 // task_check puede haber dejado el PR listo antes del push. La huella
@@ -401,18 +406,26 @@ impl Hub {
             });
         }
 
+        // La misma puerta protege el alta en la cola y la decisión de fallo: un mensaje no
+        // puede colarse entre esta consulta y el registro o cierre del intento.
+        let queue_gate = self.task_message_gate();
+        if self.has_pending_message(bot_id, task.id) {
+            return None;
+        }
         let failures = prev.map(|r| r.failures).unwrap_or(0) + 1;
         let output = self.redact(&devgit::tail(output.trim(), NOTICE_OUTPUT));
         if failures >= max {
             self.dev_loop.forget(task.id);
-            match self.update_task(task.id, |t| t.state = TaskState::Failed) {
+            let failed = match self.update_task(task.id, |t| t.state = TaskState::Failed) {
                 // La issue vuelve a estar libre: fuera `en-curso`.
-                Ok(failed) => self.release_issue_label(&failed),
+                Ok(failed) => failed,
                 Err((_, e)) => {
                     tracing::warn!(task = %task.id, "no se pudo marcar la tarea como fallida: {e}");
                     return None;
                 }
-            }
+            };
+            drop(queue_gate);
+            self.release_issue_label(&failed);
             self.notify_failed(&bot, &task, failures, &output, parent);
             return Some(AfterTurn::Failed { attempts: failures });
         }
@@ -427,6 +440,7 @@ impl Hub {
                 ready: false,
             },
         );
+        drop(queue_gate);
         let next = if task.pr_number.is_some() {
             "task_commit_push (el PR se actualiza solo)"
         } else {
@@ -500,7 +514,22 @@ impl Hub {
 mod tests {
     use super::*;
     use crate::worktrees::tests::Repo;
-    use omabot_proto::Author;
+    use omabot_proto::{Author, Delivery, Reply, Request, SendMode};
+
+    async fn wait_check_event(
+        events: &mut tokio::sync::broadcast::Receiver<super::super::check_queue::CheckEvent>,
+        expected: super::super::check_queue::CheckEvent,
+    ) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if events.recv().await.unwrap() == expected {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("la cola debe emitir la señal de sincronización del test");
+    }
 
     #[tokio::test]
     async fn reactivating_a_failed_task_resets_both_round_counters() {
@@ -665,6 +694,193 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_same_worktree_and_head_share_check_result() {
+        use std::fs;
+
+        let hub = Hub::for_tests_with(|cfg| {
+            cfg.checks.min_mem_mb = Some(0);
+            cfg.checks.pressure = Some(false);
+        });
+        let repo = Repo::new();
+        let (_, task, path) = dev_task(&hub, &repo);
+        fs::create_dir_all(path.join("target")).unwrap();
+        fs::write(
+            path.join(CHECK_SCRIPT),
+            "echo run >> target/check-count; touch target/check-started; while [ ! -f target/release ]; do sleep 0.02; done; echo ok\n",
+        )
+        .unwrap();
+        let mut events = hub.check_queue.subscribe_test_events();
+        let first = tokio::spawn({
+            let hub = hub.clone();
+            let task = task.clone();
+            let path = path.clone();
+            async move {
+                hub.run_task_checks_deduplicated(&task, &path, None, false, Some("head-a".into()))
+                    .await
+            }
+        });
+        wait_check_event(
+            &mut events,
+            super::super::check_queue::CheckEvent::Spawned(task.id),
+        )
+        .await;
+        let second = tokio::spawn({
+            let hub = hub.clone();
+            let task = task.clone();
+            let path = path.clone();
+            async move {
+                hub.run_task_checks_deduplicated(&task, &path, None, false, Some("head-a".into()))
+                    .await
+            }
+        });
+        wait_check_event(
+            &mut events,
+            super::super::check_queue::CheckEvent::WaitingForWorktree(task.id),
+        )
+        .await;
+        fs::write(path.join("target/release"), "").unwrap();
+        assert!(first.await.unwrap().unwrap().unwrap().ok);
+        assert!(second.await.unwrap().unwrap().unwrap().ok);
+        assert_eq!(
+            fs::read_to_string(path.join("target/check-count"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn different_heads_on_one_worktree_run_sequentially() {
+        use std::fs;
+
+        let hub = Hub::for_tests_with(|cfg| {
+            cfg.checks.min_mem_mb = Some(0);
+            cfg.checks.pressure = Some(false);
+        });
+        let repo = Repo::new();
+        let (_, task, path) = dev_task(&hub, &repo);
+        fs::create_dir_all(path.join("target")).unwrap();
+        fs::write(
+            path.join(CHECK_SCRIPT),
+            "mkdir target/check-running || exit 9; touch target/check-started; echo run >> target/check-count; if [ ! -f target/release ]; then while [ ! -f target/release ]; do sleep 0.02; done; fi; rmdir target/check-running; echo ok\n",
+        )
+        .unwrap();
+        let mut events = hub.check_queue.subscribe_test_events();
+        let first = tokio::spawn({
+            let hub = hub.clone();
+            let task = task.clone();
+            let path = path.clone();
+            async move {
+                hub.run_task_checks_deduplicated(&task, &path, None, false, Some("head-a".into()))
+                    .await
+            }
+        });
+        wait_check_event(
+            &mut events,
+            super::super::check_queue::CheckEvent::Spawned(task.id),
+        )
+        .await;
+        let second = tokio::spawn({
+            let hub = hub.clone();
+            let task = task.clone();
+            let path = path.clone();
+            async move {
+                hub.run_task_checks_deduplicated(&task, &path, None, false, Some("head-b".into()))
+                    .await
+            }
+        });
+        wait_check_event(
+            &mut events,
+            super::super::check_queue::CheckEvent::WaitingForWorktree(task.id),
+        )
+        .await;
+        fs::write(path.join("target/release"), "").unwrap();
+        assert!(first.await.unwrap().unwrap().unwrap().ok);
+        assert!(second.await.unwrap().unwrap().unwrap().ok);
+        assert_eq!(
+            fs::read_to_string(path.join("target/check-count"))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+        assert!(!path.join("target/check-running").exists());
+    }
+
+    #[tokio::test]
+    async fn cancellation_while_waiting_for_worktree_lock_returns_immediately() {
+        use std::{fs, time::Duration};
+
+        let hub = Hub::for_tests_with(|cfg| {
+            cfg.checks.min_mem_mb = Some(0);
+            cfg.checks.pressure = Some(false);
+        });
+        let repo = Repo::new();
+        let (bot, task, path) = dev_task(&hub, &repo);
+        fs::create_dir_all(path.join("target")).unwrap();
+        fs::write(
+            path.join(CHECK_SCRIPT),
+            "echo run >> target/check-count; touch target/check-started; while [ ! -f target/release ]; do sleep 0.02; done; echo ok\n",
+        )
+        .unwrap();
+        let mut events = hub.check_queue.subscribe_test_events();
+        let first = tokio::spawn({
+            let hub = hub.clone();
+            let task = task.clone();
+            let path = path.clone();
+            async move {
+                hub.run_task_checks_deduplicated(&task, &path, None, false, Some("head-a".into()))
+                    .await
+            }
+        });
+        wait_check_event(
+            &mut events,
+            super::super::check_queue::CheckEvent::Spawned(task.id),
+        )
+        .await;
+
+        let turn = hub.new_turn(bot.id);
+        let second = tokio::spawn({
+            let hub = hub.clone();
+            let task = task.clone();
+            let path = path.clone();
+            async move {
+                hub.run_task_checks_deduplicated(
+                    &task,
+                    &path,
+                    Some(turn),
+                    false,
+                    Some("head-b".into()),
+                )
+                .await
+            }
+        });
+        wait_check_event(
+            &mut events,
+            super::super::check_queue::CheckEvent::WaitingForWorktree(task.id),
+        )
+        .await;
+        hub.request_cancel(|id, _| id == turn);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), second)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+        fs::write(path.join("target/release"), "").unwrap();
+        assert!(first.await.unwrap().unwrap().unwrap().ok);
+        assert_eq!(
+            fs::read_to_string(path.join("target/check-count"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn selector_failure_is_not_recorded_and_releases_its_queue_slot() {
         use std::fs;
 
@@ -753,7 +969,11 @@ mod tests {
 
     #[tokio::test]
     async fn waiting_longer_than_check_timeout_does_not_count_as_an_attempt() {
-        let hub = Hub::for_tests_with(|cfg| cfg.dev_check_attempts = 2);
+        let hub = Hub::for_tests_with(|cfg| {
+            cfg.dev_check_attempts = 2;
+            cfg.checks.min_mem_mb = Some(0);
+            cfg.checks.pressure = Some(false);
+        });
         let repo = Repo::new();
         let (bot, task, path) = dev_task(&hub, &repo);
         hub.dev_loop.set(
@@ -768,7 +988,9 @@ mod tests {
             },
         );
         std::fs::write(path.join("arreglado.txt"), "verde").unwrap();
-        let slot = hub.check_queue.slots_for_test().await;
+        // La cola admite dos controles por defecto: retén todos los huecos para que esta
+        // prueba mida la espera, con independencia del paralelismo configurado.
+        let slot = hub.check_queue.cleanup_slot().await.unwrap();
         let mut events = hub.events.subscribe();
         let mut round = tokio::spawn({
             let hub = hub.clone();
@@ -1009,6 +1231,110 @@ mod tests {
         );
         // Ya no hay tarea activa: no se vuelve a comprobar.
         assert_eq!(hub.check_after_turn(bot.id).await, None);
+    }
+
+    #[tokio::test]
+    async fn pending_message_does_not_consume_the_last_check_attempt() {
+        let hub = Hub::for_tests();
+        let repo = Repo::new();
+        let (bot, task, wt) = dev_task(&hub, &repo);
+        hub.dev_loop.set(
+            task.id,
+            Record {
+                fingerprint: "anterior".into(),
+                ok: false,
+                rust_deferred: false,
+                output: "falta arreglado.txt".into(),
+                failures: 2,
+                ready: false,
+            },
+        );
+
+        let turn_lock = super::super::lock(&hub.bot_turns)
+            .entry(bot.id)
+            .or_default()
+            .clone();
+        let held_turn = turn_lock.lock_owned().await;
+        let (reply, _) = hub
+            .handle(Request::SendMessage {
+                in_reply_to: None,
+                client_id: None,
+                channel: bot.channel_id.unwrap().to_string(),
+                text: "/write arreglado.txt sí".into(),
+                attachments: vec![],
+                mode: SendMode::Queue,
+                effort: None,
+            })
+            .await;
+        let reply_id = match reply {
+            Reply::MessageAccepted {
+                reply_id,
+                delivery: Delivery::Queued,
+                ..
+            } => reply_id,
+            other => panic!("el mensaje debía quedar en cola: {other:?}"),
+        };
+
+        assert_eq!(hub.check_after_turn(bot.id).await, None);
+        assert_eq!(hub.dev_loop.failures(task.id), 2);
+        assert_eq!(
+            hub.db(|s| s.get_task(task.id)).unwrap().unwrap().state,
+            TaskState::InProgress
+        );
+
+        drop(held_turn);
+        let (_, status) = hub
+            .await_turn(reply_id, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(
+            matches!(status, super::super::TurnStatus::Done { ref text } if text.contains("Escrito arreglado.txt")),
+            "el motor fake debe aplicar la indicación en cola: {status:?}"
+        );
+        assert!(hub.queue_of(bot.id).is_empty());
+        assert_eq!(
+            std::fs::read_to_string(wt.join("arreglado.txt")).unwrap(),
+            "sí\n"
+        );
+        assert!(matches!(
+            hub.check_after_turn(bot.id).await,
+            Some(AfterTurn::Passed { .. } | AfterTurn::Unchanged)
+        ));
+        assert!(hub.checks_green(task.id, &devgit::content_fingerprint(&wt).unwrap()));
+        assert_eq!(hub.dev_loop.failures(task.id), 0);
+    }
+
+    #[tokio::test]
+    async fn transient_red_is_rechecked_without_exhausting_attempts() {
+        let hub = Hub::for_tests();
+        let repo = Repo::new();
+        let (bot, task, wt) = dev_task(&hub, &repo);
+        let marker_dir = tempfile::tempdir().unwrap();
+        let marker = marker_dir.path().join("transient-seen");
+        let marker = marker.display();
+        std::fs::write(
+            wt.join(CHECK_SCRIPT),
+            format!(
+                "if [ ! -f '{marker}' ]; then touch '{marker}'; echo transient >&2; exit 1; fi\necho ok\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            hub.check_after_turn(bot.id).await,
+            Some(AfterTurn::Retry { attempt: 1, max: 3 })
+        );
+        assert_eq!(
+            hub.check_after_turn(bot.id).await,
+            Some(AfterTurn::Passed {
+                readied: None,
+                rust_deferred: false
+            })
+        );
+        assert_eq!(hub.dev_loop.failures(task.id), 0);
+        assert_eq!(
+            hub.db(|s| s.get_task(task.id)).unwrap().unwrap().state,
+            TaskState::InProgress
+        );
     }
 
     #[tokio::test]

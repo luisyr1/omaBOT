@@ -33,7 +33,7 @@ impl fmt::Debug for PersonRef {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Person {
     pub reference: PersonRef,
     pub name: String,
@@ -41,13 +41,35 @@ pub struct Person {
     pub owner: Option<String>,
 }
 
+impl fmt::Debug for Person {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Person")
+            .field("reference", &self.reference)
+            .field("name", &"[oculto]")
+            .field("organization", &"[oculto]")
+            .field("owner", &"[oculto]")
+            .finish()
+    }
+}
+
 /// Semilla ficticia aceptada solo al construir el doble local.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct PersonSeed {
     pub id: String,
     pub name: String,
     pub organization: Option<String>,
     pub owner: Option<String>,
+}
+
+impl fmt::Debug for PersonSeed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PersonSeed")
+            .field("id", &"[oculto]")
+            .field("name", &"[oculto]")
+            .field("organization", &"[oculto]")
+            .field("owner", &"[oculto]")
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -349,6 +371,86 @@ mod tests {
             right.people(&right_selection, &grant),
             Err(Error::InvalidGrant)
         );
+    }
+
+    #[test]
+    fn person_lookup_without_read_permission_has_no_effect_and_debug_is_redacted() {
+        let account = AccountRef::from_local_fixture("CENTINELA-cuenta");
+        let seed = PersonSeed {
+            id: "CENTINELA-referencia".into(),
+            name: "CENTINELA-contenido".into(),
+            organization: Some("CENTINELA-organizacion".into()),
+            owner: Some("CENTINELA-propietario".into()),
+        };
+        let mut double = MemoryPipedrive::new([(account.clone(), seed.clone())]);
+        let selection = double.select_account(&account).unwrap();
+        let approval = Approval::approved();
+        let grant = double
+            .authorize(&selection, Permissions::default(), &approval)
+            .unwrap();
+        let unrestricted_grant = double
+            .authorize(
+                &selection,
+                Permissions {
+                    read_people: true,
+                    authorize_follow_up: false,
+                },
+                &approval,
+            )
+            .unwrap();
+        let reference = double
+            .people(&selection, &unrestricted_grant)
+            .unwrap()
+            .remove(0)
+            .reference;
+
+        assert_eq!(
+            double.person(&selection, &grant, &reference),
+            Err(Error::InvalidGrant)
+        );
+
+        let people = double.people(&selection, &unrestricted_grant).unwrap();
+        for output in [format!("{seed:?}"), format!("{:?}", people)] {
+            for sentinel in [
+                "CENTINELA-referencia",
+                "CENTINELA-contenido",
+                "CENTINELA-organizacion",
+                "CENTINELA-propietario",
+            ] {
+                assert!(
+                    !output.contains(sentinel),
+                    "Debug expuso {sentinel}: {output}"
+                );
+            }
+        }
+        assert_eq!(
+            double
+                .people(&selection, &unrestricted_grant)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        for output in [
+            format!("{account:?}"),
+            format!("{selection:?}"),
+            format!("{grant:?}"),
+            format!("{reference:?}"),
+            format!("{:?}", people),
+        ] {
+            for sentinel in [
+                "CENTINELA-cuenta",
+                "CENTINELA-referencia",
+                "CENTINELA-contenido",
+                "CENTINELA-organizacion",
+                "CENTINELA-propietario",
+            ] {
+                assert!(
+                    !output.contains(sentinel),
+                    "Debug expuso {sentinel}: {output}"
+                );
+            }
+        }
     }
 
     #[test]

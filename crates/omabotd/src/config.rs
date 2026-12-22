@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use omabot_engines::{
     AcpConfig, ClaudeCodeConfig, ENGINE_ACP, ENGINE_CLAUDE, ENGINE_CODEX, ENGINE_CODEX_APP,
-    ENGINE_FAKE, ENGINE_GROK, ENGINE_HERMES, ENGINE_OLLAMA, ENGINE_OPENAI_COMPAT,
+    ENGINE_FAKE, ENGINE_GROK, ENGINE_HERMES, ENGINE_OLLAMA, ENGINE_OPENAI_COMPAT, ENGINE_OPENCODE,
 };
 
 /// Motores que el daemon sabe construir (los de `omabot_engines::build_engine`).
-pub const KNOWN_ENGINES: [&str; 13] = [
+pub const KNOWN_ENGINES: [&str; 14] = [
     ENGINE_FAKE,
     ENGINE_CLAUDE,
     ENGINE_CODEX,
@@ -23,6 +23,7 @@ pub const KNOWN_ENGINES: [&str; 13] = [
     "xai",
     ENGINE_ACP,
     ENGINE_HERMES,
+    ENGINE_OPENCODE,
 ];
 
 /// Dónde guarda el daemon las claves y los tokens.
@@ -481,7 +482,7 @@ impl Default for CheckConfig {
     fn default() -> Self {
         Self {
             where_from_env: None,
-            parallel: 1,
+            parallel: 2,
             parallel_from_env: false,
             jobs: (std::thread::available_parallelism().map_or(1, usize::from) / 2).max(1),
             jobs_from_env: false,
@@ -781,6 +782,11 @@ fn startup_engine_detection_enabled(default_engine: &str, disabled: Option<&str>
 #[cfg(test)]
 mod tests {
     use super::{Duration, InterruptedTasks, NoticeTurns, UsageLimitPolicy};
+
+    #[test]
+    fn task_checks_default_to_two_parallel_runs() {
+        assert_eq!(super::CheckConfig::default().parallel, 2);
+    }
 
     #[test]
     fn startup_engine_detection_skips_fake_and_can_be_disabled() {

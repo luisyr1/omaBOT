@@ -151,6 +151,7 @@ impl Hub {
     pub(crate) fn delete_skill(&self, name: &str) -> Result<(), Failure> {
         let _write = lock(&self.skill_writes);
         self.skills.delete(name).map_err(lib_failure)?;
+        self.dbx(|s| s.forget_pack_skill(name))?;
         let bots = self.dbx(|s| s.remove_skill_everywhere(name))?;
         tracing::info!(skill = %name, bots = bots.len(), "skill borrada");
         self.skills_changed(None);

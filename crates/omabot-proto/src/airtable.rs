@@ -172,7 +172,7 @@ impl fmt::Debug for AirtableProposal {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum AirtableError {
     InvalidSelection,
     MissingPermission(AirtablePermission),
@@ -184,6 +184,24 @@ pub enum AirtableError {
     UnknownConfirmation,
 }
 
+impl fmt::Debug for AirtableError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ColumnOutsideSelection(_) => f.write_str("ColumnOutsideSelection([redactada])"),
+            Self::MissingPermission(permission) => f
+                .debug_tuple("MissingPermission")
+                .field(permission)
+                .finish(),
+            Self::InvalidSelection => f.write_str("InvalidSelection"),
+            Self::InvalidGrant => f.write_str("InvalidGrant"),
+            Self::InvalidPagination => f.write_str("InvalidPagination"),
+            Self::UnknownReference => f.write_str("UnknownReference"),
+            Self::UnknownRow => f.write_str("UnknownRow"),
+            Self::UnknownConfirmation => f.write_str("UnknownConfirmation"),
+        }
+    }
+}
+
 impl fmt::Display for AirtableError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -192,9 +210,7 @@ impl fmt::Display for AirtableError {
             Self::InvalidGrant => f.write_str("grant Airtable inválido o fuera de alcance"),
             Self::InvalidPagination => f.write_str("paginación Airtable inválida"),
             Self::UnknownReference => f.write_str("referencia Airtable fuera del alcance"),
-            Self::ColumnOutsideSelection(column) => {
-                write!(f, "columna fuera de la selección: {column}")
-            }
+            Self::ColumnOutsideSelection(_) => f.write_str("columna fuera de la selección"),
             Self::UnknownRow => f.write_str("fila Airtable inexistente"),
             Self::UnknownConfirmation => f.write_str("confirmación Airtable desconocida"),
         }
@@ -785,10 +801,17 @@ mod tests {
             .unwrap()
             .rows
             .remove(0);
-        let patch = BTreeMap::from([("Privado".into(), AirtablePatch::Set(json!("cambio")))]);
+        let sentinel = "columna-secreta-centinela";
+        let patch = BTreeMap::from([(sentinel.into(), AirtablePatch::Set(json!("cambio")))]);
+        let error = AirtableError::ColumnOutsideSelection(sentinel.into());
+        let rendered = format!("{error:?} {error}");
+        assert!(
+            !rendered.contains(sentinel),
+            "error filtró centinela: {rendered}"
+        );
         assert_eq!(
             store.propose(&grant, &row.reference, &row.version, &patch),
-            Err(AirtableError::ColumnOutsideSelection("Privado".into()))
+            Err(error)
         );
         assert_eq!(
             store.reader().read_page(&grant, 0, 0),

@@ -2,39 +2,80 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use omabot_proto::{Event, Task, TaskId, TaskState};
+#[cfg(test)]
+use tokio::sync::broadcast;
 use tokio::sync::{Semaphore, SemaphorePermit, watch};
 
 use super::{Hub, Published, TurnId, lock};
 use crate::tools::dev::{self, CheckRun};
 
 const RETRY: Duration = Duration::from_secs(1);
+type CachedCheck = (String, Result<CheckRun, String>);
 
 pub(super) struct CheckQueue {
     slots: Semaphore,
     capacity: u32,
     waiting: Mutex<HashMap<TaskId, usize>>,
+    worktree_locks: Mutex<HashMap<std::path::PathBuf, Weak<tokio::sync::Mutex<()>>>>,
+    results: Mutex<HashMap<std::path::PathBuf, CachedCheck>>,
     #[cfg(test)]
     proc_root: std::sync::OnceLock<std::path::PathBuf>,
+    #[cfg(test)]
+    test_events: broadcast::Sender<CheckEvent>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CheckEvent {
+    WaitingForWorktree(TaskId),
+    Spawned(TaskId),
 }
 
 impl CheckQueue {
     pub(super) fn new(parallel: usize) -> Self {
         let capacity = u32::try_from(parallel.clamp(1, Semaphore::MAX_PERMITS)).unwrap_or(u32::MAX);
+        #[cfg(test)]
+        let (test_events, _) = broadcast::channel(16);
         Self {
             slots: Semaphore::new(capacity as usize),
             capacity,
             waiting: Mutex::default(),
+            worktree_locks: Mutex::default(),
+            results: Mutex::default(),
             #[cfg(test)]
             proc_root: Default::default(),
+            #[cfg(test)]
+            test_events,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn subscribe_test_events(&self) -> broadcast::Receiver<CheckEvent> {
+        self.test_events.subscribe()
+    }
+
+    #[cfg(test)]
+    fn test_event(&self, event: CheckEvent) {
+        let _ = self.test_events.send(event);
     }
 
     pub(super) fn parallel(&self) -> usize {
         self.capacity as usize
+    }
+
+    fn worktree_lock(&self, path: &Path) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = lock(&self.worktree_locks);
+        locks.retain(|_, value| value.strong_count() > 0);
+        if let Some(value) = locks.get(path).and_then(Weak::upgrade) {
+            return value;
+        }
+        let value = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(path.to_owned(), Arc::downgrade(&value));
+        value
     }
 
     /// La limpieza no debe coincidir con un control que aún usa el worktree.
@@ -53,11 +94,6 @@ impl CheckQueue {
             return root;
         }
         Path::new("/proc")
-    }
-
-    #[cfg(test)]
-    pub(super) async fn slots_for_test(&self) -> SemaphorePermit<'_> {
-        self.slots.acquire().await.unwrap()
     }
 
     #[cfg(test)]
@@ -115,6 +151,36 @@ impl Drop for Waiting<'_> {
 }
 
 impl Hub {
+    async fn lock_worktree_for_check(
+        &self,
+        task: &Task,
+        path: &Path,
+        turn: Option<TurnId>,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let worktree = self.check_queue.worktree_lock(path);
+        if let Ok(guard) = worktree.clone().try_lock_owned() {
+            return Some(guard);
+        }
+        #[cfg(test)]
+        self.check_queue
+            .test_event(CheckEvent::WaitingForWorktree(task.id));
+        let waiting = Waiting::new(self, task.id, turn);
+        let mut cancel = turn.and_then(|id| self.cancel_signal(id));
+        let cancelled = async {
+            match cancel.as_mut() {
+                Some(rx) => super::cancel_requested(rx).await,
+                None => std::future::pending().await,
+            }
+        };
+        let guard = tokio::select! {
+            biased;
+            () = cancelled => return None,
+            guard = worktree.lock_owned() => guard,
+        };
+        drop(waiting);
+        Some(guard)
+    }
+
     fn change_check_wait(&self, id: TaskId, add: bool) {
         // Comparte el orden de publicación con emit. No se guarda una espera efímera en
         // SQLite ni se registra como progreso de la tarea en la línea de tiempo.
@@ -228,8 +294,37 @@ impl Hub {
         turn: Option<TurnId>,
         ci: bool,
     ) -> Option<Result<CheckRun, String>> {
+        let _guard = self.lock_worktree_for_check(task, path, turn).await?;
         self.run_task_checks_inner(task, path, turn, ci, dev::CHECK_TIMEOUT)
             .await
+    }
+
+    /// Una misma cabecera comparte resultado; cabeceras distintas quedan serializadas por worktree.
+    pub(crate) async fn run_task_checks_deduplicated(
+        &self,
+        task: &Task,
+        path: &Path,
+        turn: Option<TurnId>,
+        ci: bool,
+        fingerprint: Option<String>,
+    ) -> Option<Result<CheckRun, String>> {
+        let _guard = self.lock_worktree_for_check(task, path, turn).await?;
+        if let Some(fingerprint) = fingerprint.as_ref()
+            && let Some((_, result)) = lock(&self.check_queue.results)
+                .get(path)
+                .filter(|(cached, _)| cached == fingerprint)
+        {
+            return Some(result.clone());
+        }
+        let result = self
+            .run_task_checks_inner(task, path, turn, ci, dev::CHECK_TIMEOUT)
+            .await?;
+        if result.is_ok()
+            && let Some(fingerprint) = fingerprint
+        {
+            lock(&self.check_queue.results).insert(path.to_owned(), (fingerprint, result.clone()));
+        }
+        Some(result)
     }
 
     #[cfg(all(test, target_os = "linux"))]
@@ -260,13 +355,22 @@ impl Hub {
             Some(turn) => format!("control-tarea-{}-turno-{turn}", task.id),
             None => format!("control-tarea-{}", task.id),
         };
-        let run = dev::run_checks_with_timeout(
+        let run = dev::run_checks_with_timeout_observed(
             path,
             jobs,
             low_priority,
             Some(&execution_id),
             ci,
             timeout,
+            #[cfg(test)]
+            {
+                let events = self.check_queue.test_events.clone();
+                move || {
+                    let _ = events.send(CheckEvent::Spawned(task.id));
+                }
+            },
+            #[cfg(not(test))]
+            || {},
         );
         let result = if let Some(mut cancel) = turn.and_then(|id| self.cancel_signal(id)) {
             tokio::select! {

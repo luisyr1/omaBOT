@@ -4,7 +4,9 @@
 //! el módulo `omabotd::mattermost`, y los que usan selecciones concedidas, en sus
 //! pruebas unitarias. Aquí queda lo que un consumidor sí puede tocar.
 
-use omabotd::mattermost::{MattermostError, MemoryMattermost, Permissions, PostDraft};
+use omabotd::mattermost::{
+    Cursor, MattermostError, MemoryMattermost, Permissions, PostDraft, PostRef,
+};
 
 #[test]
 fn permissions_are_read_only_values() {
@@ -22,8 +24,15 @@ fn public_debug_output_is_redacted() {
         message: "CENTINELA-texto".into(),
         reply_to: None,
     };
+    let reference = PostRef::from_raw("CENTINELA-id-remoto");
+    let cursor = Cursor::from_raw("CENTINELA-cursor");
     let error = MattermostError::ChannelUnavailable;
-    for output in [format!("{draft:?}"), format!("{error:?}")] {
+    for output in [
+        format!("{draft:?}"),
+        format!("{reference:?}"),
+        format!("{cursor:?}"),
+        format!("{error:?}"),
+    ] {
         assert!(!output.contains("CENTINELA"), "{output}");
     }
     // Sin concesión, el doble no tiene nada que enseñar.

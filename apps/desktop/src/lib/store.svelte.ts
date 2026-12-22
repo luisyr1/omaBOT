@@ -234,6 +234,8 @@ class OmabotStore {
   current = $state('general');
   /** Mensajes por id de canal, en orden. */
   messages = $state<Record<string, UiMessage[]>>({});
+  /** Resultado sintético abierto desde un paquete; solo vive en memoria de esta sesión. */
+  packTrial = $state<{ channel_id: string; pack: string; bot: string; request: string; material: string[]; result: string } | null>(null);
   notice = $state<string | null>(null);
   /** «Reintentar» pedido por aviso de turno sin respuesta (#360): uno por aviso (turn-retry.ts). */
   turnRetries = $state<Record<string, TurnRetry>>({});

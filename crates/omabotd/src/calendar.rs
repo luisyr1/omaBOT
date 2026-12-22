@@ -3,7 +3,10 @@
 //! Este módulo no implementa CalDAV ni analiza iCalendar. `MemoryCalendar` es un doble
 //! determinista para fijar el contrato antes de añadir transporte y autenticación reales.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 /// Instante UTC en segundos desde el epoch. Los rangos son semiabiertos `[start, end)`.
 pub type Instant = i64;
@@ -37,15 +40,25 @@ impl TimeRange {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Calendar {
     pub id: String,
     pub name: String,
     pub time_zone: String,
     pub writable: bool,
 }
+impl fmt::Debug for Calendar {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Calendar")
+            .field("id", &"[redacted]")
+            .field("name", &"[redacted]")
+            .field("time_zone", &"[redacted]")
+            .field("writable", &self.writable)
+            .finish()
+    }
+}
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Event {
     pub uid: String,
     pub calendar_id: String,
@@ -59,14 +72,34 @@ pub struct Event {
     pub exceptions: Vec<OccurrenceException>,
     pub etag: String,
 }
+impl fmt::Debug for Event {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Event")
+            .field("uid", &"[redacted]")
+            .field("calendar_id", &"[redacted]")
+            .field("title", &"[redacted]")
+            .field("range", &"[redacted]")
+            .field("time_zone", &"[redacted]")
+            .field("privacy", &"[redacted]")
+            .field("recurrence", &"[redacted]")
+            .field("exceptions", &"[redacted]")
+            .field("etag", &"[redacted]")
+            .finish()
+    }
+}
 
 /// Snapshot completo de una lectura remota, incluido el caso de UID aún inexistente.
 /// Sus campos privados impiden construir una autorización solo a partir de un ETag.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct EventSnapshot {
     calendar_id: String,
     uid: String,
     event: Option<Event>,
+}
+impl fmt::Debug for EventSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("EventSnapshot([redacted])")
+    }
 }
 
 impl EventSnapshot {
@@ -89,10 +122,15 @@ impl EventSnapshot {
 }
 
 /// Propuesta de escritura ligada al snapshot leído al crearla o conciliar un conflicto.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct CalendarProposal {
     draft: EventDraft,
     expected_snapshot: EventSnapshot,
+}
+impl fmt::Debug for CalendarProposal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CalendarProposal([redacted])")
+    }
 }
 
 impl CalendarProposal {
@@ -106,10 +144,18 @@ impl CalendarProposal {
 }
 
 /// Decisión que la persona toma después de comparar el evento externo con la propuesta.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum ConflictResolution {
     KeepProposal,
     ReplaceProposal(EventDraft),
+}
+impl fmt::Debug for ConflictResolution {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::KeepProposal => f.write_str("KeepProposal"),
+            Self::ReplaceProposal(_) => f.write_str("ReplaceProposal([redacted])"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -138,21 +184,35 @@ pub struct OccurrenceException {
     pub replacement: Option<TimeRange>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct BusyPeriod {
     pub calendar_id: String,
     pub range: TimeRange,
     /// Los títulos y detalles privados nunca se incluyen en una respuesta de disponibilidad.
     pub title: Option<String>,
 }
+impl fmt::Debug for BusyPeriod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BusyPeriod")
+            .field("calendar_id", &"[redacted]")
+            .field("range", &"[redacted]")
+            .field("title", &"[redacted]")
+            .finish()
+    }
+}
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Availability {
     pub busy: Vec<BusyPeriod>,
     pub unknown_calendars: Vec<String>,
 }
+impl fmt::Debug for Availability {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Availability([redacted])")
+    }
+}
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct EventDraft {
     pub calendar_id: String,
     pub uid: String,
@@ -161,6 +221,19 @@ pub struct EventDraft {
     pub time_zone: String,
     pub recurrence: Option<Recurrence>,
     pub target: DraftTarget,
+}
+impl fmt::Debug for EventDraft {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EventDraft")
+            .field("calendar_id", &"[redacted]")
+            .field("uid", &"[redacted]")
+            .field("title", &"[redacted]")
+            .field("range", &"[redacted]")
+            .field("time_zone", &"[redacted]")
+            .field("recurrence", &"[redacted]")
+            .field("target", &"[redacted]")
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -186,7 +259,7 @@ impl WriteAuthorization {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum CalendarError {
     InvalidRange,
     RangeTooWide,
@@ -202,6 +275,27 @@ pub enum CalendarError {
     ConflictNotChanged,
     ConflictRequiresReview,
     ResponseLost,
+}
+impl fmt::Debug for CalendarError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // El tipo de error sí se ve, para poder diagnosticar; el calendario y el etag, no.
+        f.write_str(match self {
+            Self::InvalidRange => "InvalidRange",
+            Self::RangeTooWide => "RangeTooWide",
+            Self::TooManyOccurrences => "TooManyOccurrences",
+            Self::InvalidRecurrence => "InvalidRecurrence",
+            Self::ArithmeticOverflow => "ArithmeticOverflow",
+            Self::UnknownCalendar(_) => "UnknownCalendar([redacted])",
+            Self::InaccessibleCalendar(_) => "InaccessibleCalendar([redacted])",
+            Self::ReadOnlyCalendar(_) => "ReadOnlyCalendar([redacted])",
+            Self::MissingAuthorization => "MissingAuthorization",
+            Self::StaleAuthorization => "StaleAuthorization",
+            Self::PreconditionFailed { .. } => "PreconditionFailed([redacted])",
+            Self::ConflictNotChanged => "ConflictNotChanged",
+            Self::ConflictRequiresReview => "ConflictRequiresReview",
+            Self::ResponseLost => "ResponseLost",
+        })
+    }
 }
 
 /// Lectura y escritura están separadas; proponer un borrador no invoca este trait.
@@ -605,6 +699,40 @@ fn occurrences(event: &Event, query: &TimeRange) -> Result<Vec<TimeRange>, Calen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_redacts_calendar_and_event_sentinels() {
+        let dump = format!(
+            "{:?} {:?}",
+            Calendar {
+                id: "calendar-sentinel".into(),
+                name: "name-sentinel".into(),
+                time_zone: "zone-sentinel".into(),
+                writable: true
+            },
+            Event {
+                uid: "uid-sentinel".into(),
+                calendar_id: "calendar-sentinel".into(),
+                title: "title-sentinel".into(),
+                range: TimeRange { start: 1, end: 2 },
+                time_zone: "zone-sentinel".into(),
+                privacy: Privacy::Private,
+                recurrence: None,
+                exceptions: vec![],
+                etag: "etag-sentinel".into()
+            }
+        );
+        for sentinel in [
+            "calendar-sentinel",
+            "name-sentinel",
+            "zone-sentinel",
+            "uid-sentinel",
+            "title-sentinel",
+            "etag-sentinel",
+        ] {
+            assert!(!dump.contains(sentinel), "leaked {sentinel}: {dump}");
+        }
+    }
 
     fn cal(id: &str, zone: &str, writable: bool) -> Calendar {
         Calendar {

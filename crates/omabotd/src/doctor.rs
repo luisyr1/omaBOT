@@ -123,9 +123,11 @@ pub(crate) fn database_check(current: Option<u32>, latest: u32) -> DoctorCheck {
 
 // ─────────────────────────── Motores ───────────────────────────
 
-/// Motores con binario o servicio local que mira doctor. Hermes y el agente ACP solo salen en
-/// la detección si están instalados o configurados (`OMABOT_ACP_*`).
-pub(crate) const DOCTOR_ENGINES: [&str; 6] = ["claude", "codex", "grok", "ollama", "hermes", "acp"];
+/// Motores con binario o servicio local que mira doctor. Hermes, opencode y el agente ACP solo
+/// salen en la detección si están instalados o configurados (`OMABOT_ACP_*`).
+pub(crate) const DOCTOR_ENGINES: [&str; 7] = [
+    "claude", "codex", "grok", "ollama", "hermes", "opencode", "acp",
+];
 
 /// Bots dormidos esperando a que se reinicie el límite de uso de un motor (#330).
 pub(crate) fn usage_limit_check(engine: &str, bots: &[String]) -> DoctorCheck {

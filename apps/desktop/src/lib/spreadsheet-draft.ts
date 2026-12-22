@@ -14,6 +14,45 @@ export interface SpreadsheetDraft {
   rows: string[][];
   comments: SheetComment[];
   nextId: number;
+  revisions: { id: number; rows: string[][]; label: string }[];
+  nextRevisionId: number;
+}
+
+export interface SheetProposalChange {
+  id: number;
+  row: number;
+  column: number;
+  before: string;
+  after: string;
+  status: 'pending' | 'accepted' | 'rejected' | 'conflict';
+}
+
+export function sheetProposalStatusLabel(status: SheetProposalChange['status']): string {
+  return {
+    pending: 'pendiente',
+    accepted: 'aceptado',
+    rejected: 'rechazado',
+    conflict: 'la celda ha cambiado desde la propuesta: revísala a mano',
+  }[status];
+}
+
+export const SPREADSHEET_HISTORY_LIMIT = 20;
+
+export function sanitizeSpreadsheetRevisions(value: unknown, nextRevisionId: unknown): Pick<SpreadsheetDraft, 'revisions' | 'nextRevisionId'> {
+  const revisions = Array.isArray(value) ? value.filter((item): item is SpreadsheetDraft['revisions'][number] =>
+    Number.isInteger(item?.id) && typeof item?.label === 'string'
+      && Array.isArray(item?.rows) && item.rows.every((row: unknown) => Array.isArray(row) && row.every((cell: unknown) => typeof cell === 'string')))
+    .slice(-SPREADSHEET_HISTORY_LIMIT) : [];
+  const maxId = revisions.reduce((max, revision) => Math.max(max, revision.id), 0);
+  const candidate = Number.isInteger(nextRevisionId) && (nextRevisionId as number) > 0 ? nextRevisionId as number : 1;
+  return { revisions, nextRevisionId: Math.max(candidate, maxId + 1) };
+}
+
+export function persistSpreadsheetDraft(getStorage: () => { setItem(key: string, value: string): void } | undefined, key: string, draft: SpreadsheetDraft): void {
+  try { getStorage()?.setItem(key, JSON.stringify(draft)); }
+  catch {
+    try { getStorage()?.setItem(key, JSON.stringify({ ...draft, revisions: [] })); } catch { /* El borrador sigue disponible en memoria. */ }
+  }
 }
 
 const SHEET_BLOCK = /```(csv|tsv)\s*\r?\n([\s\S]*?)\r?\n```/i;
@@ -118,7 +157,14 @@ function chartParts(rows: string[][], range: string): string {
 
 export function createSpreadsheetDraft(source: string, format: 'csv' | 'tsv'): SpreadsheetDraft {
   const delimiter = format === 'tsv' ? '\t' : ',';
-  return { source, delimiter, rows: parseDelimited(source, delimiter), comments: [], nextId: 1 };
+  return { source, delimiter, rows: parseDelimited(source, delimiter), comments: [], nextId: 1, revisions: [], nextRevisionId: 1 };
+}
+
+export function restoreSpreadsheetRevision(draft: SpreadsheetDraft, revisionId: number): SpreadsheetDraft {
+  const revision = draft.revisions.find((item) => item.id === revisionId);
+  if (!revision) return draft;
+  const revisions = [...draft.revisions, { id: draft.nextRevisionId, rows: draft.rows.map((row) => [...row]), label: 'Estado anterior a la restauración' }].slice(-SPREADSHEET_HISTORY_LIMIT);
+  return { ...draft, rows: revision.rows.map((row) => [...row]), revisions, nextRevisionId: draft.nextRevisionId + 1 };
 }
 
 export function editCell(draft: SpreadsheetDraft, row: number, column: number, value: string): SpreadsheetDraft {
@@ -126,7 +172,61 @@ export function editCell(draft: SpreadsheetDraft, row: number, column: number, v
   if (draft.rows[row][column] === value) return draft;
   const rows = draft.rows.map((items) => [...items]);
   rows[row][column] = value;
-  return { ...draft, rows };
+  const label = `Antes de editar ${spreadsheetCellName(row, column)}`;
+  const revisions = draft.revisions.at(-1)?.label === label ? draft.revisions : [...draft.revisions, { id: draft.nextRevisionId, rows: draft.rows.map((items) => [...items]), label }].slice(-SPREADSHEET_HISTORY_LIMIT);
+  return {
+    ...draft,
+    rows,
+    revisions,
+    nextRevisionId: revisions === draft.revisions ? draft.nextRevisionId : draft.nextRevisionId + 1,
+  };
+}
+
+/** Compara la tabla completa devuelta por el bot, con una decisión independiente por celda. */
+export function spreadsheetProposal(rows: string[][], proposed: string[][]): SheetProposalChange[] {
+  const changes: SheetProposalChange[] = [];
+  for (let row = 0; row < Math.max(rows.length, proposed.length); row += 1) {
+    for (let column = 0; column < Math.max(rows[row]?.length ?? 0, proposed[row]?.length ?? 0); column += 1) {
+      const before = rows[row]?.[column] ?? '';
+      const after = proposed[row]?.[column] ?? '';
+      if (before !== after) changes.push({ id: changes.length + 1, row, column, before, after, status: 'pending' });
+    }
+  }
+  return changes;
+}
+
+/** Lee el bloque solicitado o, para el pegado manual, la tabla completa sin bloque. */
+export function readSpreadsheetProposal(text: string, delimiter: ',' | '\t', requireCodeBlock: boolean, expectedColumns: number, expectedRows: number): string[][] | null {
+  const language = delimiter === '\t' ? 'tsv' : 'csv';
+  const block = new RegExp(`\\x60\\x60\\x60${language}\\s*\\r?\\n([\\s\\S]*?)\\r?\\n\\x60\\x60\\x60`, 'i').exec(text);
+  if (requireCodeBlock && !block) return null;
+  const contents = block?.[1] ?? text;
+  if (!contents.trim()) return null;
+  const rows = parseDelimited(contents, delimiter);
+  if (!block && (expectedColumns < 2 || (expectedRows >= 2 && rows.length < 2) || !contents.includes(delimiter) || rows[0]?.length !== expectedColumns)) return null;
+  return rows.length && rows.some((row) => row.some((cell) => cell.trim())) ? rows : null;
+}
+
+/** Rechazar solo marca la propuesta; aceptar guarda el estado previo para poder restaurarlo. */
+export function decideSheetProposal(draft: SpreadsheetDraft, changes: SheetProposalChange[], id: number, accept: boolean): { draft: SpreadsheetDraft; changes: SheetProposalChange[] } {
+  const change = changes.find((item) => item.id === id);
+  if (!change || change.status !== 'pending') return { draft, changes };
+  if (!accept) return { draft, changes: changes.map((item) => item.id === id ? { ...item, status: 'rejected' } : item) };
+  const current = draft.rows[change.row]?.[change.column] ?? '';
+  if (current !== change.before) return { draft, changes: changes.map((item) => item.id === id ? { ...item, status: 'conflict' } : item) };
+  const rows = draft.rows.map((row) => [...row]);
+  while (rows.length <= change.row) rows.push([]);
+  while (rows[change.row].length <= change.column) rows[change.row].push('');
+  rows[change.row][change.column] = change.after;
+  const label = `Antes de aceptar propuesta en ${spreadsheetCellName(change.row, change.column)}`;
+  const next = { ...draft, rows, revisions: [...draft.revisions, { id: draft.nextRevisionId, rows: draft.rows.map((row) => [...row]), label }].slice(-SPREADSHEET_HISTORY_LIMIT), nextRevisionId: draft.nextRevisionId + 1 };
+  return { draft: next, changes: changes.map((item) => item.id === id ? { ...item, status: 'accepted' } : item) };
+}
+
+export function spreadsheetCellName(row: number, column: number): string {
+  let name = '';
+  for (let value = column + 1; value; value = Math.floor((value - 1) / 26)) name = String.fromCharCode(65 + (value - 1) % 26) + name;
+  return `${name}${row + 1}`;
 }
 
 export function addSheetComment(draft: SpreadsheetDraft, range: string, note: string): SpreadsheetDraft {

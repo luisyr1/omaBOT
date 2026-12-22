@@ -1,6 +1,7 @@
 <script lang="ts">
   import { mount, unmount } from 'svelte';
   import Chat from '../../src/lib/Chat.svelte';
+  import ExamplePacks from '../../src/lib/ExamplePacks.svelte';
   import { api } from '../../src/lib/api';
   import { store } from '../../src/lib/store.svelte';
   import type { Attachment, Bot, Dispatch } from '../../src/lib/types';
@@ -46,6 +47,7 @@
   };
 
   let chat: ReturnType<typeof mount> | null = null;
+  mount(ExamplePacks, { target: document.getElementById('packs')! });
   const mountChat = () => {
     if (!chat) chat = mount(Chat, { target: document.getElementById('app')! });
   };
@@ -124,6 +126,7 @@
       setChatView() { store.view = { kind: 'chat' }; },
       view() { return store.view; },
       current() { return store.current; },
+      trialChannel() { return store.packTrial?.channel_id; },
       addReadyFile() {
         store.drafts = {
           ...store.drafts,

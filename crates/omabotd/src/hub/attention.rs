@@ -261,6 +261,15 @@ impl Hub {
         }
     }
 
+    /// Preguntas que se hicieron desde el intento `dispatch` (según su vínculo en memoria).
+    pub(super) fn questions_of_dispatch(&self, dispatch: DispatchId) -> Vec<QuestionId> {
+        lock(&self.attention.work)
+            .iter()
+            .filter(|(_, (d, _))| *d == dispatch)
+            .map(|(q, _)| *q)
+            .collect()
+    }
+
     /// Tarea a la que la bandeja puede atribuir la pregunta: la de su vínculo, mientras ese
     /// mismo intento siga abierto y en marcha. Un vínculo que ya no vale se borra.
     fn linked_task(

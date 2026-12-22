@@ -37,9 +37,46 @@ test('SpreadsheetDraft: edita, comenta, recupera y envía al canal actual; fórm
     const execute = (script: string) => command('POST', '/execute/sync', { script, args: [] });
     const find = async (selector: string) => (await command('POST', '/element', { using: 'css selector', value: selector }))[ELEMENT] as string;
     const key = async (value: string) => command('POST', '/actions', { actions: [{ type: 'key', id: 'keyboard', actions: [{ type: 'keyDown', value }, { type: 'keyUp', value }] }] });
+    await command('POST', '/url', { url: `http://127.0.0.1:${appPort}/tests/fixtures/spreadsheet-draft.html?two-columns` });
+    await until(() => execute('return !!document.querySelector("#cell-1-1")'));
+
+    await execute("const proposal=document.querySelector('#sheet-proposal'); proposal.value='No, lo tengo'; proposal.dispatchEvent(new Event('input',{bubbles:true})); [...document.querySelectorAll('button')].find((button)=>button.textContent.trim()==='Revisar propuesta').click()");
+    assert.equal(await execute('return document.querySelector("#sheet-proposal").value'), 'No, lo tengo', 'la frase exacta se conserva con una hoja de dos columnas y dos filas');
+    assert.match(await execute('return document.body.textContent'), /No se pudo leer una tabla con 2 columnas/);
+    assert.equal(await execute('return document.querySelectorAll("[aria-label=\\"Cambios propuestos por celda\\"] li").length'), 0, 'la frase exacta no crea propuestas');
+
     await command('POST', '/url', { url: `http://127.0.0.1:${appPort}/tests/fixtures/spreadsheet-draft.html` });
     await until(() => execute('return !!document.querySelector("#cell-1-2")'));
 
+    await execute("const proposal=document.querySelector('#sheet-proposal'); proposal.value='No, lo tengo, gracias'; proposal.dispatchEvent(new Event('input',{bubbles:true})); [...document.querySelectorAll('button')].find((button)=>button.textContent.trim()==='Revisar propuesta').click()");
+    assert.equal(await execute('return document.querySelector("#sheet-proposal").value'), 'No, lo tengo, gracias', 'la frase con coma se conserva para poder revisarla');
+    assert.match(await execute('return document.body.textContent'), /No se pudo leer una tabla con 3 columnas/);
+    assert.equal(await execute('return document.querySelectorAll("[aria-label=\\"Cambios propuestos por celda\\"] li").length'), 0, 'el texto ilegible no crea propuestas');
+    await execute("const proposal=document.querySelector('#sheet-proposal'); proposal.value='```csv\\nProducto,Coste,Total\\nServicio,12,=B2*2\\n```'; proposal.dispatchEvent(new Event('input',{bubbles:true})); [...document.querySelectorAll('button')].find((button)=>button.textContent.trim()==='Revisar propuesta').click()");
+    await until(() => execute('return document.querySelectorAll("[aria-label=\\\"Cambios propuestos por celda\\\"] li").length === 2'));
+    assert.equal(await execute('return document.activeElement.matches("[data-proposal-action]")'), true, 'tras pegar y revisar la tabla, el foco pasa a la primera decisión');
+    const descriptions = await execute('return [...document.querySelectorAll("[aria-label=\\\"Cambios propuestos por celda\\\"] button")].map(button=>document.getElementById(button.getAttribute("aria-describedby"))?.textContent.trim())');
+    assert.deepEqual(descriptions, ['A1, «Concepto» → «Producto»', 'A1, «Concepto» → «Producto»', 'B2, «10» → «12»', 'B2, «10» → «12»'], 'cada aceptar o rechazar anuncia su celda y sus valores');
+    // Con teclado: Tab lleva de «Aceptar» a «Rechazar» en A1; al decidir, el foco pasa a B2.
+    await key('\uE004');
+    assert.equal(await execute('return document.activeElement.textContent.trim()'), 'Rechazar');
+    await key('\uE007');
+    await until(() => execute('return document.querySelectorAll("[data-proposal-action]").length === 1 && document.activeElement.matches("[data-proposal-action]")'));
+    assert.match(await execute('return document.getElementById(document.activeElement.getAttribute("aria-describedby")).textContent'), /B2/, 'tras decidir, el foco pasa a la siguiente propuesta');
+    await key('\uE007');
+    await until(() => execute('return document.querySelector("#cell-1-1")?.value === "12"'));
+    assert.equal(await execute('return document.activeElement.id'), 'cell-1-1', 'tras la última decisión, el foco vuelve a su celda');
+    assert.equal(await execute('return document.querySelector("#cell-0-0")?.value'), 'Concepto', 'rechazar conserva la celda original');
+    assert.equal(await execute('return window.__spreadsheetDraftTest.calls.length'), 0, 'decidir cambios no envía mensajes');
+    await execute("[...document.querySelectorAll('button')].find((button)=>button.textContent.trim()==='Restaurar revisión').click()");
+    await until(() => execute('return document.querySelector("#cell-1-1")?.value === "10"'));
+    assert.equal(await execute('return document.activeElement.id'), 'cell-1-1', 'al restaurar, el foco vuelve a la última celda trabajada');
+
+    await execute("const cell=document.querySelector('#cell-1-2'); cell.value='=B2*3'; cell.dispatchEvent(new Event('input',{bubbles:true}))");
+    await until(() => execute('return document.body.textContent.includes("Historial local")'));
+    await execute("[...document.querySelectorAll('button')].find((button)=>button.textContent.trim()==='Restaurar revisión').click()");
+    await until(() => execute('return document.querySelector("#cell-1-2")?.value === "=B2*2"'));
+    assert.equal(await execute('return window.__spreadsheetDraftTest.calls.length'), 0, 'restaurar una revisión no envía nada');
     await execute("const cell=document.querySelector('#cell-1-2'); cell.value='=B2*3'; cell.dispatchEvent(new Event('input',{bubbles:true}))");
     await execute("document.querySelector('#sheet-range').value='C2'; document.querySelector('#sheet-range').dispatchEvent(new Event('input',{bubbles:true}))");
     const note = await find('#sheet-note');
@@ -81,6 +118,8 @@ test('SpreadsheetDraft: edita, comenta, recupera y envía al canal actual; fórm
     const defaultXml = readStoredZip(Uint8Array.from(defaultBytes)).get('xl/worksheets/sheet1.xml')!;
     assert.match(defaultXml, /<c r="C2" t="inlineStr"><is><t xml:space="preserve">=B2\*3<\/t>/, 'por defecto el prefijo igual sigue siendo texto inerte');
 
+    await until(() => execute('return !document.querySelector("button.primary")?.disabled'));
+    await execute('document.querySelector("button.primary").scrollIntoView({ block: "center" })');
     const send = await find('button.primary');
     await command('POST', `/element/${send}/click`, {});
     await until(() => execute('return window.__spreadsheetDraftTest.calls.length === 1'));

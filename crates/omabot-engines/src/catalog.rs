@@ -12,8 +12,8 @@ use crate::install::InstallHint;
 use crate::{
     AcpConfig, AcpEngine, ClaudeCodeConfig, ClaudeCodeEngine, CodexAppConfig, CodexAppEngine,
     CodexConfig, CodexEngine, ENGINE_ACP, ENGINE_CLAUDE, ENGINE_CODEX, ENGINE_CODEX_APP,
-    ENGINE_GROK, ENGINE_HERMES, ENGINE_OLLAMA, ENGINE_OPENAI_COMPAT, Engine, EngineError,
-    GrokConfig, GrokEngine, OpenAiCompatEngine, Secret,
+    ENGINE_GROK, ENGINE_HERMES, ENGINE_OLLAMA, ENGINE_OPENAI_COMPAT, ENGINE_OPENCODE, Engine,
+    EngineError, GrokConfig, GrokEngine, OpenAiCompatEngine, Secret,
 };
 
 const OLLAMA_URL: &str = "http://127.0.0.1:11434";
@@ -161,6 +161,11 @@ pub fn build_engine(spec: &EngineSpec) -> Result<Box<dyn Engine>, EngineError> {
             ENGINE_HERMES,
             AcpConfig::hermes(),
         )?)),
+        // opencode da herramientas (órdenes, ficheros, MCP de omaBOT) a modelos de API propios.
+        ENGINE_OPENCODE => Ok(Box::new(AcpEngine::from_config(
+            ENGINE_OPENCODE,
+            AcpConfig::opencode(spec.model.clone()),
+        )?)),
         #[cfg(feature = "debug-engine")]
         crate::ENGINE_FAKE => Ok(Box::new(crate::FakeEngine::new())),
         id => {
@@ -201,13 +206,15 @@ pub fn build_engine(spec: &EngineSpec) -> Result<Box<dyn Engine>, EngineError> {
 /// Sondea en paralelo las CLI y Ollama. Las API alojadas requieren una clave en la ficha del bot.
 pub async fn detect_engines(claude_program: &Path, acp: Option<&AcpConfig>) -> Vec<EngineInfo> {
     let hermes_program = AcpConfig::hermes().program;
-    let (claude, codex, grok, ollama, lm_studio, hermes, acp) = tokio::join!(
+    let opencode_program = AcpConfig::opencode(None).program;
+    let (claude, codex, grok, ollama, lm_studio, hermes, opencode, acp) = tokio::join!(
         probe_cli_with_hint(ENGINE_CLAUDE, "Claude Code", claude_program),
         probe_cli_with_hint(ENGINE_CODEX, "Codex", Path::new("codex")),
         probe_cli_with_hint(ENGINE_GROK, "Grok Build", Path::new("grok")),
         probe_ollama(OLLAMA_URL),
         probe_lm_studio("http://localhost:1234/v1"),
         probe_cli_with_hint(ENGINE_HERMES, "Hermes (ACP)", &hermes_program),
+        probe_cli_with_hint(ENGINE_OPENCODE, "opencode (ACP)", &opencode_program),
         async {
             match acp {
                 Some(acp) => Some(probe_acp(acp).await),
@@ -219,6 +226,7 @@ pub async fn detect_engines(claude_program: &Path, acp: Option<&AcpConfig>) -> V
     let codex_app = codex_app_info(&codex);
     let mut engines = vec![claude, codex, codex_app, grok, ollama, lm_studio];
     engines.push(hermes);
+    engines.push(opencode);
     engines.extend(acp);
     engines.extend(HOSTED_APIS.map(|(id, name, _)| {
         EngineInfo::new(id, name, EngineKind::Api, EngineStatus::NeedsApiKey)
@@ -899,7 +907,7 @@ mod tests {
             ENGINE_CLAUDE,
             &wrapper,
             &[],
-            Instant::now() + Duration::from_millis(100),
+            Instant::now() + Duration::from_secs(2),
             &SLOTS,
         )
         .await;

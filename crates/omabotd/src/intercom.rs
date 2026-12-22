@@ -55,6 +55,33 @@ use std::sync::{Arc, Mutex};
 
 static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+    #[test]
+    fn debug_redacts_conversation_content() {
+        let value = Conversation {
+            reference: ConversationRef::new("ref-sentinel").unwrap(),
+            subject: "subject-sentinel".into(),
+            messages: vec![Message {
+                author: "author-sentinel".into(),
+                kind: MessageKind::Customer,
+                body: "body-sentinel".into(),
+                ordinal: 1,
+            }],
+        };
+        let dump = format!("{value:?}");
+        for sentinel in [
+            "ref-sentinel",
+            "subject-sentinel",
+            "author-sentinel",
+            "body-sentinel",
+        ] {
+            assert!(!dump.contains(sentinel), "leaked {sentinel}: {dump}");
+        }
+    }
+}
+
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 pub struct AccountId(String);
 
@@ -122,19 +149,38 @@ impl fmt::Debug for IntercomGrant {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Conversation {
     pub reference: ConversationRef,
     pub subject: String,
     pub messages: Vec<Message>,
 }
+impl fmt::Debug for Conversation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Conversation")
+            .field("reference", &"[redacted]")
+            .field("subject", &"[redacted]")
+            .field("messages", &"[redacted]")
+            .finish()
+    }
+}
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Message {
     pub author: String,
     pub kind: MessageKind,
     pub body: String,
     pub ordinal: u64,
+}
+impl fmt::Debug for Message {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Message")
+            .field("author", &"[redacted]")
+            .field("kind", &self.kind)
+            .field("body", &"[redacted]")
+            .field("ordinal", &"[redacted]")
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

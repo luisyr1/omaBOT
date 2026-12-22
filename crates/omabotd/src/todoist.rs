@@ -1,24 +1,60 @@
 //! Contrato local para modelar tareas Todoist antes de integrar un servicio real.
 //!
 //! `MemoryTodoist` es un doble determinista: no usa red, cuentas ni credenciales.
+//!
+//! La selección se construye dentro del crate y la aprobación del borrador solo la
+//! puede emitir código de confianza del crate. El contrato sigue siendo un doble local;
+//! no implementa autenticación ni una política de permisos por usuario. El doble
+//! tampoco revalida concesiones ni su ámbito por instancia en cada operación: esa
+//! garantía queda pendiente de un rediseño separado.
+//!
+//! Un consumidor externo no puede construir una selección:
+//!
+//! ```compile_fail
+//! use omabotd::todoist::ProjectSelection;
+//! let _ = ProjectSelection::new(["proyecto"]);
+//! ```
+//!
+//! Tampoco puede autoemitir una aprobación:
+//!
+//! ```compile_fail
+//! use omabotd::todoist::{CreateAuthorization, TaskDraft};
+//! fn approve(draft: &TaskDraft) {
+//!     let _ = CreateAuthorization::approve(draft, true);
+//! }
+//! ```
+//!
+//! Tampoco puede construir la autorización opaca:
+//!
+//! ```compile_fail
+//! use omabotd::todoist::CreateAuthorization;
+//! let _ = CreateAuthorization { draft: todo!() };
+//! ```
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Project {
     pub id: String,
     pub name: String,
     pub shared_with: Vec<String>,
 }
+impl fmt::Debug for Project {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Project([oculto])")
+    }
+}
 
 /// Ámbito elegido explícitamente para enumerar proyectos y crear tareas.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Default, Eq, PartialEq)]
 pub struct ProjectSelection {
     ids: BTreeSet<String>,
 }
 
 impl ProjectSelection {
-    pub fn new(ids: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(ids: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self {
             ids: ids.into_iter().map(Into::into).collect(),
         }
@@ -29,13 +65,24 @@ impl ProjectSelection {
     }
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+impl fmt::Debug for ProjectSelection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ProjectSelection([oculta])")
+    }
+}
+
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 pub struct SourceKey {
     pub origin: String,
     pub remote_id: String,
 }
+impl fmt::Debug for SourceKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SourceKey([oculta])")
+    }
+}
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Due {
     /// Texto semántico original (fecha o fecha y hora), sin normalizarlo ni perder precisión.
     pub value: String,
@@ -44,13 +91,23 @@ pub struct Due {
     pub recurrence: Option<String>,
     pub recurrence_reproducible: bool,
 }
+impl fmt::Debug for Due {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Due([oculta])")
+    }
+}
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct TaskDraft {
     pub source: SourceKey,
     pub title: String,
     pub project_id: String,
     pub due: Option<Due>,
+}
+impl fmt::Debug for TaskDraft {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TaskDraft([oculta])")
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -60,11 +117,16 @@ pub enum TaskState {
     Unknown,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Task {
     pub id: String,
     pub draft: TaskDraft,
     pub state: TaskState,
+}
+impl fmt::Debug for Task {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Task([oculta])")
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -79,7 +141,7 @@ pub enum DraftState {
     PendingUnreproducibleRecurrence,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum TodoistError {
     ReadDenied,
     CreateDenied,
@@ -90,18 +152,29 @@ pub enum TodoistError {
     MissingAuthorization,
     ResponseLost,
 }
+impl fmt::Debug for TodoistError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TodoistError([oculto])")
+    }
+}
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct CreateAuthorization {
     draft: TaskDraft,
 }
 
 impl CreateAuthorization {
     /// Autoriza solo tras una decisión explícita, ligada al borrador íntegro aprobado.
-    pub fn approve(draft: &TaskDraft, explicit: bool) -> Option<Self> {
+    #[cfg(test)]
+    pub(crate) fn approve(draft: &TaskDraft, explicit: bool) -> Option<Self> {
         explicit.then(|| Self {
             draft: draft.clone(),
         })
+    }
+}
+impl fmt::Debug for CreateAuthorization {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CreateAuthorization([oculta])")
     }
 }
 
@@ -132,6 +205,12 @@ pub struct MemoryTodoist {
     permissions: Permissions,
     fault: CreateFault,
     next_id: u64,
+}
+
+impl fmt::Debug for MemoryTodoist {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MemoryTodoist([oculto])")
+    }
 }
 
 impl MemoryTodoist {
@@ -517,5 +596,99 @@ mod tests {
             store.projects_named("Trabajo", &all_projects()),
             Err(TodoistError::ReadDenied)
         );
+    }
+
+    #[test]
+    fn debug_redacts_todoist_names_and_content() {
+        let project = Project {
+            id: "SENTINEL_PROJECT_ID".into(),
+            name: "SENTINEL_PROJECT_NAME".into(),
+            shared_with: vec!["SENTINEL_PERSON".into()],
+        };
+        let selection = ProjectSelection::new(["SENTINEL_PROJECT_ID"]);
+        let task_draft = TaskDraft {
+            source: SourceKey {
+                origin: "SENTINEL_ORIGIN".into(),
+                remote_id: "SENTINEL_REMOTE_ID".into(),
+            },
+            title: "SENTINEL_TASK_TITLE".into(),
+            project_id: "SENTINEL_PROJECT_ID".into(),
+            due: Some(Due {
+                value: "SENTINEL_DUE_VALUE".into(),
+                time_zone: Some("SENTINEL_TIME_ZONE".into()),
+                recurrence: Some("SENTINEL_RECURRENCE".into()),
+                recurrence_reproducible: true,
+            }),
+        };
+        let task = Task {
+            id: "SENTINEL_TASK_ID".into(),
+            draft: task_draft.clone(),
+            state: TaskState::Active,
+        };
+        let authorization = CreateAuthorization::approve(&task_draft, true).unwrap();
+        let error = TodoistError::UnknownProject("SENTINEL_ERROR_PROJECT".into());
+        let mut store = MemoryTodoist::new(
+            [project.clone()],
+            Permissions {
+                read: true,
+                create: true,
+            },
+        );
+        store.tasks.insert(task_draft.source.clone(), task.clone());
+
+        let values = [
+            ("Project", format!("{project:?}"), format!("{project:#?}")),
+            (
+                "ProjectSelection",
+                format!("{selection:?}"),
+                format!("{selection:#?}"),
+            ),
+            (
+                "SourceKey",
+                format!("{:?}", task_draft.source),
+                format!("{:#?}", task_draft.source),
+            ),
+            (
+                "Due",
+                format!("{:?}", task_draft.due),
+                format!("{:#?}", task_draft.due),
+            ),
+            (
+                "TaskDraft",
+                format!("{task_draft:?}"),
+                format!("{task_draft:#?}"),
+            ),
+            ("Task", format!("{task:?}"), format!("{task:#?}")),
+            (
+                "CreateAuthorization",
+                format!("{authorization:?}"),
+                format!("{authorization:#?}"),
+            ),
+            ("TodoistError", format!("{error:?}"), format!("{error:#?}")),
+            ("MemoryTodoist", format!("{store:?}"), format!("{store:#?}")),
+        ];
+        let secrets = [
+            "SENTINEL_PROJECT_ID",
+            "SENTINEL_PROJECT_NAME",
+            "SENTINEL_PERSON",
+            "SENTINEL_ORIGIN",
+            "SENTINEL_REMOTE_ID",
+            "SENTINEL_TASK_TITLE",
+            "SENTINEL_DUE_VALUE",
+            "SENTINEL_TIME_ZONE",
+            "SENTINEL_RECURRENCE",
+            "SENTINEL_TASK_ID",
+            "SENTINEL_ERROR_PROJECT",
+        ];
+        for (type_name, compact, pretty) in values {
+            for (format_name, output) in [("Debug", compact), ("Debug alternativo", pretty)] {
+                for secret in secrets {
+                    assert!(
+                        !output.contains(secret),
+                        "{type_name} {format_name} filtró {secret}"
+                    );
+                }
+            }
+        }
     }
 }

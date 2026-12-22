@@ -175,6 +175,83 @@ pub struct TemplateCopies {
     pub bots: Vec<(Bot, Channel)>,
     pub routines: Vec<Routine>,
     pub team: Option<Channel>,
+    pub install_id: Option<String>,
+}
+
+/// Huella de los campos de un elemento instalado por un paquete. Cada campo va precedido de
+/// su longitud, para que dos repartos distintos del mismo texto no coincidan.
+fn pack_hash(fields: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for field in fields {
+        hash.update((field.len() as u64).to_le_bytes());
+        hash.update(field.as_bytes());
+    }
+    format!("{:x}", hash.finalize())
+}
+
+/// Huella de lo que una persona puede editar en un bot. Si cambia tras la instalación, el bot
+/// se considera editado y una retirada del paquete lo conserva.
+pub fn pack_bot_hash(bot: &Bot) -> String {
+    let mascot = serde_json::to_string(&bot.mascot).unwrap_or_default();
+    // Como JSON, para distinguir «sin plantilla» de una plantilla vacía.
+    let template = serde_json::to_string(&bot.template).unwrap_or_default();
+    let mut fields = vec![
+        bot.name.as_str(),
+        bot.soul.as_deref().unwrap_or_default(),
+        bot.instructions.as_deref().unwrap_or_default(),
+        bot.engine.as_str(),
+        bot.model.as_deref().unwrap_or_default(),
+        bot.effort.as_deref().unwrap_or_default(),
+        bot.workdir.as_deref().unwrap_or_default(),
+        mascot.as_str(),
+        template.as_str(),
+        if bot.is_front { "principal" } else { "" },
+        if bot.personal_config { "personal" } else { "" },
+    ];
+    fields.extend(bot.capabilities.iter().map(String::as_str));
+    pack_hash(&fields)
+}
+
+/// Huella de lo editable en un canal. Sin sus miembros: retirar un bot los cambia solo.
+pub fn pack_channel_hash(channel: &Channel) -> String {
+    let reply_mode = serde_json::to_string(&channel.reply_mode).unwrap_or_default();
+    let max_replies = serde_json::to_string(&channel.max_bot_replies).unwrap_or_default();
+    pack_hash(&[
+        &channel.name,
+        channel.description.as_deref().unwrap_or_default(),
+        channel.workdir.as_deref().unwrap_or_default(),
+        &reply_mode,
+        &max_replies,
+        if channel.archived { "archivado" } else { "" },
+    ])
+}
+
+pub fn pack_skill_hash(name: &str, description: &str, body: &str) -> String {
+    pack_hash(&[name, description, body])
+}
+
+/// Elemento creado por la instalación de un paquete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackItem {
+    pub kind: String,
+    pub reference: String,
+    pub installed_hash: String,
+}
+
+/// Motivo por el que un recurso registrado no se puede retirar automáticamente.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackItemRetention {
+    Missing,
+    Edited,
+    Shared,
+}
+
+/// Resultado de evaluar un recurso instalado contra su estado actual.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackRemovalItem {
+    pub item: PackItem,
+    pub retention: Option<PackItemRetention>,
 }
 
 pub struct Store {
@@ -420,15 +497,43 @@ impl Store {
         &self,
         bots: Vec<(BotSpec, Vec<Routine>, Vec<PermissionRule>)>,
         team: Option<&str>,
+        origin: Option<&omabot_proto::sharing::PackOrigin>,
+        content_hash: &str,
     ) -> Result<TemplateCopies> {
         let tx = self.conn.unchecked_transaction()?;
+        let install_id = if let Some(origin) = origin {
+            let id = uuid::Uuid::now_v7().to_string();
+            tx.execute(
+                "INSERT INTO pack_installs (id, pack, version, content_hash, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![id, origin.pack, origin.version, content_hash, now_ms()],
+            )?;
+            Some(id)
+        } else {
+            None
+        };
         let mut copies = TemplateCopies {
             bots: Vec::new(),
             routines: Vec::new(),
             team: None,
+            install_id: None,
         };
         for (spec, routines, rules) in bots {
             let (bot, channel) = self.insert_bot_with_channel(&spec)?;
+            if let Some(install_id) = &install_id {
+                for (kind, reference, installed_hash) in [
+                    ("bot", bot.id.to_string(), pack_bot_hash(&bot)),
+                    (
+                        "channel",
+                        channel.id.to_string(),
+                        pack_channel_hash(&channel),
+                    ),
+                ] {
+                    tx.execute(
+                        "INSERT INTO pack_items (install_id, kind, ref, installed_hash) VALUES (?1, ?2, ?3, ?4)",
+                        rusqlite::params![install_id, kind, reference, installed_hash],
+                    )?;
+                }
+            }
             if !rules.is_empty() {
                 self.set_bot_permissions(bot.id, &rules)?;
             }
@@ -443,9 +548,164 @@ impl Store {
             let mut fields = ChannelFields::new(name);
             fields.members = copies.bots.iter().map(|(bot, _)| bot.id).collect();
             copies.team = Some(self.create_team_channel(&fields)?);
+            if let (Some(install_id), Some(channel)) = (&install_id, &copies.team) {
+                tx.execute(
+                    "INSERT INTO pack_items (install_id, kind, ref, installed_hash) VALUES (?1, 'channel', ?2, ?3)",
+                    rusqlite::params![install_id, channel.id.to_string(), pack_channel_hash(channel)],
+                )?;
+            }
         }
+        copies.install_id = install_id;
         tx.commit()?;
         Ok(copies)
+    }
+
+    /// Lo que creó la instalación de un paquete y sigue existiendo, por tipo y referencia.
+    /// Vacío si el paquete no se instaló con procedencia.
+    pub fn pack_items(&self, pack: &str) -> Result<Vec<PackItem>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT i.kind, i.ref, i.installed_hash FROM pack_items i
+             JOIN pack_installs p ON p.id = i.install_id
+             WHERE p.pack = ?1 ORDER BY i.kind, i.ref",
+        )?;
+        let rows = stmt.query_map([pack], |r| {
+            Ok(PackItem {
+                kind: r.get(0)?,
+                reference: r.get(1)?,
+                installed_hash: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Si el paquete tiene al menos una instalación con procedencia registrada.
+    pub fn pack_is_installed(&self, pack: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pack_installs WHERE pack = ?1)",
+            [pack],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Evalúa los recursos de un paquete sin borrarlos. `current_hashes` solo debe incluir
+    /// recursos que existen y sobre los que el daemon pudo calcular la huella actual.
+    pub fn preview_pack_removal(
+        &self,
+        pack: &str,
+        current_hashes: &[(String, String, String)],
+    ) -> Result<Vec<PackRemovalItem>> {
+        let items = self.pack_items(pack)?;
+        let package_bots = items
+            .iter()
+            .filter(|owned| owned.kind == "bot")
+            .map(|owned| owned.reference.clone())
+            .collect::<std::collections::HashSet<_>>();
+        let mut stmt = self.conn.prepare(
+            "SELECT EXISTS(
+                SELECT 1 FROM pack_items other
+                JOIN pack_installs p ON p.id = other.install_id
+                WHERE other.kind = ?2 AND other.ref = ?3 AND p.pack != ?1
+             )",
+        )?;
+        let mut skill_users = self.conn.prepare(
+            "SELECT EXISTS(
+                SELECT 1 FROM bot_skills s
+                WHERE s.skill = ?2 AND s.bot_id NOT IN (
+                    SELECT i.ref FROM pack_items i
+                    JOIN pack_installs p ON p.id = i.install_id
+                    WHERE p.pack = ?1 AND i.kind = 'bot'
+                )
+             )",
+        )?;
+        let mut channel_members = self
+            .conn
+            .prepare("SELECT members, bot_id FROM channels WHERE id = ?1")?;
+        items
+            .into_iter()
+            .map(|item| {
+                let current = current_hashes.iter().find(|(kind, reference, _)| {
+                    kind == &item.kind && reference == &item.reference
+                });
+                let Some((_, _, hash)) = current else {
+                    return Ok(PackRemovalItem {
+                        item,
+                        retention: Some(PackItemRetention::Missing),
+                    });
+                };
+                let package_shared: bool = stmt.query_row(
+                    rusqlite::params![pack, item.kind, item.reference],
+                    |row| row.get(0),
+                )?;
+                let used_outside: bool = match item.kind.as_str() {
+                    "skill" => skill_users.query_row(
+                        rusqlite::params![pack, item.reference],
+                        |row| row.get(0),
+                    )?,
+                    "channel" => {
+                        if let Some((members, bot_id)) = channel_members
+                            .query_row([&item.reference], |row| {
+                                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                            })
+                            .optional()?
+                        {
+                            if let Some(bot_id) = bot_id {
+                                !package_bots.contains(&bot_id)
+                            } else {
+                                let members: Vec<String> = serde_json::from_str(&members)?;
+                                if members.is_empty() {
+                                    let outside: i64 = self.conn.query_row(
+                                        "SELECT COUNT(*) FROM bots WHERE deleted_at_ms IS NULL AND id NOT IN (
+                                            SELECT i.ref FROM pack_items i JOIN pack_installs p ON p.id = i.install_id
+                                            WHERE p.pack = ?1 AND i.kind = 'bot'
+                                        )",
+                                        [pack],
+                                        |row| row.get(0),
+                                    )?;
+                                    outside > 0
+                                } else {
+                                    members.iter().any(|id| !package_bots.contains(id))
+                                }
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                };
+                let shared = package_shared || used_outside;
+                let retention = if shared {
+                    Some(PackItemRetention::Shared)
+                } else if hash != &item.installed_hash {
+                    Some(PackItemRetention::Edited)
+                } else {
+                    None
+                };
+                Ok(PackRemovalItem { item, retention })
+            })
+            .collect()
+    }
+
+    /// Elimina la procedencia de una skill cuando desaparece de la biblioteca.
+    pub fn forget_pack_skill(&self, skill: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM pack_items WHERE kind = 'skill' AND ref = ?1",
+            [skill],
+        )?;
+        Ok(())
+    }
+
+    /// Registra una skill creada por un paquete tras persistirse correctamente en disco.
+    pub fn register_pack_skill(
+        &self,
+        install_id: &str,
+        skill: &str,
+        installed_hash: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO pack_items (install_id, kind, ref, installed_hash) VALUES (?1, 'skill', ?2, ?3)",
+            rusqlite::params![install_id, skill, installed_hash],
+        )?;
+        Ok(())
     }
 
     /// Sustituye la configuración editable de un bot activo. `None` si no existe.
@@ -4525,6 +4785,125 @@ mod tests {
             .prefix(&format!("omabot-store-test-{tag}-"))
             .tempdir()
             .unwrap()
+    }
+
+    #[test]
+    fn a_failed_pack_import_leaves_no_ownership_rows() {
+        let s = Store::open_in_memory().unwrap();
+        let origin = omabot_proto::sharing::PackOrigin {
+            pack: "ejemplo".into(),
+            version: 1,
+        };
+        let bot = |name: &str| (BotSpec::new(name), Vec::new(), Vec::new());
+        // El segundo bot repite nombre: falla cuando el primero ya estaba insertado.
+        let clash = s.import_template(
+            vec![bot("Uno"), bot("Uno")],
+            Some("equipo"),
+            Some(&origin),
+            "huella",
+        );
+        assert!(clash.is_err());
+        let rows = |table: &str| -> i64 {
+            s.conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!((rows("pack_installs"), rows("pack_items")), (0, 0));
+
+        // Cualquier cambio de la persona cambia la huella.
+        let sample = s.insert_bot_with_channel(&BotSpec::new("Muestra")).unwrap();
+        let (bot_hash, channel_hash) = (pack_bot_hash(&sample.0), pack_channel_hash(&sample.1));
+        let edits: [fn(&mut Bot); 8] = [
+            |b| b.template = Some("otra-plantilla".into()),
+            |b| b.template = Some(String::new()),
+            |b| b.workdir = Some("otra-carpeta".into()),
+            |b| b.personal_config = !b.personal_config,
+            |b| b.is_front = !b.is_front,
+            |b| b.effort = Some("alto".into()),
+            |b| b.soul = Some("Otra voz".into()),
+            |b| b.capabilities.push("memory".into()),
+        ];
+        for edit in edits {
+            let mut edited = sample.0.clone();
+            edit(&mut edited);
+            assert_ne!(pack_bot_hash(&edited), bot_hash, "{edited:?}");
+        }
+        let mut edited = sample.1.clone();
+        edited.description = Some("Para otra cosa".into());
+        assert_ne!(pack_channel_hash(&edited), channel_hash);
+        let mut archived = sample.1.clone();
+        archived.archived = true;
+        assert_ne!(pack_channel_hash(&archived), channel_hash);
+
+        // Borrar el registro de la instalación no borra bots ni canales.
+        let ok = s
+            .import_template(vec![bot("Uno")], Some("equipo"), Some(&origin), "huella")
+            .unwrap();
+        assert_eq!(s.pack_items("ejemplo").unwrap().len(), 3);
+        let (bots, channels) = (rows("bots"), rows("channels"));
+        s.conn.execute("DELETE FROM pack_installs", []).unwrap();
+        assert_eq!(rows("pack_items"), 0);
+        assert_eq!((rows("bots"), rows("channels")), (bots, channels));
+        assert!(s.get_bot(ok.bots[0].0.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn pack_removal_preview_keeps_edited_shared_and_missing_items_explained() {
+        let s = Store::open_in_memory().unwrap();
+        let now = now_ms();
+        s.conn
+            .execute(
+                "INSERT INTO pack_installs (id, pack, version, content_hash, created_at_ms)
+             VALUES ('one', 'uno', 1, 'x', ?1), ('two', 'dos', 1, 'x', ?1)",
+                [now],
+            )
+            .unwrap();
+        for (install, kind, reference, hash) in [
+            ("one", "bot", "intacto", "a"),
+            ("one", "bot", "editado", "b"),
+            ("one", "bot", "compartido", "c"),
+            ("one", "bot", "ausente", "d"),
+            ("one", "bot", "ausente-compartido", "e"),
+            ("two", "bot", "compartido", "c"),
+            ("two", "bot", "ausente-compartido", "e"),
+        ] {
+            s.conn.execute(
+                "INSERT INTO pack_items (install_id, kind, ref, installed_hash) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![install, kind, reference, hash],
+            ).unwrap();
+        }
+        let preview = s
+            .preview_pack_removal(
+                "uno",
+                &[
+                    ("bot".into(), "intacto".into(), "a".into()),
+                    ("bot".into(), "editado".into(), "changed".into()),
+                    ("bot".into(), "compartido".into(), "c".into()),
+                ],
+            )
+            .unwrap();
+        let reason = |reference: &str| {
+            preview
+                .iter()
+                .find(|p| p.item.reference == reference)
+                .unwrap()
+                .retention
+                .clone()
+        };
+        assert_eq!(reason("intacto"), None);
+        assert_eq!(reason("editado"), Some(PackItemRetention::Edited));
+        assert_eq!(reason("compartido"), Some(PackItemRetention::Shared));
+        assert_eq!(reason("ausente"), Some(PackItemRetention::Missing));
+        assert_eq!(
+            reason("ausente-compartido"),
+            Some(PackItemRetention::Missing),
+            "la ausencia se informa antes de la propiedad compartida"
+        );
+        assert_eq!(
+            s.pack_items("uno").unwrap().len(),
+            5,
+            "la vista previa no borra filas"
+        );
     }
 
     #[test]

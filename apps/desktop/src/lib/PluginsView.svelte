@@ -9,6 +9,7 @@
   import { api } from './api';
   import ComplementFinder from './ComplementFinder.svelte';
   import { FORGES as KIND_INFO } from './complements';
+  import ExamplePacks from './ExamplePacks.svelte';
   import { forgeBase, reconcileForgeGuide, saveThroughForgeGuide } from './forge-guide';
   import { forgeGuide } from './forge-guide.svelte';
   import { nameOf } from './look';
@@ -214,6 +215,7 @@
 
     {#if !guide}
       <ComplementFinder bind:this={finderView} pluginsKnown={!loading && !listError} onForge={showForge} />
+      <ExamplePacks />
       <p class="hint demo-limit">Las fichas pendientes son propuestas, no conexiones. Sus ejemplos usan datos ficticios locales y no crean cuentas, instalan software, conceden herramientas ni activan rutinas.</p>
       <div class="connections-head">
         <h2 tabindex="-1" bind:this={connectionsTitle}>Conexiones de GitHub y Gitea</h2>

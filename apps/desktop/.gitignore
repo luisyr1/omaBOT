@@ -1,3 +1,4 @@
 node_modules/
 dist/
 dist-web/
+dist-document-editor-web/

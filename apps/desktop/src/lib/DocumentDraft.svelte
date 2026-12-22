@@ -1,11 +1,11 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import { api } from './api';
   import { newClientId } from './chat';
   import {
     acceptAllHunks, acceptHunk, addComment, clearProposal, createDraft, createReviewSender, editDraft, editHunk,
     expectedReplies, extractProposal, isCurrentVersion, loadProposal, markSent, rejectAllHunks, rejectHunk, removeComment,
-    replyForReview, reportExportInputs, restoreVersion, reviewMessage, reviewPayloadBytes, saveVersion, draftStorageKey,
+    reanchorComment, replyForReview, reportExportInputs, restoreVersion, reviewMessage, reviewPayloadBytes, saveVersion, draftStorageKey,
     restoreDraft, type DocumentDraft,
   } from './document-draft';
   import type { ChannelPage } from './types';
@@ -24,7 +24,20 @@
     catch { /* Si el perfil no permite almacenamiento, el borrador sigue disponible mientras la vista está abierta. */ }
   });
   let editor: HTMLTextAreaElement | undefined = $state();
+  let heading: HTMLElement | undefined = $state();
+  let proposalHeading: HTMLElement | undefined = $state();
+  let historyHeading: HTMLElement | undefined = $state();
+  let root: HTMLElement | undefined = $state();
   let note = $state('');
+
+  // Con teclado, el botón pulsado suele desaparecer al cambiar la vista («Revisar», «Traer la
+  // respuesta», «Aceptar», «Volver a esta versión»): el foco pasa a donde sigue el trabajo
+  // en vez de perderse en el `body`.
+  async function focusAfterChange(target: () => HTMLElement | null | undefined) {
+    await tick();
+    target()?.focus();
+  }
+  onMount(() => { heading?.focus(); });
   let notice = $state('');
 
   function edit(event: Event) {
@@ -42,6 +55,18 @@
     draft = next;
     note = '';
     notice = '';
+  }
+
+  function reanchor(id: number) {
+    const start = editor?.selectionStart ?? 0;
+    const end = editor?.selectionEnd ?? 0;
+    const next = reanchorComment(draft, id, start, end);
+    if (next === draft) {
+      notice = 'Selecciona un fragmento vigente del borrador para reanclar el comentario.';
+      return;
+    }
+    draft = reanchorComment(saveVersion(draft, 'Antes de reanclar un comentario'), id, start, end);
+    notice = 'Comentario reanclado al texto seleccionado.';
   }
 
   // El canal de origen queda ligado al abrir la página; el editor no puede redirigir el envío.
@@ -196,6 +221,12 @@
     withVersion('Antes de cargar la propuesta del bot', (current) => loadProposal(current, extractProposal(text)));
     const count = draft.proposal?.hunks.length ?? 0;
     proposalNotice = count ? '' : 'La propuesta coincide con el texto enviado: no hay cambios que revisar.';
+    void focusAfterChange(() => proposalHeading);
+  }
+
+  function decideHunk(id: number, label: string, change: (current: DocumentDraft) => DocumentDraft) {
+    withVersion(label, change);
+    void focusAfterChange(() => root?.querySelector<HTMLElement>(`#hunk-status-${id}`));
   }
 
   function reviewPasted() {
@@ -245,15 +276,16 @@
     draft = restoreVersion(draft, id);
     proposalNotice = '';
     historyNotice = `Has vuelto a «${label}». El estado anterior queda guardado en el historial.`;
+    void focusAfterChange(() => historyHeading);
   }
 
   const timeFormat = new Intl.DateTimeFormat('es-ES', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   let versions = $derived([...draft.history].reverse());
 </script>
 
-<section class="draft" aria-labelledby="document-draft-heading">
+<section class="draft" aria-labelledby="document-draft-heading" bind:this={root}>
   <div class="draft-header">
-    <h3 id="document-draft-heading">Revisar «{page.title}»</h3>
+    <h3 id="document-draft-heading" tabindex="-1" bind:this={heading}>Revisar «{page.title}»</h3>
     <button class="btn" type="button" onclick={onclose}>Cerrar revisión</button>
   </div>
   <p class="hint">
@@ -284,6 +316,11 @@
             onclick={() => withVersion('Antes de quitar un comentario', (current) => removeComment(current, item.id))}>
             Quitar comentario
           </button>
+          {#if item.stale}
+            <button class="btn" type="button" onclick={() => reanchor(item.id)}>
+              Reanclar a la selección del borrador
+            </button>
+          {/if}
         </li>
       {/each}
     </ul>
@@ -345,7 +382,7 @@
   {#if sendError}<p role="alert">{sendError}</p>{/if}
 
   <section class="proposal" aria-labelledby="document-proposal-heading">
-    <h4 id="document-proposal-heading">Propuesta del bot</h4>
+    <h4 id="document-proposal-heading" tabindex="-1" bind:this={proposalHeading}>Propuesta del bot</h4>
     <p class="hint">
       Revisa cada cambio antes de incorporarlo: lo aceptado solo cambia este borrador; la página no se publica.
     </p>
@@ -378,12 +415,15 @@
           Rechazar todos los pendientes
         </button>
         <button class="btn" type="button"
-          onclick={() => withVersion('Antes de cerrar la propuesta', clearProposal)}>Cerrar propuesta</button>
+          onclick={() => {
+            withVersion('Antes de cerrar la propuesta', clearProposal);
+            void focusAfterChange(() => proposalHeading);
+          }}>Cerrar propuesta</button>
       </div>
       <ol class="hunks" aria-label="Cambios propuestos">
         {#each draft.proposal.hunks as hunk (hunk.id)}
           <li class={hunk.status}>
-            <p class="meta">
+            <p class="meta" id="hunk-status-{hunk.id}" tabindex="-1">
               Cambio {hunk.id}: {statusLabel[hunk.status]}{#if hunk.inserted !== hunk.proposed} (editado){/if}
             </p>
             {#if hunk.removed}<del aria-label="Texto que se descarta">{hunk.removed}</del>{/if}
@@ -400,13 +440,13 @@
             {#if hunk.status === 'pending' || hunk.status === 'conflict'}
               <div class="send">
                 {#if hunk.status === 'pending'}
-                  <button class="btn" type="button"
-                    onclick={() => withVersion(`Antes de aceptar el cambio ${hunk.id}`, (current) => acceptHunk(current, hunk.id))}>
+                  <button class="btn" type="button" aria-describedby="hunk-status-{hunk.id}"
+                    onclick={() => decideHunk(hunk.id, `Antes de aceptar el cambio ${hunk.id}`, (current) => acceptHunk(current, hunk.id))}>
                     Aceptar
                   </button>
                 {/if}
-                <button class="btn" type="button"
-                  onclick={() => withVersion(`Antes de rechazar el cambio ${hunk.id}`, (current) => rejectHunk(current, hunk.id))}>
+                <button class="btn" type="button" aria-describedby="hunk-status-{hunk.id}"
+                  onclick={() => decideHunk(hunk.id, `Antes de rechazar el cambio ${hunk.id}`, (current) => rejectHunk(current, hunk.id))}>
                   Rechazar
                 </button>
               </div>
@@ -419,7 +459,7 @@
   </section>
 
   <section class="history" aria-labelledby="document-history-heading">
-    <h4 id="document-history-heading">Historial del borrador</h4>
+    <h4 id="document-history-heading" tabindex="-1" bind:this={historyHeading}>Historial del borrador</h4>
     <p class="hint">
       Se guarda una versión antes de aceptar, rechazar o quitar algo, y al enviar al chat. Volver a una versión
       recupera su texto, sus comentarios y su propuesta; el estado actual queda guardado antes. Es solo local:
@@ -434,7 +474,7 @@
         {@const current = isCurrentVersion(draft, version.id)}
         <li class:current>
           <p>
-            <strong>{version.label}</strong>
+            <strong id="document-version-{version.id}">{version.label}</strong>
             <span class="meta">
               · {timeFormat.format(version.at)} · {version.markdown.length} caracteres
               · {version.comments.length} {version.comments.length === 1 ? 'comentario' : 'comentarios'}
@@ -444,7 +484,8 @@
           {#if current}
             <p class="meta">Es el estado actual.</p>
           {:else}
-            <button class="btn" type="button" onclick={() => restore(version.id)}>Volver a esta versión</button>
+            <button class="btn" type="button" aria-describedby="document-version-{version.id}"
+              onclick={() => restore(version.id)}>Volver a esta versión</button>
           {/if}
         </li>
       {/each}

@@ -392,6 +392,7 @@ exit 9
         ),
     );
     let daemon = TestDaemon::start(&dir.0, &forges, |cfg| {
+        cfg.checks.parallel = 1;
         cfg.checks.jobs = 3;
         cfg.stall.stuck_after = Some(Duration::from_millis(500));
         cfg.stall.stuck_tool_after = Duration::from_millis(500);

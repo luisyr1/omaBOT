@@ -2936,7 +2936,9 @@ impl Hub {
                 document,
                 preview_id,
                 grants,
-            } => self.import_template(&document, &preview_id, &grants)?,
+                origin,
+            } => self.import_template(&document, &preview_id, &grants, origin.as_ref())?,
+            Request::PreviewPackRemoval { pack } => self.preview_pack_removal(&pack)?,
             Request::CreateBot(spec) => Reply::Bot {
                 bot: self.create_bot_and_welcome(spec)?,
             },

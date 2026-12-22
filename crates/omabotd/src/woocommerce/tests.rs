@@ -350,6 +350,36 @@ fn rejected_authorizations_leave_no_trace() {
 }
 
 #[test]
+fn missing_permission_is_rejected_before_lookup_and_debug_hides_amounts() {
+    let store_id = store("tienda-secreta");
+    let memory = seeded(&store_id);
+    let effects = memory.effect_counter();
+    let auth = WooCommerceAuthorizer::new([(store_id.clone(), vec![Permission::ReadStore])]);
+    let client = auth.client(memory);
+    let unauthorized = auth
+        .authorize(
+            &store_id,
+            Selection::orders([order_ref("pedido-a")]),
+            Permission::ReadOrders,
+        )
+        .err()
+        .unwrap();
+    assert_eq!(unauthorized, WooCommerceError::PermissionDenied);
+    // Sin concesión no hay consulta al doble ni falso éxito.
+    assert_eq!(effects.lookups(), 0);
+    assert_eq!(auth.issued(), 0);
+
+    let grant = auth
+        .authorize(&store_id, Selection::store_only(), Permission::ReadStore)
+        .unwrap();
+    let store_data = client.store(&grant, &store_id).unwrap();
+    let debug = format!("{store_data:?} {store_id:?} {auth:?} {client:?}");
+    assert!(debug.contains("EUR"));
+    assert!(!debug.contains("Tienda ficticia"));
+    assert!(!debug.contains("tienda-secreta"));
+}
+
+#[test]
 fn seeding_rejects_amounts_in_another_currency() {
     let store_id = store("tienda-a");
     let mut memory = seeded(&store_id);
@@ -393,7 +423,7 @@ fn seeding_rejects_amounts_in_another_currency() {
     assert!(client.orders(&grant, &store_id).unwrap().is_empty());
 }
 
-/// Regresión de `Debug`: ni referencias, ni comprador, ni número visible del pedido, ni
+/// Regresión de `Debug`: ni referencias, comprador, contenido del pedido, importes ni
 /// nombres de tienda o producto aparecen al formatear los tipos del contrato.
 #[test]
 fn debug_hides_references_buyer_and_content() {
@@ -441,5 +471,16 @@ fn debug_hides_references_buyer_and_content() {
     ] {
         assert!(!rendered.contains(secret), "Debug filtra {secret}");
     }
-    assert!(rendered.contains("2500"), "los importes sí se ven");
+    assert!(
+        !rendered.contains("2500"),
+        "Debug filtró el total del pedido"
+    );
+    assert!(
+        !rendered.contains("1250"),
+        "Debug filtró el precio unitario"
+    );
+    assert!(
+        !rendered.contains("990"),
+        "Debug filtró el precio del producto"
+    );
 }

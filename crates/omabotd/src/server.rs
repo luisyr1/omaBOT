@@ -520,6 +520,8 @@ impl Daemon {
         let memory_tidy = self.hub.spawn_memory_tidy_scheduler();
         // Bandeja «Te necesita»: `attention_changed` cuando cambia (#83).
         let attention = self.hub.spawn_attention_watch();
+        // Intentos abiertos cuyo bot lleva un rato sin ningún turno (#1528).
+        let idle_dispatch = self.hub.spawn_idle_dispatch_watch();
         // Parte diario y diario de trabajo cerrado (#356).
         let brief = self.hub.spawn_brief_watch();
         // Pasarelas de chat encendidas (Telegram, #137 y #138).
@@ -587,6 +589,7 @@ impl Daemon {
                     routines.abort();
                     rounds.abort();
                     memory_tidy.abort();
+                    idle_dispatch.abort();
                     brief.abort();
                     // Ni mensajes nuevos de fuera ni respuestas a medias hacia fuera.
                     self.hub.stop_gateways();

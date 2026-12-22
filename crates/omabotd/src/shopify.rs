@@ -275,10 +275,19 @@ impl fmt::Debug for ShopifyGrant {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Shop {
     pub name: String,
     pub currency: Currency,
+}
+
+impl fmt::Debug for Shop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Shop")
+            .field("name", &"[oculto]")
+            .field("currency", &self.currency)
+            .finish()
+    }
 }
 
 /// Datos del comprador. Su `Debug` no muestra ningún dato personal.
@@ -764,5 +773,56 @@ mod tests {
             Err(ShopifyError::InvalidGrant)
         );
         assert_eq!(effects.lookups(), 0);
+    }
+
+    #[test]
+    fn product_read_without_product_permission_does_not_reach_the_source() {
+        let shop = ShopId::new("tienda-centinela").unwrap();
+        let product = ProductRef::new("producto-centinela").unwrap();
+        let mut memory = MemoryShopify::default();
+        memory.insert_shop(
+            shop.clone(),
+            Shop {
+                name: "Nombre privado de tienda centinela".into(),
+                currency: Currency::new("EUR").unwrap(),
+            },
+        );
+        memory
+            .insert_product(
+                shop.clone(),
+                Product {
+                    reference: product.clone(),
+                    title: "Producto de prueba".into(),
+                    price: Money::new(1200, Currency::new("EUR").unwrap()),
+                    inventory_quantity: 3,
+                },
+            )
+            .unwrap();
+        let effects = memory.effect_counter();
+        let auth = ShopifyAuthorizer::new([(shop.clone(), vec![Permission::ReadOrders])]);
+        let client = auth.client(memory);
+        let grant = auth
+            .authorize(
+                &shop,
+                Selection::orders([OrderRef::new("pedido-centinela").unwrap()]),
+                Permission::ReadOrders,
+            )
+            .unwrap();
+
+        assert_eq!(
+            client.product(&grant, &shop, &product),
+            Err(ShopifyError::InvalidGrant)
+        );
+        assert_eq!(effects.lookups(), 0);
+        assert_eq!(auth.issued(), 1);
+
+        let rendered = format!(
+            "{:?}",
+            Shop {
+                name: "Nombre privado de tienda centinela".into(),
+                currency: Currency::new("EUR").unwrap(),
+            }
+        );
+        assert!(!rendered.contains("Nombre privado de tienda centinela"));
     }
 }

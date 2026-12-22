@@ -17,9 +17,15 @@
   api.sendMessage = async (channel, text): Promise<Accepted> => {
     calls.push({ channel, text });
     const replyId = `respuesta-fake-${calls.length}`;
+    const payload = JSON.parse(text) as { edited_text?: string };
+    const replyText = payload.edited_text
+      ? JSON.stringify({ ...payload, edited_text: payload.edited_text
+        .replace('Intro alfa beta', 'Inicio alfa beta')
+        .replace('fuente\n', 'fuente-revisada\n') })
+      : text;
     replies.push({
       id: replyId, channel_id: channel, author: { kind: 'bot', bot_id: 'bot-fake' },
-      text, created_at_ms: calls.length,
+      text: replyText, created_at_ms: calls.length,
     });
     return {
       message_id: `mensaje-${calls.length}`, channel_id: channel, bot_id: 'bot-fake',

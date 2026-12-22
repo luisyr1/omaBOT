@@ -35,8 +35,8 @@
 //! rechaza), decimal con coma (`1.234,56`) o con punto (`121.00`), puntos de miles solo en
 //! grupos de tres, el euro solo al final (`12,00 €`), BOM y saltos CRLF.
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::{collections::BTreeMap, fmt};
 
 const AMOUNT_REASON: &str = "importe no válido o con más de dos decimales";
 const NOT_IMPORTED: &str = "factura no importada: otra línea de la misma factura tiene errores";
@@ -82,15 +82,24 @@ impl PaymentStatus {
 }
 
 /// Identidad de una factura: ejercicio, serie y número, como campos separados.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Key {
     pub year: u16,
     pub series: String,
     pub number: String,
 }
+impl fmt::Debug for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Key")
+            .field("year", &self.year)
+            .field("series", &"[redacted]")
+            .field("number", &"[redacted]")
+            .finish()
+    }
+}
 
 /// Una factura agrupada a partir de sus líneas. Los importes van en céntimos enteros.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Invoice {
     pub key: Key,
     /// Cuántas filas del listado forman la factura.
@@ -106,6 +115,21 @@ pub struct Invoice {
     pub collected_cents: i64,
     pub balance_cents: i64,
     pub status: PaymentStatus,
+}
+impl fmt::Debug for Invoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Invoice")
+            .field("key", &"[redacted]")
+            .field("line_count", &self.line_count)
+            .field("source_rows", &"[redacted]")
+            .field("base_cents", &"[redacted]")
+            .field("vat_cents", &"[redacted]")
+            .field("total_cents", &"[redacted]")
+            .field("collected_cents", &"[redacted]")
+            .field("balance_cents", &"[redacted]")
+            .field("status", &self.status)
+            .finish()
+    }
 }
 
 impl Invoice {
@@ -130,12 +154,21 @@ pub struct Issue {
 }
 
 /// Resultado de leer un listado, antes de incorporarlo a un [`Ledger`].
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Eq, PartialEq)]
 pub struct Export {
     /// Cabeceras que no se reconocen. Se muestran antes de importar.
     pub unrecognized_columns: Vec<String>,
     pub invoices: Vec<Invoice>,
     pub issues: Vec<Issue>,
+}
+impl fmt::Debug for Export {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Export")
+            .field("unrecognized_columns", &"[redacted]")
+            .field("invoices", &"[redacted]")
+            .field("issues", &self.issues.len())
+            .finish()
+    }
 }
 
 /// Resultado de incorporar un listado a un libro.
@@ -617,6 +650,42 @@ fn has_thousands_grouping(whole: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_redacts_invoice_identity_and_amounts() {
+        let invoice = Invoice {
+            key: Key {
+                year: 2026,
+                series: "series-sentinel".into(),
+                number: "number-sentinel".into(),
+            },
+            line_count: 1,
+            source_rows: vec![2],
+            base_cents: Some(100),
+            vat_cents: Some(21),
+            total_cents: 121,
+            collected_cents: 0,
+            balance_cents: 121,
+            status: PaymentStatus::Pending,
+        };
+        let dump = format!(
+            "{invoice:?} {:?}",
+            Export {
+                unrecognized_columns: vec!["column-sentinel".into()],
+                invoices: vec![invoice.clone()],
+                issues: vec![]
+            }
+        );
+        for sentinel in [
+            "series-sentinel",
+            "number-sentinel",
+            "column-sentinel",
+            "121",
+            "100",
+        ] {
+            assert!(!dump.contains(sentinel), "leaked {sentinel}: {dump}");
+        }
+    }
 
     fn read(text: &str) -> Export {
         read_export(text).expect("listado de prueba válido")

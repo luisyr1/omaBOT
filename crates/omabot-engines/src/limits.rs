@@ -164,6 +164,7 @@ pub fn login_command(engine: &str) -> Option<&'static str> {
         crate::ENGINE_CODEX | crate::ENGINE_CODEX_APP => Some("codex login"),
         crate::ENGINE_GROK => Some("grok login"),
         crate::ENGINE_HERMES => Some("hermes login"),
+        crate::ENGINE_OPENCODE => Some("opencode auth login"),
         _ => None,
     }
 }
@@ -177,6 +178,7 @@ pub(crate) fn first_use_error(engine: &str, text: &str) -> Option<String> {
         crate::ENGINE_CODEX | crate::ENGINE_CODEX_APP => "Codex",
         crate::ENGINE_GROK => "Grok",
         crate::ENGINE_HERMES => "Hermes",
+        crate::ENGINE_OPENCODE => "opencode",
         _ => "el motor",
     };
     if signed_out(text) {

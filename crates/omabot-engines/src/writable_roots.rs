@@ -7,7 +7,7 @@ use std::{
 
 use crate::{
     ENGINE_ACP, ENGINE_CLAUDE, ENGINE_CODEX, ENGINE_CODEX_APP, ENGINE_FAKE, ENGINE_GROK,
-    ENGINE_HERMES, ENGINE_OLLAMA, ENGINE_OPENAI_COMPAT,
+    ENGINE_HERMES, ENGINE_OLLAMA, ENGINE_OPENAI_COMPAT, ENGINE_OPENCODE,
 };
 
 pub struct TaskWritePaths<'a> {
@@ -49,7 +49,7 @@ pub fn task_writable_roots(
     match engine {
         ENGINE_FAKE | ENGINE_OPENAI_COMPAT | ENGINE_OLLAMA => return Ok(Vec::new()),
         ENGINE_CLAUDE | ENGINE_CODEX | ENGINE_CODEX_APP | ENGINE_GROK | ENGINE_ACP
-        | ENGINE_HERMES => {}
+        | ENGINE_HERMES | ENGINE_OPENCODE => {}
         _ => return Err(invalid("motor desconocido para el cálculo de raíces")),
     }
 

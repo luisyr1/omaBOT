@@ -35,9 +35,10 @@ identificadores.
   `WrongKind`; la de un registro que salió de la selección o desapareció,
   `OutOfSelection`. Ningún rechazo emite referencias ni devuelve datos.
 
-- **Diagnósticos redactados**: el `Debug` de `HubspotGrant` y de `InMemoryHubspot` no
-  muestra cuentas, selecciones ni identificadores de empresas u oportunidades; el doble
-  solo cuenta registros, referencias y concesiones.
+- **Diagnósticos redactados**: el `Debug` de concesiones, referencias, vistas y doble
+  no muestra cuentas, selecciones, IDs del proveedor, nombres, dominios, etapas ni
+  importes. Hay pruebas con valores centinela para los datos de las vistas y sus
+  referencias.
 
 Los nombres, dominios y etapas son datos no confiables: el contrato no los interpreta
 como instrucciones.

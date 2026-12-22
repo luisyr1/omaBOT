@@ -61,6 +61,21 @@ test('Chat: los botones reales conservan trabajo y una captura pendiente vuelve 
     await command('POST', '/url', { url: `http://127.0.0.1:${appPort}/tests/fixtures/chat-suggestions.html` });
     await waitUntil(() => execute('return document.querySelectorAll("button.chip").length > 0'));
 
+    await click('xpath', "//button[normalize-space()='Ver ejemplo con datos simulados']");
+    await click('xpath', "//button[normalize-space()='Ver este ejemplo en el chat']");
+    await waitUntil(() => execute('return !!document.querySelector(".pack-trial-result")'));
+    assert.equal(await execute('return window.__test.trialChannel()'), 'canal-general', 'el ejemplo se liga al canal abierto');
+    assert.match(await execute('return document.querySelector(".pack-trial-result").textContent'), /Ejemplo fijo · datos simulados/);
+    assert.equal(await execute('return document.activeElement.matches(".pack-trial-result")'), true, 'el chat desplaza y enfoca la tarjeta');
+    assert.deepEqual(await execute('return window.__test.sends'), [], 'mostrar el ejemplo no llama a sendMessage');
+    await execute("window.__test.setChannel('otro')");
+    assert.equal(await execute('return !!document.querySelector(".pack-trial-result")'), false, 'no se muestra en otro canal');
+    await execute("window.__test.setChannel('general')");
+    await waitUntil(() => execute('return !!document.querySelector(".pack-trial-result")'));
+    await click('xpath', "//button[normalize-space()='Cerrar resultado']");
+    assert.equal(await execute('return !!document.querySelector(".pack-trial-result")'), false, 'se puede cerrar');
+    assert.deepEqual(await execute('return window.__test.sends'), [], 'cerrar tampoco envía un mensaje');
+
     await click('css selector', 'button.chip');
     await waitUntil(async () => (await execute('return window.__test.sends.length')) === 1);
     // El primer envío simulado ya terminó cuando llega el segundo clic del doble clic.

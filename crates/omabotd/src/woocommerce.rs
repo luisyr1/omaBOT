@@ -196,10 +196,19 @@ impl Currency {
 }
 
 /// Importe en unidades menores (p. ej. céntimos) con moneda explícita. Sin coma flotante.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Money {
     minor_units: i64,
     currency: Currency,
+}
+
+impl fmt::Debug for Money {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Money")
+            .field("minor_units", &"[oculto]")
+            .field("currency", &self.currency)
+            .finish()
+    }
 }
 
 impl Money {

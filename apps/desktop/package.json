@@ -10,7 +10,7 @@
     "build:web": "vite build --mode web --outDir dist-web --emptyOutDir",
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "tauri": "tauri",
-    "test:unit": "node --test --test-timeout=180000 --test-force-exit \"tests/**/*.test.ts\" && node --test --test-timeout=180000 --test-force-exit tests/chat-suggestions.browser.ts tests/tasks-live.browser.ts tests/tasks-two-reports.browser.ts tests/first-task-journey.browser.ts tests/library-selection.browser.ts tests/complement-finder.browser.ts tests/inbox-dismiss.browser.ts tests/document-draft.browser.ts tests/spreadsheet-draft.browser.ts tests/work-inbox.browser.ts"
+    "test:unit": "node --test --test-timeout=180000 --test-force-exit \"tests/**/*.test.ts\" && node --test --test-timeout=180000 --test-force-exit tests/chat-suggestions.browser.ts tests/tasks-live.browser.ts tests/tasks-two-reports.browser.ts tests/first-task-journey.browser.ts tests/library-selection.browser.ts tests/complement-finder.browser.ts tests/inbox-dismiss.browser.ts tests/document-draft.browser.ts tests/document-editor-web.browser.ts tests/spreadsheet-draft.browser.ts tests/presentation-draft.browser.ts tests/campaign-review.browser.ts tests/pack-removal.browser.ts tests/work-inbox.browser.ts"
   },
   "dependencies": {
     "@fontsource-variable/inter": "5.2.8",

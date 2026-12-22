@@ -3,6 +3,7 @@
 //! El doble no se conecta a servicios ni guarda datos fuera de memoria. Las operaciones
 //! requieren cuenta, selección y permiso explícitos; el contenido es dato no confiable.
 
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -23,6 +24,7 @@ pub struct NextcloudGrant {
     allow_metadata: bool,
     allow_content: bool,
     instance_id: Uuid,
+    root_path: String,
     authorization_id: u64,
 }
 
@@ -40,11 +42,22 @@ impl fmt::Debug for NextcloudGrant {
 }
 
 /// Metadatos de un archivo o carpeta seleccionado.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Entry {
     pub name: String,
     pub is_folder: bool,
     pub size: usize,
+}
+
+impl fmt::Debug for Entry {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Entry")
+            .field("name", &"[redacted]")
+            .field("is_folder", &self.is_folder)
+            .field("size", &self.size)
+            .finish()
+    }
 }
 
 /// Handle opaco que solo sirve con la autorización que lo emitió.
@@ -55,6 +68,8 @@ pub struct FileReference {
     file_id: FileId,
     instance_id: Uuid,
     nonce: u64,
+    path: String,
+    etag: String,
 }
 
 impl fmt::Debug for FileReference {
@@ -72,6 +87,8 @@ pub enum ReadError {
     NotSelected,
     InvalidReference,
     IsFolder,
+    OutsideRoot,
+    EtagChanged,
 }
 
 /// Interfaz disponible para quien consume archivos: no permite emitir concesiones.
@@ -105,13 +122,26 @@ pub trait NextcloudAuthorizer {
         file_ids: BTreeSet<FileId>,
         allow_metadata: bool,
         allow_content: bool,
+        root_path: String,
     ) -> NextcloudGrant;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct StoredFile {
     entry: Entry,
     content: Option<String>,
+    path: String,
+    etag: String,
+}
+
+impl fmt::Debug for StoredFile {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StoredFile")
+            .field("entry", &self.entry)
+            .field("content_present", &self.content.is_some())
+            .finish()
+    }
 }
 
 /// Doble determinista de solo lectura: no tiene operaciones para modificar archivos.
@@ -160,21 +190,59 @@ impl InMemoryNextcloud {
     ) -> Self {
         let account_id = account_id.into();
         let id = id.into();
+        let name = name.into();
         let is_folder = content.is_none();
         let size = content.as_ref().map_or(0, String::len);
+        let etag = content
+            .as_deref()
+            .map_or_else(|| "folder".into(), synthetic_etag);
         self.files.insert(
             (account_id, id.clone()),
             StoredFile {
                 entry: Entry {
-                    name: name.into(),
+                    name: name.clone(),
                     is_folder,
                     size,
                 },
                 content,
+                path: format!("/{name}"),
+                etag,
             },
         );
         self
     }
+
+    /// Añade un archivo sintético con una ruta y ETag explícitos.
+    pub fn with_file_at(
+        mut self,
+        account_id: impl Into<AccountId>,
+        id: impl Into<FileId>,
+        path: impl Into<String>,
+        etag: impl Into<String>,
+        content: String,
+    ) -> Self {
+        let path = path.into();
+        let name = path.rsplit('/').next().unwrap_or_default().to_owned();
+        let size = content.len();
+        self.files.insert(
+            (account_id.into(), id.into()),
+            StoredFile {
+                entry: Entry {
+                    name,
+                    is_folder: false,
+                    size,
+                },
+                content: Some(content),
+                path,
+                etag: etag.into(),
+            },
+        );
+        self
+    }
+}
+
+fn synthetic_etag(content: &str) -> String {
+    format!("\"{:x}\"", Sha256::digest(content.as_bytes()))
 }
 
 #[cfg(test)]
@@ -186,6 +254,7 @@ impl NextcloudAuthorizer for InMemoryNextcloud {
         file_ids: BTreeSet<FileId>,
         allow_metadata: bool,
         allow_content: bool,
+        root_path: String,
     ) -> NextcloudGrant {
         self.next_authorization_id = self.next_authorization_id.wrapping_add(1);
         let authorization_id = self.next_authorization_id;
@@ -196,6 +265,7 @@ impl NextcloudAuthorizer for InMemoryNextcloud {
             allow_metadata,
             allow_content,
             instance_id: self.instance_id,
+            root_path,
             authorization_id,
         };
         self.selections.insert(
@@ -222,6 +292,7 @@ impl NextcloudReader for InMemoryNextcloud {
             .filter_map(|file_id| {
                 self.files
                     .get(&(account_id.to_owned(), file_id.clone()))
+                    .filter(|stored| path_is_within_root(&stored.path, &selection.root_path))
                     .map(|stored| {
                         (
                             stored.entry.clone(),
@@ -231,6 +302,8 @@ impl NextcloudReader for InMemoryNextcloud {
                                 file_id: file_id.clone(),
                                 instance_id: selection.instance_id,
                                 nonce: selection.authorization_id,
+                                path: stored.path.clone(),
+                                etag: stored.etag.clone(),
                             },
                         )
                     })
@@ -270,8 +343,28 @@ impl NextcloudReader for InMemoryNextcloud {
         if stored.entry.is_folder {
             return Err(ReadError::IsFolder);
         }
+        if !path_is_within_root(&stored.path, &selection.root_path) || stored.path != reference.path
+        {
+            return Err(ReadError::OutsideRoot);
+        }
+        if stored.etag != reference.etag {
+            return Err(ReadError::EtagChanged);
+        }
         stored.content.clone().ok_or(ReadError::InvalidReference)
     }
+}
+
+fn path_is_within_root(path: &str, root: &str) -> bool {
+    let root = root.trim_end_matches('/');
+    if root.is_empty() {
+        return path.starts_with('/') && !path.split('/').any(|part| part == "..");
+    }
+    path.starts_with('/')
+        && !path.split('/').any(|part| part == "..")
+        && (path == root
+            || path
+                .strip_prefix(root)
+                .is_some_and(|suffix| suffix.starts_with('/')))
 }
 
 impl InMemoryNextcloud {
@@ -309,12 +402,25 @@ mod tests {
         metadata: bool,
         content: bool,
     ) -> NextcloudGrant {
+        authorize_at(service, account, id, files, metadata, content, "/")
+    }
+
+    fn authorize_at(
+        service: &mut InMemoryNextcloud,
+        account: &str,
+        id: &str,
+        files: &[&str],
+        metadata: bool,
+        content: bool,
+        root: &str,
+    ) -> NextcloudGrant {
         service.authorize_selection(
             account.to_owned(),
             id.to_owned(),
             files.iter().map(|file| (*file).to_owned()).collect(),
             metadata,
             content,
+            root.to_owned(),
         )
     }
 
@@ -437,6 +543,7 @@ mod tests {
             allow_metadata: true,
             allow_content: true,
             instance_id: Uuid::nil(),
+            root_path: "/".into(),
             authorization_id: u64::MAX,
         };
         assert_eq!(
@@ -506,28 +613,78 @@ mod tests {
     }
 
     #[test]
-    fn salida_y_debug_no_exponen_el_id_interno() {
-        let internal_id = "ID-INTERNO-PRIVADO";
-        let mut service = InMemoryNextcloud::new().with_file(
-            "cuenta-a",
-            internal_id,
-            "informe.txt",
-            Some("contenido".into()),
-        );
-        let selection = authorize(
+    fn fija_raiz_ruta_unicode_y_etag_antes_de_servir_contenido() {
+        let path = "/Equipo/Presupuesto año/Oferta final.txt";
+        let original_content = "propuesta";
+        let mut service = InMemoryNextcloud::new()
+            .with_file_at(
+                "cuenta-a",
+                "dentro",
+                path,
+                synthetic_etag(original_content),
+                original_content.into(),
+            )
+            .with_file_at(
+                "cuenta-a",
+                "hermano",
+                "/Equipo/Presupuesto año extra/Oferta final.txt",
+                "etag-hermano",
+                "ajeno".into(),
+            );
+        let grant = authorize_at(
             &mut service,
             "cuenta-a",
-            "lectura",
-            &[internal_id],
+            "seleccion-raiz",
+            &["dentro", "hermano"],
             true,
             true,
+            "/Equipo/Presupuesto año",
         );
-        let response = service.list("cuenta-a", &selection).unwrap();
-        let grant_debug = format!("{selection:?}");
-        assert!(!grant_debug.contains("cuenta-a"));
-        assert!(!grant_debug.contains("lectura"));
-        assert!(!format!("{service:?}").contains(internal_id));
-        assert!(!format!("{response:?}").contains(internal_id));
-        assert!(!format!("{:?}", response[0].1).contains(internal_id));
+
+        let entries = service.list("cuenta-a", &grant).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0.name, "Oferta final.txt");
+        let reference = entries[0].1.clone();
+        assert_eq!(reference.path, path);
+        assert_eq!(reference.etag, synthetic_etag(original_content));
+        assert_eq!(
+            service.read("cuenta-a", &grant, &reference),
+            Ok("propuesta".into())
+        );
+
+        let updated_content = "propuestb";
+        assert_eq!(updated_content.len(), "propuesta".len());
+        assert_ne!(
+            synthetic_etag(updated_content),
+            synthetic_etag(original_content)
+        );
+        let updated_file = service
+            .files
+            .get_mut(&("cuenta-a".into(), "dentro".into()))
+            .unwrap();
+        updated_file.content = Some(updated_content.into());
+        updated_file.etag = synthetic_etag(updated_content);
+        assert_eq!(
+            service.read("cuenta-a", &grant, &reference),
+            Err(ReadError::EtagChanged)
+        );
+    }
+
+    #[test]
+    fn debug_redacta_cuenta_seleccion_ids_nombres_y_contenido() {
+        let sentinel = "CENTINELA-PRIVADO";
+        let mut service =
+            InMemoryNextcloud::new().with_file(sentinel, sentinel, sentinel, Some(sentinel.into()));
+        let selection = authorize(&mut service, sentinel, sentinel, &[sentinel], true, true);
+        let response = service.list(sentinel, &selection).unwrap();
+        let rendered = format!("{service:?} {selection:?} {response:?} {response:#?}");
+        assert!(
+            !rendered.contains(sentinel),
+            "Debug filtró el centinela: {rendered}"
+        );
+        assert_eq!(
+            service.read(sentinel, &selection, &response[0].1),
+            Ok(sentinel.into())
+        );
     }
 }

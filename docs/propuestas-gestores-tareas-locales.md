@@ -16,3 +16,16 @@ rechazos y fallos se pueden reabrir para reintento; los acuerdos sin responsable
 pendientes. Las pruebas usan datos sintéticos y no acreditan permisos ni comportamiento de
 ningún servicio real. La integración con proveedores requiere resolver por separado las
 dependencias humanas de cuentas y autorización.
+
+## Lectura local de Trello
+
+`omabot-proto::trello` añade un contrato de lectura de tableros, listas y tarjetas, junto con
+un doble determinista en memoria. El autorizador emite concesiones opacas ligadas a una
+cuenta, una selección exacta de tableros y permisos explícitos. El consumidor recibe solo
+`TrelloReader`; cada operación comprueba la concesión y las referencias emitidas, ligadas a
+la instancia que las creó. Así, dos dobles con secuencias numéricas coincidentes no pueden
+aceptar entre sí concesiones ni referencias. Los IDs internos no forman parte de las
+respuestas ni de su representación `Debug`.
+
+Este contrato no llama a la API de Trello, no usa red, OAuth ni credenciales y no valida el
+comportamiento del servicio real. No depende de #533.

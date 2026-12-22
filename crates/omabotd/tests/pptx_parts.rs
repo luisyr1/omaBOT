@@ -227,7 +227,8 @@ fn la_diapo_resultados_tiene_una_tabla_unica_con_fuente_y_periodo() {
     assert!(results.contains("<a:t>Periodo</a:t>"));
     assert_eq!(results.matches("12,5 %").count(), 1);
     assert_eq!(results.matches("8,25 €").count(), 1);
-    assert_eq!(results.matches("Sin dato €").count(), 1);
+    assert_eq!(results.matches("<a:t>Sin dato</a:t>").count(), 1);
+    assert!(!results.contains("Sin dato €"));
     assert!(results.contains("<a:t>conjunto ficticio A</a:t>"));
     assert!(results.contains("<a:t>mayo de 2026</a:t>"));
     assert_eq!(results.matches("conjunto ficticio A").count(), 3);
@@ -265,6 +266,56 @@ fn el_grafico_queda_bajo_la_tabla_en_su_altura_maxima() {
     assert!(results.contains("y=\"1800000\""));
     assert!(results.contains("cy=\"2549997\""));
     assert!(results.contains("y=\"4500000\""));
+}
+
+fn part_text(parts: &[(String, Vec<u8>)], name: &str) -> String {
+    String::from_utf8(
+        parts
+            .iter()
+            .find(|(path, _)| path == name)
+            .unwrap_or_else(|| panic!("falta la parte {name}"))
+            .1
+            .clone(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn la_serie_del_grafico_tiene_relleno_explicito_para_barras_y_leyenda() {
+    let parts = build_parts(&sample(), &SlideKind::DEFAULT_ORDER).unwrap();
+    let chart = part_text(&parts, "ppt/charts/chart1.xml");
+    let ser = &chart[chart.find("<c:ser>").unwrap()..chart.find("</c:ser>").unwrap()];
+    let fill = "<c:spPr><a:solidFill><a:srgbClr val=\"0052CC\"/></a:solidFill></c:spPr>";
+    assert!(ser.contains(fill));
+    // CT_BarSer exige spPr tras tx y antes de cat.
+    let tx = ser.find("</c:tx>").unwrap();
+    let sp = ser.find(fill).unwrap();
+    let cat = ser.find("<c:cat>").unwrap();
+    assert!(tx < sp && sp < cat);
+}
+
+#[test]
+fn la_cabecera_de_tabla_fija_texto_oscuro_legible() {
+    let parts = build_parts(&sample(), &SlideKind::DEFAULT_ORDER).unwrap();
+    let results = part_text(&parts, "ppt/slides/slide2.xml");
+    for header in ["Métrica", "Valor", "Fuente", "Periodo"] {
+        let run = format!(
+            "<a:rPr lang=\"es-ES\" sz=\"1100\" b=\"1\"><a:solidFill><a:srgbClr val=\"172B4D\"/></a:solidFill></a:rPr><a:t>{header}</a:t>"
+        );
+        assert!(results.contains(&run), "cabecera sin color: {header}");
+    }
+    assert!(!results.contains("sz=\"1100\" b=\"1\"/>"));
+}
+
+#[test]
+fn un_valor_ausente_muestra_sin_dato_sin_unidad() {
+    let mut presentation = sample();
+    presentation.results[2].unit = Some("%".into());
+    let parts = build_parts(&presentation, &SlideKind::DEFAULT_ORDER).unwrap();
+    let results = part_text(&parts, "ppt/slides/slide2.xml");
+    assert!(results.contains("<a:t>Sin dato</a:t>"));
+    assert!(!results.contains("Sin dato %"));
+    assert!(results.contains("<a:t>12,5 %</a:t>"));
 }
 
 fn stored_zip_entry(bytes: &[u8], wanted: &str) -> Vec<u8> {

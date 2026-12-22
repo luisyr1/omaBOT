@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use omabot_proto::{GatewayChatKind, GatewayKind, PAIRING_CODE_LEN, SecretString};
 
 /// Chat del otro lado.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ChatRef {
     /// Id opaco del chat en el proveedor; el Hub lo devuelve al adaptador sin interpretarlo.
     pub id: String,
@@ -32,14 +32,34 @@ pub struct ChatRef {
     /// Mención explícita al bot del servicio.
     pub mentioned: bool,
 }
+impl std::fmt::Debug for ChatRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatRef")
+            .field("id", &"[oculto]")
+            .field("kind", &self.kind)
+            .field("title", &"[oculto]")
+            .field("thread", &self.thread.as_ref().map(|_| "[oculto]"))
+            .field("mentioned", &self.mentioned)
+            .finish()
+    }
+}
 
 /// Quién escribe.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SenderRef {
     pub id: String,
     pub name: String,
     /// Otro bot del servicio: nunca se le atiende.
     pub is_bot: bool,
+}
+impl std::fmt::Debug for SenderRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SenderRef")
+            .field("id", &"[oculto]")
+            .field("name_bytes", &self.name.len())
+            .field("is_bot", &self.is_bot)
+            .finish()
+    }
 }
 
 /// Qué es un fichero que llega.
@@ -53,16 +73,26 @@ pub enum FileKind {
 }
 
 /// Fichero que llega con un mensaje; se descarga con [`Gateway::fetch_file`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RemoteFile {
     pub id: String,
     pub name: String,
     pub size: Option<u64>,
     pub kind: FileKind,
 }
+impl std::fmt::Debug for RemoteFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteFile")
+            .field("id", &"[oculto]")
+            .field("name_bytes", &self.name.len())
+            .field("size", &self.size)
+            .field("kind", &self.kind)
+            .finish()
+    }
+}
 
 /// Lo que llega del servicio.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Inbound {
     Message {
         chat: ChatRef,
@@ -87,14 +117,60 @@ pub enum Inbound {
         message_ref: Option<String>,
     },
 }
+impl std::fmt::Debug for Inbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Message {
+                chat,
+                sender,
+                message_ref: _,
+                text,
+                reply_to,
+                quote,
+                files,
+            } => f
+                .debug_struct("Message")
+                .field("chat", chat)
+                .field("sender", sender)
+                .field("message_ref", &"[oculto]")
+                .field("text_bytes", &text.len())
+                .field("reply_to", &reply_to.as_ref().map(|_| "[oculto]"))
+                .field("quote_bytes", &quote.as_ref().map(String::len))
+                .field("files", &files.len())
+                .finish(),
+            Self::Button {
+                chat,
+                sender,
+                callback_id: _,
+                data,
+                message_ref,
+            } => f
+                .debug_struct("Button")
+                .field("chat", chat)
+                .field("sender", sender)
+                .field("callback_id", &"[presente]")
+                .field("data_bytes", &data.len())
+                .field("message_ref", &message_ref.as_ref().map(|_| "[oculto]"))
+                .finish(),
+        }
+    }
+}
 
 /// Un elemento recibido y el cursor que hay que guardar para no volver a recibirlo.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Received {
     /// Cursor opaco del proveedor que el adaptador puede usar en el siguiente sondeo.
     pub cursor: String,
     /// `None`: algo que no nos interesa (otro tipo de actualización); solo cuenta el cursor.
     pub item: Option<Inbound>,
+}
+impl std::fmt::Debug for Received {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Received")
+            .field("cursor", &"[oculto]")
+            .field("item", &self.item.as_ref().map(|_| "[presente]"))
+            .finish()
+    }
 }
 
 /// Formato del texto que sale.
@@ -108,15 +184,23 @@ pub enum TextFormat {
 }
 
 /// Botón de una tarjeta.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Button {
     pub label: String,
     /// Lo que vuelve al pulsarlo (en Telegram, 64 bytes como mucho).
     pub data: String,
 }
+impl std::fmt::Debug for Button {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Button")
+            .field("label", &"[oculto]")
+            .field("data_bytes", &self.data.len())
+            .finish()
+    }
+}
 
 /// Un mensaje que sale (un trozo: el `Hub` ya lo ha partido a [`Gateway::max_text`]).
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Outbound {
     pub text: String,
     pub format: TextFormat,
@@ -131,8 +215,24 @@ pub struct Outbound {
     /// Sin sonido ni vibración en el teléfono.
     pub silent: bool,
 }
+impl std::fmt::Debug for Outbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Outbound")
+            .field("text_bytes", &self.text.len())
+            .field("format", &self.format)
+            .field(
+                "expandable_bytes",
+                &self.expandable.as_ref().map(String::len),
+            )
+            .field("telegram", &self.telegram.as_ref().map(|_| "[presente]"))
+            .field("button_rows", &self.buttons.len())
+            .field("buttons", &self.buttons.iter().map(Vec::len).sum::<usize>())
+            .field("silent", &self.silent)
+            .finish()
+    }
+}
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TelegramLayout {
     pub heading: String,
     #[serde(default)]
@@ -145,6 +245,20 @@ pub struct TelegramLayout {
     /// El cuerpo se entrega como un documento literal, no como texto autovinculable.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub link_document: bool,
+}
+impl std::fmt::Debug for TelegramLayout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelegramLayout")
+            .field("heading_bytes", &self.heading.len())
+            .field("quote_body", &self.quote_body)
+            .field("command", &self.command.as_ref().map(|_| "[presente]"))
+            .field(
+                "code_language",
+                &self.code_language.as_ref().map(|_| "[presente]"),
+            )
+            .field("link_document", &self.link_document)
+            .finish()
+    }
 }
 
 impl Outbound {
@@ -187,10 +301,18 @@ pub enum GatewayErrorKind {
 }
 
 /// Fallo de una pasarela. `detail` va en español y **nunca** lleva el token ni la URL.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct GatewayError {
     pub kind: GatewayErrorKind,
     pub detail: String,
+}
+impl std::fmt::Debug for GatewayError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GatewayError")
+            .field("kind", &self.kind)
+            .field("detail_bytes", &self.detail.len())
+            .finish()
+    }
 }
 
 impl GatewayError {
@@ -506,7 +628,7 @@ pub fn same_code(a: &str, b: &str) -> bool {
 // ───────────────────────────── Órdenes del chat ─────────────────────────────
 
 /// Órdenes que entiende la pasarela. Lo demás (también otras que empiezan por `/`) va al bot.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ChatCommand {
     /// `/start [CÓDIGO]` (lo manda Telegram al abrir el bot; con código, empareja).
     Start(Option<String>),
@@ -530,6 +652,30 @@ pub enum ChatCommand {
     PermissionMode {
         disable: bool,
     },
+}
+impl std::fmt::Debug for ChatCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Start(code) => f
+                .debug_tuple("Start")
+                .field(&code.as_ref().map(|_| "[presente]"))
+                .finish(),
+            Self::Help => f.write_str("Help"),
+            Self::Bot(name) => f
+                .debug_tuple("Bot")
+                .field(&name.as_ref().map(|_| "[presente]"))
+                .finish(),
+            Self::Stop { all } => f.debug_struct("Stop").field("all", all).finish(),
+            Self::Resume => f.write_str("Resume"),
+            Self::Status => f.write_str("Status"),
+            Self::Pending => f.write_str("Pending"),
+            Self::Brief(value) => f.debug_tuple("Brief").field(value).finish(),
+            Self::PermissionMode { disable } => f
+                .debug_struct("PermissionMode")
+                .field("disable", disable)
+                .finish(),
+        }
+    }
 }
 
 /// Menú de órdenes (nombre y descripción) para el servicio.
@@ -686,6 +832,121 @@ pub fn tail(text: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+
+    #[test]
+    fn debug_redacts_gateway_content_and_keeps_diagnostic_signals() {
+        let sentinel = "SENTINEL_PERSONAL_935";
+        let chat = ChatRef {
+            id: sentinel.into(),
+            kind: GatewayChatKind::Direct,
+            title: sentinel.into(),
+            thread: Some(sentinel.into()),
+            mentioned: true,
+        };
+        let sender = SenderRef {
+            id: sentinel.into(),
+            name: sentinel.into(),
+            is_bot: false,
+        };
+        let file = RemoteFile {
+            id: sentinel.into(),
+            name: sentinel.into(),
+            size: Some(23),
+            kind: FileKind::Document,
+        };
+        let telegram = TelegramLayout {
+            heading: sentinel.into(),
+            quote_body: true,
+            command: Some(sentinel.into()),
+            code_language: Some(sentinel.into()),
+            ..Default::default()
+        };
+        let values = [
+            format!("{chat:?}"),
+            format!("{sender:?}"),
+            format!("{file:?}"),
+            format!(
+                "{:?}",
+                Inbound::Message {
+                    chat: chat.clone(),
+                    sender: sender.clone(),
+                    message_ref: sentinel.into(),
+                    text: sentinel.into(),
+                    reply_to: Some(sentinel.into()),
+                    quote: Some(sentinel.into()),
+                    files: vec![file]
+                }
+            ),
+            format!(
+                "{:?}",
+                Inbound::Button {
+                    chat,
+                    sender,
+                    callback_id: SecretString::new(sentinel),
+                    data: sentinel.into(),
+                    message_ref: Some(sentinel.into())
+                }
+            ),
+            format!(
+                "{:?}",
+                Received {
+                    cursor: sentinel.into(),
+                    item: None
+                }
+            ),
+            format!(
+                "{:?}",
+                Button {
+                    label: sentinel.into(),
+                    data: sentinel.into()
+                }
+            ),
+            format!("{:?}", telegram),
+            format!(
+                "{:?}",
+                Outbound {
+                    text: sentinel.into(),
+                    expandable: Some(sentinel.into()),
+                    telegram: Some(telegram.clone()),
+                    buttons: vec![vec![Button {
+                        label: sentinel.into(),
+                        data: sentinel.into()
+                    }]],
+                    ..Default::default()
+                }
+            ),
+            format!(
+                "{:?}",
+                GatewayError::new(GatewayErrorKind::Rejected, sentinel)
+            ),
+            format!("{:?}", ChatCommand::Start(Some(sentinel.into()))),
+            format!("{:?}", ChatCommand::Bot(Some(sentinel.into()))),
+        ];
+        for value in values {
+            assert!(!value.contains(sentinel), "{value}");
+        }
+        let telegram_debug = format!("{telegram:?}");
+        assert!(
+            telegram_debug.contains("heading_bytes:")
+                && telegram_debug.contains("quote_body: true")
+                && telegram_debug.contains("command: Some(\"[presente]\")"),
+            "{telegram_debug}"
+        );
+        let debug = format!(
+            "{:?}",
+            Outbound {
+                text: "hola".into(),
+                buttons: vec![vec![], vec![]],
+                ..Default::default()
+            }
+        );
+        assert!(
+            debug.contains("text_bytes: 4")
+                && debug.contains("button_rows: 2")
+                && debug.contains("buttons: 0"),
+            "{debug}"
+        );
+    }
 
     #[derive(Debug, PartialEq, Eq)]
     enum MemoryReadState {

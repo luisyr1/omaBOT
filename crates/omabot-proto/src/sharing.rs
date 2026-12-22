@@ -131,3 +131,14 @@ pub struct ShareGrant {
     pub bot: usize,
     pub capability: String,
 }
+
+/// Procedencia opcional de un paquete local de ejemplo.
+///
+/// La declara el cliente y no concede nada: solo etiqueta lo que crea esa importación.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackOrigin {
+    pub pack: String,
+    pub version: u32,
+}

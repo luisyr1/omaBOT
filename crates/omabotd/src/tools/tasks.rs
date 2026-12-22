@@ -14,6 +14,7 @@ pub fn tools() -> Vec<Tool> {
         task_update(),
         task_list(),
         task_start(),
+        task_cancel_dispatch(),
         task_note(),
     ]
 }
@@ -220,6 +221,7 @@ fn task_update() -> Tool {
             if let Some(to) = reassign {
                 ctx.hub
                     .reassign_task(a.task_id, to, &ctx.bot, a.reason.as_deref())
+                    .await
                     .map_err(fail)?;
             }
             let task = ctx
@@ -384,6 +386,49 @@ fn task_start() -> Tool {
                 describe(&ctx.hub, &task)
             );
             Ok(ToolOutput::text(text).with_data(json!({ "task": task, "worktree": wt })))
+        },
+    )
+}
+
+// ─────────────────────────── task_cancel_dispatch ───────────────────────
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CancelDispatchArgs {
+    task_id: TaskId,
+    reason: String,
+}
+
+fn task_cancel_dispatch() -> Tool {
+    Tool::new(
+        "task_cancel_dispatch",
+        "Cierra como cancelado el intento abierto de una tarea asignada. Indica un motivo; \
+         no se puede cerrar mientras el turno de ese intento esté en ejecución o en cola. \
+         No cambia la asignación de la tarea.",
+        json!({
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string"},
+                "reason": {"type": "string", "description": "Motivo obligatorio del cierre."}
+            },
+            "required": ["task_id", "reason"],
+            "additionalProperties": false
+        }),
+        |ctx: ToolCtx, args: Value| async move {
+            let a: CancelDispatchArgs = parse_args(args)?;
+            let reason = a.reason.trim();
+            if reason.is_empty() {
+                return Err("el motivo del cierre no puede estar vacío".to_owned());
+            }
+            let dispatch = ctx
+                .hub
+                .cancel_task_dispatch(a.task_id, &ctx.bot, reason)
+                .map_err(fail)?;
+            Ok(ToolOutput::text(format!(
+                "Intento {} de la tarea {} cancelado. La tarea sigue asignada al mismo bot.",
+                dispatch.attempt, dispatch.task_id
+            ))
+            .with_data(json!({ "dispatch": dispatch })))
         },
     )
 }

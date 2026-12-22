@@ -205,8 +205,11 @@ fn tool_result(text: &str, data: Option<Value>, is_error: bool) -> Value {
         "content": [{"type": "text", "text": text}],
         "isError": is_error,
     });
-    if let Some(data @ Value::Object(_)) = data {
-        r["structuredContent"] = data;
+    if let Some(Value::Object(mut data)) = data {
+        // Hay clientes MCP (opencode) que, si hay `structuredContent`, solo enseñan eso al
+        // modelo: sin el texto, `browser_read` llegaba como `{"untrusted":true}`.
+        data.entry("text").or_insert_with(|| text.into());
+        r["structuredContent"] = data.into();
     }
     r
 }
@@ -454,7 +457,11 @@ mod tests {
             .unwrap();
         assert_eq!(r["result"]["content"][1]["type"], "image");
         assert_eq!(r["result"]["content"][1]["mimeType"], "image/jpeg");
-        assert_eq!(r["result"]["structuredContent"], json!({"untrusted":true}));
+        let structured = &r["result"]["structuredContent"];
+        assert_eq!(structured["untrusted"], true);
+        assert!(structured.get("browser_jpeg").is_none());
+        // El texto va también aquí, para los clientes que solo enseñan `structuredContent`.
+        assert_eq!(structured["text"], r["result"]["content"][0]["text"]);
     }
 
     #[test]

@@ -95,6 +95,7 @@ const ID_INIT: u64 = 1;
 const ID_LOAD: u64 = 2;
 const ID_NEW: u64 = 3;
 const ID_PROMPT: u64 = 4;
+const ID_MODEL: u64 = 5;
 
 type Reply<T> = Result<T, Fault>;
 
@@ -198,6 +199,9 @@ pub struct AcpConfig {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub inherit_env: Vec<String>,
+    /// Modelo que se elige en la sesión con `session/set_config_option` (opción `model`), si
+    /// el agente la ofrece. Sin modelo, el que tenga configurado el agente.
+    pub model: Option<String>,
 }
 
 impl AcpConfig {
@@ -212,6 +216,7 @@ impl AcpConfig {
                 .map(|a| a.split_whitespace().map(str::to_owned).collect())
                 .unwrap_or_default(),
             inherit_env: env_list("OMABOT_ACP_ENV"),
+            model: None,
         })
     }
 
@@ -224,6 +229,24 @@ impl AcpConfig {
                 .map_or_else(|| PathBuf::from("hermes-acp"), PathBuf::from),
             args: Vec::new(),
             inherit_env: env_list("OMABOT_HERMES_ENV"),
+            model: None,
+        }
+    }
+
+    /// Preset de opencode: `opencode acp` (o `OMABOT_OPENCODE_COMMAND`), con `OPENCODE_CONFIG`
+    /// (el fichero donde se declaran los proveedores y modelos) y las variables de
+    /// `OMABOT_OPENCODE_ENV`. El modelo de la ficha del bot, con la forma `proveedor/modelo`
+    /// de opencode, se elige en cada sesión.
+    pub fn opencode(model: Option<String>) -> Self {
+        let mut inherit_env = vec!["OPENCODE_CONFIG".to_owned()];
+        inherit_env.extend(env_list("OMABOT_OPENCODE_ENV"));
+        Self {
+            program: std::env::var_os("OMABOT_OPENCODE_COMMAND")
+                .filter(|p| !p.is_empty())
+                .map_or_else(|| PathBuf::from("opencode"), PathBuf::from),
+            args: vec!["acp".to_owned()],
+            inherit_env,
+            model: model.filter(|m| !m.trim().is_empty()),
         }
     }
 }
@@ -251,6 +274,7 @@ pub struct AcpEngine {
     program: PathBuf,
     args: Vec<String>,
     inherit_env: Vec<String>,
+    model: Option<String>,
     approval: Option<Arc<dyn AcpApproval>>,
 }
 
@@ -267,6 +291,7 @@ impl AcpEngine {
             program,
             args,
             inherit_env: Vec::new(),
+            model: None,
             approval: None,
         })
     }
@@ -282,6 +307,7 @@ impl AcpEngine {
             program: config.program,
             args: config.args,
             inherit_env: config.inherit_env,
+            model: config.model,
             approval: None,
         })
     }
@@ -355,6 +381,7 @@ impl Engine for AcpEngine {
                 cwd: cwd.clone(),
                 resume: turn.session_id.clone(),
                 mcp_servers: turn.mcp_servers.iter().map(mcp_entry).collect(),
+                model: self.model.clone(),
                 prompt,
             };
 
@@ -452,6 +479,8 @@ struct Session {
     cwd: String,
     resume: Option<String>,
     mcp_servers: Vec<Value>,
+    /// Modelo que se elige al abrir o recuperar la sesión.
+    model: Option<String>,
     prompt: String,
 }
 
@@ -880,6 +909,19 @@ impl Transport {
             }
         };
         self.session = Some(id.clone());
+        // El modelo de la ficha, con la opción `model` de la sesión (ACP, `configOptions`). Si
+        // el agente no la admite, se acaba el turno: con otro modelo no sería el bot pedido.
+        if let Some(model) = session.model.as_deref() {
+            self.request(
+                ID_MODEL,
+                "session/set_config_option",
+                json!({"sessionId": id, "configId": "model", "value": model}),
+            )
+            .await?;
+            if self.response(ID_MODEL, tx, &mut text, None).await?.is_err() {
+                return Err("el agente no admite el modelo de la ficha del bot".into());
+            }
+        }
         tx.send(EngineEvent::SessionStarted {
             session_id: id.clone(),
         })
@@ -1062,9 +1104,14 @@ impl Transport {
                 Ok(())
             }
             None => {
+                self.notice_denied(tx, "denegada", &decision.reason, None)
+                    .await?;
                 self.permission_cancelled(id, &decision.reason).await?;
                 self.permission = None;
-                Err("permiso ACP no concedido".into())
+                // Algunos agentes ACP no ofrecen `reject_once`. Se les responde `cancelled`
+                // con el motivo, pero la denegación de una llamada no debe abortar todo el
+                // turno: el agente puede continuar con otra ruta autorizada.
+                Ok(())
             }
         }
     }

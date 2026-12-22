@@ -36,7 +36,7 @@ use omabot_engines::{SteerRequest, Steerer};
 use omabot_proto::{
     Attachment, AttachmentId, Author, Bot, BotId, Channel, ChannelId, Delivery, ErrorCode, Event,
     MAX_MESSAGE_TEXT, MAX_QUEUED_PER_BOT, Message, MessageId, QueueOrigin, QueuedMessage, Reply,
-    SendMode, TurnOrigin, now_ms,
+    SendMode, TaskId, TurnOrigin, now_ms,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedMutexGuard, watch};
@@ -154,6 +154,7 @@ struct Waiter {
     rank: Rank,
     seq: u64,
     channel_id: ChannelId,
+    task_id: Option<TaskId>,
     origin: QueueOrigin,
     /// Extracto (los mensajes de la persona se leen de su elemento de la cola).
     preview: String,
@@ -193,6 +194,8 @@ struct SteerSlot {
 /// Estado de las colas de los bots (ver el módulo).
 pub(super) struct BusyState {
     waiters: Mutex<HashMap<BotId, Vec<Waiter>>>,
+    /// Serializa el alta de waiters con la decisión de contabilizar o cerrar una tarea.
+    task_message_gate: Mutex<()>,
     seq: AtomicU64,
     /// Sube con cada cambio de las colas: despierta a quien espera su sitio.
     changed: watch::Sender<u64>,
@@ -220,6 +223,7 @@ impl BusyState {
         };
         Self {
             waiters: Mutex::new(HashMap::new()),
+            task_message_gate: Mutex::new(()),
             seq: AtomicU64::new(0),
             changed: watch::channel(0).0,
             items: Mutex::new(items),
@@ -305,6 +309,17 @@ impl BusyState {
             .unwrap_or_default()
     }
 
+    /// ¿Hay un mensaje de una persona o de otro bot esperando turno?
+    pub(super) fn has_pending_message(&self, bot_id: BotId, task_id: TaskId) -> bool {
+        self.waiting(bot_id).iter().any(|waiter| {
+            waiter.task_id == Some(task_id)
+                && matches!(
+                    waiter.origin,
+                    QueueOrigin::Human | QueueOrigin::Bot | QueueOrigin::Api
+                )
+        })
+    }
+
     fn item(&self, id: Uuid) -> Option<QueuedItem> {
         lock(&self.items).iter().find(|i| i.id == id).cloned()
     }
@@ -388,6 +403,14 @@ impl Drop for SteerGuard<'_> {
 }
 
 impl Hub {
+    pub(super) fn task_message_gate(&self) -> std::sync::MutexGuard<'_, ()> {
+        lock(&self.busy.task_message_gate)
+    }
+
+    pub(super) fn has_pending_message(&self, bot_id: BotId, task_id: TaskId) -> bool {
+        self.busy.has_pending_message(bot_id, task_id)
+    }
+
     fn register_orientation(
         &self,
         turn: TurnId,
@@ -485,19 +508,23 @@ impl Hub {
             Rank::Other
         };
         let seq = self.turn_seq(reply_id);
-        self.busy.join(
-            bot_id,
-            Waiter {
-                key: reply_id,
-                persistent: false,
-                rank,
-                seq,
-                channel_id,
-                origin,
-                preview: preview(&prompt.text),
-                created_at_ms: now_ms(),
-            },
-        );
+        {
+            let _gate = self.task_message_gate();
+            self.busy.join(
+                bot_id,
+                Waiter {
+                    key: reply_id,
+                    persistent: false,
+                    rank,
+                    seq,
+                    channel_id,
+                    task_id: self.resolve_turn_task(bot_id, reply_id),
+                    origin,
+                    preview: preview(&prompt.text),
+                    created_at_ms: now_ms(),
+                },
+            );
+        }
         self.emit_queue(bot_id);
         self.acquire_turn(bot_id, reply_id, cancel, false)
             .await
@@ -813,6 +840,7 @@ impl Hub {
         urgent: bool,
         context: &super::SendContext,
     ) -> Result<QueuedItem, Failure> {
+        let _queue_gate = self.task_message_gate();
         if self.busy.items_of(bot.id).len() >= MAX_QUEUED_PER_BOT {
             return Err((
                 ErrorCode::Conflict,
@@ -848,13 +876,18 @@ impl Hub {
                 ));
             }
         }
-        self.start_queued(&item)?;
+        self.start_queued_under_gate(&item)?;
         self.emit_queue(bot.id);
         Ok(item)
     }
 
     /// Pone en su sitio de la cola un mensaje de la persona y lanza la tarea que lo atiende.
     fn start_queued(&self, item: &QueuedItem) -> Result<(), Failure> {
+        let _queue_gate = self.task_message_gate();
+        self.start_queued_under_gate(item)
+    }
+
+    fn start_queued_under_gate(&self, item: &QueuedItem) -> Result<(), Failure> {
         let hub = self.arc()?;
         // Apagándose: se queda en `queue.json` para el siguiente arranque.
         if self.is_draining() {
@@ -876,6 +909,7 @@ impl Hub {
                 },
                 seq,
                 channel_id: item.channel_id,
+                task_id: self.resolve_turn_task(item.bot_id, id),
                 origin: QueueOrigin::Human,
                 preview: String::new(),
                 created_at_ms: item.created_at_ms,

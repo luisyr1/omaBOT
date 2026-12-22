@@ -20,6 +20,9 @@ const MAX_DOCX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PDF_BYTES: usize = 16 * 1024 * 1024;
 const MAX_XLSX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_OFFICE_ARCHIVE_BYTES: usize = 16 * 1024 * 1024;
+const PAGE_WIDTH_MM: f32 = 210.0;
+const PAGE_HEIGHT_MM: f32 = 297.0;
+const TWIPS_PER_MM: f32 = 1440.0 / 25.4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Report {
@@ -486,19 +489,16 @@ fn pdf_display_text(text: &str) -> String {
 
 /// Renderiza texto saneado con la fuente estándar Helvetica del formato PDF.
 pub(crate) fn pdf_bytes(report: &Report) -> io::Result<Vec<u8>> {
-    use printpdf::{
-        BuiltinFont, Mm, Op, PdfDocument, PdfFontHandle, PdfPage, PdfSaveOptions, Pt, TextItem,
-        TextMatrix,
-    };
+    use printpdf::{BuiltinFont, PdfDocument, PdfSaveOptions};
 
-    let mut document = PdfDocument::new(&report.title);
+    let document = PdfDocument::new(&report.title);
     let font = BuiltinFont::Helvetica
         .get_parsed_font()
         .ok_or_else(|| invalid_data("no se pudieron cargar las métricas de Helvetica"))?;
-    let printable_width_pt = 174.0 * 72.0 / 25.4;
-    let mut lines = Vec::new();
-    push_wrapped_pdf_lines(
-        &mut lines,
+    let printable_width_pt = PDF_CONTENT_MM * PT_PER_MM;
+    let mut items = Vec::new();
+    push_pdf_text(
+        &mut items,
         &pdf_display_text(&report.title),
         20.0,
         &font,
@@ -506,70 +506,36 @@ pub(crate) fn pdf_bytes(report: &Report) -> io::Result<Vec<u8>> {
     );
     for section in &report.sections {
         if !section.heading.is_empty() {
-            push_wrapped_pdf_lines(
-                &mut lines,
-                &pdf_display_text(&section.heading),
-                16.0,
-                &font,
-                printable_width_pt,
-            );
+            push_pdf_rich_text(&mut items, &section.heading, 16.0, printable_width_pt);
         }
         for block in &section.blocks {
             match block {
                 ReportBlock::Paragraph(text) => {
-                    push_wrapped_pdf_lines(
-                        &mut lines,
-                        &pdf_display_text(text),
-                        11.0,
-                        &font,
-                        printable_width_pt,
-                    );
+                    push_pdf_rich_text(&mut items, text, 11.0, printable_width_pt)
                 }
                 ReportBlock::ListItem { text, ordered } => {
                     let marker = if *ordered { "1. " } else { "• " };
-                    push_wrapped_pdf_lines(
-                        &mut lines,
-                        &pdf_display_text(&format!("{marker}{text}")),
-                        11.0,
-                        &font,
-                        printable_width_pt,
-                    );
+                    let mut spans = vec![PdfSpan {
+                        text: marker.to_owned(),
+                        style: 0,
+                    }];
+                    spans.extend(parse_pdf_spans(text));
+                    push_wrapped_pdf_spans(&mut items, &spans, 11.0, printable_width_pt);
                 }
                 ReportBlock::Table { headers, rows } => {
-                    push_wrapped_pdf_lines(
-                        &mut lines,
-                        &pdf_display_text(&headers.join("  |  ")),
-                        10.0,
-                        &font,
-                        printable_width_pt,
-                    );
-                    for row in rows {
-                        push_wrapped_pdf_lines(
-                            &mut lines,
-                            &pdf_display_text(&row.join("  |  ")),
-                            10.0,
-                            &font,
-                            printable_width_pt,
-                        );
-                    }
+                    items.push(PdfItem::Table { headers, rows })
                 }
             }
         }
     }
     if let Some(footer) = &report.footer {
-        push_wrapped_pdf_lines(
-            &mut lines,
-            &pdf_display_text(footer),
-            9.0,
-            &font,
-            printable_width_pt,
-        );
+        push_pdf_rich_text(&mut items, footer, 9.0, printable_width_pt);
     }
     if !report.references.is_empty() {
-        push_wrapped_pdf_lines(&mut lines, "Referencias", 14.0, &font, printable_width_pt);
+        push_pdf_text(&mut items, "Referencias", 14.0, &font, printable_width_pt);
         for reference in &report.references {
-            push_wrapped_pdf_lines(
-                &mut lines,
+            push_pdf_text(
+                &mut items,
                 &format!("[{}] {}", reference.number, reference.url),
                 9.0,
                 &font,
@@ -578,40 +544,636 @@ pub(crate) fn pdf_bytes(report: &Report) -> io::Result<Vec<u8>> {
         }
     }
 
-    let mut operations = vec![Op::StartTextSection];
-    // Deja espacio para el alto real de las cajas tipográficas dentro de los márgenes.
-    let mut cursor_y_mm = 270.0;
-    for (text, size) in lines {
-        let line_height_mm = size * 1.25 * 25.4 / 72.0;
-        if cursor_y_mm - line_height_mm < 26.0 {
-            operations.push(Op::EndTextSection);
-            document
-                .pages
-                .push(PdfPage::new(Mm(210.0), Mm(297.0), operations));
-            operations = vec![Op::StartTextSection];
-            cursor_y_mm = 270.0;
+    let mut layout = PdfLayout::new(document);
+    for item in items {
+        match item {
+            PdfItem::Line(spans, size) => layout.line(spans, size),
+            PdfItem::Table { headers, rows } => layout.table(headers, rows),
         }
-        operations.extend([
-            Op::SetTextMatrix {
-                matrix: TextMatrix::Translate(Mm(18.0).into(), Mm(cursor_y_mm).into()),
-            },
-            Op::SetFont {
-                font: PdfFontHandle::Builtin(BuiltinFont::Helvetica),
-                size: Pt(size),
-            },
-            Op::ShowText {
-                items: vec![TextItem::Text(text)],
+    }
+    Ok(layout
+        .finish()
+        .save(&PdfSaveOptions::default(), &mut Vec::new()))
+}
+
+const PDF_MARGIN_MM: f32 = 18.0;
+const PDF_CONTENT_MM: f32 = PAGE_WIDTH_MM - 2.0 * PDF_MARGIN_MM;
+// Deja espacio para el alto real de las cajas tipográficas dentro de los márgenes.
+const PDF_TOP_MM: f32 = 270.0;
+const PDF_BOTTOM_MM: f32 = 26.0;
+const PDF_TABLE_TOP_MM: f32 = PDF_TOP_MM + 4.0;
+const PDF_CELL_PADDING_MM: f32 = 1.5;
+const PDF_CELL_FONT: f32 = 9.0;
+const PT_PER_MM: f32 = 72.0 / 25.4;
+
+/// Interlineado, en milímetros, de un texto de `size` puntos.
+fn pdf_line_height_mm(size: f32) -> f32 {
+    size * 1.25 / PT_PER_MM
+}
+
+enum PdfItem<'a> {
+    Line(Vec<PdfSpan>, f32),
+    Table {
+        headers: &'a [String],
+        rows: &'a [Vec<String>],
+    },
+}
+
+#[derive(Clone, Debug)]
+struct PdfSpan {
+    text: String,
+    style: u8,
+}
+
+fn push_pdf_text(
+    items: &mut Vec<PdfItem<'_>>,
+    text: &str,
+    font_size: f32,
+    font: &printpdf::ParsedFont,
+    max_width_pt: f32,
+) {
+    let mut lines = Vec::new();
+    push_wrapped_pdf_lines(&mut lines, text, font_size, font, max_width_pt);
+    items.extend(lines.into_iter().map(|(line, size)| {
+        PdfItem::Line(
+            vec![PdfSpan {
+                text: line,
+                style: 0,
+            }],
+            size,
+        )
+    }));
+}
+
+fn push_pdf_rich_text(items: &mut Vec<PdfItem<'_>>, text: &str, size: f32, width: f32) {
+    let spans = parse_pdf_spans(text);
+    push_wrapped_pdf_spans(items, &spans, size, width);
+}
+
+fn push_wrapped_pdf_spans(items: &mut Vec<PdfItem<'_>>, spans: &[PdfSpan], size: f32, width: f32) {
+    items.extend(
+        wrap_pdf_spans(spans, size, width)
+            .into_iter()
+            .map(|line| PdfItem::Line(line, size)),
+    );
+}
+
+/// Palabras con sus estilos: una misma palabra puede llevar varios.
+fn pdf_words(spans: &[PdfSpan]) -> Vec<Vec<PdfSpan>> {
+    let mut words: Vec<Vec<PdfSpan>> = vec![Vec::new()];
+    for span in spans {
+        let mut rest = span.text.as_str();
+        while !rest.is_empty() {
+            let blank = rest.starts_with(char::is_whitespace);
+            let end = rest
+                .find(|ch: char| ch.is_whitespace() != blank)
+                .unwrap_or(rest.len());
+            let (piece, next) = rest.split_at(end);
+            rest = next;
+            // En código, varios espacios seguidos son contenido: no separan ni se juntan.
+            if blank && !(span.style & 4 != 0 && piece.chars().count() > 1) {
+                words.push(Vec::new());
+            } else if let Some(word) = words.last_mut() {
+                append_pdf_span(word, piece, span.style);
+            }
+        }
+    }
+    words.retain(|word| !word.is_empty());
+    words
+}
+
+/// Ajusta tramos con estilo al ancho. Una palabra puede cruzar varios estilos (`**fin**.`) y no
+/// se parte entre líneas salvo que sola no quepa.
+fn wrap_pdf_spans(spans: &[PdfSpan], size: f32, width: f32) -> Vec<Vec<PdfSpan>> {
+    let mut lines = Vec::new();
+    let mut line = Vec::<PdfSpan>::new();
+    let mut line_width = 0.0;
+    for word in pdf_words(spans) {
+        let word_width = pdf_spans_width(&word, size);
+        // El espacio lleva el estilo común a ambos lados, para que «dos palabras» en código
+        // sigan siendo un solo tramo.
+        let space = line.last().map_or(0, |last| last.style & word[0].style);
+        let space_width = pdf_span_width(" ", space, size);
+        if !line.is_empty() && line_width + space_width + word_width <= width {
+            append_pdf_span(&mut line, " ", space);
+            line_width += space_width;
+        } else if !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+            line_width = 0.0;
+        }
+        if word_width <= width {
+            for span in &word {
+                append_pdf_span(&mut line, &span.text, span.style);
+            }
+            line_width += word_width;
+            continue;
+        }
+        for span in &word {
+            for ch in span.text.chars() {
+                let mut buffer = [0; 4];
+                let ch = ch.encode_utf8(&mut buffer);
+                let ch_width = pdf_span_width(ch, span.style, size);
+                if !line.is_empty() && line_width + ch_width > width {
+                    lines.push(std::mem::take(&mut line));
+                    line_width = 0.0;
+                }
+                append_pdf_span(&mut line, ch, span.style);
+                line_width += ch_width;
+            }
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+fn append_pdf_span(line: &mut Vec<PdfSpan>, text: &str, style: u8) {
+    if let Some(last) = line.last_mut().filter(|last| last.style == style) {
+        last.text.push_str(text);
+    } else {
+        line.push(PdfSpan {
+            text: text.to_owned(),
+            style,
+        });
+    }
+}
+
+fn pdf_builtin_font(style: u8) -> printpdf::BuiltinFont {
+    use printpdf::BuiltinFont as F;
+    match (style & 4 != 0, style & 1 != 0, style & 2 != 0) {
+        (false, false, false) => F::Helvetica,
+        (false, true, false) => F::HelveticaBold,
+        (false, false, true) => F::HelveticaOblique,
+        (false, true, true) => F::HelveticaBoldOblique,
+        (true, false, false) => F::Courier,
+        (true, true, false) => F::CourierBold,
+        (true, false, true) => F::CourierOblique,
+        (true, true, true) => F::CourierBoldOblique,
+    }
+}
+
+/// Métricas por estilo. Cargar una fuente cuesta: se hace una vez por proceso.
+static PDF_FONTS: std::sync::LazyLock<[Option<printpdf::ParsedFont>; 8]> =
+    std::sync::LazyLock::new(|| {
+        std::array::from_fn(|style| pdf_builtin_font(style as u8).get_parsed_font())
+    });
+
+fn pdf_span_width(text: &str, style: u8, size: f32) -> f32 {
+    PDF_FONTS[usize::from(style & 7)].as_ref().map_or_else(
+        || text.chars().count() as f32 * size * 0.5,
+        |font| pdf_text_width(text, font, size),
+    )
+}
+
+fn pdf_spans_width(spans: &[PdfSpan], size: f32) -> f32 {
+    spans
+        .iter()
+        .map(|span| pdf_span_width(&span.text, span.style, size))
+        .sum()
+}
+
+/// Negrita, cursiva y código con las mismas reglas que el DOCX ([`inline_runs`]). De un enlace
+/// queda su texto: el destino ya va en las referencias.
+fn parse_pdf_spans(text: &str) -> Vec<PdfSpan> {
+    fn collect(spans: &mut Vec<PdfSpan>, text: &str, style: u8) {
+        let mut rest = text;
+        while !rest.is_empty() {
+            if rest.starts_with('[')
+                && let Some(close) = rest[1..].find("](")
+                && let Some(end) = rest[close + 3..].find(')')
+            {
+                collect(spans, &rest[1..close + 1], style);
+                rest = &rest[close + 3 + end + 1..];
+                continue;
+            }
+            if let Some(found) = inline_marker(text, rest) {
+                if found.bit == 4 {
+                    // Un tabulador no se ve en un PDF: pasa a cuatro espacios.
+                    append_pdf_span(spans, &found.inner.replace('\t', "    "), style | 4);
+                } else {
+                    collect(spans, found.inner, style | found.bit);
+                }
+                rest = found.rest;
+                continue;
+            }
+            let next = next_inline_mark(rest);
+            append_pdf_span(spans, &rest[..next], style);
+            rest = &rest[next..];
+        }
+    }
+    let mut spans = Vec::new();
+    collect(&mut spans, text, 0);
+    spans
+}
+
+/// Marca de estilo que se abre al principio de `rest`, que es el final de `text`.
+struct InlineMarker<'a> {
+    bit: u8,
+    inner: &'a str,
+    rest: &'a str,
+}
+
+/// Una marca solo abre si toca el texto que sigue y solo cierra si toca el que la precede. El
+/// guion bajo, además, no cuenta dentro de una palabra: `ventas_2026_enero` queda como está.
+fn inline_marker<'a>(text: &str, rest: &'a str) -> Option<InlineMarker<'a>> {
+    let before = text[..text.len() - rest.len()].chars().next_back();
+    let word = |ch: Option<char>| ch.is_some_and(char::is_alphanumeric);
+    for (marker, bit) in [("**", 1u8), ("__", 1u8), ("*", 2u8), ("_", 2u8), ("`", 4u8)] {
+        let Some(inner) = rest.strip_prefix(marker) else {
+            continue;
+        };
+        let underscore = marker.starts_with('_');
+        if marker != "`" && (inner.starts_with(char::is_whitespace) || (underscore && word(before)))
+        {
+            continue;
+        }
+        let mark = marker.as_bytes()[0];
+        let bytes = inner.as_bytes();
+        let mut at = 0;
+        let mut end = None;
+        // Recorre las series de marcas: en `**a *b***` la doble cierra con las dos últimas, y
+        // una marca simple nunca se cierra con una doble.
+        while let Some(start) = bytes[at..].iter().position(|byte| *byte == mark) {
+            let start = at + start;
+            let run = bytes[start..]
+                .iter()
+                .take_while(|byte| **byte == mark)
+                .count();
+            at = start + run;
+            let closes = if marker.len() == 2 {
+                run >= 2
+            } else {
+                run % 2 == 1
+            };
+            if marker == "`" {
+                if start > 0 {
+                    end = Some(start);
+                    break;
+                }
+            } else if closes
+                && start > 0
+                && !inner[..start].ends_with(char::is_whitespace)
+                && !(underscore && word(inner[at..].chars().next()))
+            {
+                end = Some(at - marker.len());
+                break;
+            }
+        }
+        if let Some(end) = end {
+            return Some(InlineMarker {
+                bit,
+                inner: &inner[..end],
+                rest: &inner[end + marker.len()..],
+            });
+        }
+    }
+    None
+}
+
+/// Dónde empieza la siguiente posible marca o enlace, dejando al menos un carácter antes.
+fn next_inline_mark(rest: &str) -> usize {
+    rest.char_indices()
+        .skip(1)
+        .find(|(index, ch)| {
+            matches!(ch, '*' | '_' | '`') || (*ch == '[' && has_markdown_link(&rest[*index..]))
+        })
+        .map_or(rest.len(), |(index, _)| index)
+}
+
+/// Coloca líneas y tablas de arriba abajo y abre páginas cuando hacen falta.
+struct PdfLayout {
+    document: printpdf::PdfDocument,
+    operations: Vec<printpdf::Op>,
+    /// Línea base del siguiente texto.
+    cursor_y_mm: f32,
+}
+
+impl PdfLayout {
+    fn new(document: printpdf::PdfDocument) -> Self {
+        Self {
+            document,
+            operations: Vec::new(),
+            cursor_y_mm: PDF_TOP_MM,
+        }
+    }
+
+    fn break_page(&mut self) {
+        self.document.pages.push(printpdf::PdfPage::new(
+            printpdf::Mm(PAGE_WIDTH_MM),
+            printpdf::Mm(PAGE_HEIGHT_MM),
+            std::mem::take(&mut self.operations),
+        ));
+        self.cursor_y_mm = PDF_TOP_MM;
+    }
+
+    fn finish(mut self) -> printpdf::PdfDocument {
+        if !self.operations.is_empty() {
+            self.break_page();
+        }
+        self.document
+    }
+
+    fn text(&mut self, spans: &[PdfSpan], size: f32, x_mm: f32, y_mm: f32) {
+        use printpdf::{Mm, Op, PdfFontHandle, Pt, TextItem, TextMatrix};
+        self.operations.push(Op::StartTextSection);
+        let mut x = x_mm;
+        for span in spans {
+            let font = pdf_builtin_font(span.style);
+            self.operations.extend([
+                Op::SetTextMatrix {
+                    matrix: TextMatrix::Translate(Mm(x).into(), Mm(y_mm).into()),
+                },
+                Op::SetFont {
+                    font: PdfFontHandle::Builtin(font),
+                    size: Pt(size),
+                },
+                Op::ShowText {
+                    items: vec![TextItem::Text(span.text.clone())],
+                },
+            ]);
+            x += pdf_span_width(&span.text, span.style, size) / PT_PER_MM;
+        }
+        self.operations.push(Op::EndTextSection);
+    }
+
+    fn line(&mut self, spans: Vec<PdfSpan>, size: f32) {
+        let height = pdf_line_height_mm(size);
+        if self.cursor_y_mm - height < PDF_BOTTOM_MM {
+            self.break_page();
+        }
+        self.text(&spans, size, PDF_MARGIN_MM, self.cursor_y_mm);
+        self.cursor_y_mm -= height;
+    }
+
+    /// Dibuja la tabla con bordes. Una fila no se parte entre páginas salvo que no quepa en
+    /// ninguna, y los títulos se repiten al empezar cada página.
+    fn table(&mut self, headers: &[String], rows: &[Vec<String>]) {
+        let columns = rows
+            .iter()
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0)
+            .max(headers.len());
+        if columns == 0 {
+            return;
+        }
+        let widths = pdf_column_widths(headers, rows, columns);
+        let header = PdfRow::new(headers, &widths, true);
+        let page_mm = PDF_TABLE_TOP_MM - PDF_BOTTOM_MM;
+        // Unos títulos enormes se repiten recortados para no dejar sin sitio a los datos.
+        let repeated = header.shortened(PdfRow::lines_in(page_mm / 3.0));
+
+        let mut top = self.cursor_y_mm + 2.0;
+        let first = rows
+            .first()
+            .map_or(0.0, |row| PdfRow::new(row, &widths, false).height_mm());
+        let start = header.height_mm() + first;
+        if top - start < PDF_BOTTOM_MM && start <= page_mm && !self.operations.is_empty() {
+            self.break_page();
+            top = PDF_TABLE_TOP_MM;
+        }
+        top = self.row(header.clone(), &widths, top, None);
+        for row in rows {
+            let row = PdfRow::new(row, &widths, false);
+            top = self.row(row, &widths, top, Some(&repeated));
+        }
+        // Baja lo bastante para que un título posterior no toque el borde.
+        self.cursor_y_mm = top - 7.0;
+    }
+
+    /// Dibuja una fila desde `top` y devuelve dónde empieza la siguiente.
+    fn row(
+        &mut self,
+        mut row: PdfRow,
+        widths: &[f32],
+        mut top: f32,
+        header: Option<&PdfRow>,
+    ) -> f32 {
+        let header_mm = header.map_or(0.0, PdfRow::height_mm);
+        let page_mm = PDF_TABLE_TOP_MM - PDF_BOTTOM_MM - header_mm;
+        loop {
+            let available = top - PDF_BOTTOM_MM;
+            if row.height_mm() <= available {
+                return self.draw_row(&row, widths, top);
+            }
+            // Cabe entera en una página nueva, o aquí no queda sitio útil para empezarla.
+            let fitting = PdfRow::lines_in(available);
+            if row.height_mm() > page_mm && fitting >= 3 {
+                let rest = row.split_off(fitting);
+                self.draw_row(&row, widths, top);
+                row = rest;
+            }
+            self.break_page();
+            top = PDF_TABLE_TOP_MM;
+            if let Some(header) = header {
+                top = self.draw_row(header, widths, top);
+            }
+        }
+    }
+
+    fn draw_row(&mut self, row: &PdfRow, widths: &[f32], top: f32) -> f32 {
+        use printpdf::{Color, Mm, Op, PaintMode, Pt, Rect, Rgb};
+        let gray = |value| Color::Rgb(Rgb::new(value, value, value, None));
+        let height = row.height_mm();
+        let bottom = top - height;
+        let mut x = PDF_MARGIN_MM;
+        self.operations.extend([
+            Op::SaveGraphicsState,
+            Op::SetOutlineThickness { pt: Pt(0.5) },
+            Op::SetOutlineColor { col: gray(0.45) },
+            Op::SetFillColor {
+                col: gray(if row.header { 0.9 } else { 1.0 }),
             },
         ]);
-        cursor_y_mm -= line_height_mm;
+        for width in widths {
+            self.operations.push(Op::DrawRectangle {
+                rectangle: Rect {
+                    x: Mm(x).into(),
+                    y: Mm(bottom).into(),
+                    width: Mm(*width).into(),
+                    height: Mm(height).into(),
+                    mode: Some(PaintMode::FillStroke),
+                    winding_order: None,
+                },
+            });
+            x += width;
+        }
+        self.operations.push(Op::RestoreGraphicsState);
+        x = PDF_MARGIN_MM;
+        let line_mm = pdf_line_height_mm(PDF_CELL_FONT);
+        for (cell, width) in row.cells.iter().zip(widths) {
+            // La línea base queda a la altura de las mayúsculas bajo el borde superior.
+            let mut y = top - PDF_CELL_PADDING_MM - PDF_CELL_FONT * 0.8 / PT_PER_MM;
+            for line in cell {
+                self.text(line, PDF_CELL_FONT, x + PDF_CELL_PADDING_MM, y);
+                y -= line_mm;
+            }
+            x += width;
+        }
+        bottom
     }
-    if operations.len() > 1 {
-        operations.push(Op::EndTextSection);
-        document
-            .pages
-            .push(PdfPage::new(Mm(210.0), Mm(297.0), operations));
+}
+
+/// Fila ya ajustada al ancho de sus columnas.
+#[derive(Clone)]
+struct PdfRow {
+    cells: Vec<Vec<Vec<PdfSpan>>>,
+    header: bool,
+}
+
+impl PdfRow {
+    fn new(cells: &[String], widths: &[f32], header: bool) -> Self {
+        let cells = widths
+            .iter()
+            .enumerate()
+            .map(|(index, width)| {
+                let text = cells.get(index).map_or("", String::as_str);
+                let mut spans = parse_pdf_spans(text);
+                if header {
+                    for span in &mut spans {
+                        span.style |= 1;
+                    }
+                }
+                wrap_pdf_spans(
+                    &spans,
+                    PDF_CELL_FONT,
+                    (width - 2.0 * PDF_CELL_PADDING_MM) * PT_PER_MM,
+                )
+            })
+            .collect();
+        Self { cells, header }
     }
-    Ok(document.save(&PdfSaveOptions::default(), &mut Vec::new()))
+
+    fn height_mm(&self) -> f32 {
+        let lines = self.cells.iter().map(Vec::len).max().unwrap_or(0).max(1);
+        lines as f32 * pdf_line_height_mm(PDF_CELL_FONT) + 2.0 * PDF_CELL_PADDING_MM
+    }
+
+    /// Líneas de celda que caben en `height_mm`.
+    fn lines_in(height_mm: f32) -> usize {
+        let lines = (height_mm - 2.0 * PDF_CELL_PADDING_MM) / pdf_line_height_mm(PDF_CELL_FONT);
+        // El margen evita que un redondeo deje fuera una fila que cabe justa.
+        (lines + 0.001).floor().max(0.0) as usize
+    }
+
+    /// Copia con un máximo de `lines` líneas por celda; lo recortado se marca con «…».
+    fn shortened(&self, lines: usize) -> Self {
+        let mut row = self.clone();
+        for cell in &mut row.cells {
+            if cell.len() > lines {
+                cell.truncate(lines);
+                if let Some(last) = cell.last_mut() {
+                    // Quita dos caracteres para que «…» no se salga de la celda.
+                    let total = last
+                        .iter()
+                        .map(|span| span.text.chars().count())
+                        .sum::<usize>();
+                    let keep = total.saturating_sub(2);
+                    let mut left = keep;
+                    for span in last.iter_mut() {
+                        let count = span.text.chars().count();
+                        if left >= count {
+                            left -= count;
+                        } else {
+                            span.text = span.text.chars().take(left).collect();
+                            left = 0;
+                        }
+                    }
+                    last.retain(|span| !span.text.is_empty());
+                    let style = last.last().map_or(0, |span| span.style);
+                    append_pdf_span(last, "…", style);
+                }
+            }
+        }
+        row
+    }
+
+    /// Deja las primeras `lines` líneas y devuelve la continuación.
+    fn split_off(&mut self, lines: usize) -> Self {
+        Self {
+            cells: self
+                .cells
+                .iter_mut()
+                .map(|cell| cell.split_off(lines.min(cell.len())))
+                .collect(),
+            header: self.header,
+        }
+    }
+}
+
+/// Reparte el ancho según el contenido: las columnas cortas (importes, fechas) reciben lo que
+/// necesitan para no partirse y el resto se lo reparten las largas según su texto.
+fn pdf_column_widths(headers: &[String], rows: &[Vec<String>], columns: usize) -> Vec<f32> {
+    let mut longest_word = vec![0.0f32; columns];
+    let mut natural = vec![0.0f32; columns];
+    let cells = std::iter::once(headers).chain(rows.iter().map(|row| &row[..]));
+    for (row, cells) in cells.enumerate() {
+        for (index, cell) in cells.iter().enumerate() {
+            // Los títulos se escriben en negrita.
+            let bold = u8::from(row == 0);
+            let mut spans = parse_pdf_spans(cell);
+            for span in &mut spans {
+                span.style |= bold;
+            }
+            let width = |spans: &[PdfSpan]| {
+                pdf_spans_width(spans, PDF_CELL_FONT) / PT_PER_MM + 2.0 * PDF_CELL_PADDING_MM + 0.2
+            };
+            let word = pdf_words(&spans)
+                .iter()
+                .map(|word| width(word))
+                .fold(0.0, f32::max);
+            longest_word[index] = longest_word[index].max(word);
+            natural[index] = natural[index].max(width(&spans));
+        }
+    }
+
+    let mut widths = vec![0.0f32; columns];
+    let mut remaining = PDF_CONTENT_MM;
+    let mut long: Vec<usize> = (0..columns).collect();
+    // Cada columna que cabe en su parte igual libera sitio para las demás.
+    loop {
+        let equal = remaining / long.len().max(1) as f32;
+        let (short, rest): (Vec<usize>, Vec<usize>) =
+            long.iter().partition(|index| natural[**index] <= equal);
+        for index in &short {
+            widths[*index] = natural[*index];
+            remaining -= natural[*index];
+        }
+        long = rest;
+        if short.is_empty() || long.is_empty() {
+            break;
+        }
+    }
+    if long.is_empty() {
+        // Todo cabe en una línea: lo que sobra se reparte en proporción.
+        let total: f32 = widths.iter().sum();
+        return widths
+            .iter()
+            .map(|width| {
+                if total > 0.0 {
+                    width * PDF_CONTENT_MM / total
+                } else {
+                    PDF_CONTENT_MM / columns as f32
+                }
+            })
+            .collect();
+    }
+    let equal = remaining / long.len() as f32;
+    for index in &long {
+        widths[*index] = longest_word[*index].min(equal);
+        remaining -= widths[*index];
+    }
+    let wanted: f32 = long.iter().map(|i| natural[*i] - widths[*i]).sum();
+    for index in &long {
+        let share = if wanted > 0.0 {
+            (natural[*index] - widths[*index]) / wanted
+        } else {
+            1.0 / long.len() as f32
+        };
+        widths[*index] += remaining * share;
+    }
+    widths
 }
 
 fn push_wrapped_pdf_lines(
@@ -713,6 +1275,7 @@ fn docx_bytes_with_comments(
                     table_row(
                         &mut document,
                         headers,
+                        true,
                         &mut inline_links,
                         report.references.len() + 3,
                     );
@@ -720,6 +1283,7 @@ fn docx_bytes_with_comments(
                         table_row(
                             &mut document,
                             row,
+                            false,
                             &mut inline_links,
                             report.references.len() + 3,
                         );
@@ -780,7 +1344,9 @@ fn docx_bytes_with_comments(
             paragraph(&mut document, &format!("Comentario: {note}"), None);
         }
     }
-    document.push_str("<w:sectPr><w:pgSz w:w=\"12240\" w:h=\"15840\"/><w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/></w:sectPr></w:body></w:document>");
+    let page_width_twips = (PAGE_WIDTH_MM * TWIPS_PER_MM).round() as u32;
+    let page_height_twips = (PAGE_HEIGHT_MM * TWIPS_PER_MM).round() as u32;
+    document.push_str(&format!("<w:sectPr><w:pgSz w:w=\"{page_width_twips}\" w:h=\"{page_height_twips}\"/><w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\" w:header=\"720\" w:footer=\"720\" w:gutter=\"0\"/></w:sectPr></w:body></w:document>"));
 
     let mut rels = String::from(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>"#,
@@ -890,41 +1456,18 @@ fn inline_runs(
             continue;
         }
 
-        let markers = [("**", 1u8), ("__", 1u8), ("*", 2u8), ("_", 2u8), ("`", 4u8)];
-        let mut matched = None;
-        for (marker, bit) in markers {
-            if let Some(inner) = rest.strip_prefix(marker)
-                && let Some(end) = inner.find(marker)
-            {
-                matched = Some((marker, bit, end, inner));
-                break;
+        if let Some(found) = inline_marker(text, rest) {
+            if found.bit == 4 {
+                emit_run(out, found.inner, style | 4);
+            } else {
+                inline_runs(out, found.inner, style | found.bit, links, first_link_id);
             }
-        }
-        if let Some((marker, bit, end, inner)) = matched {
-            if end > 0 {
-                if marker == "`" {
-                    emit_run(out, &inner[..end], style | bit);
-                } else {
-                    inline_runs(out, &inner[..end], style | bit, links, first_link_id);
-                }
-            }
-            rest = &inner[end + marker.len()..];
+            rest = found.rest;
             continue;
         }
-        let next = rest
-            .char_indices()
-            .skip(1)
-            .find(|(index, ch)| {
-                matches!(ch, '*' | '_' | '`') || (*ch == '[' && has_markdown_link(&rest[*index..]))
-            })
-            .map_or(rest.len(), |(index, _)| index);
-        if next == 0 && rest.starts_with('[') {
-            emit_run(out, "[", style);
-            rest = &rest[1..];
-        } else {
-            emit_run(out, &rest[..next], style);
-            rest = &rest[next..];
-        }
+        let next = next_inline_mark(rest);
+        emit_run(out, &rest[..next], style);
+        rest = &rest[next..];
     }
 }
 
@@ -964,12 +1507,24 @@ fn emit_run(out: &mut String, text: &str, style: u8) {
     out.push_str("</w:t></w:r>");
 }
 
-fn table_row(out: &mut String, cells: &[String], links: &mut Vec<String>, first_link_id: usize) {
-    out.push_str("<w:tr>");
+fn table_row(
+    out: &mut String,
+    cells: &[String],
+    header: bool,
+    links: &mut Vec<String>,
+    first_link_id: usize,
+) {
+    // Ninguna fila se parte entre páginas y los títulos se repiten en cada una.
+    out.push_str("<w:tr><w:trPr><w:cantSplit/>");
+    if header {
+        out.push_str("<w:tblHeader/>");
+    }
+    out.push_str("</w:trPr>");
     for cell in cells {
         out.push_str("<w:tc><w:tcPr><w:tcW w:w=\"0\" w:type=\"auto\"/></w:tcPr>");
-        paragraph_inline(out, cell, None, links, first_link_id);
-        out.push_str("</w:tc>");
+        out.push_str("<w:p>");
+        inline_runs(out, cell, u8::from(header), links, first_link_id);
+        out.push_str("</w:p></w:tc>");
     }
     out.push_str("</w:tr>");
 }
@@ -1585,6 +2140,158 @@ fn origin(url: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    fn styled(text: &str) -> Vec<(String, u8)> {
+        parse_pdf_spans(text)
+            .into_iter()
+            .map(|span| (span.text, span.style))
+            .collect()
+    }
+
+    #[test]
+    fn pdf_inline_markdown_matches_docx_rules() {
+        let cases: &[(&str, &[(&str, u8)])] = &[
+            (
+                "**fuerte** y *leve*",
+                &[("fuerte", 1), (" y ", 0), ("leve", 2)],
+            ),
+            ("***ambas***", &[("ambas", 3)]),
+            ("**a *b***", &[("a ", 1), ("b", 3)]),
+            ("*a **b** c*", &[("a ", 2), ("b", 3), (" c", 2)]),
+            ("`**x**` queda", &[("**x**", 4), (" queda", 0)]),
+            ("sin cerrar** y *tampoco", &[("sin cerrar** y *tampoco", 0)]),
+            (
+                "ventas_2026_enero __init__.py",
+                &[("ventas_2026_enero ", 0), ("init", 1), (".py", 0)],
+            ),
+            ("3 * 4 * 5 = 60", &[("3 * 4 * 5 = 60", 0)]),
+            (
+                "ver [**el informe**](https://ejemplo.test/a_b_c).",
+                &[("ver ", 0), ("el informe", 1), (".", 0)],
+            ),
+            ("nota [1] y **[2]**", &[("nota [1] y ", 0), ("[2]", 1)]),
+            ("", &[]),
+        ];
+        for (text, expected) in cases {
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|(t, s)| ((*t).to_owned(), *s))
+                .collect();
+            assert_eq!(styled(text), expected, "{text}");
+        }
+        // El DOCX conserva los mismos guiones bajos y asteriscos sueltos.
+        let report = build_report(
+            "Informe",
+            1,
+            "ventas_2026_enero son 3 * 4 * 5 y **fin**.",
+            &[],
+        );
+        let docx = String::from_utf8_lossy(&docx_bytes(&report).unwrap()).into_owned();
+        assert!(
+            docx.contains("ventas")
+                && docx.contains("<w:b/></w:rPr><w:t xml:space=\"preserve\">fin</w:t>")
+        );
+        let plain: String = docx
+            .split("<w:t xml:space=\"preserve\">")
+            .skip(1)
+            .filter_map(|part| part.split("</w:t>").next())
+            .collect();
+        assert!(
+            plain.contains("ventas_2026_enero son 3 * 4 * 5 y fin."),
+            "{plain}"
+        );
+    }
+
+    #[test]
+    fn pdf_wraps_styled_words_without_losing_text_or_leaving_the_margin() {
+        let text = "Total **revisado**. Con `codigo_largo` y ***todo junto***, ".repeat(30)
+            + &format!("**{}**fin", "larguísima".repeat(60));
+        let width = 60.0 * PT_PER_MM;
+        let lines = wrap_pdf_spans(&parse_pdf_spans(&text), 11.0, width);
+        for line in &lines {
+            assert!(pdf_spans_width(line, 11.0) <= width + 0.01, "{line:?}");
+            let first = &line[0].text;
+            assert!(!first.starts_with(['.', ',', ' ']), "{first:?}");
+        }
+        let compact = |text: &str| text.split_whitespace().collect::<String>();
+        let shown: String = lines
+            .iter()
+            .flatten()
+            .map(|span| span.text.as_str())
+            .collect();
+        assert_eq!(
+            compact(&shown),
+            compact(&text.replace("***", "").replace("**", "").replace('`', ""))
+        );
+    }
+
+    #[test]
+    fn pdf_keeps_code_spacing_and_combines_code_with_other_styles() {
+        let lines = wrap_pdf_spans(
+            &parse_pdf_spans("Usa `a   b` y  **`fuerte`** *`leve`*"),
+            11.0,
+            500.0,
+        );
+        let shown: Vec<_> = lines[0]
+            .iter()
+            .map(|span| (span.text.as_str(), span.style))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("Usa ", 0),
+                ("a   b", 4),
+                (" y ", 0),
+                ("fuerte", 5),
+                (" ", 4),
+                ("leve", 6)
+            ]
+        );
+        // Un tabulador se ve, y al partir la línea no se pierde nada ni se sale del margen.
+        assert_eq!(styled("`a\tb`"), [("a    b".to_owned(), 4)]);
+        let code = format!("`{}`", "uno  dos\ttres ".repeat(12));
+        let width = 120.0;
+        let lines = wrap_pdf_spans(&parse_pdf_spans(&code), 11.0, width);
+        assert!(lines.len() > 5);
+        assert!(
+            lines
+                .iter()
+                .all(|line| pdf_spans_width(line, 11.0) <= width + 0.01)
+        );
+        let shown: String = lines
+            .iter()
+            .flatten()
+            .map(|span| span.text.as_str())
+            .collect();
+        assert_eq!(shown.matches("uno  dos    tres").count(), 12, "{shown}");
+        for (style, font) in [
+            (4, printpdf::BuiltinFont::Courier),
+            (5, printpdf::BuiltinFont::CourierBold),
+            (6, printpdf::BuiltinFont::CourierOblique),
+            (7, printpdf::BuiltinFont::CourierBoldOblique),
+        ] {
+            assert_eq!(pdf_builtin_font(style), font);
+        }
+    }
+
+    #[test]
+    fn pdf_shows_styles_in_paragraphs_lists_and_cells() {
+        let report = build_report(
+            "Informe",
+            1,
+            "## Sección **clave**\n\nUn **párrafo**.\n\n- Una *lista*\n\n| Campo | Valor |\n|---|---|\n| **`celda`** | **1** |",
+            &[],
+        );
+        let pages = parsed_pdf(&report).extract_text();
+        let text = pages.concat().join(" ");
+        for mark in ['*', '`'] {
+            assert!(!text.contains(mark), "{text}");
+        }
+        let raw = String::from_utf8_lossy(&pdf_bytes(&report).unwrap()).into_owned();
+        for font in ["Helvetica-Bold", "Helvetica-Oblique", "Courier-Bold"] {
+            assert!(raw.contains(font), "falta {font}");
+        }
+    }
+
     pub(super) fn stored_entry<'a>(archive: &'a [u8], wanted: &str) -> &'a str {
         let mut at = 0usize;
         while archive
@@ -1697,7 +2404,7 @@ mod tests {
             );
         }
         for row in 0..60 {
-            let expected = format!("Café {row} | 1.234,56 €");
+            let expected = format!("Café {row} 1.234,56 €");
             assert!(
                 extracted.contains(&expected),
                 "falta la fila {row} o su importe en {extracted:?}"
@@ -1749,6 +2456,8 @@ mod tests {
         assert!(pages.len() > 1, "la celda debe continuar en otra página");
         let extracted = pages.into_iter().flatten().collect::<Vec<_>>().join(" ");
         let compact: String = extracted.chars().filter(|ch| !ch.is_whitespace()).collect();
+        // Los títulos se repiten en cada página, en medio de la celda partida.
+        let compact = compact.replace("ConceptoDescripción", "");
         assert!(compact.contains(&long_cell), "se truncó la celda larga");
 
         let printable_left_edge = 18.0 * 72.0 / 25.4;
@@ -1856,6 +2565,199 @@ mod tests {
 
         assert!(extracted.contains("Consulta el informe."));
         assert!(!extracted.contains("[el informe](https://ejemplo.test/ayuda)"));
+    }
+
+    fn parsed_pdf(report: &Report) -> printpdf::PdfDocument {
+        printpdf::PdfDocument::parse(
+            &pdf_bytes(report).unwrap(),
+            &printpdf::PdfParseOptions::default(),
+            &mut Vec::new(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn pdf_tables_repeat_headers_and_keep_rows_whole() {
+        let mut markdown = String::from("| Concepto | Importe | Observaciones |\n|---|---|---|\n");
+        for row in 0..44 {
+            let note = "nota larga con acentos: campaña y año ".repeat(1 + row % 5);
+            markdown.push_str(&format!(
+                "| Partida {row} | {row}00,50 € | {note}fin{row}. |\n"
+            ));
+        }
+        let pages = parsed_pdf(&build_report("Informe", 1, &markdown, &[])).extract_text();
+        assert!(pages.len() >= 2);
+        for page in &pages {
+            let text = page.join(" ");
+            assert!(!text.contains('|'), "la tabla no se escribe con barras");
+            assert_eq!(
+                text.matches("Concepto Importe Observaciones").count(),
+                1,
+                "cada página lleva los títulos una vez: {text:?}"
+            );
+        }
+        for row in 0..44 {
+            let page = pages
+                .iter()
+                .map(|page| page.join(" "))
+                .find(|page| page.contains(&format!("Partida {row} ")))
+                .unwrap_or_else(|| panic!("falta la fila {row}"));
+            assert!(page.contains(&format!("{row}00,50 €")));
+            assert!(
+                page.contains(&format!("fin{row}.")),
+                "la fila {row} se parte entre páginas"
+            );
+        }
+    }
+
+    #[test]
+    fn pdf_table_columns_fit_the_page_and_follow_their_content() {
+        let cells = |texts: &[&str]| texts.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>();
+        let headers = cells(&["N.º", "Descripción"]);
+        let rows = vec![cells(&["1", &"texto ".repeat(80)])];
+        let widths = pdf_column_widths(&headers, &rows, 2);
+        assert!((widths.iter().sum::<f32>() - PDF_CONTENT_MM).abs() < 0.01);
+        assert!(widths[1] > widths[0] * 5.0, "{widths:?}");
+        // Un importe no se parte aunque a su lado haya mucho texto.
+        let rows = vec![cells(&["1234567,50 €", &"texto ".repeat(800)])];
+        let widths = pdf_column_widths(&headers, &rows, 2);
+        assert_eq!(PdfRow::new(&rows[0], &widths, false).cells[0].len(), 1);
+
+        // Muchas columnas, palabras que no caben y tablas vacías siguen sumando el ancho útil.
+        let many = vec!["palabralarguísima".repeat(3); 20];
+        let widths = pdf_column_widths(&many, &[], 20);
+        assert!((widths.iter().sum::<f32>() - PDF_CONTENT_MM).abs() < 0.01);
+        assert!(
+            widths
+                .iter()
+                .all(|width| *width > 2.0 * PDF_CELL_PADDING_MM)
+        );
+        let empty = vec![String::new(); 3];
+        let widths = pdf_column_widths(&empty, &[], 3);
+        assert!(
+            widths
+                .iter()
+                .all(|width| (width - PDF_CONTENT_MM / 3.0).abs() < 0.01)
+        );
+    }
+
+    #[test]
+    fn pdf_tables_survive_huge_headers_and_uneven_rows() {
+        let word = "título ".repeat(900);
+        let report = Report {
+            sections: vec![ReportSection {
+                heading: String::new(),
+                blocks: vec![
+                    ReportBlock::Table {
+                        headers: vec![format!("{word}FINTITULO"), "B".into()],
+                        rows: vec![
+                            vec!["uno".into()],
+                            vec!["x".into(), "y".into(), "TRES".into()],
+                        ],
+                    },
+                    ReportBlock::Table {
+                        headers: Vec::new(),
+                        rows: Vec::new(),
+                    },
+                    ReportBlock::Paragraph("Después".into()),
+                ],
+            }],
+            ..build_report("Informe", 1, "Texto", &[])
+        };
+        let pages = parsed_pdf(&report).extract_text();
+        assert!(pages.len() < 10, "{} páginas", pages.len());
+        let text = pages.concat().join(" ");
+        for expected in ["FINTITULO", "uno", "TRES", "Después"] {
+            assert_eq!(text.matches(expected).count(), 1, "{expected}");
+        }
+
+        // Las páginas siguientes identifican las columnas con los títulos recortados.
+        let rows = (0..90)
+            .map(|row| vec![format!("fila{row}"), "dato".into()])
+            .collect();
+        let report = Report {
+            sections: vec![ReportSection {
+                heading: String::new(),
+                blocks: vec![ReportBlock::Table {
+                    headers: vec![format!("INICIO {word}FINTITULO"), "COLUMNAB".into()],
+                    rows,
+                }],
+            }],
+            ..build_report("Informe", 1, "Texto", &[])
+        };
+        let pages = parsed_pdf(&report).extract_text();
+        assert!(pages.len() < 12, "{} páginas", pages.len());
+        let with_rows: Vec<_> = pages
+            .iter()
+            .map(|page| page.join(" "))
+            .filter(|page| page.contains("fila"))
+            .collect();
+        assert!(with_rows.len() >= 3);
+        for page in &with_rows[1..] {
+            assert!(
+                page.contains("INICIO") && page.contains("COLUMNAB"),
+                "{page:?}"
+            );
+            assert!(
+                page.contains('…') && !page.contains("FINTITULO"),
+                "{page:?}"
+            );
+        }
+        let text = pages.concat().join(" ");
+        for row in 0..90 {
+            assert_eq!(
+                text.matches(&format!("fila{row} ")).count(),
+                1,
+                "fila {row}"
+            );
+        }
+    }
+
+    #[test]
+    fn docx_tables_repeat_a_bold_header_and_keep_rows_whole() {
+        let report = build_report("Informe", 1, "| A | B |\n|---|---|\n| uno | dos |", &[]);
+        let docx = String::from_utf8_lossy(&docx_bytes(&report).unwrap()).into_owned();
+        assert!(docx.contains("<w:tr><w:trPr><w:cantSplit/><w:tblHeader/></w:trPr>"));
+        assert_eq!(docx.matches("<w:tblHeader/>").count(), 1);
+        assert_eq!(docx.matches("<w:cantSplit/>").count(), 2);
+        assert!(docx.contains("<w:b/></w:rPr><w:t xml:space=\"preserve\">A</w:t>"));
+        assert!(docx.contains("<w:r><w:t xml:space=\"preserve\">uno</w:t>"));
+    }
+
+    #[test]
+    fn docx_and_pdf_use_a4_page_dimensions() {
+        let report = build_report("Informe", 1, "Texto", &[]);
+        let docx = docx_bytes(&report).unwrap();
+        let mut at = 0usize;
+        let mut document_xml = None;
+        while docx.get(at..at + 4).is_some_and(|sig| sig == b"PK\x03\x04") {
+            let size = u32::from_le_bytes(docx[at + 18..at + 22].try_into().unwrap()) as usize;
+            let name_len = u16::from_le_bytes(docx[at + 26..at + 28].try_into().unwrap()) as usize;
+            let extra_len = u16::from_le_bytes(docx[at + 28..at + 30].try_into().unwrap()) as usize;
+            let start = at + 30 + name_len + extra_len;
+            let end = start + size;
+            let name = std::str::from_utf8(&docx[at + 30..at + 30 + name_len]).unwrap();
+            if name == "word/document.xml" {
+                document_xml = Some(String::from_utf8(docx[start..end].to_vec()).unwrap());
+                break;
+            }
+            at = end;
+        }
+        let document_xml = document_xml.unwrap();
+        assert!(document_xml.contains("<w:pgSz w:w=\"11906\" w:h=\"16838\"/>"));
+
+        let pdf = String::from_utf8_lossy(&pdf_bytes(&report).unwrap()).into_owned();
+        let media_box = pdf
+            .split_once("/MediaBox[")
+            .and_then(|(_, rest)| rest.split_once(']').map(|(box_text, _)| box_text))
+            .expect("el PDF debe declarar MediaBox");
+        let dimensions: Vec<f32> = media_box
+            .split_whitespace()
+            .map(|value| value.parse().unwrap())
+            .collect();
+        assert_eq!(dimensions.len(), 4);
+        assert!((dimensions[2] - PAGE_WIDTH_MM * 72.0 / 25.4).abs() < 0.01);
+        assert!((dimensions[3] - PAGE_HEIGHT_MM * 72.0 / 25.4).abs() < 0.01);
     }
 
     #[test]

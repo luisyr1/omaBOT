@@ -98,8 +98,14 @@ impl fmt::Debug for Deal {
 
 /// Referencia opaca emitida por el doble. No contiene cuenta ni identificador y solo
 /// vale para la cuenta y la selección que la recibieron.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RecordRef(String);
+
+impl fmt::Debug for RecordRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RecordRef([redacted])")
+    }
+}
 
 impl RecordRef {
     pub fn as_str(&self) -> &str {
@@ -108,21 +114,43 @@ impl RecordRef {
 }
 
 /// Vista de empresa devuelta al llamante: sin identificadores del proveedor.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CompanyView {
     pub reference: RecordRef,
     pub name: String,
     pub domain: Option<String>,
 }
 
+impl fmt::Debug for CompanyView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompanyView")
+            .field("reference", &self.reference)
+            .field("name", &"[redacted]")
+            .field("domain", &"[redacted]")
+            .finish()
+    }
+}
+
 /// Vista de oportunidad. La empresa asociada solo aparece si también está seleccionada.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DealView {
     pub reference: RecordRef,
     pub name: String,
     pub stage: String,
     pub amount_cents: Option<i64>,
     pub company: Option<RecordRef>,
+}
+
+impl fmt::Debug for DealView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DealView")
+            .field("reference", &self.reference)
+            .field("name", &"[redacted]")
+            .field("stage", &"[redacted]")
+            .field("amount_cents", &"[redacted]")
+            .field("company", &self.company)
+            .finish()
+    }
 }
 
 /// Rechazos del contrato. Ninguno lleva IDs del proveedor, emite referencias ni cambia
@@ -811,6 +839,42 @@ mod tests {
             }
         }
         assert_eq!(format!("{g:?}"), "HubspotGrant([redacted])");
+    }
+
+    #[test]
+    fn view_debug_redacts_references_content_and_amounts() {
+        let company = CompanyView {
+            reference: RecordRef("handle-centinela-empresa".into()),
+            name: "Nombre centinela persona SA".into(),
+            domain: Some("dominio-centinela.example".into()),
+        };
+        let deal = DealView {
+            reference: RecordRef("handle-centinela-deal".into()),
+            name: "Oportunidad centinela confidencial".into(),
+            stage: "fase-centinela".into(),
+            amount_cents: Some(987_654_321),
+            company: Some(company.reference.clone()),
+        };
+        let dumps = [
+            format!("{company:?}"),
+            format!("{company:#?}"),
+            format!("{deal:?}"),
+            format!("{deal:#?}"),
+            format!("{:?}", company.reference),
+            format!("{:#?}", company.reference),
+        ];
+        for dump in &dumps {
+            for sensitive in [
+                "handle-centinela",
+                "Nombre centinela persona SA",
+                "dominio-centinela.example",
+                "Oportunidad centinela confidencial",
+                "fase-centinela",
+                "987654321",
+            ] {
+                assert!(!dump.contains(sensitive), "{sensitive} aparece en {dump}");
+            }
+        }
     }
 
     #[test]

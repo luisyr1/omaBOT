@@ -46,14 +46,23 @@ impl fmt::Debug for TicketRef {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum ConversationPart {
     AgentReply { text: String },
     PrivateNote { text: String },
     RequesterMessage { text: String },
 }
+impl fmt::Debug for ConversationPart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AgentReply { .. } => f.write_str("AgentReply([redacted])"),
+            Self::PrivateNote { .. } => f.write_str("PrivateNote([redacted])"),
+            Self::RequesterMessage { .. } => f.write_str("RequesterMessage([redacted])"),
+        }
+    }
+}
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Ticket {
     pub reference: TicketRef,
     pub status: String,
@@ -61,6 +70,18 @@ pub struct Ticket {
     pub age_minutes: Option<u64>,
     pub service_deadline: Option<String>,
     pub parts: Vec<ConversationPart>,
+}
+impl fmt::Debug for Ticket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ticket")
+            .field("reference", &"[redacted]")
+            .field("status", &"[redacted]")
+            .field("source", &"[redacted]")
+            .field("age_minutes", &"[redacted]")
+            .field("service_deadline", &"[redacted]")
+            .field("parts", &"[redacted]")
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -260,6 +281,32 @@ impl FreshdeskReader for FreshdeskDouble {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_redacts_ticket_and_conversation_sentinels() {
+        let dump = format!(
+            "{:?}",
+            Ticket {
+                reference: TicketRef("ticket-sentinel".into()),
+                status: "status-sentinel".into(),
+                source: "source-sentinel".into(),
+                age_minutes: Some(12),
+                service_deadline: Some("deadline-sentinel".into()),
+                parts: vec![ConversationPart::PrivateNote {
+                    text: "note-sentinel".into()
+                }]
+            }
+        );
+        for sentinel in [
+            "ticket-sentinel",
+            "status-sentinel",
+            "source-sentinel",
+            "deadline-sentinel",
+            "note-sentinel",
+        ] {
+            assert!(!dump.contains(sentinel), "leaked {sentinel}: {dump}");
+        }
+    }
 
     #[test]
     fn grants_are_issued_and_checked_per_instance_and_selection() {

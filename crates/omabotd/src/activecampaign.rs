@@ -198,10 +198,18 @@ impl fmt::Debug for ActiveCampaignGrant {
 }
 
 /// Lista sintética devuelta por las lecturas.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct List {
     pub reference: ListRef,
     pub title: String,
+}
+impl fmt::Debug for List {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("List")
+            .field("reference", &self.reference)
+            .field("title_bytes", &self.title.len())
+            .finish()
+    }
 }
 
 /// Contacto sintético devuelto por las lecturas.
@@ -217,18 +225,26 @@ impl fmt::Debug for Contact {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Contact")
             .field("reference", &self.reference)
-            .field("email", &"[oculto]")
-            .field("first_name", &"[oculto]")
-            .field("last_name", &"[oculto]")
+            .field("email", &self.email.as_ref().map(|_| "[presente]"))
+            .field("first_name_bytes", &self.first_name.len())
+            .field("last_name_bytes", &self.last_name.len())
             .finish()
     }
 }
 
 /// Etiqueta sintética devuelta por las lecturas.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Tag {
     pub reference: TagRef,
     pub name: String,
+}
+impl fmt::Debug for Tag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tag")
+            .field("reference", &self.reference)
+            .field("name_bytes", &self.name.len())
+            .finish()
+    }
 }
 
 /// Borrador de campaña. Es solo un borrador local: no hay en el contrato
@@ -245,8 +261,8 @@ impl fmt::Debug for CampaignDraft {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CampaignDraft")
             .field("reference", &self.reference)
-            .field("subject", &"[oculto]")
-            .field("body", &"[oculto]")
+            .field("subject_bytes", &self.subject.len())
+            .field("body_bytes", &self.body.len())
             .finish()
     }
 }
@@ -263,8 +279,8 @@ pub struct DraftPayload {
 impl fmt::Debug for DraftPayload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DraftPayload")
-            .field("subject", &"[oculto]")
-            .field("body", &"[oculto]")
+            .field("subject_bytes", &self.subject.len())
+            .field("body_bytes", &self.body.len())
             .finish()
     }
 }
