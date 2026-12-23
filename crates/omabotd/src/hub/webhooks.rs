@@ -582,7 +582,7 @@ async fn reconcile(
                     .zip(task.head_sha.as_deref())
                     .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
         };
-        let Ok(tasks) = hub.list_tasks(None, None) else {
+        let Ok(tasks) = hub.tasks_in(prsync::syncable_state) else {
             tracing::warn!("no se pudieron leer las tareas para el webhook de forja");
             continue;
         };

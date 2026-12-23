@@ -25,6 +25,11 @@
         store.notice = 'Aviso posterior';
         await tick();
       }
+      const name = document.querySelector('#guide-name');
+      if (name) {
+        name.value = 'Bruma';
+        name.dispatchEvent(new Event('input', { bubbles: true }));
+      }
       button().click();
     }
     void run();

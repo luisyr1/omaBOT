@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { test } from 'node:test';
 import { COMPLEMENTS } from '../src/lib/complements.ts';
 import { findPacks, packDiff, PACKS, relatedComplements, vetPack, type PackDocument } from '../src/lib/packs.ts';
+import { removalUntouched } from '../src/lib/sharing.ts';
 
 const pack = (id: string) => PACKS.find((p) => p.id === id)!;
 const ids = (query: string) => findPacks(query).map((p) => p.id);
@@ -75,4 +76,13 @@ test('la diferencia con lo que hay señala colisiones sin afirmar que el paquete
   const same = packDiff(campaign, campaign.document.bots, [{ name: 'lanzar-campana' }]);
   assert.deepEqual(same, { added: [], existing: ['Campañas y redes', 'Contactos y CRM', 'Métricas y SEO'], channelExists: true });
   assert.ok(!('installed' in same));
+});
+
+test('de una retirada fallida solo se dice que no tocó nada cuando es seguro', () => {
+  assert.equal(removalUntouched({ kind: 'daemon', code: 'conflict', message: 'ha cambiado' }), true);
+  assert.equal(removalUntouched({ kind: 'transport', message: 'sin conexión con omabotd' }), true, 'no llegó a salir');
+  for (const error of [
+    { kind: 'daemon', code: 'internal', message: 'fallo a medias' }, { kind: 'transport', message: 'la conexión con omabotd se ha cerrado' },
+    { kind: 'transport', message: 'omabotd no responde' }, 'Se ha cerrado la conexión con omaBOT web.', new Error('otro'), null, undefined,
+  ]) assert.equal(removalUntouched(error), false, JSON.stringify(error));
 });

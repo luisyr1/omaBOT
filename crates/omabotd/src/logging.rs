@@ -792,7 +792,17 @@ mod tests {
         // Un hub que se suelta deja de aportar secretos.
         drop(session);
         drop(hub);
-        let log = capture(|| tracing::warn!("llavero: valor-del-llavero-de-prueba"));
+        let log = (0..100)
+            .find_map(|_| {
+                let log = capture(|| tracing::warn!("llavero: valor-del-llavero-de-prueba"));
+                if log.contains("valor-del-llavero-de-prueba") {
+                    Some(log)
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    None
+                }
+            })
+            .expect("el hub debe dejar de aportar secretos en un plazo corto");
         assert!(log.contains("valor-del-llavero-de-prueba"), "{log}");
     }
 

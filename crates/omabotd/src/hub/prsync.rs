@@ -29,10 +29,10 @@ use omabot_proto::{
     Author, Bot, BotId, CAP_DEV, Event, Message, Plugin, Task, TaskId, TaskState, TurnOrigin,
     now_ms,
 };
-use uuid::Uuid;
 
 use super::{Hub, TurnJob, feedback};
 use crate::assign::LABEL_IN_PROGRESS;
+use crate::tools::dev::{NO_LOCAL_CHECKS, has_checks};
 pub(super) mod ci_gate;
 
 /// Plazo de cada llamada a la forja.
@@ -43,7 +43,12 @@ pub(super) static SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_
 
 /// Tareas que se sincronizan: con PR y sin cerrar (ni `failed`).
 pub(crate) fn syncable(task: &Task) -> bool {
-    task.pr_number.is_some() && !task.state.is_terminal() && task.state != TaskState::Failed
+    task.pr_number.is_some() && syncable_state(task.state)
+}
+
+/// La parte de [`syncable`] que se puede pedir a la base.
+pub(super) fn syncable_state(state: TaskState) -> bool {
+    !state.is_terminal() && state != TaskState::Failed
 }
 
 /// ¿Hay cambios pedidos vigentes? Cuenta la última revisión de cada autor que aprueba o pide
@@ -157,7 +162,7 @@ impl Hub {
 
     /// Devuelve si queda trabajo que justifique otra pasada, aunque no haya cambios.
     async fn poll_open_prs(self: &Arc<Self>, ci_only: bool) -> bool {
-        let tasks = match self.list_tasks(None, None) {
+        let tasks = match self.tasks_in(syncable_state) {
             Ok(t) => t,
             Err((_, e)) => {
                 tracing::warn!("sincronización de PR: no se pudieron leer las tareas: {e}");
@@ -166,10 +171,9 @@ impl Hub {
         };
         let mut active = false;
         let mut changed = 0;
-        for task in tasks
-            .iter()
-            .filter(|t| syncable(t) && (!ci_only || self.checks_in_ci_for(t)))
-        {
+        for task in tasks.iter().filter(|t| {
+            syncable(t) && (!ci_only || self.checks_in_ci_for(t) || self.needs_full_check(t))
+        }) {
             active = true;
             match self.sync_task_pr(task.id, None).await {
                 Ok(Some(_)) => changed += 1,
@@ -219,7 +223,7 @@ impl Hub {
         let Some(number) = task.pr_number.filter(|_| syncable(&task)) else {
             return Ok(None);
         };
-        let ci = ci.into().unwrap_or_else(|| self.checks_in_ci_for(&task));
+        let mut ci = ci.into().unwrap_or_else(|| self.checks_in_ci_for(&task));
         let (forge, plugin) = match self.forge_for_task(&task).await {
             Ok(pair) => pair,
             Err(e) => {
@@ -257,6 +261,54 @@ impl Hub {
             }
         };
         let open = !pr.merged && pr.state == ResourceState::Open;
+        // Solo una lectura inconclusa admite cambiar el circuito de un PR.
+        // SYNC_LOCK serializa el sondeo, los webhooks y task_check.
+        if open && self.pr_unverified(&task) {
+            use crate::tools::dev::{PrCiMode, pr_ci_mode};
+            let head_has_ci = !pr.head_sha.is_empty()
+                && matches!(
+                    pr.ci_status,
+                    Some(
+                        omabot_forge::CiStatus::Success
+                            | omabot_forge::CiStatus::Pending
+                            | omabot_forge::CiStatus::Failure
+                    )
+                );
+            let mode = if head_has_ci {
+                PrCiMode::Ci
+            } else {
+                pr_ci_mode(true, forge.as_ref(), &repo, &pr.base).await
+            };
+            let current = self.dbx(|s| s.get_task(id)).map_err(|(_, e)| e)?;
+            if !current.is_some_and(|t| {
+                t.pr_number == Some(number) && syncable(&t) && t.state != TaskState::Stopped
+            }) {
+                return Ok(None);
+            }
+            ci = mode.light();
+            // La CI de la base evita compilar aquí, pero no confirma la del PR.
+            if head_has_ci {
+                self.record_pr_check_where(&task, number, Some(true))
+                    .map_err(|(_, e)| e)?;
+                self.note_ci_provider(&plugin);
+            } else if mode == PrCiMode::NoChecks {
+                self.stop_managing_ci(&task, number)?;
+                let no_script = self
+                    .valid_task_worktree(&task)
+                    .is_some_and(|p| !has_checks(&p));
+                let notice = if no_script {
+                    self.record_pr_check_where(&task, number, Some(false))
+                        .map_err(|(_, e)| e)?;
+                    Some(NO_LOCAL_CHECKS)
+                } else {
+                    self.require_full_check(&task, number).map_err(|(_, e)| e)?;
+                    mode.notice()
+                };
+                if let Some(reason) = notice {
+                    let _ = self.note_task(id, None, reason);
+                }
+            }
+        }
         self.observe_check_provider(&plugin, &pr);
         self.clear_ci_outage(&task, "forja");
         if ci && open && pr.ci_status == Some(omabot_forge::CiStatus::Failure) {
@@ -325,6 +377,32 @@ impl Hub {
                 tracing::debug!(task = %id, ?fb, "avisos de la forja");
             }
         }
+        // La obligación sobrevive a reinicios, turnos ocupados y controles interrumpidos.
+        // No esperar al bot bajo SYNC_LOCK. task_check ya continúa en su propio turno.
+        if open && feedback::feedback_state(current.state) && self.needs_full_check(&current) {
+            let path = self.valid_task_worktree(&current);
+            if path.as_ref().is_some_and(|p| !has_checks(p)) {
+                // También recupera pendientes anteriores o cuyo guion se haya retirado.
+                self.record_pr_check_where(&current, number, Some(false))
+                    .map_err(|(_, e)| e)?;
+                let _ = self.note_task(id, None, NO_LOCAL_CHECKS);
+            } else if self.dev_checks_enabled()
+                && path.is_some()
+                && let Some(bot) = current.assigned_bot_id
+                && self
+                    .dbx(|s| s.get_bot(bot))
+                    .map_err(|(_, e)| e)?
+                    .is_some_and(|b| b.capabilities.iter().any(|c| c == CAP_DEV))
+            {
+                merge_pr.draft = true;
+                if caller.is_none() && !self.bot_busy(bot) {
+                    self.try_pending_check(bot, id, number);
+                }
+            } else {
+                self.warn_task_ci(&current, &pr.head_sha, "local-no-disponible",
+                    "No se puede ejecutar el control local automático. Revisa la asignación del programador, el directorio de trabajo y los controles automáticos. Se respetará la retirada manual del borrador.");
+            }
+        }
         // PR listo: solicitud de merge y aviso al Coordinador; si ya no lo está, se invalida
         // (#53). Con la tarea tal como haya quedado (la CI puede haberla pasado a failed).
         if open && let Ok(Some(now)) = self.db(|s| s.get_task(id)) {
@@ -332,6 +410,25 @@ impl Hub {
                 .await;
         }
         Ok(synced)
+    }
+
+    fn try_pending_check(self: &Arc<Self>, bot: BotId, id: TaskId, number: u64) {
+        let slot = super::lock(&self.bot_turns).entry(bot).or_default().clone();
+        let Ok(guard) = slot.try_lock_owned() else {
+            return;
+        };
+        let hub = self.clone();
+        let work = self.update.track();
+        tokio::spawn(async move {
+            let _work = work;
+            let _slot = guard;
+            if let Some(t) = hub.assigned_open_task(bot, id)
+                && t.pr_number == Some(number)
+                && hub.needs_full_check(&t)
+            {
+                hub.check_after_turn_from(bot, None, Some(id)).await;
+            }
+        });
     }
 
     /// Lleva la tarea al estado `next` que pide su PR (por un estado intermedio si hace
@@ -527,7 +624,9 @@ impl Hub {
             }
             seen.push(bot.id);
             // Lo que cuenta la forja (CI, revisiones, comentarios) viene de fuera (#342).
-            if let Err(e) = self.notify_bot_from(&bot, text, TurnOrigin::Event) {
+            let scope = self.notice_scope(bot.id, task.id);
+            if let Err(e) = self.post_task_notice(&bot, text, false, TurnOrigin::Event, None, scope)
+            {
                 tracing::warn!(bot = %bot.id, "no se pudo avisar del PR: {e}");
             }
         }
@@ -538,18 +637,6 @@ impl Hub {
     /// ha lanzado.
     pub(crate) fn notify_bot(self: &Arc<Self>, bot: &Bot, text: String) -> Result<bool, String> {
         self.notify_bot_with(bot, text, false)
-    }
-
-    /// Como [`Self::notify_bot`], con el turno marcado con `origin` (#342).
-    pub(crate) fn notify_bot_from(
-        self: &Arc<Self>,
-        bot: &Bot,
-        text: String,
-        origin: TurnOrigin,
-    ) -> Result<bool, String> {
-        let wake = self.notice_wakes(bot, false);
-        self.post_notice_from(bot, text, wake, origin)
-            .map(|t| t.is_some())
     }
 
     /// Como [`Self::notify_bot`], pero con `force_wake` el aviso lanza siempre el turno, diga
@@ -576,8 +663,23 @@ impl Hub {
             .map(|t| t.is_some())
     }
 
+    /// Como [`Hub::notify_bot_with`], con el origen del turno y ligado a una tarea ([`Hub::notice_scope`]).
+    pub(super) fn post_task_notice(
+        self: &Arc<Self>,
+        bot: &Bot,
+        text: String,
+        force_wake: bool,
+        origin: TurnOrigin,
+        parent: Option<super::TurnId>,
+        task_scope: Option<Option<TaskId>>,
+    ) -> Result<bool, String> {
+        let wake = self.notice_wakes(bot, force_wake);
+        self.post_task_notice_after(bot, text, wake, origin, parent, task_scope)
+            .map(|t| t.is_some())
+    }
+
     /// ¿Lanza turno un aviso para `bot`? (`OMABOT_NOTICE_TURNS` o `force_wake`).
-    fn notice_wakes(&self, bot: &Bot, force_wake: bool) -> bool {
+    pub(crate) fn notice_wakes(&self, bot: &Bot, force_wake: bool) -> bool {
         let front = self
             .db(|s| s.front_bot())
             .ok()
@@ -649,13 +751,14 @@ impl Hub {
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("no existe el canal de {}", bot.name))?;
         let prompt = Message {
-            id: Uuid::now_v7(),
+            id: omabot_store::new_id(),
             channel_id: channel.id,
             author: Author::System,
             text,
             client_id: None,
             recipient_bot_id: None,
             in_reply_to: None,
+            replies_to: None,
             created_at_ms: now_ms(),
             attachments: vec![],
         };
@@ -665,7 +768,7 @@ impl Hub {
         // Mientras se apaga el daemon, el aviso se queda sin turno (#25).
         let parent = parent.filter(|t| self.is_ci_turn(*t));
         let reply_id = (admission.is_some() && !self.is_draining())
-            .then(|| self.new_turn_full(bot.id, Uuid::now_v7(), None, parent));
+            .then(|| self.new_turn_full(bot.id, omabot_store::new_id(), None, parent));
         if let Some(reply_id) = reply_id {
             if let Some(task) = task_scope {
                 self.bind_turn_task(reply_id, task);

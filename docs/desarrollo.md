@@ -481,7 +481,7 @@ foco al usar Tab. Adjunta la imagen al PR y para la instancia de prueba con
 
 La CI de escritorio ejecuta la app Tauri en WebKitGTK con un daemon real y el
 motor `fake`. La prueba empieza en la guía de primer arranque, elige el motor
-falso sin clave, cambia la forma de la mascota y abre el chat de Coordi.
+falso sin clave, pone nombre al bot principal, cambia la forma de la mascota y abre su chat.
 Verifica que el chat muestra al menos dos prefijos crecientes en
 streaming y la respuesta final completa. Se ejecuta por separado de
 `scripts/check.sh` porque necesita un servidor gráfico virtual y WebDriver.

@@ -1,7 +1,7 @@
 //! Borradores de lo que un bot enviaría en nombre de la persona (#346).
 //!
 //! - **Cuándo.** Una herramienta que publica fuera con la cuenta de la persona (hoy,
-//!   `issue_create` y `pr_review` sobre un PR que no es de una tarea del equipo) mira el origen
+//!   `issue_create` y `pr_review` por número de PR) mira el origen
 //!   del turno ([`Hub::outward_draft_origin`]). Si no lo ha lanzado la persona ni otro bot
 //!   (una rutina, una ronda, un suceso de la forja, una reanudación, un aviso del daemon), no
 //!   publica: guarda un borrador y se lo dice al bot.
@@ -15,13 +15,12 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use omabot_forge::{NewReviewComment, ReviewAction};
+use omabot_forge::{NewReviewComment, PullRequest, ReviewAction};
 use omabot_proto::{
     Bot, Draft, DraftId, DraftKind, DraftState, ErrorCode, Event, MAX_DRAFT_BODY_CHARS,
-    MAX_DRAFT_TITLE_CHARS, MAX_PENDING_DRAFTS_PER_BOT, TurnOrigin, now_ms,
+    MAX_DRAFT_TITLE_CHARS, MAX_PENDING_DRAFTS_PER_BOT, TaskId, TurnOrigin, now_ms,
 };
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 use super::{Failure, Hub, bad, lock, not_found};
 
@@ -88,7 +87,7 @@ impl Hub {
             )));
         }
         let draft = Draft {
-            id: Uuid::now_v7(),
+            id: omabot_store::new_id(),
             bot_id: bot.id,
             kind: new.kind,
             target: new.target,
@@ -269,11 +268,40 @@ impl Hub {
             .transpose()
             .map_err(|e| format!("comentarios del borrador: {e}"))?
             .unwrap_or_default();
+        // Un null explícito fija un PR externo. En los borradores antiguos faltaban
+        // tanto esta elección como el SHA y no se pueden reconstruir al enviar.
+        let incomplete = format!(
+            "el borrador de la revisión de {} es de una versión anterior de omaBOT y no guarda \
+             qué commit se revisó, así que no se puede enviar. Hay que rehacerlo: copia el texto \
+             si te sirve, descarta el borrador y pide a {} que lea otra vez el PR con pr_diff y \
+             prepare la revisión de nuevo",
+            d.target, bot.name
+        );
+        let field = |key: &str| {
+            p.get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| incomplete.clone())
+        };
+        let task_id = p.get("task_id").ok_or_else(|| incomplete.clone())?;
+        let task_id = serde_json::from_value::<Option<TaskId>>(task_id.clone())
+            .map_err(|_| "tarea inválida en el borrador")?;
+        let number = p
+            .get("number")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| incomplete.clone())?;
+        let head = field("expected_head_sha")?;
+        if !crate::safegit::object_id(head) {
+            return Err(incomplete);
+        }
         let req = super::review::ReviewRequest {
-            task_id: None,
-            number: p.get("number").and_then(Value::as_u64),
-            repo: p.get("repo").and_then(Value::as_str).map(str::to_owned),
-            plugin: p.get("plugin").and_then(Value::as_str).map(str::to_owned),
+            task_id,
+            external_draft: task_id.is_none(),
+            number: Some(number),
+            expected_head_sha: Some(head.to_owned()),
+            expected_base: p.get("base").and_then(Value::as_str).map(str::to_owned),
+            repo: Some(field("repo")?.to_owned()),
+            plugin: Some(field("plugin")?.to_owned()),
             action,
             body: body.to_owned(),
             comments,
@@ -289,14 +317,19 @@ impl Hub {
 
 /// Lo que se guardaría de una revisión de PR para enviarla luego.
 pub(crate) fn review_payload(
-    number: Option<u64>,
-    repo: Option<&str>,
-    plugin: Option<&str>,
+    task_id: Option<TaskId>,
+    number: u64,
+    repo: &str,
+    plugin: &str,
+    pr: &PullRequest,
     action: ReviewAction,
     comments: &[NewReviewComment],
 ) -> Value {
     json!({
+        "task_id": task_id,
         "number": number,
+        "expected_head_sha": pr.head_sha,
+        "base": pr.base,
         "repo": repo,
         "plugin": plugin,
         "event": match action {

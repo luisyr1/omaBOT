@@ -2,7 +2,7 @@ use std::fs::{File, OpenOptions, Permissions};
 use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
 use rustix::fs::{
@@ -15,19 +15,19 @@ pub(super) fn backup_name(version: u32) -> String {
     format!("pre-migracion-{version}.db")
 }
 
-fn open_private_dir(path: &Path) -> io::Result<File> {
+pub(crate) fn open_private_dir(path: &Path) -> io::Result<File> {
     make_private_dir(CWD, path)?;
     open_private_dir_at(CWD, path)
 }
 
-fn make_private_dir(parent: impl AsFd, path: &Path) -> io::Result<()> {
+pub(crate) fn make_private_dir(parent: impl AsFd, path: &Path) -> io::Result<()> {
     match mkdirat(parent, path, Mode::from_raw_mode(0o700)) {
         Ok(()) | Err(Errno::EXIST) => Ok(()),
         Err(err) => Err(err.into()),
     }
 }
 
-fn open_private_dir_at(parent: impl AsFd, path: &Path) -> io::Result<File> {
+pub(crate) fn open_private_dir_at(parent: impl AsFd, path: &Path) -> io::Result<File> {
     let dir = openat(
         parent,
         path,
@@ -45,7 +45,8 @@ fn open_private_dir_at(parent: impl AsFd, path: &Path) -> io::Result<File> {
 const SLOTS: [&str; 4] = ["", "reintento-1", "reintento-2", "reintento-3"];
 
 pub(super) fn create(conn: &Connection, root: &Path, current: u32) -> crate::Result<()> {
-    let path = root.join("backups");
+    // Con la ruta real: al comprobar una copia, SQLite rechaza enlaces en cualquier tramo.
+    let path = root.canonicalize()?.join("backups");
     let dir = open_private_dir(&path)?;
     let name = backup_name(current);
     let mut slots = SLOTS
@@ -67,18 +68,7 @@ pub(super) fn create(conn: &Connection, root: &Path, current: u32) -> crate::Res
     let staging = tempfile::Builder::new()
         .permissions(Permissions::from_mode(0o700))
         .tempdir_in(&path)?;
-    let copy = staging.path().join(&name);
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&copy)?;
-    file.set_permissions(Permissions::from_mode(0o600))?;
-    let destination = copy
-        .to_str()
-        .ok_or_else(|| rusqlite::Error::InvalidPath(copy.clone()))?;
-    conn.execute("VACUUM INTO ?1", [destination])?;
-    file.sync_all()?;
+    let copy = snapshot(conn, staging.path(), &name)?;
 
     let slot = match vacant_slot(conn, &slots, &path, &name, current)? {
         Some(slot) => slot,
@@ -103,6 +93,42 @@ pub(super) fn create(conn: &Connection, root: &Path, current: u32) -> crate::Res
     dir.sync_all()?;
     rotate(&slots, current, Some(slot))?;
     Ok(())
+}
+
+/// Copia consistente y privada de `conn` en `dir`, ya en el disco. No comprueba el resultado.
+pub(crate) fn snapshot(conn: &Connection, dir: &Path, name: &str) -> crate::Result<PathBuf> {
+    let copy = dir.join(name);
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&copy)?;
+    file.set_permissions(Permissions::from_mode(0o600))?;
+    let destination = copy
+        .to_str()
+        .ok_or_else(|| rusqlite::Error::InvalidPath(copy.clone()))?;
+    conn.execute("VACUUM INTO ?1", [destination])?;
+    file.sync_all()?;
+    Ok(copy)
+}
+
+/// Abre una copia sin escribir en ella ni seguir enlaces.
+pub(crate) fn open_copy(file: &Path) -> rusqlite::Result<Connection> {
+    Connection::open_with_flags(
+        file,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+}
+
+/// La copia está entera y tiene la versión y el esquema de su origen.
+pub(crate) fn is_sound(
+    copy: &Connection,
+    source: &Connection,
+    current: u32,
+) -> rusqlite::Result<bool> {
+    let version: u32 = copy.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let integrity: String = copy.pragma_query_value(None, "integrity_check", |row| row.get(0))?;
+    Ok(version == current && integrity == "ok" && schema(copy)? == schema(source)?)
 }
 
 fn vacant_slot(
@@ -151,14 +177,8 @@ fn check_existing(
     if !same_file()? {
         return Err(invalid().into());
     }
-    let copy = Connection::open_with_flags(
-        &file,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    let version: u32 = copy.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    let integrity: String = copy.pragma_query_value(None, "integrity_check", |row| row.get(0))?;
-    if version != current || integrity != "ok" || schema(&copy)? != schema(source)? || !same_file()?
-    {
+    let copy = open_copy(&file)?;
+    if !is_sound(&copy, source, current)? || !same_file()? {
         return Err(invalid().into());
     }
     Ok(true)
@@ -305,6 +325,23 @@ mod tests {
             assert_eq!(copies.len(), value.min(3) as usize);
             assert!(copies.contains(&value));
         }
+    }
+
+    #[test]
+    fn a_retry_works_when_the_data_folder_is_behind_a_link() {
+        let real = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let link = other.path().join("datos");
+        symlink(real.path(), &link).unwrap();
+        let source = Connection::open_in_memory().unwrap();
+        create(&source, &link, 0).unwrap();
+        create(&source, &link, 0).unwrap();
+        assert!(
+            real.path()
+                .join("backups/reintento-1")
+                .join(backup_name(0))
+                .exists()
+        );
     }
 
     #[test]

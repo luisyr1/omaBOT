@@ -24,14 +24,19 @@ except ImportError:
     yaml = None
 
 
-INSTALL_TIMEOUT = "Paquete Linux excedió 60 s"
+# Solo tiene que cortar un ensayo colgado. Suelto tarda menos de un minuto, pero con varios bots
+# compilando a la vez pasaba de 60 s sin que nada fallara (#1556).
+INSTALL_TIMEOUT_SECS = 240
+INSTALL_TIMEOUT = f"Paquete Linux excedió {INSTALL_TIMEOUT_SECS} s"
 
 
 def run_install_test(*args):
     test = Path(release.__file__).with_name("test_install_package.sh")
     started = time.monotonic()
     try:
-        return subprocess.run(["bash", str(test), *args], text=True, capture_output=True, timeout=60)
+        return subprocess.run(
+            ["bash", str(test), *args], text=True, capture_output=True, timeout=INSTALL_TIMEOUT_SECS
+        )
     except subprocess.TimeoutExpired as error:
         elapsed = time.monotonic() - started
         # TimeoutExpired conserva bytes incluso con text=True. Solo se admiten
@@ -163,10 +168,15 @@ class ReleaseTests(unittest.TestCase):
             target = root / target
         real_daemon = target / "debug" / "omabotd"
         for part in install_test_parts(real_daemon):
-            # El límite de 60 s se aplica a cada parte.
+            # El límite se aplica a cada parte.
             with self.subTest(part=part):
                 result = run_install_test(part)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    @unittest.skipUnless(sys.platform == "linux" and platform.machine() == "x86_64", "instalación Linux x86_64")
+    def test_directory_install_moves_to_the_complete_one_keeping_data(self):
+        result = run_install_test("directorio")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_real_daemon_recovery_test_is_deferred_until_compiled(self):
         daemon = self.root / "target/debug/omabotd"

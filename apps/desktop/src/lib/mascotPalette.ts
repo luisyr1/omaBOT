@@ -87,15 +87,54 @@ export function blend(fg: string, bg: string, alpha: number): string {
 
 const HEX =/^#[0-9a-f]{6}$/i;
 
-const THEME_SWATCHES = [
-  'text', 'orange', 'red', 'orange', 'yellow', 'yellow', 'green', 'green',
-  'teal', 'cyan', 'blue', 'blue', 'purple', 'purple', 'red', 'muted',
-] as const;
+/** El mismo tono con otra claridad (0 a 1) y, si se pide, más saturado. */
+function withLightness(hex: string, lightness: number, boost = 1): string {
+  const [r, g, b] = rgb(hex).map((c) => c / 255);
+  const [hi, lo] = [Math.max(r, g, b), Math.min(r, g, b)];
+  const d = hi - lo;
+  const l = (hi + lo) / 2;
+  const s = Math.min(1, (d ? d / (1 - Math.abs(2 * l - 1)) : 0) * boost);
+  const h = !d ? 0 : hi === r ? ((g - b) / d + 6) % 6 : hi === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  const a = s * Math.min(lightness, 1 - lightness);
+  const channel = (n: number) => {
+    const k = (n + h * 2) % 12;
+    const v = lightness - a * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+    return Math.round(v * 255).toString(16).padStart(2, '0');
+  };
+  return `#${channel(0)}${channel(8)}${channel(4)}`;
+}
 
-/** Recolorea solo la vista. Los identificadores y colores persistidos no cambian. */
+/** Luminancia de cada color de la paleta entre la del más oscuro (0) y la del más claro (1). */
+function brightness(hex: string): number {
+  const all = MASCOT_COLORS.map((c) => luminance(c.hex));
+  return (luminance(hex) - Math.min(...all)) / (Math.max(...all) - Math.min(...all));
+}
+
+/**
+ * El color de un bot sobre un tema de Omarchy: siempre el suyo, porque por él se le reconoce, y
+ * solo más oscuro o más claro lo justo para llegar a 3:1 sobre los fondos del tema. Solo cambia
+ * la vista: los identificadores y colores guardados, no.
+ */
 export function mascotThemeColor(color: MascotColor, tokens?: Record<string, string>): string {
-  const index = MASCOT_COLORS.findIndex((entry) => entry.id === color.id);
-  return tokens?.[THEME_SWATCHES[index]] ?? color.hex;
+  if (!tokens) return color.hex;
+  const backgrounds = [tokens.bg, tokens['bg-dark'], tokens.surface, tokens.user].filter((c) => HEX.test(c ?? ''));
+  const least = (hex: string) => Math.min(...backgrounds.map((bg) => contrast(hex, bg)));
+  const light = luminance(tokens.bg) > luminance(tokens.text);
+  // En claro, el blanco pasa a ser la tinta: oscurecido a medias sería otro gris.
+  if (light && color.id === 'blanco') return withLightness(color.hex, 0.24);
+  // En claro se conserva el orden: los que ya eran más oscuros quedan más oscuros.
+  const wanted = light ? 3.1 + 0.9 * (1 - brightness(color.hex)) : 3;
+  if (least(color.hex) >= wanted) return color.hex;
+  // Al oscurecer, los pastel pierden viveza: se les da un poco. El rosa, menos, o sería otro rojo.
+  const boost = !light || color.id === 'gris' ? 1 : color.id === 'rosa' ? 0.72 : 1.1;
+  let best = color.hex;
+  for (let step = 1; step <= 100; step++) {
+    const l = light ? 0.9 - step * 0.009 : 0.5 + step * 0.005;
+    const next = withLightness(color.hex, l, boost);
+    if (least(next) > least(best)) best = next;
+    if (least(next) >= wanted) return next;
+  }
+  return best;
 }
 
 /** Conserva los ojos y el borde legibles sobre el relleno compuesto de la mascota. */

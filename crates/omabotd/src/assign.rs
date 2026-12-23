@@ -16,7 +16,62 @@
 use std::collections::{HashMap, HashSet};
 
 use omabot_forge::{Issue, ResourceState};
+use omabot_proto::{Bot, BotId, CAP_DEV, Task, TaskState};
 use serde::Serialize;
+
+/// Una tarea parada conserva su issue y su worktree, pero deja libre al bot (#1268).
+pub(crate) fn is_busy(state: TaskState) -> bool {
+    matches!(
+        state,
+        TaskState::Pending
+            | TaskState::Assigned
+            | TaskState::InProgress
+            | TaskState::ChangesRequested
+    )
+}
+
+/// El límite cuenta programadores, no tareas ni los encargos de otros perfiles.
+pub(crate) struct DevBots {
+    pub bots: Vec<Bot>,
+    pub busy: HashSet<BotId>,
+    /// Bots con una tarea en curso o por empezar, y su título. Unos cambios pedidos en un PR
+    /// anterior no cuentan: ya conviven con la tarea siguiente, y retomarla no lo empeora.
+    pub working: HashMap<BotId, String>,
+    pub occupied: usize,
+}
+
+impl DevBots {
+    pub fn new(mut bots: Vec<Bot>, tasks: Vec<Task>) -> Self {
+        bots.retain(|b| b.capabilities.iter().any(|c| c == CAP_DEV));
+        let (mut busy, mut working) = (HashSet::new(), HashMap::new());
+        for task in tasks.into_iter().filter(|t| is_busy(t.state)) {
+            let Some(bot) = task.assigned_bot_id else {
+                continue;
+            };
+            busy.insert(bot);
+            if task.state != TaskState::ChangesRequested {
+                working.insert(bot, task.title);
+            }
+        }
+        let occupied = bots.iter().filter(|b| busy.contains(&b.id)).count();
+        Self {
+            bots,
+            busy,
+            working,
+            occupied,
+        }
+    }
+
+    pub fn check_limit(&self, limit: usize) -> Result<(), String> {
+        if self.occupied >= limit {
+            return Err(format!(
+                "ya hay {} bots programadores trabajando (límite {limit}): espera a que quede una plaza",
+                self.occupied
+            ));
+        }
+        Ok(())
+    }
+}
 
 pub const LABEL_READY: &str = "bot-ready";
 pub const LABEL_IN_PROGRESS: &str = "en-curso";

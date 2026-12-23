@@ -7,6 +7,7 @@
     pieceCopyNotice, proposeCampaignOfferChanges, rebriefCampaignReview, restoreCampaignReview,
     type CampaignReview, type EditableField, type OfferPieceResult, type OfferPieceStatus,
   } from './campaign-review';
+  import './work-views.css';
   import type { CampaignChannel } from './brand-campaign';
   import type { CampaignOffer, OfferChange, OfferField } from './campaign-offer-change';
   let { channelId, onclose, copyText = (text: string) => navigator.clipboard.writeText(text) }: {
@@ -104,8 +105,8 @@
     }
   }
 </script>
-<section class="campaign" aria-labelledby="campaign-heading">
-  <header><h3 id="campaign-heading">Revisar campaña multicanal (sintética)</h3><button class="btn" type="button" onclick={onclose}>Cerrar</button></header>
+<section class="campaign wv" aria-labelledby="campaign-heading">
+  <header><h3 id="campaign-heading" tabindex="-1">Revisar campaña multicanal (sintética)</h3><button class="btn quiet" type="button" onclick={onclose}>Cerrar</button></header>
   <p class="hint">Tres borradores locales a partir de una ficha de marca ficticia. Editar y copiar no envían, programan ni publican nada: copiar solo deja el texto en tu portapapeles. Las ediciones se guardan en este navegador.</p>
   <form class="brief" onsubmit={(event) => { event.preventDefault(); regenerate(); }}>
     <label>Ficha de marca<select bind:value={nextProfileId}>{#each profiles as item (item.id)}<option value={item.id}>{item.name} · v{item.version}</option>{/each}</select></label>
@@ -120,7 +121,7 @@
       <button class="btn" type="button" onclick={() => (confirmDiscard = [])}>Cancelar</button>
     </div>
   {/if}
-  {#if error}<p role="alert">{error}</p>{/if}
+  {#if error}<p class="notice bad" role="alert">{error}</p>{/if}
   <aside class="profile" aria-labelledby="campaign-profile-heading">
     <h4 id="campaign-profile-heading">Ficha usada: {review.campaign.brand.name} · versión {review.campaign.brand.version}</h4>
     <dl>
@@ -196,14 +197,14 @@
           {/if}
           {#if review.proposals[piece.channel]}
             {@const proposal = review.proposals[piece.channel]!}
-            <div class="proposal">
+            <div class="proposal appear">
               {#if proposal.offerChanges?.length}
                 <p>Cambio de oferta: {proposal.offerChanges.map(describeOfferChange).join('; ')}. Tu texto actual se conserva hasta que aceptes. Texto propuesto:</p>
               {:else}
                 <p>Los datos del encargo han cambiado y esta pieza tiene ediciones tuyas, que se conservan. Texto nuevo que propone la ficha:</p>
               {/if}
               <pre>{proposal.title}{'\n\n'}{proposal.body}</pre>
-              <button class="btn" type="button" onclick={() => (review = acceptProposal(review, profile, piece.channel))}>Usar propuesta</button>
+              <button class="btn primary" type="button" onclick={() => (review = acceptProposal(review, profile, piece.channel))}>Usar propuesta</button>
               <button class="btn" type="button" onclick={() => (review = dismissProposal(review, piece.channel))}>Mantener mi texto</button>
             </div>
           {/if}
@@ -211,6 +212,52 @@
       </div>
     </article>
   {/each}
-  {#if status}<p role="status">{status}</p>{/if}
+  {#if status}<p class="notice" role="status">{status}</p>{/if}
 </section>
-<style>.campaign{display:grid;gap:.8rem;min-width:0}.campaign header{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.5rem}.hint,.meta{color:var(--muted)}.brief{display:flex;align-items:end;flex-wrap:wrap;gap:.6rem}.campaign label{display:grid;gap:.3rem}.offer{display:grid;gap:.5rem;justify-items:start}.offer h4,.offer .hint{margin:0}.offer-grid{display:grid;grid-template-columns:max-content minmax(8rem,1fr) minmax(8rem,1fr);gap:.3rem .6rem;align-items:center}.offer-summary ul{margin:0;padding-left:1.1rem}.offer-summary p,.offer-note{margin:.4rem 0 0}.profile,.offer,.campaign article{border:1px solid var(--line);border-radius:.5rem;padding:1rem}.profile h4,.piece h4{margin:0 0 .5rem}.profile dl{display:grid;grid-template-columns:max-content 1fr;gap:.25rem 1rem;margin:0}.profile dd{margin:0;overflow-wrap:anywhere}.piece{display:grid;grid-template-columns:minmax(0,2fr) minmax(12rem,1fr);gap:1rem}.fields{display:grid;gap:.5rem;min-width:0}.fields .meta{display:grid;grid-template-columns:max-content 1fr;gap:.15rem .8rem;margin:0}.fields .meta dt{font-weight:600}.fields .meta dd{margin:0;overflow-wrap:anywhere}.fields input,.fields textarea{width:100%;box-sizing:border-box}.flags{border-left:3px solid var(--warning,#a65b00);padding-left:.75rem}.flags ul{margin:.4rem 0 0;padding-left:1.1rem}.flags li{margin:.3rem 0}.examples ul{margin:0;padding-left:1.1rem}.examples small{color:var(--muted)}.confirm{display:flex;align-items:center;flex-wrap:wrap;gap:.5rem}.confirm p{margin:0;flex-basis:100%}.proposal{margin-top:.75rem;display:grid;gap:.4rem}.proposal p{margin:0}.proposal pre{white-space:pre-wrap;margin:0;font:inherit;background:var(--surface-2,transparent);border:1px dashed var(--line);padding:.5rem}@media (max-width:40rem){.piece{grid-template-columns:1fr}.flags{border-left:0;border-top:3px solid var(--warning,#a65b00);padding:.5rem 0 0}}</style>
+<style>
+  .campaign { container-type: inline-size; display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; min-width: 0; font-weight: 500; }
+  .campaign header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+  h3 { margin: 0; font-size: 20px; font-weight: 700; color: var(--text-strong); }
+  h4 { margin: 0 0 12px; font-size: 16px; font-weight: 700; color: var(--text-strong); }
+  p { margin: 0; }
+  .hint, .meta { color: var(--muted); font-size: 13px; font-weight: 500; line-height: 1.5; }
+  .hint { max-width: 74ch; }
+  .campaign label { display: grid; gap: 5px; min-width: 0; font-size: 13px; color: var(--soft); }
+  .notice, .confirm { padding: 10px 14px; border-radius: var(--r-2); background: var(--neutral-wash); color: var(--text-strong); font-size: 14px; }
+  .notice.bad { background: var(--error-wash); }
+  .confirm { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; background: var(--warning-wash); }
+  .confirm p { flex-basis: 100%; }
+  .brief { display: flex; align-items: end; flex-wrap: wrap; gap: 10px; padding: 14px 16px; border-radius: var(--r-3); background: var(--surface); box-shadow: var(--edge), var(--lift-1); }
+  .brief label { flex: 1 1 150px; }
+  dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px 16px; margin: 0; font-size: 13.5px; }
+  dt { color: var(--muted); }
+  dd { margin: 0; color: var(--text); overflow-wrap: anywhere; }
+  .profile { padding: 4px 2px; }
+  .examples ul { margin: 0; padding-left: 1.1rem; }
+  .examples small { color: var(--muted); }
+  .offer { display: grid; gap: 10px; justify-items: start; padding: 16px 18px; border-radius: var(--r-3); background: var(--neutral-wash); }
+  .offer h4 { margin: 0; }
+  .offer-grid { display: grid; grid-template-columns: max-content minmax(0, 1fr) minmax(0, 1fr); gap: 6px 10px; align-items: center; width: 100%; max-width: 620px; font-size: 13.5px; }
+  .offer-grid strong { font-size: 12.5px; font-weight: 600; color: var(--muted); }
+  .offer-summary { font-size: 14px; }
+  .offer-summary ul { margin: 0; padding-left: 1.1rem; }
+  .offer-summary p, .offer-note { margin: .4rem 0 0; }
+  article { min-width: 0; padding: 20px 22px; border-radius: var(--r-3); background: var(--surface); box-shadow: var(--edge), var(--lift-2); }
+  .piece { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; }
+  .fields { display: grid; justify-items: start; gap: 12px; min-width: 0; }
+  .fields > :is(label, dl) { width: 100%; }
+  .fields h4 { margin: 0; }
+  .fields .meta { font-size: 13px; }
+  .fields :is(input, textarea) { width: 100%; }
+  .fields textarea { font-size: 15px; line-height: 1.6; }
+  .flags { min-width: 0; font-size: 13.5px; line-height: 1.5; }
+  .flags > strong { color: var(--text-strong); }
+  .flags > ul { list-style: none; display: grid; gap: 6px; margin: 8px 0 0; padding: 0; }
+  .flags li { padding: 7px 11px; border-radius: 10px; background: var(--warning-wash); overflow-wrap: anywhere; }
+  .flags li::before { content: '!'; margin-inline-end: 8px; color: var(--yellow); font-weight: 800; }
+  .flags > p { color: var(--muted); }
+  .proposal { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; padding: 14px; border-radius: 12px; background: color-mix(in srgb, var(--purple) 12%, transparent); }
+  .proposal p, .proposal pre { flex-basis: 100%; }
+  .proposal pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; font: inherit; color: var(--text-strong); padding: 10px 12px; border-radius: 8px; background: var(--bg-dark); }
+  @container (min-width: 720px) { .piece { grid-template-columns: minmax(0, 1.7fr) minmax(13rem, 1fr); gap: 32px; } }
+</style>

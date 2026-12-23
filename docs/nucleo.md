@@ -191,8 +191,104 @@ puedes identificarla con certeza, no restaures ni borres ninguna.
 
 La base restaurada no incluye los cambios posteriores a la copia. Nunca
 mezcles los ficheros `-wal` o `-shm` de una base con los de otra. Las
-órdenes de copia y recuperación se documentarán en un guion aparte,
-probado antes de usarse con datos reales.
+órdenes de copia y recuperación están en
+[Guardar y recuperar la base de datos](servicio.md#guardar-y-recuperar-la-base-de-datos).
+
+## Leer tareas sin leer las cerradas
+
+Las tareas cerradas no se borran nunca. Lo que se consulta con cada mensaje, turno o aviso (la
+bandeja, la sincronización de PR, los webhooks, la tarea activa de un bot…) pide solo los estados
+que mira con `Store::tasks_in` o `Store::tasks_in_or_since`, que van por el índice `tasks_state`.
+`Store::list_tasks` sin filtro es para enseñar el tablero entero. Con 40 000 cerradas inventadas
+de 2 KB, la lista entera tarda unos 80 ms con el cerrojo del almacén tomado; las abiertas, 0,1 ms.
+
+## Orden de los mensajes y reloj atrasado
+
+El historial y los no leídos ordenan por id: un UUID v7, que empieza por la hora. Si el equipo
+arranca con la hora atrasada (#1650), los ids nuevos saldrían anteriores a los guardados. Por eso
+al abrir la base se apunta el último, y `omabot_store::new_id` da siempre uno posterior: con el
+reloj bien es `Uuid::now_v7`; con el reloj atrasado, sigue desde el último hasta que la hora lo
+alcanza. El arranque no espera. Los mensajes quedan en su sitio y sin leer, pero la hora que
+enseñan es la del reloj, y el registro avisa.
+
+Todo id que se guarde y ordene (mensajes, turnos, tareas, intentos, preguntas…) sale de `new_id`.
+`Uuid::now_v7` queda para nombres temporales y para lo que solo mira la fecha.
+
+## Copia diaria de la base
+
+Una vez al día (#1650), el daemon guarda una copia de `omabot.sqlite` en
+`backups/diarias/diaria-<número>-<AAAA-MM-DD>-v<esquema>.db`. Mira si falta la de hoy
+a los cinco minutos de arrancar y después cada hora. `OMABOT_BACKUP=off` la apaga.
+
+- **No bloquea.** La hace otra conexión de solo lectura en un hilo aparte (`VACUUM INTO`),
+  sin el cerrojo del almacén, y no usa ningún motor. Al apagar el daemon se corta.
+- **O está entera o no está.** Se prepara en una carpeta provisional, se pasa a disco, se
+  comprueba (`integrity_check`, versión y esquema) y se publica con un enlace atómico que no
+  reemplaza nada. Lo que deje a medias un cierre brusco se borra en la copia siguiente.
+- **Privada.** Carpetas `0700` y ficheros `0600`; con otros permisos no se copia.
+- **Rotación.** Quedan las 7 últimas y la última de cada una de las 4 semanas anteriores: 11
+  como mucho. Solo se retira una vieja cuando la nueva ya está publicada. El orden lo da el
+  número, no la fecha, para que un reloj mal puesto no borre la que no toca. Las copias previas
+  a una migración tienen su propia rotación y aquí no se tocan, ni al revés.
+- **Cuándo no se hace.** Si no queda sitio para la base entera y 1 GiB más, si la base no ha
+  cambiado desde la última copia de esta ejecución o si otro proceso está copiando
+  (`flock` sobre `diarias/`).
+- **Si falla**, se reintenta cada hora. Con tres días sin una copia nueva, la bandeja lleva un
+  elemento con `source: "backup"`. Si lo que falla apunta a una base dañada, el aviso sale en el
+  primer intento y remite a la última copia buena. `disk_status.backup` da la fecha de la última, cuántas hay,
+  lo que ocupan y el último error; lo enseñan **Ajustes → Avanzado → Sistema** y `omabot disco`.
+
+Once copias ocupan unas once veces la base. Como copian todo, lo que borres en omaBOT sigue en
+ellas hasta que rotan: unas cinco semanas si omaBOT se usa a diario, y más si se usa de vez en
+cuando. También queda en `pre-migracion-*` y en `pre-recuperacion-*`, que no rota. Están en el mismo disco que la base: protegen de un
+fichero dañado o de un error, no de perder el disco. Qué no llevan y cómo se recuperan, en la
+[guía del servicio](servicio.md#la-copia-diaria).
+
+El WAL crece mientras dura una lectura larga, como esta copia. `journal_size_limit` lo devuelve a
+16 MiB en cuanto se puede reutilizar.
+
+## Propuesta sin aplicar: podar `events`
+
+Es un diseño para decidir (#1650). **Hoy no se borra ningún evento** y el disparador
+`events_no_delete` lo impide.
+
+**Qué lo usa.** Solo la [reanudación](#reanudación-seq-y-after_seq): `subscribe` con `after_seq`,
+que mira como mucho `replay_limit` eventos atrás (5000 por defecto, 50 000 como máximo), y la
+lectura por páginas de `events_after`. El historial sale de `messages`; la actividad, de
+`timeline`; la búsqueda, de `search_docs`; la auditoría, de los recibos. Ninguno lee `events`.
+
+**Qué se perdería.** Releer con `events_after` lo ocurrido hace meses, tal y como se emitió: por
+ejemplo, por qué estados pasó un bot o el texto de un mensaje antes de editarlo. Ni la app ni la
+CLI lo enseñan. No se perdería ningún mensaje, tarea, recibo ni entrada de la actividad.
+
+**Qué se ganaría.** Cada mensaje se guarda también dentro de su evento, así que la tabla crece al
+ritmo de los chats y va en cada copia de la base.
+
+**Plazo propuesto.** Borrar solo lo que cumpla las dos cosas: más de 90 días y más de 100 000
+eventos por detrás del último. Es el doble del mayor `replay_limit` posible, así que ningún
+cliente que hoy pueda reanudar dejaría de poder.
+
+**Migración propuesta.** El número siguiente al último, sin borrar nada ella misma:
+
+```sql
+DROP TRIGGER events_no_delete;
+CREATE TRIGGER events_no_delete BEFORE DELETE ON events
+WHEN old.seq > (SELECT MAX(seq) FROM events) - 100000
+BEGIN SELECT RAISE(ABORT, 'los eventos recientes no se borran'); END;
+```
+
+- El disparador sigue protegiendo lo reciente aunque el código se equivoque, y
+  `events_no_update` no cambia. `AUTOINCREMENT` no reutiliza los `seq` borrados.
+- La poda la haría el daemon después, en tandas de unas mil filas por `seq` y soltando el cerrojo
+  entre ellas. Solo con una copia diaria comprobada de menos de dos días.
+- `events_after` con un `seq` ya podado tendría que decirlo, como `resync_required`, en vez de
+  devolver una lista con un hueco.
+- El fichero no encoge: SQLite reutiliza las páginas libres. Las copias diarias sí salen más
+  pequeñas.
+- Volver atrás: un programa anterior rechaza la base migrada, y la copia `pre-migracion-N.db`
+  conserva todos los eventos.
+
+**Lo que hay que decidir:** si se poda, y si 90 días bastan.
 
 ## Protocolo (v1)
 
@@ -234,7 +330,10 @@ Una línea JSON por mensaje.
   `bot_states` (estado actual de cada mascota), `list_engines`, `set_engine_config`, `test_engine`,
   `list_plugins`, `save_plugin`, `delete_plugin` y `test_plugin`.
 - Tareas: `list_tasks {state?, bot_id?}`, `get_task {id}` y `list_dispatches {task_id}` →
-  `dispatches {dispatches}` (intentos de la tarea, ver [Despacho supervisado](#despacho-supervisado-310)). Preguntas: `list_questions {all?}`,
+  `dispatches {dispatches}` (intentos de la tarea, ver [Despacho supervisado](#despacho-supervisado-310)). `list_task_bots` →
+  `task_bots {tasks}`: de cada tarea abierta, si su bot está en ella (`here`, `asking`), en cola
+  (`queued`), en otra (`elsewhere`, con `other_task_id`), parado (`stopped`) o sin turno (`idle`),
+  desde cuándo y en qué carpeta. Preguntas: `list_questions {all?}`,
   `answer_question {id, answer, grant?}`, `list_grants` y `revoke_grant {id}` (ver
   [Preguntas](#preguntas-ask_human)). Secretos de los bots (#340): `provide_secret {question_id,
   value}` → `question`, `list_bot_secrets {bot_id}` y `revoke_bot_secret {bot_id, name}` →
@@ -282,7 +381,8 @@ Una línea JSON por mensaje.
   `dry_run: false` con las rutas confirmadas); `list_processes` → `processes {processes}` y
   `stop_processes {pids?, bot_id?, leftovers?}` → `processes_stopped {stopped}` (ver
   [Disco y procesos de los bots](#disco-y-procesos-de-los-bots-388-389)). La bandeja suma el
-  tipo `disk_low`; un cliente anterior lo ve como `other`.
+  tipo `disk_low`; un cliente anterior lo ve como `other`. `disk.backup` (opcional) cuenta la
+  [copia diaria](#copia-diaria-de-la-base).
 - Notas del diff: `task_diff {task_id}` → `task_diff {diff}`, `add_diff_note {task_id, path,
   line, side?, body}` → `diff_note {note}`, `list_diff_notes {task_id}` → `diff_notes {notes}`,
   `delete_diff_note {id}` → `diff_note_deleted {id}` y `send_diff_notes {task_id, extra?}` →
@@ -348,7 +448,7 @@ capacidades pero no incluye `last_bot_message`, la CLI omite incluso la primera
 consulta.
 
 ```jsonl
-{"version":1,"connected":true,"state":{"bots":[{"id":"00000000-0000-0000-0000-000000000001","name":"Coordi","state":"idle"}],"questions":{"count":0,"items":[]},"approvals":{"count":0,"items":[]},"front_bot_id":"00000000-0000-0000-0000-000000000001","last_message":"Hola"}}
+{"version":1,"connected":true,"state":{"bots":[{"id":"00000000-0000-0000-0000-000000000001","name":"Coordi","state":"idle"}],"questions":{"count":0,"items":[]},"approvals":{"count":0,"items":[]},"front_bot_id":"00000000-0000-0000-0000-000000000001","front_mascot":{"kind":"pompon","material":"felt","color":"#7aa2f7","accessory":"headset","shape":"nube","style":"solido","eyes":"pastillas","gaze":"frente"},"last_message":"Hola"}}
 {"version":1,"connected":false,"state":null}
 ```
 
@@ -361,6 +461,11 @@ consulta.
   consultar a otro bot. Es una lectura del socket local autorizada por el UID
   del par, no por el nombre de cliente. El daemon aplica su redactado antes
   de recortar a 160 caracteres más una elipsis si procede.
+- `front_mascot` es el aspecto elegido para el bot principal, con el formato de
+  `Bot.mascot`: `shape` y `style` mandan sobre `kind` y `material`, que son para
+  clientes antiguos. Es `null` si no hay ninguno guardado. Cambia al editar la
+  mascota o al nombrar otro principal. Las versiones anteriores de la CLI no
+  incluyen este campo.
 - `questions` y `approvals` son las pendientes de esos tipos en la bandeja,
   con `count` e `items` ordenados por id. Cada elemento contiene `id`,
   `bot_id` (o `null`) y un `title` fijo según el tipo. Se omiten el texto
@@ -639,7 +744,9 @@ puente MCP y el paso de enlaces a la app. Solo hay implementación para Unix.
   suya, sin una por defecto. En Unix son el uid, el PID y, en Linux, el descriptor de
   `SO_PEERPIDFD`. El transporte no autoriza: lo hace el daemon, antes de ceder la tarea. Si faltan
   las credenciales, cierra la conexión; si falta el descriptor, la atiende, pero lo que exige
-  verificar el proceso se deniega.
+  verificar el proceso se deniega. Desde el servicio de usuario, el daemon lee el programa del par
+  con un [ayudante](servicio.md#identificar-a-los-clientes): al aceptar solo se fijan el ancla del
+  socket y el instante de arranque, y el ejecutable se lee después.
 - **Fuera del transporte** quedan el socket de Hyprland, el de journald y el par de datagramas de
   `SIGHUP`, que no son el socket de omaBOT.
 
@@ -738,7 +845,7 @@ cosa de la app (`apps/desktop/src/lib/mascotArt.ts`).
 | `color` | `#rrggbb`; la app lo pinta con el más cercano de su paleta de 16 (`mascotPalette.ts`) |
 | `eyes` | `pastillas`, `puntos`, `rendija`, `uno`, `contento` (opcional, por defecto `pastillas`) |
 | `gaze` | `frente`, `lado` (opcional, por defecto `frente`) |
-| `accessory` | heredado de #117 (`none`, `headset`…); opcional y ya no se pinta |
+| `accessory` | lo que lleva puesto (`none`, `headset`, `beanie`, `glasses` o `bow`); opcional: sin él, el rasgo de su forma |
 
 **Aspecto de los bots anteriores (#119).** La migración 0053 guarda una sola vez el aspecto
 que ya mostraba la app en los bots con `mascot` a NULL. Usa la mascota de la plantilla de
@@ -1340,14 +1447,27 @@ al daemon una ruta local.
 El daemon vuelve a validar el documento y comprueba la huella y la selección antes
 de escribir. Bots, canales y rutinas se crean en una transacción. Si falla la escritura
 de una skill o un fichero de identidad, se informa en el resultado. No hay migración
-de esquema.
+de esquema para las importaciones existentes; la auditoría de retirada usa la migración
+`0058_pack_removals.sql` y no reclama propiedad de recursos anteriores.
 
 `preview_pack_removal {pack}` es de solo lectura y solo admite paquetes con una
-instalación registrada. Devuelve cada recurso con su tipo, referencia y nombre visible;
-sin `retention` podría retirarse; si no, `retention` vale `missing`, `edited` o `shared`
-y `retention_reason` lo explica con una frase para la persona. Si la huella actual no coincide,
-falta el recurso o se comparte con otra instalación o con bots externos, devuelve el motivo
-para conservarlo. La consulta no borra ni modifica recursos.
+instalación registrada. Devuelve cada recurso con su tipo, referencia y nombre visible,
+además de un `preview_id` que representa el estado revisado. Sin `retention` podría retirarse;
+si no, `retention` explica si falta, se editó, se comparte, tiene entregas o es el bot principal.
+La consulta no borra ni modifica recursos.
+
+`remove_pack {pack, preview_id}` es una confirmación aparte de la persona. El daemon vuelve
+a calcular el estado y devuelve `conflict` si cambió desde la vista previa. Los bots se retiran
+con borrado lógico y los canales se archivan, por lo que conservan sus conversaciones y mensajes.
+No se ofrecen recursos con mensajes de la persona o bots, páginas publicadas, cambios, uso ajeno
+o propiedad compartida; los mensajes de sistema no cuentan como entregas. Una skill solo se aparta
+si ningún bot activo la usa después de retirar los bots elegibles. La retirada confirma por
+separado cada recurso: `pack_removed.removed` enumera los que se retiraron y `failed` los fallidos.
+La tabla de auditoría conserva el paquete, tipo, referencia, `preview_id` y fecha de cada retirada.
+Las skills se mueven con un `rename` a `<datos>/skills/.retiradas/<nombre>-<marca única>`;
+se pueden recuperar devolviendo esa carpeta a `<datos>/skills/<nombre>`. Si el daemon se interrumpe
+antes de anotar el movimiento, una retirada repetida encuentra la carpeta apartada y registra el
+resultado sin volver a moverla.
 
 #### Convertir agentes de otros productos (#205)
 
@@ -1555,7 +1675,9 @@ las tablas y gráficos como artefactos, el acceso a revisiones previas y compart
   la sesión personal de la CLI base. Sirven como indicio para elegir un motor, pero no
   acreditan el ejecutable, la carpeta de configuración o las credenciales de un bot, ni
   comprueban si el proveedor aún acepta la sesión. Los clientes anteriores omiten el campo.
-  Grok, Hermes y ACP no se dan por autenticados. Las rutas que usa el daemon para detectar y
+  Grok, Hermes y ACP no se dan por autenticados. La CLI instalada que no contesta en el plazo corto
+  de la detección se vuelve a comprobar en segundo plano con más tiempo; mientras tanto su ficha
+  lleva `checking: true` y los clientes vuelven a pedir `list_engines` sin `refresh`. Las rutas que usa el daemon para detectar y
   lanzar se enumeran en [El PATH de los motores](servicio.md#el-path-de-los-motores).
   Fuentes de las comprobaciones: [Claude Code](https://code.claude.com/docs/en/cli-reference)
   y [Codex](https://github.com/openai/codex/blob/main/codex-rs/cli/src/login.rs).
@@ -1618,7 +1740,7 @@ las tablas y gráficos como artefactos, el acceso a revisiones previas y compart
 - `delete_plugin {id}` borra también sus secretos y lo quita de los bots (emite `bot_updated`).
 - Los bots usan la forja con `issue_create`, `issue_next`, `issue_assign` y `pr_status` (grupo
   `coordination`), con `pr_create`, `pr_update` e `issue_read` (grupo `dev`), con `pr_diff` y
-  `pr_review` (grupo `review`) y con `pr_ci_log` (ambos grupos, solo su tarea o encargo).
+  `pr_review` (grupo `review`) y con `pr_ci_log` (ambos grupos, con los límites de #1266).
   Necesitan el complemento activo y permitido (`plugin:<id>` en `Bot.capabilities`).
   `merge_pull_request` nunca será una herramienta de bot. Ver `docs/herramientas.md`.
 - **Cuenta de forja por bot (#468).** Crea la cuenta y el token en la forja, con los permisos
@@ -1783,9 +1905,25 @@ la dirección de la forja. Al abrir cada PR se consulta en hasta cinco segundos 
 del commit actual de su rama base. Si la lectura falla, los nombres de los controles
 obligatorios por sí solos no acreditan que funcione la CI. Antes de abrir el PR,
 los controles manuales y automáticos usan la misma consulta si la CI está elegida.
-Si no hay evidencia, omaBOT avisa por qué y usa controles completos en este equipo.
-Al abrir el PR se comprueba de nuevo. Si pasa a modo local, un resultado ligero
-no permite quitar el borrador. Si el entorno fija `OMABOT_CHECK_WHERE`, manda ese
+Si la lectura falla, solo se pasan controles ligeros. Al abrir el PR se comprueba
+de nuevo. Si persiste la duda, se guarda `unverified` para ese PR y se abre en
+borrador incluso con controles locales previos en verde. La sincronización vuelve
+a consultar la CI aunque se reinicie omaBOT o cambien los ajustes. Si solo
+la base tiene CI, se sigue consultando. Cuando aparecen controles en la cabecera
+del PR se fija `ci`. Si la rama base no
+tiene controles ni requisitos conocidos y la consulta ha terminado correctamente,
+se retira la vigilancia por CI y se anota el motivo en la tarea. El PR queda en
+`local_pending` hasta confirmar el control completo de la cabecera. Cada sincronización
+vuelve a intentarlo si el bot tiene el turno libre, incluso tras un reinicio.
+Si falla la retirada del borrador, se reutiliza el verde del mismo contenido.
+Al terminar se guarda `local`. Si falta `scripts/check.sh`, se guarda `local`
+directamente y se anota en la tarea. Si faltan el programador con permisos o su
+directorio de trabajo, o están desactivados los controles automáticos, se avisa
+una vez por cabecera. En esos casos se respeta la retirada manual del borrador
+y siguen vigentes los requisitos de CI para fusionar.
+Con `draft: true` solo la persona puede quitar el
+borrador. Si lo quita, omaBOT reconoce que el PR ya está listo.
+Si el entorno fija `OMABOT_CHECK_WHERE`, manda ese
 valor y el campo queda bloqueado. La preferencia afecta a los próximos PR. Los que
 ya se abrieron conservan su circuito, incluidos los que esperan la CI de su cabecera.
 Los PR sin registro previo conservan el modo del entorno o, si no está fijado,
@@ -1856,7 +1994,9 @@ anteriores, exigen, como el borrador, un agregado en verde con recuento y eviden
 al menos un éxito real, ningún fallo ni control pendiente y éxito de todos los controles
 obligatorios. El recuento no incluye omitidos y debe coincidir con los éxitos del detalle.
 Un agregado no verde, un recuento ausente o discrepante o un error de consulta bloquean
-y se muestra el motivo.
+y se muestra el motivo. En un repositorio sin CI no hay ningún verde que acreditar, así que
+omaBOT nunca ofrece fusionar: lo dice en el panel de la tarea y, a los 15 minutos, al
+Coordinador. La persona puede revisar ese PR y fusionarlo en la forja.
 Si la forja no muestra la protección de la base, un omitido que no cambia no impide
 mantener el PR fuera de borrador, pero sí bloquea «PR listo» y la aprobación. Los PR
 gestionados también conservan su verificación
@@ -2037,6 +2177,11 @@ persiste en `daemon_settings` y el secreto en el llavero.
     repite aunque el daemon se reinicie. Si quien sincroniza es el propio bot (`task_check`),
     no se le avisa: lo verá la siguiente pasada.
   - El aviso queda en la línea de tiempo de la tarea (el mensaje con que empieza el turno).
+  - El turno que inicia «Retomar» queda ligado a esa tarea, para que las herramientas de
+    desarrollo usen su worktree incluso si el bot tiene otros encargos abiertos. Al elegir
+    implícitamente, una tarea `awaiting_merge` no cuenta si el bot tiene otra abierta; una
+    asignada sin empezar sí. Si quedan varias candidatas, el error
+    enumera sus títulos, ids y estados y dice que hay que pedir el encargo con su `task_id`.
   - **Retomar un fallo (#476).** La persona puede usar `resume_task`, `omabot retomar` o el
     botón «Retomar». Para una tarea `failed`, el daemon comprueba en la forja que su PR sigue
     abierto, que el worktree gestionado sigue en disco con su enlace a Git y que hay bot asignado. Vuelve a `pr_open`
@@ -2134,8 +2279,9 @@ cuándo empezó y acabó, estado y el informe final. Código: `crates/omabotd/sr
 
 #### Revisión por un bot (#51)
 
-Un bot con la capacidad `review` revisa el PR de una tarea de **otro** bot y publica la
-revisión en la forja. Código: `crates/omabotd/src/hub/review.rs` y
+Un bot con la capacidad `review` puede revisar el PR de una tarea de **otro** bot o un PR
+sin tarea y publicar la revisión en la forja. El código está en
+`crates/omabotd/src/hub/review.rs`, `crates/omabotd/src/hub/review/` y
 `crates/omabotd/src/tools/review.rs`.
 
 - **Aviso al Coordinador.** Cuando el bucle del programador pasa el PR a listo (#50), el
@@ -2150,14 +2296,22 @@ revisión en la forja. Código: `crates/omabotd/src/hub/review.rs` y
   revisión con `pr_review`, nunca aprobar, cerrar con `task_report`). Un intento de revisión
   no cierra el de trabajo de la tarea, no cuenta para su cortacircuitos (aunque quede
   `missing`) y se cancela si la tarea se cierra o falla.
+- **Selección (#1266).** `pr_diff`, `pr_review` y `pr_ci_log` admiten el número de PR
+  (`number` o `pr_number`) y la cabecera esperada (`expected_head_sha` o `head_sha`).
+  El daemon resuelve la tarea si existe. Ante varias coincidencias hay que concretar el
+  repositorio con `repo` o usar `task_id`. Sin tarea, se consulta la forja directamente, solo
+  en los repositorios que el bot ya tiene (complemento, tareas y encargos abiertos). Con
+  `task_id` vale el mismo límite.
+  Se comprueba el SHA antes y después de leer el parche, al consultar la CI y antes de
+  publicar. El veredicto lleva el SHA revisado en `commit_id`.
 - **Historial (#825).** Al vincular el PR a la tarea, `pr_create` guarda en la misma
   transacción el destino normalizado de la forja, el repositorio efectivo, el número y la
   rama. Cada intento usa ese vínculo aunque el autor cambie de complemento. Si falta o
   no coincide, `pr_diff` omite las revisiones publicadas y conserva la consulta habitual.
 - **Publicación.** `pr_review` publica con `Forge::submit_review` y el complemento del
   revisor: `comment` o `request_changes` con comentarios en línea sobre la cabecera del PR.
-  `approve` se rechaza siempre; ninguna herramienta fusiona. La llamada lleva `task_id` y
-  queda en la línea de tiempo de la tarea con el enlace a la revisión.
+  `approve` se rechaza siempre. Ninguna herramienta fusiona. Cuando la llamada lleva
+  `task_id`, queda en la línea de tiempo de la tarea con el enlace a la revisión.
 - **Vuelta al programador.** Tras publicar, el daemon sincroniza la tarea con su PR:
   `request_changes` la pasa a `changes_requested` y el aviso de revisiones de la forja
   (#52, ver arriba) le pasa al bot programador el texto y los comentarios en línea, una sola
@@ -2185,9 +2339,10 @@ revisión en la forja. Código: `crates/omabotd/src/hub/review.rs` y
 - **Bandeja (#331).** Si el último intento de revisión de una tarea con el PR abierto se
   cierra como `blocked` (el revisor necesita una decisión de la persona), la bandeja «Te
   necesita» muestra un elemento `blocked` con `source: review`, el resumen y lo que propone.
-- **Límites.** El diff de `pr_diff` es el del worktree de la tarea: coincide con el del PR si
-  el programador ha empujado (si no, `pr_review` avisa). La aprobación humana ligada al SHA
-  es de #68. El Coordinador elige el revisor: no hay reparto automático.
+- **Límites.** Con solo `task_id`, el diff se calcula en el clon local sobre la cabecera
+  publicada. Por número o con cabecera esperada, el daemon pide el parche a la API de la
+  forja sin seguir redirecciones y admite hasta 512 KiB. La aprobación humana ligada al
+  SHA es de #68. El Coordinador elige el revisor.
 
 #### Worktrees por tarea
 
@@ -2199,9 +2354,30 @@ llamado con `spawn_blocking`).
 - **Contexto del turno.** Un intento de trabajo y los avisos que piden corregir un PR o los
   controles se vinculan a su tarea antes de lanzar el motor. De ahí salen el directorio, el
   temporal, el contexto de proyecto y los controles. Un encargo de revisión no concede el
-  worktree del programador. Un mensaje sin `task_id` no hereda un intento abierto: solo se
-  elige un worktree si hay una única tarea activa y su worktree es válido. Con varias tareas
-  se usa el directorio ordinario del canal o del bot, siempre fuera de los worktrees y sin
+  worktree del programador. Un mensaje sin `task_id` no hereda un intento abierto. La tarea de
+  un turno que no llega ligado se elige al empezar (`hub/turn_root.rs`, #1643), en este orden:
+  1. la del hilo de la pasarela desde el que escribe la persona; si no, la única de las suyas que
+     nombra, por su id o por `#N` (su PR o su issue), sin contar las líneas citadas con `>`, o la
+     del turno de la respuesta a la que contesta;
+  2. la única abierta, si solo hay una;
+  3. la última en la que trabajó y sigue abierta, según la línea de tiempo guardada. Solo en su
+     chat directo y solo si escribe la persona o es un aviso del daemon que no habla de ninguna.
+     Un mensaje de otro bot (que para eso tiene `task_id`), una rutina, un suceso de fuera o la
+     API no eligen entre varias.
+
+  Solo se abre como escribible ese worktree. Los avisos sobre una tarea del propio
+  destinatario (PR listo, cambios pedidos, solicitud de fusión, una rutina que salta por un
+  suceso suyo) llegan ligados a ella; los que hablan del trabajo de otro bot no se abren en
+  ninguna propia. Con varias tareas abiertas, el bot recibe en el contexto
+  del turno en cuál está, cuáles son las otras y cómo pasar a ellas. Si es suya y la empieza
+  con `task_start`, omaBOT le abre otro turno en su worktree, con un tope de cinco seguidos.
+  Cuelga del turno que lo pidió, así que parar al bot también lo para, y no sale de un turno
+  contaminado, de fuera o sin origen conocido. Cada mensaje en cola fija su tarea al llegar: la
+  que nombra, la del anterior que aún espera o, el primero, la que le tocaría. Si se edita, se
+  recalcula la suya y la de los que la heredaron. Solo se juntan los
+  de la misma tarea, y uno que nombra otra tarea no se mete en el turno en curso:
+  espera en la cola. Un aviso cuya tarea se fusionó o canceló mientras esperaba se retira, y se dice en el chat.
+  Si nada decide, se usa el directorio ordinario del canal o del bot, siempre fuera de los worktrees y sin
   abarcar el directorio que los contiene. Tampoco se utiliza la copia protegida del daemon
   ni la copia principal asociada a un worktree de las tareas activas del bot.
   La copia principal se contrasta con el registro de Git o con la raíz acreditada por
@@ -2234,9 +2410,13 @@ llamado con `spawn_blocking`).
   [Invariantes del daemon](invariantes.md#límites-y-huecos).
 - **Sesiones.** Codex, Claude, Grok y ACP reciben el directorio del turno y conservan sus
   políticas de permisos. No se añade el worktree de otra tarea como raíz. El daemon no retoma una
-  sesión si su tarea, directorio o modo de escritura no coinciden. Al cambiar, lo anuncia
-  en el chat y entrega al motor un extracto reciente redactado, sin adjuntos. La sesión
-  anterior y el historial de chat no se borran. Las sesiones antiguas sin raíz acreditada
+  sesión si su tarea, directorio o modo de escritura no coinciden. Cada tarea guarda la suya
+  por bot, canal y motor (ajustes `engine-task-session:…`), y el chat sin tarea, otra: al
+  volver se retoma, con un extracto reciente de lo hablado entretanto. La primera vez en una
+  tarea lo anuncia en el chat y entrega al motor un extracto reciente redactado, sin adjuntos.
+  Se olvidan al cerrar la tarea, al borrar el bot y con una conversación nueva; compactar olvida
+  solo la que se compacta. Si el motor responde que ya no tiene la sesión, se olvida esa y el
+  turno empieza otra, una vez, siempre que no hubiera hecho ni dicho nada. El historial de chat no se borra. Las sesiones antiguas sin raíz acreditada
   también empiezan de nuevo con ese contexto.
 - **Alcance del aislamiento.** La raíz del turno no sustituye al sandbox o a los permisos
   del motor. Grok headless y ACP reciben el directorio, pero omaBOT no puede verificar que
@@ -3496,7 +3676,16 @@ El resto lo hace el daemon con la petición `doctor` (`crates/omabotd/src/doctor
   del bot o la general, y el nombre si `whoami` lo verifica. Una credencial propia que no
   responde no se sustituye por la general. El informe para compartir no pide estas líneas.
 - `repo.check_script` / `repo.workdir`: carpetas de trabajo de bots y canales que son
-  repositorios, con o sin `scripts/check.sh`.
+  repositorios, con o sin `scripts/check.sh`. También si el servicio no llega a la carpeta (`/tmp`)
+  o no puede escribir en ella, con la salida.
+- `service.tools`: mirado desde dentro del daemon, si encuentra lo que ejecuta (`bash`, `git`…) y lo
+  que nombran los `scripts/check.sh` de esas carpetas. Es una lectura del texto del guion: puede
+  nombrar algo que no llega a usar. `service.tool_dirs`: carpetas de programas que se ignoran porque
+  otros pueden escribir en ellas, con el `chmod` que lo arregla. `service.onepassword`, si está
+  instalado: si el gestor de usuario puede ejecutar algo fuera del servicio; no ejecuta 1Password. `service.display`: si hay sesión gráfica para
+  abrir el navegador. Ninguna es crítica.
+- `client_identity`: si el daemon puede comprobar qué programa hace cada petición. Es un aviso, no
+  un fallo crítico (ver [servicio](servicio.md#identificar-a-los-clientes)).
 - `log`: destinos que abrió el log (#316) y si alguno falló. `git`, `keyring`, `disk` y
   `reflink`.
 - `disk.threshold` (no crítica): espacio libre frente al umbral del aviso, lo que más ocupa y
@@ -3967,6 +4156,10 @@ bot seleccionado. No se puede activar ni cambiar el valor global por una pasarel
   exige `--no-config`. En este modo general,
   `ls` y `find` solo listan directorios si se verifican también las entradas que
   alcanzan, con el mismo límite de 4096 entradas del catálogo nativo.
+- **Decisión de #448:** un `git status` sin worktree de tarea, por ejemplo en un chat directo,
+  sigue preguntando a propósito. Ejecutarlo a ciegas puede activar filtros o fsmonitor de un
+  repositorio que nadie ha revisado. Se prefiere una pregunta de más; para no repetirla, la
+  persona puede crear una regla. El juez tampoco amplía esto: solo ve peticiones de riesgo bajo.
 - El modo automático general permite solo `git status` y `git log` sin opciones
   solo en el worktree de la tarea. Antes verifica que Git reconoce ese worktree (no
   un repositorio anidado) y devuelve en `updatedInput` una orden con `-C` y entorno
@@ -4072,6 +4265,8 @@ las tres de la mañana. Código: `TurnOrigin` en `omabot-permissions` (y `omabot
 - **Base y CI de la tarea (#472).** `task_sync_base` no contamina: devuelve el estado local
   de git y la lista de conflictos del worktree, que sigue pasando por el escáner.
   `pr_ci_log` consulta la CI del PR vinculado a la tarea activa o al encargo de revisión.
+  Un revisor sin encargo ni tarea activa también puede consultar por número el repositorio
+  predeterminado de su complemento en un turno de una persona u otro bot (#1266).
   Es el mismo tipo de dato operativo que el daemon ya adjunta en sus avisos de CI. Su
   salida sigue redactada y cercada como DATOS, pero solo contamina si el escáner emite
   un aviso o bloqueo (puntuación ≥ `WARN_THRESHOLD`). La salida limpia no suspende los
@@ -4371,9 +4566,20 @@ propia: `attention` la arma en cada petición (`hub/attention.rs`) a partir de l
 | `proposal` | Propuesta pendiente para `USER.md`, de configuración de un bot o de rutina | `profile`, `bot_config`, `routine` | la propuesta |
 | `suggestion` | Sugerencia pendiente de un bot (`suggestion_propose`, #219, o `skill_propose`, #190), sin las caducadas; se decide con `accept_suggestion` / `reject_suggestion` | `task`, `nudge`, `follow_up`, `skill` | la sugerencia |
 | `draft` | Borrador de algo que un bot publicaría con tu cuenta (#346), pendiente o fallido; se envía con `send_draft` o se descarta con `discard_draft` | `issue`, `review` | el borrador |
-| `blocked` | Bot en `blocked` | — | el bot |
+| `blocked` | Bot en `blocked`, o bot parado en una tarea suya (#1643, abajo) | —, `review`, `task_stopped` | el bot |
 | `disk_low` | Queda poco disco (#388): un único elemento, clave `disk_low`, con el desglose de lo que ocupa omaBOT; se resuelve con `free_space` | `disk` | — |
 
+- **Bots parados** (`task_stopped`, #1643): a los 5 minutos de acabar su último turno en una
+  tarea `in_progress` o `changes_requested`, si no hay ningún turno suyo en marcha o en cola,
+  ni controles, ni una orden en segundo plano, ni una espera suya (`routine_wait`), ni una
+  pregunta pendiente, ni un intento abierto (de ese avisa el
+  [despacho](#despacho-supervisado-310) a quien lo encargó) o cerrado desde su último turno de
+  trabajo. Con el PR
+  abierto no cuenta si ya subió lo último que se le pidió. Solo mira estados: no interpreta lo
+  que escribió el bot ni gasta un turno; el detalle cita su último mensaje. La clave,
+  `blocked:<tarea>:<momento>`, es la del último turno de trabajo (un encargo, un aviso o uno en
+  el que hizo algo): charlar no trae de vuelta un aviso quitado, y una parada nueva sí avisa.
+  A los 7 días deja de salir.
 - **Orden** (`sort_attention`, en `omabot-proto`): por tipo en el orden de la tabla, luego
   urgencia (`high` primero), luego lo que caduca antes, luego lo más antiguo y, a igualdad, la
   clave. `key` es estable (`question:<id>`, `pr_ready:<id>`…): los clientes la usan para saber qué
@@ -4441,9 +4647,10 @@ previo a los canales externos (#137) y a las rutinas que escriben fuera. Código
   `resume` o `system`; ver [Origen del turno](#origen-del-turno-y-modo-desatendido-342)):
   - `issue_create` no abre la issue: guarda el título, el texto ya con la plantilla, el
     repositorio, el complemento y las etiquetas;
-  - `pr_review` sobre un PR que **no es de una tarea del equipo** (`number` sin `task_id`) no
-    publica la revisión: guarda el texto, el veredicto y los comentarios en línea. Las
-    revisiones de las tareas del equipo siguen su curso (son parte del bucle del revisor).
+  - `pr_review` con `number` guarda un borrador aunque encuentre una tarea. Lee el SHA de
+    la forja y lo compara con el esperado si se indicó. Conserva ese SHA, el vínculo con
+    la tarea o su ausencia, el complemento, el repositorio, el texto, el veredicto y los
+    comentarios en línea. El bucle del revisor con solo `task_id` sigue su curso.
   
   El bot recibe «No se ha publicado nada: … queda como borrador (id) en su bandeja … no lo
   vuelvas a intentar» y la línea de tiempo lo apunta. Fuera de un turno, en un turno de la
@@ -4455,7 +4662,10 @@ previo a los canales externos (#137) y a las rutinas que escriben fuera. Código
   lo enviado y el enlace (`result`), estado `sent`. Si la forja falla, queda `failed` (sigue en
   la bandeja, con el error) y la respuesta es un error; se puede reintentar o descartar. Un
   segundo envío del mismo borrador (o uno ya cerrado) da `conflict`. Los comentarios en línea
-  de una revisión se envían como se guardaron.
+  de una revisión se envían como se guardaron. Si ha cambiado el commit o el vínculo con
+  la tarea, el borrador queda en la bandeja sin publicarse. Lo mismo ocurre con los
+  borradores de revisión antiguos que no guardaron esos datos: el error dice que hay que
+  rehacerlos. En ambos casos se descarta y se pide al bot que lea el PR y prepare otro.
 - **Descartar** (`discard_draft {id}`): estado `discarded`, no se publica nada.
 - `list_drafts {all?}` → `drafts {drafts}` (los abiertos o todos). Cada cambio emite
   `draft_changed {draft}` (solo en vivo) y recalcula la bandeja.
@@ -4709,7 +4919,12 @@ que el bot puso en marcha.
   **sin turno**: parar no despierta a nadie. Se retoma con `resume_task` (o `omabot retomar`, o
   el botón de la tarea en la app): vuelve a `in_progress` y su bot recibe un aviso con turno
   para seguir donde lo dejó; sin bot asignado, vuelve a `pending`. Encargarla otra vez con
-  `bot_send {task_id}` también la retoma.
+  `bot_send {task_id}` también la retoma. Una tarea parada conserva su issue, pero libera al
+  bot y su plaza en el reparto de issues. Si el programador tiene otra tarea en curso o
+  asignada, o se ha cubierto el cupo (`OMABOT_MAX_DEV_BOTS`), retomarla da `conflict` y
+  sigue parada hasta que haya sitio y se vuelva a pedir. Lo mismo vale para devolver una
+  `failed` a `pending`. Unos cambios pedidos en otro PR suyo no lo impiden, y si ya ocupa
+  plaza por ellos no necesita otra. Nada de esto limita a los demás perfiles, como los de oficina.
 - **Parar todo pausa las rutinas y las rondas.** `stop {all}` (y «/parar todo», `omabot parar
   --todo`, «Parar todo» en Ctrl+K) deja además en pausa el planificador de rutinas y las rondas
   proactivas (`"paused":true` en el resumen). Parar a un solo bot no pausa nada. La pausa se
@@ -4748,7 +4963,9 @@ en la migración `0035_chat_reactions_snoozes.sql`.
   quién responde («un mensaje tuyo», «un mensaje de Lupe», «un mensaje suyo anterior», «un aviso
   de omaBOT») y, si la persona no ha citado nada, un extracto citado del original (600
   caracteres). El historial guarda lo que escribió la persona, sin esa línea. Si varios mensajes
-  en cola salen juntos, cada uno lleva la suya.
+  en cola salen juntos, cada uno lleva la suya. La respuesta conserva el `in_reply_to` del último
+  mensaje y `replies_to` contiene todos los mensajes del lote; también incluye los mensajes
+  dirigidos al turno activo. El campo se guarda en SQLite y vuelve en el historial.
 - **Envíos idempotentes (#384).** `send_message` admite `client_id` (hasta 64 caracteres de
   `[A-Za-z0-9_-]`). Si el mismo id vuelve a llegar al mismo canal, el daemon responde el mismo
   `message_accepted` que la primera vez y no guarda otro mensaje ni lanza otro turno. Lo recuerda
@@ -4854,7 +5071,11 @@ mientras tanto espera en **su cola**, que se ve y se toca.
   esperaba (otros bots, avisos) se cancela al apagar, como antes.
 - CLI: `omabot say --modo cola|dirigir|interrumpir` (también `omabot enviar`). Si se encola
   o entra en el turno en curso, informa y sale sin esperar su respuesta. Si abre un turno,
-  muestra la respuesta como siempre. `-c CANAL|BOT` admite el nombre del bot para su directo
+  muestra la respuesta como siempre; con `--sin-esperar` (o `--no-wait`) sale en cuanto el
+  daemon lo acepta y deja de esperar a los 5 s si no contesta. Códigos de `say`: 0, aceptado; 75,
+  se envió pero la conexión se perdió o venció antes del acuse, así que no se sabe si ha llegado y
+  conviene mirarlo antes de repetir; 1, cualquier otro error (con `--sin-esperar`, no se envió).
+  La CLI no reintenta sola: el recuerdo de `client_id` no sobrevive a un reinicio del daemon. `-c CANAL|BOT` admite el nombre del bot para su directo
   en `say`, `cola`, `buscar` y `terminal`. En caso de colisión, `#CANAL` y `@BOT` aclaran cuál
   se quiere. `omabot cola [BOT]` filtra por bot, mientras que `-c` filtra por conversación.
   También están `omabot cola editar ID TEXTO…`, `omabot cola ya ID`, `omabot cola quitar ID` y
@@ -5163,7 +5384,7 @@ La lectura devuelve hasta 512 KiB por trozo, en base64, junto al nombre, tamaño
 revisión y marca de fin. Tauri comprueba que la revisión no cambió entre trozos y
 no interpreta rutas de entrada como rutas locales. La apertura externa usa una copia
 privada temporal sin permiso de ejecución, no entrega la ruta del original al visor y
-descarta lanzadores. La vista previa HTML no usa el visor externo: reconstruye solo
+descarta programas, scripts, lanzadores y páginas web. La vista previa HTML no usa el visor externo: reconstruye solo
 etiquetas estáticas sin atributos y aplica un iframe con `sandbox` y una CSP sin red.
 
 ### Secretos
@@ -5487,7 +5708,7 @@ vive en memoria: reiniciar el daemon lo anula.
 | `OMABOT_REPLAY_LIMIT` | `5000` (eventos que se reenvían como mucho al reanudar con `after_seq`) |
 | `OMABOT_MAX_ATTACHMENT_MB` | `50` (tamaño máximo de un adjunto) |
 | `OMABOT_MAX_LINE_BYTES` | `1048576` (línea máxima del socket; nunca menos de 768 KiB, para que quepa un trozo de subida) |
-| `OMABOT_MAX_DEV_BOTS` | `3` (bots programadores con tarea ocupada a la vez, para `issue_assign`) |
+| `OMABOT_MAX_DEV_BOTS` | `3` (bots programadores ocupados a la vez al asignar o retomar una issue) |
 | `OMABOT_PR_SYNC_SECS` | `300` (cada cuánto se sincronizan las tareas abiertas con su PR; `0` lo apaga) |
 | `OMABOT_DEV_CHECK_ATTEMPTS` | `3` (rondas seguidas de controles en rojo al final de los turnos de un bot programador antes de pasar su tarea a `failed`, y aparte, rondas de CI en rojo en su PR; `0` apaga los controles automáticos y los avisos de CI remota) |
 | `OMABOT_CHECK_WHERE` | `local` (dónde se pasan los controles completos de los bots). Con `ci`, en local solo los ligeros (`scripts/check.sh --ligero`, sin compilar) y el resto en la CI de la forja |
@@ -5792,6 +6013,7 @@ se descarta el resultado anterior tanto en la prueba como en la tarjeta.
 - **Explicaciones y resúmenes**: reciben, respectivamente, la orden desconocida redactada
   y los mensajes redactados con el resumen anterior. El motor general también puede servir de
   respaldo para enseñar habilidades si falla la preparación del motor del bot.
+- **Un bot a partir de una frase** (#1605): usa el motor general. Ver el apartado siguiente.
 - **Juzgar objetivos y revisar permisos**: no heredan cambios del selector general.
   Requieren elección explícita por uso o la variable de arranque. El juez de objetivos
   conserva su tope de coste y la revisión conserva su activación independiente, sus reglas y
@@ -5813,6 +6035,34 @@ ni acciones de pasarela. La CLI ofrece `omabot modelos auxiliares` y
 `omabot modelos auxiliares USO MOTOR[:MODELO]`, `USO ninguno` o `USO heredar`.
 Usos: `general`, `explicaciones`, `resumenes`, `titulos`, `memoria`, `grupos`,
 `objetivos` y `permisos`.
+
+### Un bot a partir de una frase (#1605)
+
+`draft_bot` (capacidad de protocolo `bot_draft`) propone un bot con el motor auxiliar general y
+`cancel_bot_draft` lo para, también si llega antes que la petición. Está en
+`crates/omabotd/src/hub/bot_draft.rs`. **No crea, activa ni concede nada**: devuelve un borrador y la
+app manda después su `create_bot` de siempre, con lo que haya marcado la persona.
+
+- **Un turno** por propuesta, con 75 s de plazo contando la preparación. omaBOT no lo repite, aunque el
+  motor puede reintentar por dentro una conexión fallida o un ajuste que el servidor no admite. Con
+  `expected_engine`, si la elección cambió desde que la app dijo qué se iba a usar, no se envía nada.
+- **Sin herramientas**: turno de solo lectura, sin sesión, MCP ni adjuntos, en una carpeta temporal
+  vacía. Solo valen los motores que lo admiten: los de API, Codex por `exec` en su modo auxiliar y
+  Claude Code con un tope de 0,50 USD, que además lo deja con `--tools ""` y sin configuración
+  heredada. Los demás responden `engine_unavailable`.
+- **Qué se envía**: la frase redactada (600 caracteres como mucho), los nombres y descripciones de las
+  skills, los nombres de los motores disponibles y de los complementos activos y, al ajustar, el
+  borrador actual.
+- **Qué se acepta**: un objeto JSON con esas claves y ninguna más, de 16 KiB como mucho (24 al ajustar). Motor, skills y
+  permisos salen de listas cerradas; lo que no está se descarta y se cuenta en `discarded`. El aspecto
+  sale de los valores de las mascotas. El nombre, de una lista de palabras corrientes, sin los ya usados,
+  o de lo que la persona haya escrito como nombre («que se llame…»): así no salen marcas ni personas. Los
+  textos se recortan y pierden etiquetas, caracteres ocultos y direcciones que la persona no escribió. Al
+  ajustar no se recorta nada y se conserva lo que ya había; si no cabe (8 KiB por texto), se rechaza y se dice.
+- **Fallos**: `no_engine`, `engine_changed`, `engine_unavailable`, `quota`, `timeout`, `malformed`,
+  `cancelled` y `failed`. La frase y la respuesta no van al log.
+
+Cambiar con una frase un bot ya creado no está todavía: irá por las propuestas de configuración (#201).
 
 ### Contrato y suite de conformidad (#34)
 
@@ -6175,7 +6425,7 @@ OMABOT_ACP_COMMAND=gemini OMABOT_ACP_ARGS=--experimental-acp omabotd   # otro ag
   PR abierto, comentarios); elegir sesión nueva o
   seguir la anterior en cada ejecución (hoy, la conversación del canal directo del bot); ver
   el historial completo de una ejecución desde la CLI (hoy, su `turn_id` y la línea de tiempo).
-- Adjuntos: descargar o abrir un fichero desde la app (hoy solo se ve su ficha o la miniatura); progreso de subida en los chips; adjuntos en `bot_send` entre bots.
+- Adjuntos: progreso de subida en los chips; adjuntos en `bot_send` entre bots.
 
 ## Primera conversación de un bot nuevo (#367)
 

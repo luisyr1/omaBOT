@@ -324,7 +324,8 @@ fn task_start() -> Tool {
          ficheros include y corre su setup (la primera vez, o si cambia, la persona lo \
          aprueba); si el setup falla, la tarea no se entrega. Desde el siguiente turno, el bot \
          asignado trabaja en ese worktree y nunca en la copia principal. Si ya existía, lo \
-         reutiliza.",
+         reutiliza. Si la tarea es tuya, el resultado dice si recibes otro turno en ella al \
+         terminar este: sirve también para pasar de una de tus tareas a otra.",
         json!({
             "type": "object",
             "properties": {
@@ -378,8 +379,16 @@ fn task_start() -> Tool {
             } else {
                 "Creado el"
             };
+            // Este turno no puede escribir ahí: si la tarea es suya, le llega otro que sí (#1643).
+            let next = if task.assigned_bot_id == Some(ctx.bot.id)
+                && ctx.hub.continue_own_task(&ctx.bot, &task)
+            {
+                " La tarea es tuya: termina este turno y omaBOT te abre otro en su worktree."
+            } else {
+                ""
+            };
             let text = format!(
-                "{verb} worktree {} (rama {}, desde {}).{caches}{includes}{setup} {}",
+                "{verb} worktree {} (rama {}, desde {}).{caches}{includes}{setup}{next} {}",
                 wt.path.display(),
                 wt.branch,
                 &wt.base_sha[..wt.base_sha.len().min(12)],

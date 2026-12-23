@@ -5,6 +5,13 @@
   let { explain, showSummary = true }: { explain: ApprovalExplain; showSummary?: boolean } = $props();
 
   const risk = $derived(explain.unclassified ? 'unknown' : explain.risk ?? 'unknown');
+  // El riesgo se distingue también por la forma, no solo por el color.
+  const RISK_ICON = {
+    low: 'M5 12.5l4.5 4.5L19 7.5',
+    medium: 'M12 7v6M12 17v.01M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z',
+    high: 'M12 9v4M12 17v.01M12 3.5L2.5 20h19z',
+    unknown: 'M9.2 9a3 3 0 1 1 4.3 2.7c-.9.5-1.5 1-1.5 2.1M12 17.5v.01',
+  };
   const lead = $derived(approvalLead(explain));
   const request = $derived(hiddenParts(explain.request));
   /** Lo de dentro, solo si dice algo que la petición entera no dice ya. */
@@ -20,7 +27,7 @@
   {#if showSummary && lead.caption}<p class="label">{lead.caption}</p>{/if}
   <p class="head">
     <span>{EFFECT_LABELS[explain.effect ?? 'unknown']}</span>
-    <span class="risk" title="Lo calcula omaBOT a partir de la orden: no es una garantía">{risk === 'unknown' ? 'Sin clasificar' : RISK_LABELS[risk]}</span>
+    <span class="risk" title="Lo calcula omaBOT a partir de la orden: no es una garantía"><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d={RISK_ICON[risk]} /></svg>{risk === 'unknown' ? 'Sin clasificar' : RISK_LABELS[risk]}</span>
   </p>
   {#if explain.task_title || (explain.description && explain.description !== lead.text)}
     <p class="label">Para qué</p>
@@ -63,16 +70,8 @@
   .explain {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    border-left: 4px solid var(--green);
-    padding-left: 10px;
+    gap: 8px;
     overflow-wrap: anywhere;
-  }
-  .explain.unknown, .explain.medium {
-    border-left-color: var(--yellow);
-  }
-  .explain.high {
-    border-left-color: var(--red);
   }
   p {
     margin: 0;
@@ -80,15 +79,21 @@
   .head {
     display: flex;
     flex-wrap: wrap;
-    align-items: baseline;
-    gap: 8px;
+    align-items: center;
+    gap: 6px 10px;
+    font-size: 14px;
+    color: var(--soft);
   }
   .risk {
-    font-size: 12px;
-    font-weight: 800;
+    order: -1;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 10px 3px 8px;
+    border: 1px solid currentColor;
     border-radius: 999px;
-    padding: 2px 10px;
-    background: var(--surface);
+    font-size: 12.5px;
+    font-weight: 800;
     color: var(--green);
   }
   .unknown .risk, .medium .risk {
@@ -98,31 +103,59 @@
     color: var(--red);
   }
   .summary {
-    font-size: 1.15rem;
-    font-weight: 700;
+    font-size: 19px;
+    font-weight: 800;
+    line-height: 1.35;
     color: var(--text-strong);
+    text-wrap: pretty;
+  }
+  .context {
+    font-size: 15px;
+    color: var(--text);
   }
   summary {
+    width: fit-content;
+    min-height: 32px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    list-style: none;
     cursor: pointer;
     color: var(--soft);
     font-size: 14px;
-    margin-block: 4px;
+  }
+  summary::-webkit-details-marker {
+    display: none;
+  }
+  summary::before {
+    content: '›' / '';
+    font-size: 18px;
+    line-height: 1;
+    transition: transform var(--t-2) var(--ease-out);
+  }
+  .explain :global(details[open] > summary::before) {
+    transform: rotate(90deg);
+  }
+  summary:hover {
+    color: var(--text-strong);
   }
   .request {
-    margin: 0;
-    padding: 8px 10px;
-    border-radius: 10px;
+    margin: 2px 0 6px;
+    padding: 10px 14px;
+    border-radius: var(--r-2);
     background: var(--bg-dark);
     color: var(--text);
     font-family: var(--mono);
     font-size: 13px;
+    line-height: 1.55;
     white-space: pre-wrap;
     max-height: 320px;
     overflow-y: auto;
   }
   .label {
-    font-size: 12px;
-    font-weight: 800;
+    margin-top: 4px;
+    font-size: 12.5px;
+    font-weight: 700;
     color: var(--muted);
   }
   .parts,
@@ -133,8 +166,13 @@
   }
   .warnings {
     list-style: none;
-    padding-left: 0;
-    color: var(--soft);
+    padding: 10px 14px;
+    border-radius: var(--r-2);
+    background: var(--warning-wash);
+    color: var(--text);
+  }
+  .high .warnings {
+    background: var(--error-wash);
   }
   .touches {
     display: flex;
@@ -146,6 +184,7 @@
     font-size: 13px;
   }
   .why {
+    margin-top: 6px;
     font-size: 14px;
     color: var(--soft);
   }

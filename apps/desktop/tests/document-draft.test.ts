@@ -53,6 +53,12 @@ test('la interfaz prepara exportaciones con orígenes permitidos, comentarios so
   assert.match(inputs.pdf.markdown, /\[\^1\]: https:\/\/ejemplo\.test\/fuente/);
 });
 
+test('un borrador propio, sin versión publicada, se exporta como su primera revisión', () => {
+  const draft = createDraft({ id: 'local', version: 0, markdown: '# Mío\n' }, 1);
+  const inputs = reportExportInputs({ botId: 'bot-prueba', title: 'Mío', revision: draft.baseVersion, markdown: draft.markdown, comments: [] });
+  assert.deepEqual([inputs.docx.revision, inputs.pdf.revision], [1, 1]);
+});
+
 function select(text: string, quote: string, occurrence: number): [number, number] {
   const start = findOccurrence(text, quote, occurrence);
   assert.ok(start >= 0, `debe existir la aparición ${occurrence} de «${quote}»`);
@@ -595,4 +601,48 @@ test('el historial se limita y conserva siempre la versión de la página', () =
   assert.equal(draft.history[0].markdown, 'base', 'la primera versión no se descarta');
   assert.equal(draft.history[draft.history.length - 1].label, `v${MAX_DRAFT_VERSIONS + 5}`);
   assert.equal(draft.history[1].label, 'v7', 'se descartan las más antiguas');
+});
+
+// --- Editar entre el envío y la respuesta, con textos repetidos (#1248) ---
+
+const five = '- x\n'.repeat(5);
+const answerThird = '- x\n- x\n- TRES\n- x\n- x\n';
+const sentDraft = (markdown: string) => markSent(createDraft({ id: 'p', version: 1, markdown }, 0), markdown);
+const cut = (draft: ReturnType<typeof sentDraft>, from: number, to: number, insert = '') =>
+  editDraft(draft, draft.markdown.slice(0, from) + insert + draft.markdown.slice(to), { from, to, insert });
+const acceptFirst = (draft: ReturnType<typeof sentDraft>) => acceptHunk(draft, draft.proposal!.hunks[0].id);
+
+test('entre líneas iguales, la respuesta cambia la que vio el bot', () => {
+  const first = loadProposal(cut(sentDraft(five), 0, 4), answerThird);
+  assert.equal(acceptFirst(first).markdown, '- x\n- TRES\n- x\n- x\n', 'se borró la primera: la tercera es ahora la segunda');
+  const last = loadProposal(cut(sentDraft(five), 16, 20), answerThird);
+  assert.equal(acceptFirst(last).markdown, '- x\n- x\n- TRES\n- x\n');
+  // Letra a letra y en dos sitios: también se sigue.
+  let typed = sentDraft(five);
+  for (const [i, char] of [...'- y\n'].entries()) typed = cut(typed, i, i, char);
+  typed = cut(typed, 20, 24);
+  assert.equal(typed.sentChanges?.length, 2);
+  assert.equal(acceptFirst(loadProposal(typed, answerThird)).markdown, '- y\n- x\n- x\n- TRES\n- x\n');
+});
+
+test('si no se sabe qué línea igual se tocó, hay conflicto en vez de adivinar', () => {
+  const guess = loadProposal(editDraft(sentDraft(five), '- x\n'.repeat(4)), answerThird);
+  assert.equal(guess.proposal!.hunks[0].status, 'conflict');
+  assert.equal(acceptFirst(guess).markdown, '- x\n'.repeat(4));
+  // Un borrador guardado antes de anotar los cambios: vale lo que es único, no lo repetido.
+  const old = { ...cut(sentDraft(`Título\n\nuno\ndos\ntres\n\n${five}`), 0, 6, 'Otro título'), sentChanges: undefined };
+  const loaded = loadProposal(old, `Título\n\nuno\nDOS\ntres\n\n${answerThird}`);
+  assert.deepEqual(loaded.proposal!.hunks.map((hunk) => hunk.status), ['pending', 'conflict']);
+  assert.ok(acceptFirst(loaded).markdown.startsWith('Otro título\n\nuno\nDOS\ntres\n'));
+});
+
+test('volver a lo enviado olvida lo editado y volver a otra versión no se lo inventa', () => {
+  let draft = saveVersion(sentDraft(five), 'enviado', 1);
+  draft = saveVersion(cut(draft, 0, 4), 'sin la primera', 2);
+  const edited = draft.history.at(-1)!.id;
+  draft = cut(draft, 0, 0, 'z\n');
+  assert.equal(restoreVersion(draft, edited, 3).sentChanges, undefined);
+  const back = restoreVersion(draft, draft.history[0].id, 3);
+  assert.deepEqual(back.sentChanges, []);
+  assert.equal(acceptFirst(loadProposal(back, answerThird)).markdown, answerThird);
 });

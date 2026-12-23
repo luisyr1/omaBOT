@@ -142,9 +142,9 @@ Abre el lanzador de aplicaciones de tu escritorio, busca **omaBOT** y ábrelo. L
 
 En «Elige una IA», pulsa «Usar esta IA» en una tarjeta de «Listas para usar». Si la IA que quieres está en «Necesitan un paso», su tarjeta indica qué falta. Para una clave de API, pulsa «Añadir clave». Para instalar la IA o iniciar sesión, abre «Cómo instalarla» o «Cómo iniciar sesión», pulsa «Copiar», pega la orden en una terminal y sigue los pasos del proveedor. omaBOT no ejecuta la orden. Después vuelve y pulsa «Volver a comprobar».
 
-En «Prepara el acceso», solo las IA de API piden clave: escríbela en «Clave de API» y pulsa «Guardar clave». La clave se guarda en el llavero del sistema. Si la IA ya tiene acceso (por ejemplo, Claude Code con la sesión iniciada), verás «Claude Code ya tiene acceso»; pulsa «Siguiente». Para cambiar de IA, pulsa «Elegir otra IA». En «Prepara a Coordi», elige la forma que prefieras para su mascota y pulsa «Abrir el chat».
+En «Prepara el acceso», solo las IA de API piden clave: escríbela en «Clave de API» y pulsa «Guardar clave». La clave se guarda en el llavero del sistema. Si la IA ya tiene acceso (por ejemplo, Claude Code con la sesión iniciada), verás «Claude Code ya tiene acceso»; pulsa «Siguiente». Para cambiar de IA, pulsa «Elegir otra IA». En «Ponle nombre a tu asistente», escribe cómo quieres que se llame tu bot principal, elige una de las ideas o pulsa «Sorpréndeme». Elige también la forma de su mascota y pulsa «Abrir el chat».
 
-Al pulsar «Abrir el chat» se guarda Coordi y se abre su chat. Si pulsas «Saltar», puedes volver a la guía desde **Ajustes → General → Retomar la guía**.
+Al pulsar «Abrir el chat» se guarda y se abre su chat. Si pulsas «Saltar», se queda con el nombre de serie, Coordi; para ponerle otro, abre su ficha en **Ajustes → Bots y permisos**. La guía que se retoma desde **Ajustes → General → Retomar la guía** revisa el motor y el equipo, pero no cambia el nombre.
 
 ## Autocompletado de la CLI
 
@@ -157,19 +157,19 @@ Para cargarlo en cada sesión de shell, añade una de estas líneas a su archivo
 
 ## Crear el primer equipo
 
-Puedes hablar con Coordi a solas o añadir a **Redactor** para probar un encargo en equipo. No necesitas configurar un repositorio ni conectar una forja.
+Puedes hablar con tu bot principal a solas o añadir a **Redactor** para probar un encargo en equipo. No necesitas configurar un repositorio ni conectar una forja.
 
 1. Abre **Ajustes → Bots y permisos → Preparar el equipo**.
 2. En «Prepara tu equipo», busca **Redactor** en «Propuestas para empezar» y pulsa «Añadir Redactor al equipo».
-3. La tarjeta muestra «Ya está en tu equipo» en cuanto se guarda el cambio. Pulsa «Continuar al chat» para volver a Coordi.
+3. La tarjeta muestra «Ya está en tu equipo» en cuanto se guarda el cambio. Pulsa «Continuar al chat» para volver a tu bot principal.
 
 ## Hacer el primer encargo
 
-En el chat de Coordi, pega este mensaje y pulsa «Enviar».
+En el chat de tu bot principal, pega este mensaje y pulsa «Enviar».
 
-> Coordi, encarga a Redactor que resuma estas notas en tres ideas. El sábado haremos un taller de dibujo en la biblioteca. Empezaremos a las diez y terminaremos a las doce. Habrá papel y lápices para todos.
+> Encarga a Redactor que resuma estas notas en tres ideas. El sábado haremos un taller de dibujo en la biblioteca. Empezaremos a las diez y terminaremos a las doce. Habrá papel y lápices para todos.
 
-Si no ves la barra lateral, pulsa «Menú» cada vez que quieras cambiar de sección. Abre **Tareas** para comprobar que Coordi ha asignado el encargo a Redactor. Si Redactor te hace una pregunta, abre **Te necesita** en la barra lateral, responde allí y vuelve a **Tareas**. Cuando Redactor termine, abre el encargo y lee el resumen en «Resultado».
+Si no ves la barra lateral, pulsa «Menú» cada vez que quieras cambiar de sección. Abre **Tareas** para comprobar que tu bot principal ha asignado el encargo a Redactor. Si Redactor te hace una pregunta, abre **Te necesita** en la barra lateral, responde allí y vuelve a **Tareas**. Cuando Redactor termine, abre el encargo y lee el resumen en «Resultado».
 
 ## Actualizar
 
@@ -178,6 +178,8 @@ cualquier carpeta de la terminal. No necesitas entrar en el repositorio,
 hacer `git pull` ni parar o arrancar el servicio. Se conservan tus bots,
 conversaciones, encargos y configuración. Reserva tiempo para descargar y
 compilar la revisión y evita enviar encargos nuevos hasta que termine.
+La compilación usa la prioridad más baja y un cuarto de los núcleos, para que
+puedas seguir trabajando mientras tanto.
 
 ### Comprobar qué versión tienes
 
@@ -255,6 +257,19 @@ En la salida JSON, usa `status` para distinguir el resultado y conserva
 `message` como explicación legible. En esta versión, `source_error` señala que
 no pudo consultar el origen y `config_error` que debes revisar la configuración.
 
+Si el repositorio del canal es privado, omaBOT no usa tus claves salvo que lo pidas. Con esto en
+`~/.config/omabot/config.toml`, Git lee del llavero el acceso que ya guardaste para ese servidor;
+no lo cambia, no lo borra y no sigue redirecciones a otro sitio:
+
+```toml
+[updates]
+keyring = true
+```
+
+Necesita `git-credential-libsecret` y haber entrado antes en ese servidor con Git. Actívalo solo
+cuando ya tengas instalada una versión que lo admita, y quítalo antes de volver a una anterior:
+las que no lo conocen rechazan el fichero y el servicio no arranca.
+
 ### Actualizar desde el escritorio
 
 1. Si ves **Hay una actualización** con el botón **Actualizar**, revisa el
@@ -281,6 +296,28 @@ el perfil predeterminado y un origen de desarrollo que acepte el escritorio
 o una aplicación que solo permite consultar, el aviso es informativo.
 Para actualizar la instalación predeterminada, vuelve a consultar desde ese
 perfil, sin `--profile`. Su configuración y su candidata pueden ser distintas.
+
+### Si tu instalación no se puede actualizar
+
+`omabot actualizar` solo sustituye lo que puso el instalador completo (`./install.sh` en un
+paquete o `scripts/install.sh --build` en el código). Si copiaste los programas con
+`scripts/install.sh DIRECTORIO`, o añadiste el servicio con `omabot service install`, la consulta
+dice `available` con `can_install: false` y un campo `blocked`:
+
+- `incomplete_service`: hay servicio, pero sin la identidad que pone el instalador completo.
+- `no_service`: no hay servicio de omaBOT en tu cuenta.
+
+Para pasar a una instalación que se actualiza, espera a que acaben los encargos y retira solo el
+servicio. Esta orden lo para y conserva los programas, los bots y las conversaciones:
+
+```sh
+"$HOME/.local/bin/omabot" uninstall
+```
+
+Sin servicio, cierra en su lugar el `omabotd` que tengas abierto. Después sigue
+[Instalar](#instalar) desde una copia nueva. El instalador completo reconoce tus datos y crea el
+servicio con su identidad. Si no puede acreditar los programas o la carpeta de datos, se detiene
+sin cambiarlos: no los borres y pide ayuda.
 
 ### Pasar desde una versión sin instalación por CLI
 
@@ -396,6 +433,7 @@ mensaje y los diagnósticos de la terminal y sigue [Si falla la actualización](
   consultar.
 - `install_error` con `reason=unsupported_daemon`: el daemon no admite la
   espera segura. Deja terminar los encargos y actualiza manualmente una vez.
+  Si ya usas una versión reciente, mira `client_identity` en `omabot doctor`.
 - `source_error` o `config_error`: revisa el acceso al canal o la configuración
   `[updates]`. `target_changed` significa que cambió el canal, URL, rama o SHA;
   vuelve a consultar y da consentimiento al destino nuevo.
@@ -482,7 +520,7 @@ recuperación que aparecen abajo.
 
 ## Guardar una copia
 
-Guarda una copia **antes de actualizar a otra versión alfa**. La base de datos puede cambiar de esquema al actualizar. Al migrar una base existente, omaBOT crea también una copia automática en `backups/pre-migracion-<versión>.db`, dentro de la carpeta de datos. No la des por segura: solo existe si la migración se ha hecho, así que haz la copia manual igualmente. Si el esquema cambia, la versión anterior no debe arrancar con esa base, y omaBOT no restaura la base automáticamente: si quieres volver atrás, solo tendrás las copias que existan.
+Guarda una copia **antes de actualizar a otra versión alfa**. La base de datos puede cambiar de esquema al actualizar. Al migrar una base existente, omaBOT crea también una copia automática en `backups/pre-migracion-<versión>.db`, dentro de la carpeta de datos. También guarda [una copia diaria](servicio.md#la-copia-diaria) en `backups/diarias/`. Lo que borres en omaBOT sigue en esas copias hasta que se renuevan. No las des por seguras: están en el mismo disco, y la previa a la migración solo existe si la migración se ha hecho, así que haz la copia manual igualmente. Si el esquema cambia, la versión anterior no debe arrancar con esa base, y omaBOT no restaura la base automáticamente: si quieres volver atrás, solo tendrás las copias que existan.
 
 La copia de base de datos contiene una SQLite consolidada, no toda la carpeta de datos. Sigue estos pasos en una terminal nueva. Las órdenes `omabot` usan la ruta completa `"$HOME/.local/bin/omabot"`, que funciona aunque `~/.local/bin` no esté en `PATH`.
 

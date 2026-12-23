@@ -339,7 +339,7 @@ impl Store {
         let max = max.max(1);
         let before = before.min(max - 1);
         let mut st = self.conn.prepare_cached(
-            "SELECT id, channel_id, author_kind, bot_id, text, in_reply_to, created_at_ms, recipient_bot_id
+            "SELECT id, channel_id, author_kind, bot_id, text, in_reply_to, created_at_ms, recipient_bot_id, replies_to
              FROM messages WHERE channel_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
         )?;
         let mut older: Vec<Message> = st
@@ -351,7 +351,7 @@ impl Store {
             .collect::<Result<_>>()?;
         older.reverse();
         let mut st = self.conn.prepare_cached(
-            "SELECT id, channel_id, author_kind, bot_id, text, in_reply_to, created_at_ms, recipient_bot_id
+            "SELECT id, channel_id, author_kind, bot_id, text, in_reply_to, created_at_ms, recipient_bot_id, replies_to
              FROM messages WHERE channel_id = ?1 AND id >= ?2 ORDER BY id LIMIT ?3",
         )?;
         let newer: Vec<Message> = st

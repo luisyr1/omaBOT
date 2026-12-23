@@ -42,12 +42,13 @@ fn status_of(reply: Reply) -> Res<GatewayStatus> {
     }
 }
 
-fn ago(ms: i64) -> String {
+pub(crate) fn ago(ms: i64) -> String {
     let s = ((now_ms() - ms) / 1000).max(0);
     match s {
         0..=59 => "hace un momento".into(),
         60..=3599 => format!("hace {} min", s / 60),
         3600..=86_399 => format!("hace {} h", s / 3600),
+        86_400..=172_799 => "hace 1 día".into(),
         _ => format!("hace {} días", s / 86_400),
     }
 }

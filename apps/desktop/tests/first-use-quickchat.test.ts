@@ -71,6 +71,43 @@ async function exercise({ start, tick, api, emit }, scenario) {
     document.querySelector('.actions button').click();
     await tick();
     check(recipient() === 'Nube', 'el botón no cambió a Nube');
+    // Un turno que falla deja de «pensar» y dice por qué, con el mensaje del motor plegado (#1668).
+    await settle();
+    await emit('omabot:event', { type: 'message_delta', message_id: 'f', channel_id: 'dm-b', bot_id: 'b', delta: '' });
+    await settle();
+    check(document.body.textContent.includes('Pensando…'), 'no hay burbuja en marcha');
+    await emit('omabot:event', { type: 'message_created', message: { id: 'f', channel_id: 'dm-b', author: { kind: 'system' }, created_at_ms: 1,
+      text: 'El turno de Nube terminó sin respuesta: revisa la conexión.\n\nMensaje original: dns error' } });
+    await settle();
+    const failure = document.querySelector('.system');
+    check(!document.body.textContent.includes('Pensando…') && failure?.textContent.includes('revisa la conexión'), 'el fallo no se ve');
+    check(failure.querySelector('details:not([open])')?.textContent.includes('dns error'), 'falta el original plegado');
+    // El error y el aviso pueden llegar antes que la burbuja; y si no hay aviso, tampoco se queda pensando.
+    const event = (type, id, more) => emit('omabot:event', { type, message_id: id, bot_id: 'b', channel_id: 'dm-b', ...more });
+    for (const order of [['error', 'burbuja', 'aviso'], ['error', 'aviso', 'burbuja'], ['error', 'burbuja']]) {
+      const id = order.join('-');
+      for (const step of order) {
+        if (step === 'error') await event('error', id, { message: 'crudo ' + id });
+        else if (step === 'burbuja') await event('message_delta', id, { delta: '' });
+        else await emit('omabot:event', { type: 'message_created', message: { id, channel_id: 'dm-b', author: { kind: 'system' }, created_at_ms: 1, text: 'aviso ' + id } });
+      }
+      await new Promise(resolve => setTimeout(resolve, 1600));
+      check(!document.body.textContent.includes('Pensando…'), 'sigue pensando: ' + id);
+      check(document.body.textContent.includes((order.includes('aviso') ? 'aviso ' : 'crudo ') + id), 'no se ve el fallo: ' + id);
+    }
+    // Límite de uso con el turno ya esperando: al volver a leer la conversación se dice hasta cuándo.
+    const entry = { id: 1, ts_ms: Date.now(), turn_id: 'dormido', kind: 'tool', tool: 'engine_usage_limit', duration_ms: 60000 };
+    Object.assign(api, {
+      botStates: async () => [{ bot_id: 'b', state: 'sleeping' }],
+      channelHistory: async () => ({ messages: [], active_replies: [{ bot_id: 'b', turn_id: 'dormido' }] }),
+      botTimeline: async () => ({ entries: [entry] }),
+    });
+    await emit('omabot:event', { type: 'bot_updated', bot: direct });
+    await settle(); await settle(); await settle();
+    check(/Nube seguirá por su cuenta a las \d/.test(document.querySelector('.wait')?.textContent), 'no dice hasta cuándo espera');
+    await emit('omabot:event', { type: 'timeline_entry', entry: { ...entry, result: 'sigue' } });
+    await settle();
+    check(!document.querySelector('.wait'), 'sigue diciendo que espera');
     return;
   }
   document.querySelector('.actions button').click();
@@ -195,10 +232,13 @@ const bundle = await build({
       if (id === import.meta.filename) return `
         import QuickChat from '/src/lib/QuickChat.svelte';
         import { mount } from 'svelte';
+        import { setLanguagePreference } from '/src/lib/i18n.ts';
         import { mockIPC, mockWindows } from '@tauri-apps/api/mocks';
         mockWindows('quick');
         mockIPC(() => null, { shouldMockEvents: true });
         export { emit } from '@tauri-apps/api/event';
+        // Los textos que se comprueban son los españoles, sea cual sea el idioma del equipo.
+        setLanguagePreference('es');
         export const start = () => mount(QuickChat, { target: document.body });
         export { tick } from 'svelte';
         export { api } from '/src/lib/api.ts';

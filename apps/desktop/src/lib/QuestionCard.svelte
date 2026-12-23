@@ -1,4 +1,5 @@
 <script lang="ts">
+  import DecisionFailure from './DecisionFailure.svelte';
   // Pregunta de un bot (`ask_human`): sus opciones como botones y un campo para responder
   // otra cosa. Responde con `answer_question`. Dice cuándo caduca y con qué se resolverá; si
   // ya ha caducado, se muestra así hasta que se cierra. Las aprobaciones repetibles admiten
@@ -11,9 +12,10 @@
   // Una pregunta rica (#380: varias opciones, pasos o formulario) enseña sus campos con los
   // valores por defecto puestos (`QuestionFormFields`).
   import ApprovalExplain from './ApprovalExplain.svelte';
-  import { APPROVAL_SOON_MS, approvalExpiringSoon, approvalInWords, approveAnswer, hiddenParts } from './inbox';
+  import { APPROVAL_SOON_MS, approvalExpiringSoon, approvalInWords, approveAnswer, hiddenParts, mustSeeOrder } from './inbox';
   import { REACTION_NO, REACTION_YES, reactionAnswer } from './chat';
-  import { nameOf } from './look';
+  import { lookFor, nameOf } from './look';
+  import Mascot from './Mascot.svelte';
   import QuestionFormFields from './QuestionFormFields.svelte';
   import SecretField from './SecretField.svelte';
   import TaskGrantAction from './TaskGrantAction.svelte';
@@ -21,7 +23,11 @@
   import { taskGrantAnswer } from './task-grant';
   import { isUnattended, TURN_ORIGIN_LABELS, type Question } from './types';
 
-  let { question }: { question: Question } = $props();
+  let { question, onanswer }: {
+    question: Question;
+    /** Lo que omabotd ha aceptado como respuesta. Puede llegar con la tarjeta ya retirada. */
+    onanswer?: (question: Question, answer: string) => void;
+  } = $props();
 
   const bot = $derived(store.botById(question.bot_id));
   const expired = $derived(question.state === 'expired');
@@ -69,6 +75,15 @@
       : null,
   );
 
+  /** La afirmativa se destaca solo con riesgo bajo. Con cualquier otro, o sin clasificar, pesan igual. */
+  const highlighted = $derived(
+    question.explain && !question.explain.unclassified && question.explain.risk === 'low'
+      ? approveAnswer({ options: question.options }, question)
+      : null,
+  );
+  /** Opción pulsada, mientras se envía. */
+  let chosen = $state<string | null>(null);
+
   /**
    * Trozos del texto de la pregunta: el daemon marca los caracteres invisibles o bidi de una
    * orden como `⟦U+202E⟧` (#71) y aquí se resaltan, para que se vea lo que se aprueba.
@@ -100,7 +115,10 @@
       return;
     }
     busy = true;
+    chosen = text;
     error = '';
+    // Al llegar el acuse, la tarjeta puede haber desaparecido con sus propiedades.
+    const [asked, accepted] = [question, onanswer];
     const ok = grantableWith(text.trim());
     const grant =
       always_rule && suggested && ok
@@ -110,11 +128,12 @@
           : session && ok
             ? {}
             : undefined;
-    const failure = await store.answer(question, text, grant);
+    const failure = await store.answer(asked, text, grant);
     // Enviada, el bloqueo sigue hasta que desaparezca la tarjeta.
-    if (failure === null) return;
+    if (failure === null) return accepted?.(asked, text.trim());
     error = failure;
     busy = false;
+    chosen = null;
   }
 
   /** Escape borra lo escrito y el aviso; sin nada que borrar, hace lo de siempre. */
@@ -132,7 +151,9 @@
   async function react(emoji: string) {
     if (unavailable) return;
     busy = true;
-    await store.reactQuestion(question, emoji);
+    const [asked, accepted] = [question, onanswer];
+    const answered = reactionAnswer(asked, emoji);
+    if (await store.reactQuestion(asked, emoji) && answered) accepted?.(asked, answered);
     busy = false;
   }
 
@@ -147,11 +168,13 @@
   class:high={question.urgency === 'high' && !expired}
   class:expired
   data-question={question.id}
+  data-decision={question.id}
   aria-label={expired ? 'Pregunta caducada' : 'Pregunta pendiente'}
 >
   <header>
+    <Mascot {...lookFor(bot)} state={expired ? 'sleeping' : 'waiting_approval'} size={38} pad={1} still={expired} />
     <span class="who">
-      {bot ? nameOf(bot) : 'Un bot'}
+      <strong>{bot ? nameOf(bot) : 'Un bot'}</strong>
       {browserHandoff ? 'te cede el navegador' : question.secret ? 'te pide un secreto' : fromEngine || fromVault ? 'pide permiso' : 'te pregunta'}
     </span>
     {#if question.secret}
@@ -212,8 +235,9 @@
   {:else}
     {#if question.options?.length}
       <div class="options">
+        <DecisionFailure text={error} under={mustSeeOrder(question.explain, !!question.approval)} onclose={() => (error = '')} />
         {#each question.options as o (o)}
-          <button class="option" aria-disabled={unavailable} onclick={() => answer(o)}>{o}{o === allowOnce ? ' una vez' : ''}</button>
+          <button class="option" class:main={o === highlighted} class:chosen={chosen === o} aria-disabled={unavailable} onclick={() => answer(o)}>{o}{o === allowOnce ? ' una vez' : ''}</button>
         {/each}
         {#if thumbs}
           <span class="thumbs" role="group" aria-label="Responder con una reacción">
@@ -237,6 +261,7 @@
     {/if}
     {#if !fromVault && !browserHandoff}
       <form onsubmit={onSubmit}>
+        {#if !question.options?.length}<DecisionFailure text={error} under={mustSeeOrder(question.explain, !!question.approval)} onclose={() => (error = '')} />{/if}
         <input
           bind:value={other}
           placeholder={question.options?.length ? 'U otra respuesta…' : 'Tu respuesta…'}
@@ -248,7 +273,6 @@
         <button class="btn" type="submit" aria-disabled={unavailable || !other.trim()}>Responder</button>
       </form>
     {/if}
-    {#if error}<p class="failure" role="alert">{error}</p>{/if}
     {#if question.grantable}
       <label class="session" title="Las siguientes aprobaciones iguales de este bot se darán por buenas sin preguntar, hasta que reinicies omabotd o la revoques">
         <input
@@ -308,47 +332,62 @@
 
 <style>
   .question {
-    border: 2px solid var(--yellow);
-    background: var(--surface-2);
-    border-radius: 18px;
-    padding: 14px 18px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    max-width: 88%;
+    gap: 14px;
+    padding: 16px 20px 18px;
+    border: 1.5px solid color-mix(in srgb, var(--yellow) 60%, var(--line));
+    border-radius: var(--r-4);
+    background: var(--surface-2);
+    box-shadow: var(--lift-2), var(--edge);
   }
   .question.high {
     border-color: var(--red);
   }
   .question.expired {
     border-color: var(--line);
-    opacity: 0.75;
+    background: var(--bg-dark);
+    box-shadow: none;
   }
   .close {
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
     margin-left: auto;
     border: 0;
+    border-radius: 50%;
     background: transparent;
     color: var(--muted);
     font-size: 20px;
     line-height: 1;
     cursor: pointer;
+    transition: background var(--t-1), color var(--t-1);
+  }
+  .close:hover {
+    background: var(--surface);
+    color: var(--text);
   }
   .foot {
     font-size: 13px;
     color: var(--muted);
   }
   .session {
-    display: flex;
-    align-items: center;
-    gap: 8px;
+    position: relative;
+    min-height: 24px;
+    padding-left: 28px;
     font-size: 14px;
     font-weight: 700;
     color: var(--soft);
     cursor: pointer;
   }
   .session input {
-    flex: none;
-    width: auto;
+    position: absolute;
+    top: 2px;
+    left: 0;
+    width: 16px;
+    height: 16px;
+    margin: 0;
     padding: 0;
     accent-color: var(--blue);
   }
@@ -359,28 +398,39 @@
   }
   header {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
+    gap: 6px 8px;
   }
   .who {
-    font-size: 13px;
-    font-weight: 800;
+    margin-right: auto;
+    font-size: 14px;
     color: var(--muted);
+  }
+  .who strong {
+    font-weight: 800;
+    color: var(--text-strong);
   }
   .tag {
     font-size: 12px;
-    font-weight: 800;
-    border-radius: 999px;
-    padding: 2px 10px;
-    background: var(--surface);
-    color: var(--soft);
+    font-weight: 700;
+    color: var(--muted);
+  }
+  .tag + .tag::before {
+    content: '·' / '';
+    margin-right: 8px;
   }
   .tag.unattended {
     color: var(--yellow);
   }
   .tag.urgent {
+    padding: 3px 10px;
+    border-radius: 999px;
     background: var(--error-bg);
     color: var(--error-text);
+  }
+  .tag.urgent::before {
+    content: none;
   }
   .rule {
     font-family: var(--mono);
@@ -394,42 +444,60 @@
     font-family: var(--mono);
     font-size: 0.9em;
   }
-
   p {
     margin: 0;
-    font-size: 16px;
+    font-size: 17px;
+    font-weight: 700;
     line-height: 1.45;
     color: var(--text-strong);
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
   .options {
+    position: relative;
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
   }
   .option {
-    border: 2px solid var(--line);
-    background: var(--surface);
-    color: var(--text);
-    border-radius: 999px;
-    padding: 8px 16px;
+    min-height: 44px;
+    max-width: 100%;
+    padding: 9px 20px;
+    border: 1.5px solid var(--control-line);
+    border-radius: var(--r-2);
+    background: transparent;
+    color: var(--text-strong);
     font-weight: 800;
     font-size: 15px;
+    overflow-wrap: anywhere;
     cursor: pointer;
-    transition: border-color 0.15s;
+    transition: border-color var(--t-1), background var(--t-1), opacity var(--t-2), transform var(--t-2) var(--ease-spring);
+  }
+  .option.main {
+    border-color: var(--blue);
+    background: var(--blue);
+    color: var(--on-accent);
   }
   .option:hover:not([aria-disabled='true']) {
     border-color: var(--blue);
+    background: var(--neutral-wash);
+  }
+  .option.main:hover:not([aria-disabled='true']) {
+    background: color-mix(in srgb, var(--blue) 88%, var(--text-strong));
+  }
+  .option:active:not([aria-disabled='true']),
+  .react:active:not([aria-disabled='true']) {
+    transform: scale(0.96);
   }
   .option[aria-disabled='true'],
   .btn[aria-disabled='true'] {
     opacity: 0.5;
     cursor: default;
   }
-  .failure {
-    font-size: 14px;
-    color: var(--error-text);
+  /* La elegida se queda encendida mientras sale. */
+  .option.chosen[aria-disabled='true'] {
+    border-color: var(--blue);
+    opacity: 1;
   }
   .thumbs {
     display: inline-flex;
@@ -437,36 +505,44 @@
     margin-left: auto;
   }
   .react {
-    border: 2px solid var(--line);
-    background: var(--surface);
-    border-radius: 999px;
-    padding: 4px 10px;
-    font-size: 16px;
+    min-width: 44px;
+    border: 0;
+    background: transparent;
+    border-radius: var(--r-2);
+    padding: 4px 8px;
+    font-size: 18px;
     cursor: pointer;
+    transition: background var(--t-1), transform var(--t-2) var(--ease-spring);
   }
   .react:hover:not([aria-disabled='true']) {
-    border-color: var(--blue);
+    background: var(--neutral-tint);
   }
   .react[aria-disabled='true'] {
     opacity: 0.5;
     cursor: default;
   }
   form {
+    position: relative;
     display: flex;
     gap: 8px;
   }
   input {
     flex: 1;
     min-width: 0;
-    padding: 8px 12px;
-    border-radius: 12px;
-    border: 2px solid var(--line);
+    padding: 9px 14px;
+    border-radius: var(--r-2);
+    border: 1.5px solid var(--line);
     background: var(--bg-dark);
     color: var(--text);
     font-size: 15px;
     outline: none;
+    transition: border-color var(--t-1);
   }
   input:focus {
-    border-color: var(--control-line);
+    border-color: var(--cyan);
+  }
+  .session input:focus-visible {
+    outline: 2px solid var(--cyan);
+    outline-offset: 2px;
   }
 </style>

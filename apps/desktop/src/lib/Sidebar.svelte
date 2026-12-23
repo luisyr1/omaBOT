@@ -1,24 +1,29 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import Mascot from './Mascot.svelte';
-  import { nearestColor } from './mascotPalette';
+  import { mascotThemeColor, nearestColor } from './mascotPalette';
   import ChannelCluster from './ChannelCluster.svelte';
   import { api } from './api';
   import { awakeTooltip, showCoffee } from './awake';
   import { footerLabel, footerStatus, type FooterTarget } from './footer-status';
   import { lookFor, nameOf } from './look';
   import { SETTINGS_SHORTCUT } from './palette';
+  import { skinState } from './skin';
   import { store } from './store.svelte';
   import { botLabel } from './templates.svelte';
   import { snoozeLabel } from './chat';
   import { channelLabel, channelPreviewText, loadChannelPreviews, railLabel, RAIL_ORDER, turnRing, type ChannelPreview, type RailEntry } from './sidebar';
+  import { glide, roll } from './motion';
   import type { Bot } from './types';
 
-  let { onNavigate = () => {}, onOpenPalette = () => {} }: {
+  let { naming = false, onNavigate = () => {}, onOpenPalette = () => {} }: {
+    /** La bienvenida está pidiendo su nombre: hasta entonces, el principal no enseña el de serie. */
+    naming?: boolean;
     onNavigate?: () => void;
     onOpenPalette?: () => void;
   } = $props();
   const coord = $derived(store.front);
+  const listName = (bot: Bot | undefined) => naming && bot?.is_front ? 'Tu asistente' : nameOf(bot);
   /** Taza de café mientras omaBOT impide que el equipo se suspenda (#412). */
   const coffee = $derived(showCoffee(store.keepAwake));
   const coffeeWhy = $derived(
@@ -70,6 +75,9 @@
     const i = b ? store.botOrder.findIndex((x) => x.id === b.id) : -1;
     return i >= 0 && i < 9 ? ` (Ctrl+${i + 1})` : '';
   }
+
+  /** Hasta diez pasos se cuentan de un vistazo, un tramo por paso; con más, un arco seguido. */
+  const MAX_SEGMENTS = 10;
 
   /** Chats pospuestos o archivados (#381): fuera de la lista hasta que vuelven. El principal
    * se queda siempre a la vista. */
@@ -143,9 +151,10 @@
   {@const proposals = b ? store.botProposals.filter((p) => p.bot_id === b.id).length : 0}
   {@const unreadCh = b ? (b.is_front ? store.channels.find((c) => c.name === 'general')?.id : b.channel_id) : undefined}
   {@const unread = unreadCh ? (store.unread[unreadCh] ?? 0) : 0}
-  <div class="bot-row">
+  <div class="bot-row" class:front={b?.is_front}>
     <button
       class="item bot"
+      class:fresh={!!unread && unreadCh !== currentChat?.id}
       class:current
       aria-current={current ? 'page' : undefined}
       onclick={() => {
@@ -153,23 +162,33 @@
         void store.openBot(b);
         onNavigate();
       }}
-      title="Hablar con {nameOf(b)}{shortcutOf(b)} · {status}"
+      title="Hablar con {listName(b)}{shortcutOf(b)} · {status}{b?.is_front ? ' · escribe en #general' : ''}"
     >
-      <span class="ring" data-state={ring.state} class:measured={ring.state === 'active' && !!ring.progress} style:--bot-ring={nearestColor(look.color).hex} aria-hidden="true">
-        <Mascot {...look} state={store.connected ? st : 'sleeping'} size={40} pad={0} still />
+      <span class="ring" data-state={ring.state} class:measured={ring.state === 'active' && !!ring.progress} style:--bot-ring={mascotThemeColor(nearestColor(look.color), $skinState.theme?.tokens)} aria-hidden="true">
+        <Mascot {...look} state={store.connected ? st : 'sleeping'} size={b?.is_front ? 46 : 38} pad={0} still />
         {#if ring.state === 'active' && ring.progress}
-          <svg viewBox="0 0 48 48"><circle cx="24" cy="24" r="22.5" pathLength={ring.progress.total} stroke-dasharray="{ring.progress.done} {ring.progress.total}" /></svg>
+          {@const { done, total } = ring.progress}
+          <svg viewBox="0 0 48 48">
+            {#if total <= MAX_SEGMENTS}
+              {#each { length: total }, i}
+                <circle class="step" class:done={i < done} class:now={i === done} cx="24" cy="24" r="22.5" pathLength={total}
+                  stroke-dasharray="{1 - total * 0.03} {total}" stroke-dashoffset={-(i + total * 0.015)} />
+              {/each}
+            {:else}
+              <circle class="step" cx="24" cy="24" r="22.5" />
+              <circle class="step done arc" cx="24" cy="24" r="22.5" pathLength={total} stroke-dasharray="{done} {total}" />
+            {/if}
+          </svg>
         {/if}
       </span>
       <span class="who">
-        <span class="name">{nameOf(b)}</span>
+        <span class="name">{listName(b)}</span>
         <span class="meta">
-          {#if b?.is_front}#general · {/if}
-          {#if b}<span class="role">{botLabel(b)}</span>{' · '}{/if}{status}{ring.state === 'active' && ring.progress ? ` · ${ring.progress.done}/${ring.progress.total} pasos` : ''}
+{#if ring.state === 'active' && ring.progress}<span class="steps">{ring.progress.done}/{ring.progress.total} pasos</span>{' · '}{/if}<span class="now">{status}</span>{#if b}{' · '}<span class="role">{botLabel(b)}</span>{/if}
         </span>
       </span>
       {#if unread && unreadCh !== currentChat?.id}
-        <span class="unread" title="{unread} sin leer" aria-label="{unread} sin leer">{unread}</span>
+        <span class="unread" title="{unread} sin leer" aria-label="{unread} sin leer"><span use:roll={unread}>{unread}</span></span>
       {/if}
     </button>
     {#if b && proposals}
@@ -189,8 +208,16 @@
 
 <div class="navigation">
 <nav class="rail" aria-label="Destinos principales">
+  <span class="glide" aria-hidden="true" use:glide={'[aria-current]'}></span>
   {#each RAIL_ORDER as entry (entry)}
     {@const item = rail[entry]}
+    {#if entry === 'settings'}
+      <button class="rail-item" aria-current={store.view.kind === 'work-inbox' ? 'page' : undefined}
+        aria-label="Bandeja de trabajo (buzón de ejemplo)" title="Bandeja de trabajo (buzón de ejemplo)"
+        onclick={() => { store.view = { kind: 'work-inbox' }; onNavigate(); }}>
+        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16v12H4z M4.5 6.5l7.5 6 7.5-6" /></svg>
+      </button>
+    {/if}
     <button
       class="rail-item"
       class:settings={entry === 'settings'}
@@ -203,22 +230,17 @@
     >
       <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d={icons[entry]} /></svg>
       {#if 'badge' in item && item.badge}
-        <span class="rail-count" aria-hidden="true">{item.badge > 99 ? '99+' : item.badge}</span>
+        <span class="rail-count" aria-hidden="true"><span use:roll={item.badge}>{item.badge > 99 ? '99+' : item.badge}</span></span>
       {:else if entry === 'settings' && settingsWarn}
         <span class="warn-dot" aria-hidden="true"></span>
       {/if}
     </button>
   {/each}
-  <button class="rail-item" aria-current={store.view.kind === 'work-inbox' ? 'page' : undefined}
-    aria-label="Bandeja de trabajo (buzón de ejemplo)" title="Bandeja de trabajo (buzón de ejemplo)"
-    onclick={() => { store.view = { kind: 'work-inbox' }; onNavigate(); }}>
-    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v14H4z M4 10h4l2 3h4l2-3h4" /></svg>
-  </button>
 </nav>
 <nav class="column" aria-label="Equipo y canales">
+  <span class="glide" aria-hidden="true" use:glide={'.item[aria-current]'}></span>
   <div class="brand">
-    <Mascot {...lookFor(coord)} state="idle" size={40} pad={8} still />
-    <span>omaBOT</span>
+    <span class="wordmark">oma<b>BOT</b></span>
     {#if coffee}
       <span class="coffee" role="img" aria-label={coffeeWhy} title={coffeeWhy}>
         <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" style="stroke-width: 2; stroke-linecap: round; stroke-linejoin: round"><path d="M5 10h11v4a5 5 0 0 1-5 5H10a5 5 0 0 1-5-5z"></path><path d="M16 11h1.5a2.5 2.5 0 0 1 0 5H16"></path><path d="M8 3c-.6.8-.6 1.7 0 2.5M11 3c-.6.8-.6 1.7 0 2.5M14 3c-.6.8-.6 1.7 0 2.5"></path></svg>
@@ -230,7 +252,7 @@
     <!-- «Parar todo» (#358): nada programado sale hasta reanudar. -->
     <div class="paused" role="status">
       <span>Rutinas en pausa</span>
-      <button disabled={!store.connected} onclick={() => store.resumeScheduler()} title="Las rutinas y las rondas vuelven a salir a su hora; lo que tocaba durante la pausa no se recupera">reanudar</button>
+      <button disabled={!store.connected} onclick={() => store.resumeScheduler()} title="Las rutinas y las rondas vuelven a salir a su hora; lo que tocaba durante la pausa no se recupera">Reanudar</button>
     </div>
   {/if}
 
@@ -255,11 +277,15 @@
         {:else if store.teamLoad === 'error'}
           No se pudo cargar el equipo.
         {:else if coord}
-          Para añadir compañeros, abre «Preparar el equipo» en Ajustes.
+          Aún no hay más bots. Con compañeros, el trabajo se reparte.
         {:else}
           Revisa tu equipo en Ajustes → Bots y permisos.
         {/if}
       </p>
+      {#if coord && store.connected && !['loading', 'error'].includes(store.teamLoad)}
+        <button class="invite" onclick={() => { store.view = { kind: 'team' }; onNavigate(); }}>
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14 M5 12h14" /></svg>Preparar el equipo</button>
+      {/if}
     {/if}
   </section>
 
@@ -272,6 +298,7 @@
       <div class="bot-row">
         <button
           class="item channel"
+          class:fresh={!!unread}
           class:current={currentChat?.id === c.id}
           aria-current={currentChat?.id === c.id ? 'page' : undefined}
           onclick={() => { void store.open(c.name); onNavigate(); }}
@@ -282,10 +309,10 @@
             <!-- El nombre accesible sale del contenido, para que incluya el texto que se ve. -->
             <span class="sr-only">{channelLabel(c.name, members.length, unread)}</span>
             <span class="name" aria-hidden="true">{c.name}</span>
-            <span class="meta">{preview || c.description || 'Sin vista previa'}</span>
+            <span class="meta">{preview || c.description || (previews[c.id] ? 'Sin mensajes todavía' : 'Sin vista previa')}</span>
           </span>
           {#if unread}
-            <span class="channel-unread" aria-hidden="true">{unread}</span>
+            <span class="channel-unread" aria-hidden="true"><span use:roll={unread}>{unread}</span></span>
           {/if}
         </button>
       </div>
@@ -298,7 +325,7 @@
     <section>
       <button class="away-head" aria-expanded={awayOpen} onclick={() => (awayOpen = !awayOpen)}>
         <h3>Pospuestos y archivados · {away.length}</h3>
-        <span aria-hidden="true">{awayOpen ? '▾' : '▸'}</span>
+        <svg class="chevron" class:open={awayOpen} viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6" /></svg>
       </button>
       {#if awayOpen}
         {#each away as x (x.s.channel_id)}
@@ -313,7 +340,7 @@
                 onNavigate();
               }}
             >
-              <span class="hash">{x.s.kind === 'archived' ? '▣' : 'z'}</span>
+              <svg class="hash" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d={x.s.kind === 'archived' ? 'M4 5h16v4H4z M6 9v10h12V9 M10 13h4' : 'M12 7v5l3 2 M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0'} /></svg>
               <span class="cname">{x.bot ? nameOf(x.bot) : `#${x.ch?.name}`}</span>
             </button>
             <button
@@ -321,8 +348,7 @@
               aria-label="Devolver a la lista"
               title="Devolver a la lista"
               disabled={!store.connected}
-              onclick={() => store.wake(x.s.channel_id)}>↩</button
-            >
+              onclick={() => store.wake(x.s.channel_id)}><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 7l-5 5 5 5 M4 12h10a6 6 0 0 1 6 6" /></svg></button>
           </div>
         {/each}
       {/if}
@@ -344,46 +370,25 @@
 </div>
 
 <style>
-  .find {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin: -4px 0 -6px;
-    padding: 8px 10px;
-    border: 1px solid var(--line);
-    border-radius: 10px;
-    background: var(--surface-2);
-    color: var(--muted);
-    font-size: 14px;
-    cursor: pointer;
-    text-align: left;
-  }
-  .find:hover {
-    color: var(--text);
-    border-color: var(--blue);
-  }
-  .find span {
-    flex: 1;
-  }
-  .find kbd {
-    font-family: var(--mono);
-    font-size: 11px;
-    padding: 1px 6px;
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    background: var(--bg-dark);
-  }
   .navigation {
     display: grid;
     grid-template-columns: 64px minmax(0, 1fr);
     min-height: 0;
   }
+  .navigation :global(button:focus-visible) {
+    outline: 2px solid var(--blue);
+    outline-offset: -2px;
+  }
+
+  /* ── Carril ── */
   .rail {
+    position: relative;
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     padding: 14px 0;
+    overflow-x: hidden;
     overflow-y: auto;
     background: var(--bg);
     border-inline-end: 1px solid var(--line);
@@ -400,117 +405,219 @@
     background: transparent;
     color: var(--muted);
     cursor: pointer;
+    transition: color var(--t-1), background-color var(--t-1), opacity var(--t-1);
+  }
+  .rail-item > svg {
+    transition: transform var(--t-2) var(--ease-spring);
   }
   .rail-item.settings { margin-top: auto; }
-  .rail-item:hover {
-    background: var(--surface-2);
+  .rail-item:hover:not(:disabled) {
+    background: var(--neutral-wash);
     color: var(--text-strong);
   }
+  .rail-item:hover:not(:disabled) > svg { transform: translateY(-1px); }
+  .rail-item:active:not(:disabled) > svg { transform: scale(0.88); }
   .rail-item[aria-current='page'] {
     background: var(--surface);
-    box-shadow: inset 3px 0 var(--blue);
     color: var(--text-strong);
   }
-  .navigation :global(button:focus-visible) {
-    outline: 2px solid var(--blue);
-    outline-offset: -2px;
-  }
-  .rail-item:disabled { cursor: default; }
+  .rail-item:disabled { cursor: default; opacity: 0.45; }
   .rail-count {
     position: absolute;
-    top: 0;
-    right: 0;
-    padding: 0 4px;
+    top: 3px;
+    right: 1px;
+    min-width: 17px;
+    padding: 1px 4px;
     border-radius: 999px;
     color: var(--on-accent);
     background: var(--blue);
+    box-shadow: 0 0 0 2px var(--bg);
     font-size: 10px;
     font-weight: 900;
+    line-height: 15px;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+    overflow: hidden;
   }
+  .rail-count > span,
+  .unread > span,
+  .channel-unread > span { display: inline-block; }
+  .warn-dot {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--yellow);
+    box-shadow: 0 0 0 2px var(--bg);
+  }
+
+  /* ── La selección, en el carril y en la columna ── */
+  .glide {
+    border-radius: 12px;
+    background: var(--surface);
+    box-shadow: var(--lift-1), var(--edge);
+  }
+  .column > .glide { border-radius: 14px; }
+  .glide::before {
+    content: '';
+    position: absolute;
+    inset-block-start: calc(50% - 10px);
+    inset-inline-start: 0;
+    width: 3px;
+    height: 20px;
+    border-radius: 0 3px 3px 0;
+    background: var(--blue);
+  }
+  :global(.gliding) .rail-item[aria-current='page'],
+  :global(.gliding) .item.current { background: transparent; }
+
+  /* ── Columna ── */
   .column {
+    position: relative;
     background: var(--bg-dark);
-    padding: 22px 14px 14px;
+    padding: 16px 12px 12px;
     display: flex;
     flex-direction: column;
-    gap: 20px;
+    gap: 18px;
+    overflow-x: hidden;
     overflow-y: auto;
     min-height: 0;
-  }
-  .paused {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    background: var(--yellow);
-    color: var(--bg);
-    border-radius: 10px;
-    padding: 6px 10px;
-    font-size: 13px;
-    font-weight: 900;
-  }
-  .paused span::after {
-    content: ' ·';
-  }
-  .paused button {
-    background: var(--bg);
-    color: var(--yellow);
-    border: none;
-    border-radius: 8px;
-    padding: 3px 10px;
-    font-weight: 900;
-    cursor: pointer;
   }
   .brand {
     display: flex;
     align-items: center;
-    gap: 6px;
-    margin: -10px 0 -8px -2px;
+    gap: 8px;
+    min-height: 30px;
+    padding: 0 10px;
   }
-  .brand span {
-    font-size: 24px;
+  .wordmark {
+    font-family: var(--heading);
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--soft);
+  }
+  .wordmark b {
     font-weight: 900;
     color: var(--text-strong);
   }
   .brand .coffee {
     display: inline-flex;
     align-items: center;
-    margin-left: 2px;
+    margin-inline-start: auto;
     color: var(--yellow);
     cursor: help;
+  }
+  .paused {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    background: var(--warning-wash);
+    color: var(--yellow);
+    border-radius: 12px;
+    padding: 6px 6px 6px 12px;
+    font-size: 13px;
+    font-weight: 800;
+    animation: rise-in var(--t-3) var(--ease-out) backwards;
+  }
+  .paused button {
+    min-height: 32px;
+    background: var(--yellow);
+    color: var(--on-accent);
+    border: none;
+    border-radius: 9px;
+    padding: 3px 12px;
+    font-weight: 900;
+    cursor: pointer;
+    transition: transform var(--t-2) var(--ease-spring), filter var(--t-1);
+  }
+  .paused button:hover:not(:disabled) { filter: brightness(1.08); }
+  .paused button:active:not(:disabled) { transform: scale(0.96); }
+  .find {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    margin-block-start: -4px;
+    min-height: 38px;
+    padding: 0 8px 0 11px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-2);
+    background: var(--bg);
+    color: var(--muted);
+    font-size: 14px;
+    cursor: pointer;
+    text-align: left;
+    transition: color var(--t-1), border-color var(--t-1);
+  }
+  .find:hover {
+    color: var(--text);
+    border-color: var(--control-line);
+  }
+  .find svg {
+    flex: none;
+    transition: transform var(--t-2) var(--ease-spring);
+  }
+  .find:hover svg { transform: scale(1.12) rotate(-8deg); }
+  .find span {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .find kbd {
+    flex: none;
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 2px 6px;
+    border-radius: 6px;
+    background: var(--neutral-wash);
   }
   section {
     display: flex;
     flex-direction: column;
     gap: 2px;
   }
+  h3 {
+    margin: 0 0 4px;
+    font-family: var(--sans);
+    font-size: 12.5px;
+    font-weight: 800;
+    color: var(--muted);
+    padding: 0 10px;
+  }
   .away-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
     width: 100%;
+    min-height: 32px;
+    padding: 0 10px 0 0;
     background: none;
     border: 0;
+    border-radius: 10px;
     color: var(--muted);
-    padding: 0;
+    text-align: left;
     cursor: pointer;
   }
-  h3 {
-    margin: 0 0 2px;
-    font-size: 12px;
-    font-weight: 800;
-    color: var(--muted);
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    padding: 0 10px;
-  }
+  .away-head h3 { margin: 0; }
+  .away-head:hover, .away-head:hover h3 { color: var(--text-strong); }
+  .chevron { transition: transform var(--t-2) var(--ease-out); }
+  .chevron.open { transform: rotate(90deg); }
+
+  /* ── Filas ── */
+  .bot-row { position: relative; }
   .item {
     --cluster-halo: var(--bg-dark);
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 11px;
     min-height: 40px;
     padding: 0 10px;
-    border-radius: 12px;
+    border-radius: 14px;
     border: 0;
     background: transparent;
     color: var(--text);
@@ -518,72 +625,151 @@
     text-align: left;
     cursor: pointer;
     width: 100%;
+    transition: background-color var(--t-1), color var(--t-1);
   }
-  .item:hover {
-    --cluster-halo: var(--surface-2);
-    background: var(--surface-2);
-  }
+  .item.bot, .item.channel { min-height: 56px; }
+  .item:hover:not(.current) { background: var(--neutral-wash); }
   .item.current {
     --cluster-halo: var(--surface);
-    box-shadow: inset 4px 0 var(--blue);
     background: var(--surface);
     color: var(--text-strong);
   }
-  .bot-row {
-    position: relative;
+  .item :is(.ring, :global(.cluster)) { transition: transform var(--t-2) var(--ease-spring); }
+  .item:hover :is(.ring, :global(.cluster)) { transform: scale(1.04); }
+  .item:active :is(.ring, :global(.cluster)) { transform: scale(0.94); }
+
+  /* El principal: más grande y en su tarjeta, con el resto del equipo debajo. */
+  .front { margin-bottom: 6px; }
+  .front .item {
+    min-height: 74px;
+    gap: 13px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-3);
+    background: color-mix(in srgb, var(--surface) 55%, var(--bg-dark));
+    box-shadow: var(--lift-1), var(--edge);
+    transition: background-color var(--t-1), border-color var(--t-1);
   }
-  .item.bot, .item.channel {
-    min-height: 54px;
+  .front .item:hover:not(.current) {
+    border-color: var(--control-line);
+    background: var(--surface);
   }
+  .front .ring { --ring: 56px; }
+  .front .name { font-size: 17.5px; font-weight: 900; color: var(--text-strong); }
+  .front .meta { font-size: 13px; }
+
   .ring {
+    --ring: 46px;
     display: grid;
     place-items: center;
     position: relative;
     flex: none;
-    width: 48px;
-    height: 48px;
-    border: 2px solid var(--control-line);
+    width: var(--ring);
+    height: var(--ring);
+    border: 2px solid color-mix(in srgb, var(--bot-ring) 30%, transparent);
     border-radius: 50%;
   }
-  .ring[data-state='waiting'] { border: 2px dashed var(--bot-ring); }
+  .ring[data-state='offline'] { border-color: var(--line); }
   .ring[data-state='active'] { border-color: var(--bot-ring); }
-  .ring[data-state='error'] { border: 3px double var(--bot-ring); }
-  .ring.measured { border-color: var(--control-line); }
+  .ring.measured { border-color: transparent; }
   .ring > svg {
     position: absolute;
     inset: -2px;
-    width: 48px;
-    height: 48px;
+    width: var(--ring);
+    height: var(--ring);
     fill: none;
-    stroke: var(--bot-ring);
-    stroke-width: 3px;
     transform: rotate(-90deg);
   }
+  .step {
+    stroke: var(--control-line);
+    stroke-width: 3px;
+    opacity: 0.45;
+    transition: stroke var(--t-3), opacity var(--t-3);
+  }
+  .step.now { stroke: var(--bot-ring); opacity: 0.55; }
+  .step.done { stroke: var(--bot-ring); opacity: 1; }
+  .step.arc { stroke-linecap: round; transition: stroke-dasharray var(--t-3) var(--ease-out); }
+  /* Espera y fallo se leen de un vistazo por su signo, no solo por su color. */
+  .ring:is([data-state='waiting'], [data-state='error'])::after {
+    position: absolute;
+    inset-block-end: -4px;
+    inset-inline-end: -4px;
+    display: grid;
+    place-items: center;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    box-shadow: 0 0 0 2px var(--cluster-halo);
+    color: var(--on-accent);
+    font-size: 12px;
+    font-weight: 900;
+    line-height: 1;
+    animation: pop-in var(--t-3) var(--ease-spring) backwards;
+  }
+  .ring[data-state='waiting']::after { content: '?'; background: var(--yellow); }
+  .ring[data-state='error']::after { content: '!'; background: var(--red); }
+
+  .who {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    flex: 1;
+    min-width: 0;
+  }
+  .name {
+    font-weight: 700;
+    font-size: 15px;
+    line-height: 1.3;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .meta {
+    font-size: 12.5px;
+    font-weight: 600;
+    line-height: 1.35;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .fresh .name { font-weight: 900; color: var(--text-strong); }
+  .channel.fresh .meta { color: var(--text); }
+  .item:is(:focus-visible, .current) .name,
+  .bot:focus-visible .meta {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  /* Lo que hace ahora manda; el papel acompaña. */
+  .now { color: var(--soft); }
+  .steps { color: var(--text-strong); font-weight: 800; font-variant-numeric: tabular-nums; }
+
+  .unread,
   .channel-unread {
     flex: none;
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    gap: 5px;
     margin-left: auto;
     color: var(--blue);
-    font-size: 12px;
+    font-size: 12.5px;
     font-weight: 900;
+    font-variant-numeric: tabular-nums;
   }
+  .unread::before,
   .channel-unread::before {
     content: '';
-    width: 6px;
-    height: 6px;
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
     background: var(--blue);
   }
   .edit {
     position: absolute;
     right: 6px;
-    top: 50%;
-    transform: translateY(-50%);
-    width: 28px;
-    height: 28px;
-    border-radius: 8px;
+    top: calc(50% - 16px);
+    width: 32px;
+    height: 32px;
+    border-radius: 9px;
     border: 0;
     background: transparent;
     color: var(--muted);
@@ -592,123 +778,106 @@
     justify-content: center;
     cursor: pointer;
     opacity: 0;
+    transition: opacity var(--t-1), background-color var(--t-1), color var(--t-1), transform var(--t-2) var(--ease-spring);
   }
   .bot-row:hover .edit,
-  .edit:focus-visible {
-    opacity: 1;
-  }
-  .edit:hover {
-    background: var(--line);
+  .edit:focus-visible { opacity: 1; }
+  .edit:hover:not(:disabled) {
+    background: var(--neutral-tint);
     color: var(--text-strong);
   }
+  .edit:active:not(:disabled) { transform: scale(0.9); }
   .item.channel.away {
-    padding-right: 34px;
+    min-height: 40px;
+    padding-right: 40px;
+    color: var(--soft);
   }
   .cname {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .count {
-    margin-left: auto;
-    font-size: 11px;
-    font-weight: 800;
+  .hash {
+    flex: none;
     color: var(--muted);
-    background: var(--line);
-    border-radius: 999px;
-    padding: 1px 7px;
-  }
-  .count.pending {
-    color: var(--on-accent);
-    background: var(--yellow);
   }
   .count.proposals {
     position: absolute;
-    right: 6px;
-    top: 50%;
-    transform: translateY(-50%);
+    right: 8px;
+    top: calc(50% - 12px);
+    min-width: 24px;
+    height: 24px;
+    padding: 0 7px;
     border: 0;
-    cursor: pointer;
-  }
-  .bot-row:has(.proposals) .item.bot {
-    padding-right: 34px;
-  }
-  .unread {
-    margin-left: auto;
-    min-width: 20px;
-    font-size: 11px;
-    font-weight: 900;
-    text-align: center;
-    color: var(--on-accent);
-    background: var(--blue);
     border-radius: 999px;
-    padding: 1px 6px;
+    color: var(--on-accent);
+    background: var(--yellow);
+    font-size: 11.5px;
+    font-weight: 900;
+    cursor: pointer;
+    transition: transform var(--t-2) var(--ease-spring), filter var(--t-1);
   }
-  .hash {
-    font-family: var(--mono);
-    color: var(--muted);
-    margin-right: -4px;
-  }
+  .count.proposals:hover { transform: scale(1.1); filter: brightness(1.08); }
+  .count.proposals:active { transform: scale(0.94); }
+  .bot-row:has(.proposals) .item.bot { padding-right: 42px; }
   .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-  .who {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-  }
-  .name {
-    font-weight: 800;
-    font-size: 16px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .meta {
-    font-size: 12px;
-    color: var(--muted);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .item:is(:focus-visible, .current) .name,
-  .bot:is(:focus-visible, .current) .meta {
-    white-space: normal;
-    overflow-wrap: anywhere;
-  }
-  .role {
-    color: var(--soft);
-  }
   .empty {
     margin: 0;
-    padding: 0 10px;
+    padding: 4px 10px;
     color: var(--muted);
-    font-size: 14px;
+    font-size: 13.5px;
+    line-height: 1.45;
   }
+  .invite {
+    align-self: start;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-height: 34px;
+    margin: 4px 10px 0;
+    padding: 0 14px 0 10px;
+    border: 1px solid var(--line);
+    border-radius: 11px;
+    background: var(--surface);
+    color: var(--text-strong);
+    font-size: 13.5px;
+    font-weight: 800;
+    cursor: pointer;
+    transition: transform var(--t-2) var(--ease-spring), border-color var(--t-1);
+  }
+  .invite:hover { border-color: var(--control-line); }
+  .invite:active { transform: scale(0.96); }
+
+  /* ── Pie ── */
   .foot {
-    margin-top: auto;
+    position: sticky;
+    inset-block-end: -12px;
+    margin: auto -12px -12px;
+    padding: 6px 12px 10px;
     display: flex;
     align-items: center;
-    gap: 4px;
+    background: linear-gradient(transparent, var(--bg-dark) 12px);
   }
   .conn {
     flex: 1;
     min-width: 0;
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 8px 10px;
+    gap: 10px;
+    min-height: 36px;
+    padding: 6px 10px;
     border: 0;
     border-radius: 12px;
     background: transparent;
-    font-size: 12px;
+    font-size: 12.5px;
+    line-height: 1.35;
     color: var(--muted);
-    font-family: var(--mono);
     text-align: left;
+    transition: background-color var(--t-1), color var(--t-1);
   }
-  button.conn {
-    cursor: pointer;
-  }
+  button.conn { cursor: pointer; }
   button.conn:hover {
-    background: var(--surface-2);
+    background: var(--neutral-wash);
     color: var(--text);
   }
   /* En la barra estrecha la frase se parte en líneas en vez de cortar lo que queda por hacer. */
@@ -723,23 +892,9 @@
     border-radius: 50%;
     background: var(--yellow);
     flex: none;
+    transition: background-color var(--t-3);
   }
-  .ok .dot {
-    background: var(--green);
-  }
-  .busy .dot {
-    background: var(--blue);
-  }
-  .bad .dot {
-    background: var(--red);
-  }
-  .warn-dot {
-    position: absolute;
-    top: 6px;
-    right: 6px;
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--yellow);
-  }
+  .ok .dot { background: var(--green); }
+  .busy .dot { background: var(--blue); }
+  .bad .dot { background: var(--red); }
 </style>

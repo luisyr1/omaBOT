@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Celda numérica de una métrica: la ausencia de dato se conserva aparte del cero.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(tag = "estado", content = "valor", rename_all = "snake_case")]
 pub enum MetricValue {
     Value(f64),

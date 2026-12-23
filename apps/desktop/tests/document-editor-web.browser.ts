@@ -183,6 +183,7 @@ test('Editor de textos web: abrir, comentar, editar, enviar, aceptar en parte y 
     const accepted = edited.replace('Las ventas subieron en marzo.', 'Las ventas subieron un 12 % en marzo.');
     assert.equal(await draftText(), accepted, 'aceptar el cambio 1 solo cambia su párrafo');
     await tabTo(buttonNamed('Rechazar', 'Cambio 2'), '«Rechazar» del cambio 2');
+    await new Promise((resolve) => setTimeout(resolve, 600)); // Entre dos decisiones hace falta medio segundo.
     await press(KEY.enter);
     await waitUntil(() => activeMatches(`el.id === 'hunk-status-2' && el.textContent.includes('Rechazado')`));
     assert.equal(await draftText(), accepted, 'el cambio rechazado no se aplica');

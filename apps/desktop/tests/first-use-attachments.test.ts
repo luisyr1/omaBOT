@@ -14,6 +14,10 @@ const scenario = `
   import Attachments from '/src/lib/Attachments.svelte';
   import { api } from '/src/lib/api';
   import { store } from '/src/lib/store.svelte';
+  import { setLanguagePreference } from '/src/lib/i18n';
+
+  // Los textos que se comprueban son los españoles, sea cual sea el idioma del equipo.
+  setLanguagePreference('es');
 
   export async function run() {
     const calls = [];
@@ -90,6 +94,19 @@ const scenario = `
     late.reject(Error('respuesta anterior'));
     await tick();
     if (document.querySelector('[role=alert]') || store.notice) throw Error('Aviso de otra entrega');
+
+    // Lo que adjunta la persona no tiene bot: se abre por su identificador y dice por qué no (#1668).
+    const own = [];
+    api.openAttachment = async id => { own.push(id); if (own.length === 1) throw 'no se abren lanzadores ni ejecutables'; };
+    document.body.replaceChildren();
+    show(undefined, 'mio');
+    buttons()[0].click();
+    await tick(); await tick();
+    const reason = document.querySelector('[role=alert]')?.textContent ?? '';
+    if (own[0] !== 'mio' || !reason.includes('acta.pdf') || !reason.includes('ejecutables')) throw Error('No dice por qué: ' + reason);
+    buttons()[0].click();
+    await tick(); await tick();
+    if (own.length !== 2 || document.querySelector('[role=alert]')) throw Error('Persiste el aviso propio');
     return innerWidth + ' OK';
   }
 `;

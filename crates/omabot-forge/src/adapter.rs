@@ -538,6 +538,22 @@ impl<T: Backend> Forge for T {
         Ok(pull)
     }
 
+    async fn pull_request_diff(&self, repo: &RepoRef, number: u64) -> Result<String> {
+        let http = self.http();
+        let n = number.to_string();
+        let get = |path: &[&str]| http.request(Method::GET, Some(repo), path);
+        let request = match http.kind {
+            ForgeKind::Gitea => get(&["pulls", &format!("{n}.diff")]),
+            ForgeKind::GitHub => {
+                get(&["pulls", &n]).header(reqwest::header::ACCEPT, "application/vnd.github.diff")
+            }
+            ForgeKind::GitLab => get(&["pulls", &n, "raw_diffs"]),
+        };
+        // Nunca se sigue una URL del PR. En GitHub es la misma ruta que el JSON,
+        // con otra representación que no debe compartir su caché condicional.
+        http.diff(request).await
+    }
+
     async fn commits_behind(
         &self,
         repo: &RepoRef,

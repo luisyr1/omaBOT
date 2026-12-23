@@ -23,6 +23,9 @@ Los tamaños usan 1 MB = 1 000 000 bytes; su revisión y su entorno están en
 
 ### Calibración de los umbrales de benchmarks CI
 
+El flujo se ejecuta al entrar en `main` y a mano, no en cada PR: un retroceso se ve después de
+fusionar. Si un cambio puede afectar a la velocidad, lánzalo a mano sobre su rama.
+
 El job 17383 del run 14658 (revisión `a323837a`, runner compartido) no tenía
 Hyperfine y usó el temporizador Python. Fue una ejecución del job: midió 18
 arranques del daemon y descartó los 3 primeros, y midió 35 consultas CLI y

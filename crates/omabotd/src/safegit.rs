@@ -445,7 +445,7 @@ fn engine_read_with_git(
     (shell.len() <= 16_384).then_some(shell)
 }
 
-fn object_id(word: &str) -> bool {
+pub(crate) fn object_id(word: &str) -> bool {
     matches!(word.len(), 40 | 64) && word.bytes().all(|b| b.is_ascii_hexdigit())
 }
 

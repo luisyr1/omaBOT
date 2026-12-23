@@ -167,20 +167,27 @@
       </button>
     </header>
     {#if !catalog}
-      <p class="hint">{store.enginesLoading ? 'Buscando motores instalados…' : 'Sin conexión con omabotd.'}</p>
+      <p class="blank" role="status">{store.enginesLoading ? 'Buscando motores instalados…' : store.connected && store.enginesError ? store.enginesError : 'Sin conexión con omabotd.'}</p>
     {:else}
-      <p class="hint">Detectados {ago(catalog.checked_at_ms)} · motor predeterminado: <b>{catalog.default_engine}</b></p>
+      <dl class="facts">
+        <div><dt>Motor predeterminado</dt><dd>{catalog.engines.find((e) => e.id === catalog.default_engine)?.display_name ?? catalog.default_engine}</dd></div>
+        <div><dt>Listos para usar</dt><dd>{catalog.engines.filter((e) => e.status.state === 'ready').length} de {catalog.engines.length}</dd></div>
+        <div><dt>Detectados</dt><dd>{ago(catalog.checked_at_ms)}</dd></div>
+      </dl>
 
       <h2>En este equipo</h2>
       <div class="cards">
         {#each cli as e (e.id)}
           {@const d = drafts[e.id]}
-          <article class="card engine">
+          <article class="card engine" class:default={e.id === catalog.default_engine}>
             <div class="top">
               <h3>{e.display_name}</h3>
+              {#if e.id === catalog.default_engine}<span class="tag">Predeterminado</span>{/if}
               {@render status(e)}
             </div>
-            <p class="meta mono">{e.version ?? (e.status.state === 'not_installed' ? `no se encuentra «${e.id}» en el PATH` : '—')}</p>
+            {#if e.version || e.status.state === 'not_installed'}
+              <p class="meta mono">{e.version ?? `no se encuentra «${e.id}» en el PATH`}</p>
+            {/if}
             {#if e.status.state === 'broken' || e.detail}
               <p class="hint">{e.status.state === 'broken' ? e.status.detail : e.detail}</p>
             {/if}
@@ -218,9 +225,10 @@
         {#each apis as e (e.id)}
           {#if drafts[e.id]}
           {@const d = drafts[e.id]}
-          <article class="card engine">
+          <article class="card engine" class:default={e.id === catalog.default_engine}>
             <div class="top">
               <h3>{e.display_name}</h3>
+              {#if e.id === catalog.default_engine}<span class="tag">Predeterminado</span>{/if}
               {@render status(e)}
             </div>
             {#if e.detail}<p class="hint">{e.detail}</p>{/if}
@@ -270,16 +278,13 @@
     gap: 20px;
   }
   h2 {
-    margin: 8px 0 -6px;
-    font-size: 13px;
-    font-weight: 800;
-    color: var(--muted);
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
+    margin: 10px 0 -8px;
+    font-size: 17px;
+    color: var(--text-strong);
   }
   .cards {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
     gap: 16px;
   }
   .engine {
@@ -289,9 +294,20 @@
   }
   .top {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    justify-content: space-between;
-    gap: 10px;
+    gap: 6px 10px;
+  }
+  .top h3 {
+    flex: 1 1 auto;
+  }
+  .default.card {
+    border-color: var(--blue);
+  }
+  .tag {
+    color: var(--blue);
+    font-size: 12.5px;
+    font-weight: 800;
   }
   h3 {
     margin: 0;
@@ -345,9 +361,8 @@
   .cmd code {
     flex: 1;
     min-width: 0;
-    overflow-x: auto;
-    white-space: nowrap;
-    padding: 6px 8px;
+    overflow-wrap: anywhere;
+    padding: 8px 10px;
   }
   .small {
     font-size: 12px;

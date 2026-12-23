@@ -3,9 +3,11 @@
 
 mod applink;
 mod bridge;
+mod close;
 mod files;
 mod hypr;
 mod library;
+mod manager;
 mod notify;
 mod omarchy;
 mod quick;
@@ -333,11 +335,13 @@ pub fn run(launched: Instant) -> Result<(), String> {
     }
     let socket = omabot_proto::paths::socket_path();
     tracing::info!(socket = %socket.display(), "arrancando omabot-desktop");
+    let manager = manager::Manager::new(socket.clone());
     let bridge = Bridge::new(socket);
     let vis = Arc::new(hypr::Visibility::new());
     let pending = Arc::new(quick::Pending::default());
     tauri::Builder::default()
         .manage(bridge)
+        .manage(manager)
         .manage(Startup {
             launched,
             bridge_started: AtomicBool::new(false),
@@ -372,10 +376,14 @@ pub fn run(launched: Instant) -> Result<(), String> {
                 api.prevent_close();
                 let _ = window.hide();
             }
+            tauri::WindowEvent::CloseRequested { .. } if window.label() == quick::MAIN => {
+                close::watch(window);
+            }
             tauri::WindowEvent::Destroyed if window.label() == quick::MAIN => {
                 #[cfg(target_os = "linux")]
                 omarchy::stop(None);
                 window.state::<library::LibraryExports>().clean();
+                window.state::<manager::Manager>().cancel();
                 window.app_handle().exit(0);
             }
             #[cfg(target_os = "linux")]
@@ -403,6 +411,7 @@ pub fn run(launched: Instant) -> Result<(), String> {
             request,
             request_structured,
             save_guide_forge,
+            manager::password_manager,
             sharing::save_template,
             sharing::save_external_draft,
             open_url,
@@ -412,6 +421,7 @@ pub fn run(launched: Instant) -> Result<(), String> {
             files::attachment_bytes,
             library::bot_library_bytes,
             library::open_bot_library_file,
+            library::open_attachment,
             files::paste_clipboard_image,
             quick::quick_take,
             quick::quick_hide,

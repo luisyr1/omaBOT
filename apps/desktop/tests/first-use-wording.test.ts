@@ -6,7 +6,7 @@ const onboarding = readFileSync(new URL('../src/lib/Onboarding.svelte', import.m
 const tasks = readFileSync(new URL('../src/lib/tasks.ts', import.meta.url), 'utf8');
 
 test('la guía explica la terminal solo cuando ninguna IA está lista y sin recomendar marcas', () => {
-  assert.match(onboarding, /\{#if readyEngines\.length\}[\s\S]*?\{:else\}/);
+  assert.match(onboarding, /\{#if !readyEngines\.length\}\s*<div class="guide-help">/);
   assert.match(onboarding, /Con una sola IA basta\. omaBOT no ejecuta estas órdenes por ti\./);
   assert.match(onboarding, /<ol>[\s\S]*?Abre la terminal, la aplicación para escribir órdenes: está en el menú de aplicaciones como «Terminal» o similar\./);
   assert.match(onboarding, /Copia la orden de una tarjeta, pégala en la terminal y pulsa Intro\./);

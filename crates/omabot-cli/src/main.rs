@@ -18,6 +18,7 @@ mod gateways;
 mod goals;
 mod inbox;
 mod injection;
+mod invoice_report;
 mod local_csv;
 mod logs;
 mod memory;
@@ -154,6 +155,10 @@ Uso:
   omabot informe-ventas-netas [--json] VENTAS.csv GASTO.csv
                                  Venta neta (ingresos menos devoluciones) y ROAS para campaña,
                                  moneda y periodos alineados. Lee dos CSV locales sin red
+  omabot informe-facturas [--json] --archivo PLATAFORMA PERIODO MONEDA FICHERO [--archivo PLATAFORMA PERIODO MONEDA FICHERO …]
+                                 Concilia exportaciones Holded, Quipu y Odoo; separa moneda,
+                                 anulaciones y abonos. Cada incidencia cita archivo y fila.
+                                 Lee CSV locales de hasta 5 MiB sin red ni identificadores
   omabot informe-busquedas ANTERIOR.csv ACTUAL.csv [--json] [--umbral N] [--volumen N (por defecto 1000; 0 desactiva)] [--exportar-tareas SALIDA.csv] [--revision AAAA-MM-DD]
                                  Compara CSV locales de Search Console: clics, impresiones, CTR,
                                  diferencia de CTR en puntos y cambio relativo de clics por
@@ -184,7 +189,7 @@ Uso:
                                  --allow-capabilities confirma las nuevas concesiones del fichero
   omabot plantillas --help       Exporta e importa plantillas de bots o equipos
                                  con vista previa y confirmación de capacidades
-  omabot say [-c CANAL] [-a FICHERO]… [--modo MODO] TEXTO…
+  omabot say [-c CANAL] [-a FICHERO]… [--modo MODO] [--sin-esperar] TEXTO…
                                  Habla con el Coordinador y muestra la respuesta en directo
                                  (sin TEXTO, lo lee de stdin; con -a adjunta ficheros). Si el
                                  bot está ocupado, MODO dice qué hacer: cola (por defecto:
@@ -192,7 +197,9 @@ Uso:
                                  dirigir (lo mete en el turno en curso si el motor sabe; si no,
                                  a la cola) o interrumpir (corta el turno y va el primero).
                                  «para» o «stop» como mensaje entero paran al bot ocupado sin
-                                 pasar por la cola. También: omabot enviar
+                                 pasar por la cola. --sin-esperar sale en cuanto el daemon
+                                 acepta el mensaje, o a los 5 s si no contesta. Sale con 75
+                                 si no se sabe si ha llegado. También: omabot enviar
   omabot cola [BOT] [-c CANAL|BOT] [--json]     Lo que espera turno en un bot (o en todos), en orden: tus
                                  mensajes primero, luego los de otros bots y los avisos
   omabot cola editar ID TEXTO…   Cambia el texto de un mensaje tuyo en cola (ID: el corto de
@@ -506,6 +513,10 @@ Uso:
                                  Instala la unidad systemd de usuario de omabotd; no activa ni
                                  arranca nada. Si la has cambiado, no la pisa: --forzar la
                                  aparta a una copia
+  omabot service renovar [--simular]
+                                 Pone al día la unidad instalada, con el mismo programa. Lo hace
+                                 ya el instalador al actualizar. Si la has cambiado, la conserva y
+                                 dice qué le falta
   omabot service enable [--ahora]
                                  Arranca omabotd al iniciar sesión (--ahora: y también ya)
   omabot service status          Unidad instalada, estado, reinicios, último fallo y qué datos usa
@@ -548,6 +559,8 @@ Usage:
   omabot bugreport               Save a local diagnostic report
   omabot revisar-contactos       Review or cross local CSV contact lists without showing personal data
   omabot informe-campana         Report campaign metrics from a local CSV
+  omabot informe-facturas [--json] --archivo PLATAFORMA PERIODO MONEDA FICHERO [--archivo PLATAFORMA PERIODO MONEDA FICHERO …]
+                                 Reconcile local invoice exports from Holded, Quipu or Odoo
   omabot informe-ventas-netas    Report net sales and ad spend from two local CSV files
   omabot informe-busquedas ANTERIOR.csv ACTUAL.csv [--json] [--umbral N] [--volumen N (default 1000; 0 disables)] [--exportar-tareas OUTPUT.csv] [--revision YYYY-MM-DD]
                                  Compare Search Console clicks, impressions and CTR by query,
@@ -692,12 +705,13 @@ fn main() -> ExitCode {
         Some("revisar-contactos") => contacts_report::cmd_contacts_report(&args[1..]),
         Some("informe-campana") => campaign_report::cmd_campaign_report(&args[1..]),
         Some("informe-ventas-netas") => campaign_report::cmd_net_sales(&args[1..]),
+        Some("informe-facturas") => invoice_report::run(&args[1..]),
         Some("informe-busquedas") => search_report::run(&args[1..]),
         Some("bots") => bots::run(&args[1..]),
         Some("bot") if args.get(1).is_some_and(|a| a == "borrar") => cmd_delete_bot(&args[2..]),
         Some("bot") => permissions::cmd_bot_permissions(&args[1..]),
         Some("plantillas") => sharing::run(&args[1..]),
-        Some("say" | "enviar") => cmd_say(&args[1..]),
+        Some("say" | "enviar") => return ci::exit(cmd_say(&args[1..])),
         Some("cola" | "queue") => queue::cmd_queue(&args[1..]),
         Some("watch") => cmd_watch(&args[1..]),
         Some("tasks") => cmd_tasks(&args[1..]),
@@ -927,10 +941,12 @@ impl Conn {
                     .get_ref()
                     .set_read_timeout(Some(remaining(deadline)?))
                     .map_err(|e| format!("configurando el plazo de lectura: {e}"))?;
-                let buf = self
-                    .reader
-                    .fill_buf()
-                    .map_err(|e| format!("leyendo del daemon: {e}"))?;
+                let buf = self.reader.fill_buf().map_err(|e| match e.kind() {
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+                        "omabotd no contesta".to_owned()
+                    }
+                    _ => format!("leyendo del daemon: {e}"),
+                })?;
                 if buf.is_empty() {
                     return Err("el daemon cerró la conexión".into());
                 }
@@ -2232,14 +2248,21 @@ fn upload(c: &mut Conn, path: &str) -> Res<Attachment> {
     }
 }
 
-fn cmd_say(args: &[String]) -> Res<()> {
+/// `omabot say`: salió, pero la conexión se perdió antes de saber si el daemon lo aceptó.
+const SAY_UNCONFIRMED: u8 = 75;
+/// Con `--sin-esperar`, lo que se espera a un daemon que no contesta.
+const SAY_NO_WAIT_LIMIT: Duration = Duration::from_secs(5);
+
+fn cmd_say(args: &[String]) -> Res<u8> {
     let mut channel = DEFAULT_CHANNEL.to_owned();
     let mut words = Vec::new();
     let mut files = Vec::new();
     let mut mode = omabot_proto::SendMode::default();
+    let mut wait = true;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
+            "--sin-esperar" | "--no-wait" => wait = false,
             "-m" | "--modo" | "--mode" => {
                 let v = it.next().ok_or("falta el modo tras --modo")?;
                 mode = omabot_proto::SendMode::parse(v).ok_or_else(|| {
@@ -2282,23 +2305,56 @@ fn cmd_say(args: &[String]) -> Res<()> {
         return Err("mensaje vacío".into());
     }
 
-    let mut c = Conn::open()?;
-    let channel = resolve_cli_channel(&mut c, &channel)?;
-    let mut attachments = Vec::new();
-    for f in &files {
-        attachments.push(upload(&mut c, f)?.id);
-    }
-    // Suscribirse antes de enviar para no perder el principio de la respuesta.
-    c.request(Request::Subscribe { after_seq: None })?;
-    let reply_id = match c.request(Request::SendMessage {
-        in_reply_to: None,
-        client_id: None,
-        channel,
-        text,
-        attachments,
-        mode,
-        effort: None,
-    })? {
+    let limit = || (!wait).then(|| Instant::now() + SAY_NO_WAIT_LIMIT);
+    let prepare = || -> Res<_> {
+        let mut c = Conn::open_until(limit())?;
+        let channel = resolve_cli_channel(&mut c, &channel)?;
+        let mut attachments = Vec::new();
+        for f in &files {
+            c.deadline = limit();
+            attachments.push(upload(&mut c, f)?.id);
+        }
+        if wait {
+            // Suscribirse antes de enviar para no perder el principio de la respuesta.
+            c.request(Request::Subscribe { after_seq: None })?;
+        }
+        Ok((c, channel, attachments))
+    };
+    // Hasta aquí no ha salido nada: se puede repetir sin miedo a duplicarlo.
+    let (mut c, channel, attachments) = prepare().map_err(|e| {
+        if wait {
+            e
+        } else {
+            format!("el mensaje no se ha enviado: {e}")
+        }
+    })?;
+    c.deadline = limit();
+    let mut lost = false;
+    let sent = c.request_with_reader(
+        Request::SendMessage {
+            in_reply_to: None,
+            client_id: None,
+            channel,
+            text,
+            attachments,
+            mode,
+            effort: None,
+        },
+        |c| c.read().inspect_err(|_| lost = true),
+    );
+    let accepted = match sent {
+        // No se reintenta con un `client_id`: el daemon solo los recuerda en memoria, y si la
+        // conexión se ha perdido lo normal es que se haya reiniciado.
+        Err(e) if lost => {
+            eprintln!(
+                "omabot: no se sabe si el mensaje ha llegado ({e}). Míralo en omaBOT antes de \
+                 repetirlo."
+            );
+            return Ok(SAY_UNCONFIRMED);
+        }
+        other => other?,
+    };
+    let reply_id = match accepted {
         Reply::ContextCompaction { message } => {
             println!(
                 "{}",
@@ -2311,13 +2367,20 @@ fn cmd_say(args: &[String]) -> Res<()> {
                     .collect::<Vec<_>>()
                     .join("\n")
             );
-            return Ok(());
+            return Ok(0);
         }
         Reply::MessageAccepted {
             reply_id,
             delivery: omabot_proto::Delivery::Started,
             ..
-        } => reply_id,
+        } if wait => reply_id,
+        Reply::MessageAccepted {
+            delivery: omabot_proto::Delivery::Started,
+            ..
+        } => {
+            println!("Enviado.");
+            return Ok(0);
+        }
         // Ocupado (#357): la respuesta llegará cuando le toque; no se espera aquí.
         Reply::MessageAccepted {
             delivery: omabot_proto::Delivery::Queued,
@@ -2329,10 +2392,14 @@ fn cmd_say(args: &[String]) -> Res<()> {
             if let Some(note) = note {
                 eprintln!("omabot: {note}");
             }
-            let pos = match c.request(Request::ListQueue {
-                bot_id: Some(bot_id),
-            })? {
-                Reply::Queue { items } => items.iter().position(|q| q.id == reply_id),
+            // Ya está aceptado: no saber la posición no es un error, o quien llama lo repetiría.
+            let queue = wait.then(|| {
+                c.request(Request::ListQueue {
+                    bot_id: Some(bot_id),
+                })
+            });
+            let pos = match queue {
+                Some(Ok(Reply::Queue { items })) => items.iter().position(|q| q.id == reply_id),
                 _ => None,
             };
             match pos {
@@ -2343,7 +2410,7 @@ fn cmd_say(args: &[String]) -> Res<()> {
                 ),
                 None => println!("En cola: el bot está ocupado. Míralo con `omabot cola`"),
             }
-            return Ok(());
+            return Ok(0);
         }
         // Metido en el turno en curso: su respuesta es la de ese turno.
         Reply::MessageAccepted {
@@ -2351,7 +2418,7 @@ fn cmd_say(args: &[String]) -> Res<()> {
             ..
         } => {
             println!("Mensaje incorporado al turno en curso.");
-            return Ok(());
+            return Ok(0);
         }
         Reply::TurnsCancelled { turn_ids } => {
             println!(
@@ -2359,16 +2426,16 @@ fn cmd_say(args: &[String]) -> Res<()> {
                 turn_ids.len(),
                 if turn_ids.len() == 1 { "" } else { "s" }
             );
-            return Ok(());
+            return Ok(0);
         }
         // Era una frase de parar (#358): no se envía, se para.
         Reply::Stopped { stop } => {
             println!("{}", stop.describe());
-            return Ok(());
+            return Ok(0);
         }
         Reply::SchedulerResumed { was_paused } => {
             println!("{}", resumed_text(was_paused));
-            return Ok(());
+            return Ok(0);
         }
         other => return Err(unexpected(&other)),
     };
@@ -2398,7 +2465,7 @@ fn cmd_say(args: &[String]) -> Res<()> {
                     let _ = writeln!(out, "[adjunto: {} ({}, {} bytes)]", a.name, a.mime, a.size);
                 }
                 let _ = out.flush();
-                return Ok(());
+                return Ok(0);
             }
             Event::Error {
                 message,

@@ -63,18 +63,25 @@
   }
 </script>
 
-<h3>Rutinas</h3>
+<div class="head">
+  <h3>Rutinas</h3>
+  <button type="button" class="open" onclick={openRoutines}>Abrir Rutinas</button>
+</div>
 {#if store.connected && !canToggle}<p>Este servicio de omaBOT no permite activar ni desactivar rutinas desde el panel.</p>{/if}
 {#if error}<p role="alert">{error}</p>{/if}
-{#if rows === null}<p>Sin datos de rutinas.</p>
-{:else if !rows.length}<p>No hay rutinas para este bot.</p>
+{#if rows === null}<p class="none">Sin datos de rutinas.</p>
+{:else if !rows.length}
+  <div class="blank">
+    <p>No hay rutinas para este bot.</p>
+    <span>Una rutina le encarga algo a su hora, sin que tengas que pedirlo.</span>
+  </div>
 {:else}
   <ul>
     {#each rows as routine (routine.id)}
       <li>
         <div><strong>{routine.name}</strong><span>{schedule(routine)}</span></div>
         {#if canToggle}
-          <button type="button" role="switch" aria-checked={routine.enabled} aria-label={routine.name}
+          <button type="button" class="switch" role="switch" aria-checked={routine.enabled} aria-label={routine.name}
             disabled={pending !== null} onclick={() => toggle(routine)}>{routine.enabled ? 'Activa' : 'Inactiva'}</button>
         {:else}
           <span>{routine.enabled ? 'Activa' : 'Inactiva'}</span>
@@ -83,14 +90,21 @@
     {/each}
   </ul>
 {/if}
-<button type="button" onclick={openRoutines}>Abrir Rutinas</button>
-
 <style>
   h3, p, ul { margin: 0; }
-  ul { display: grid; gap: 8px; padding: 0; list-style: none; }
-  li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px; border-radius: 8px; background: var(--surface); }
+  .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-block-start: 8px; }
+  h3 { font-family: var(--sans); font-size: 13px; font-weight: 800; color: var(--soft); }
+  .open { min-height: 32px; margin-inline-end: -8px; padding: 0 8px; border: 0; border-radius: 9px; background: transparent; color: var(--blue); font-size: 13px; font-weight: 800; cursor: pointer; transition: background-color var(--t-1); }
+  .open:hover { background: var(--neutral-wash); }
+  ul, .blank { padding: 0 14px; border-radius: var(--r-2); background: var(--surface); box-shadow: var(--lift-1), var(--edge); }
+  ul { list-style: none; }
+  li { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 56px; padding: 8px 0; }
+  li + li { border-block-start: 1px solid var(--line); }
   li div { min-width: 0; overflow-wrap: anywhere; }
-  span { display: block; color: var(--muted); }
-  button { min-width: 44px; min-height: 44px; color: var(--text-strong); background: var(--bg-dark); border: 1px solid var(--line); border-radius: 8px; }
+  strong { color: var(--text-strong); font-weight: 700; }
+  span { display: block; color: var(--muted); font-size: 12.5px; }
+  .none { color: var(--muted); }
+  .blank { padding-block: 14px; }
+  .blank p { color: var(--text-strong); font-weight: 700; }
   button:focus-visible { outline: 2px solid var(--text-strong); outline-offset: -2px; }
 </style>

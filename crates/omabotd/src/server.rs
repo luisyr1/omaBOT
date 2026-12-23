@@ -21,7 +21,9 @@ use std::time::Duration;
 
 use anyhow::Context;
 use omabot_proto::{ClientMessage, ErrorCode, Event, Reply, Request, ServerMessage, to_line};
-use omabot_transport::{Listener, LocalListener, LocalStream, Peer, StaleSocket, Stream};
+use omabot_transport::{
+    Listener, LocalListener, LocalStream, Peer, ProcessHandle, StaleSocket, Stream,
+};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
@@ -32,7 +34,7 @@ use tokio::time::Instant;
 
 use crate::config::Config;
 use crate::hub::{After, Hub, Published, Subscription};
-use crate::peer_process::{PeerProcess, ProcReader, ProcessReader};
+use crate::peer_process::{Capture, PeerProcess, ProcReader, ProcessReader};
 
 /// Eventos que se leen del log de una vez al reenviar a un cliente que se reanuda.
 const REPLAY_CHUNK: usize = 256;
@@ -407,6 +409,13 @@ impl Daemon {
             "comprueba que la carpeta de datos sea escribible y que haya espacio disponible",
         )?;
         tracing::info!(data_dir = %config.data_dir.display(), engine = %config.default_engine, "base de datos lista");
+        let behind = store.clock_behind_ms();
+        if behind > 60_000 {
+            tracing::warn!(
+                minutos = behind / 60_000,
+                "el reloj va por detrás de lo último guardado, o algún mensaje se guardó con una hora adelantada: los nuevos siguen en orden; comprueba la hora del equipo"
+            );
+        }
         #[cfg(target_os = "linux")]
         let writer_lock = Some(Arc::clone(&profile_lock));
         #[cfg(not(target_os = "linux"))]
@@ -512,6 +521,8 @@ impl Daemon {
         let worktree_prune = self.hub.spawn_worktree_prune();
         // Aviso de poco disco en la bandeja (#388).
         let disk_watch = self.hub.spawn_disk_watch();
+        // Copia diaria de la base (#1650).
+        let backup_watch = self.hub.spawn_backup_watch();
         // Rutinas: horario, sucesos y esperas (#145, #146, #147).
         let routines = self.hub.spawn_routine_scheduler();
         // Rondas de los bots: miran por su cuenta y proponen (#219).
@@ -586,6 +597,9 @@ impl Daemon {
                     if let Some(disk) = &disk_watch {
                         disk.abort();
                     }
+                    if let Some(backup) = &backup_watch {
+                        backup.abort();
+                    }
                     routines.abort();
                     rounds.abort();
                     memory_tidy.abort();
@@ -606,9 +620,10 @@ impl Daemon {
                         None => std::future::pending().await,
                     }
                 }, if drain.is_some() => break,
-                // Sin ningún `await` hasta tener la identidad del par (ADR 0007).
+                // Sin ningún `await` hasta tener la identidad del par (ADR 0007), o hasta haberla
+                // pedido fuera si el servicio no la puede leer.
                 accepted = self.listener.0.accept() => {
-                    if let Some((stream, peer, process)) = admit(accepted, self.allowed_uid) {
+                    if let Some((stream, peer, process)) = admit(accepted, self.allowed_uid, PeerProcess::from_peer) {
                         let hub = self.hub.clone();
                         conns.spawn(async move {
                             if let Err(e) = handle_conn(hub, stream.into_split(), peer, process, ProcReader).await {
@@ -618,7 +633,7 @@ impl Daemon {
                     }
                 }
                 accepted = self.tools_listener.0.accept() => {
-                    if let Some((stream, peer, process)) = admit(accepted, self.allowed_uid) {
+                    if let Some((stream, peer, process)) = admit(accepted, self.allowed_uid, PeerProcess::from_peer_inside) {
                         let hub = self.hub.clone();
                         conns.spawn(async move {
                             if let Err(e) = handle_tools_conn(hub, stream, peer, process).await {
@@ -708,7 +723,8 @@ fn start_config_read(
 fn admit(
     accepted: std::io::Result<Stream>,
     allowed_uid: u32,
-) -> Option<(Stream, Peer, Option<PeerProcess>)> {
+    identify: impl FnOnce(Option<i32>, Option<ProcessHandle>) -> Capture,
+) -> Option<(Stream, Peer, Capture)> {
     let stream = match accepted {
         Ok(stream) => stream,
         Err(e) => {
@@ -724,7 +740,7 @@ fn admit(
         }
     };
     tracing::debug!(uid = peer.uid, pid = ?peer.pid, "conexión aceptada");
-    let process = PeerProcess::from_peer(peer.pid, peer.process.take());
+    let process = identify(peer.pid, peer.process.take());
     Some((stream, peer, process))
 }
 
@@ -925,7 +941,6 @@ fn authorize_update(
     }
     let verified = hub
         .client_process(conn_id)
-        .ok_or(Denial::Unreadable)
         .and_then(|process| process.verify(reader));
     if let Err(reason) = verified
         && reason != Denial::WritableExecutable
@@ -946,13 +961,52 @@ fn update_line(hub: &Hub, conn_id: u64, reader: &impl ProcessReader, msg: Update
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagerMessage {
+    id: u64,
+    req: omabot_proto::vault::ManagerRequest,
+}
+
+struct PrivateClient<'a, R> {
+    hub: &'a Hub,
+    id: u64,
+    reader: &'a R,
+    selector: crate::password_manager::Selector,
+}
+
+impl<R: ProcessReader> PrivateClient<'_, R> {
+    /// `seen`, de [`Hub::observe_client`] para esta misma petición.
+    fn desktop(&self, seen: &impl ProcessReader) -> bool {
+        if !cfg!(target_os = "linux") {
+            return false;
+        }
+        if self
+            .hub
+            .client_info(self.id)
+            .is_none_or(|c| c.client != "omabot-desktop")
+        {
+            return false;
+        }
+        let Ok(peer) = self.hub.client_process(self.id) else {
+            return false;
+        };
+        let Ok(daemon) = std::env::current_exe() else {
+            return false;
+        };
+        // Mismo conjunto de binarios, también para instalaciones locales del usuario.
+        peer.image.exe == daemon.with_file_name("omabot-desktop")
+            && authorize_update(self.hub, self.id, seen).is_ok()
+    }
+}
+
 /// Siguiente petición válida de la conexión; `None` si el cliente ha terminado o hay que
 /// cerrarla. Lo que no se entiende se contesta con `bad_request` y se sigue leyendo.
-async fn read_message(
+async fn read_message<R: ProcessReader + Sync>(
     reader: &mut (impl AsyncBufRead + Unpin),
     max_line: usize,
     out: &crate::tools::ReplySender,
-    update: Option<&(dyn Fn(UpdateMessage) -> String + Sync)>,
+    mut private: Option<&mut PrivateClient<'_, R>>,
 ) -> std::io::Result<Option<ClientMessage>> {
     let mut buf = Vec::new();
     loop {
@@ -985,10 +1039,38 @@ async fn read_message(
         match serde_json::from_str(text) {
             Ok(msg) => return Ok(Some(msg)),
             Err(e) => {
-                if let Some(update) = update
+                if let Some(client) = private.as_deref_mut()
+                    && let Ok(msg) = serde_json::from_str::<ManagerMessage>(text)
+                {
+                    let seen = client.hub.observe_client(client.id, client.reader).await;
+                    let line = if client.desktop(&seen) {
+                        let Some(reply) =
+                            client.selector.handle(client.hub, msg.req, reader).await?
+                        else {
+                            return Ok(None);
+                        };
+                        to_line(&serde_json::json!({"kind":"reply","id":msg.id,"reply":reply}))
+                    } else {
+                        error_line(
+                            msg.id,
+                            ErrorCode::Forbidden,
+                            "se requiere la aplicación de escritorio",
+                        )
+                    };
+                    if out.send(line).await.is_err() {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                if let Some(client) = private.as_deref()
                     && let Ok(msg) = serde_json::from_str::<UpdateMessage>(text)
                 {
-                    if out.send(update(msg)).await.is_err() {
+                    let seen = client.hub.observe_client(client.id, client.reader).await;
+                    if out
+                        .send(update_line(client.hub, client.id, &seen, msg))
+                        .await
+                        .is_err()
+                    {
                         return Ok(None);
                     }
                     continue;
@@ -1015,7 +1097,7 @@ async fn handle_tools_conn(
     hub: Arc<Hub>,
     stream: Stream,
     peer: Peer,
-    process: Option<PeerProcess>,
+    process: Capture,
 ) -> anyhow::Result<()> {
     // En `list_clients` sale como el puente: lo dice el socket, no un `hello`.
     let conn = hub.connect_client(peer.pid, process);
@@ -1027,7 +1109,9 @@ async fn handle_tools_conn(
     let (progress_tx, progress_rx) = watch::channel(Instant::now());
     connection_tasks.spawn(write_replies(write_half, out_rx, progress_tx));
 
-    while let Some(msg) = read_message(&mut reader, hub.max_line(), &out_tx, None).await? {
+    while let Some(msg) =
+        read_message::<ProcReader>(&mut reader, hub.max_line(), &out_tx, None).await?
+    {
         if crate::tools::is_tool_request(&msg.req) {
             crate::tools::spawn_request(hub.clone(), msg, out_tx.clone());
             continue;
@@ -1061,7 +1145,7 @@ async fn handle_conn(
         impl AsyncWrite + Unpin + Send + 'static,
     ),
     peer: Peer,
-    process: Option<PeerProcess>,
+    process: impl Into<Capture>,
     process_reader: impl ProcessReader + Sync,
 ) -> anyhow::Result<()> {
     // Alta en `list_clients` mientras dure la conexión (se da de baja al salir).
@@ -1080,9 +1164,15 @@ async fn handle_conn(
     let max_line = hub.max_line();
     let mut ci_forwarders = tokio::task::JoinSet::new();
     let mut forwarder: Option<tokio::task::AbortHandle> = None;
-    let update = |msg| update_line(&hub, conn.conn_id, &process_reader, msg);
+    let mut private = PrivateClient {
+        hub: &hub,
+        id: conn.conn_id,
+        reader: &process_reader,
+        selector: Default::default(),
+    };
     let result = loop {
-        let Some(msg) = read_message(&mut reader, max_line, &out_tx, Some(&update)).await? else {
+        let Some(msg) = read_message(&mut reader, max_line, &out_tx, Some(&mut private)).await?
+        else {
             break Ok(());
         };
         if crate::tools::is_tool_request(&msg.req) {
@@ -1103,25 +1193,29 @@ async fn handle_conn(
         }
         // Quitar algo de la bandeja también es cosa de la persona (#537).
         if let Request::DismissAttention { key } = &msg.req {
-            let reply = hub.dismiss_attention_from(conn.conn_id, key);
+            let seen = hub.observe_client(conn.conn_id, &process_reader).await;
+            let reply = hub.dismiss_attention_from(conn.conn_id, key, &seen);
             let line = to_line(&ServerMessage::Reply { id: msg.id, reply });
             let _ = out_tx.send(line).await;
             continue;
         }
         if matches!(&msg.req, Request::ClearAttention) {
-            let reply = hub.clear_attention_from(conn.conn_id);
+            let seen = hub.observe_client(conn.conn_id, &process_reader).await;
+            let reply = hub.clear_attention_from(conn.conn_id, &seen);
             let line = to_line(&ServerMessage::Reply { id: msg.id, reply });
             let _ = out_tx.send(line).await;
             continue;
         }
         if let Request::RestoreAttention { keys } = &msg.req {
-            let reply = hub.restore_attention_from(conn.conn_id, keys);
+            let seen = hub.observe_client(conn.conn_id, &process_reader).await;
+            let reply = hub.restore_attention_from(conn.conn_id, keys, &seen);
             let line = to_line(&ServerMessage::Reply { id: msg.id, reply });
             let _ = out_tx.send(line).await;
             continue;
         }
         if let Request::DismissOnboarding { bot_id } = &msg.req {
-            let reply = hub.dismiss_onboarding_from(conn.conn_id, *bot_id, &process_reader);
+            let seen = hub.observe_client(conn.conn_id, &process_reader).await;
+            let reply = hub.dismiss_onboarding_from(conn.conn_id, *bot_id, &seen);
             let line = to_line(&ServerMessage::Reply { id: msg.id, reply });
             let _ = out_tx.send(line).await;
             continue;
@@ -1159,10 +1253,14 @@ async fn handle_conn(
             continue;
         }
         let (mut reply, after) = hub.handle(msg.req).await;
-        if let Reply::Hello { capabilities, .. } = &mut reply
-            && authorize_update(&hub, conn.conn_id, &process_reader).is_ok()
-        {
-            capabilities.push(omabot_proto::update::UPDATE_CAPABILITY.into());
+        if let Reply::Hello { capabilities, .. } = &mut reply {
+            let seen = hub.observe_client(conn.conn_id, &process_reader).await;
+            if authorize_update(&hub, conn.conn_id, &seen).is_ok() {
+                capabilities.push(omabot_proto::update::UPDATE_CAPABILITY.into());
+                if private.desktop(&seen) {
+                    capabilities.push(omabot_proto::vault::MANAGER_CAPABILITY.into());
+                }
+            }
         }
         let fatal = is_hello && matches!(reply, Reply::Error { .. });
         if is_hello {
@@ -1857,8 +1955,25 @@ mod tests {
                     .await,
                     Reply::Hello { capabilities, .. }
                         if capabilities.iter().any(|c| c == omabot_proto::update::UPDATE_CAPABILITY) == allowed
+                            && !capabilities.iter().any(|c| c == omabot_proto::vault::MANAGER_CAPABILITY)
                 ));
             }
+            // Un hello de escritorio tampoco basta si la imagen no es la instalada.
+            id += 1;
+            let list = serde_json::json!({"id":id, "req":{"type":"manager_list"}});
+            writer.write_all(to_line(&list).as_bytes()).await.unwrap();
+            let mut denied = String::new();
+            client.read_line(&mut denied).await.unwrap();
+            assert!(matches!(
+                serde_json::from_str::<ServerMessage>(&denied).unwrap(),
+                ServerMessage::Reply {
+                    reply: Reply::Error {
+                        code: ErrorCode::Forbidden,
+                        ..
+                    },
+                    ..
+                }
+            ));
             // Sin operación, solo una consulta autorizada llega a comprobar el UUID.
             id += 1;
             let query = serde_json::json!({"id": id, "req": omabot_proto::update::UpdateRequest {
@@ -1915,6 +2030,224 @@ mod tests {
                 .unwrap()
                 .unwrap();
         }
+    }
+
+    /// Desde el servicio: lo que se pide antes de saber quién es espera, y si no se llega a
+    /// saber, se niega. La conexión sigue atendiendo lo demás.
+    #[tokio::test]
+    async fn requests_wait_for_the_identity_asked_outside() {
+        use crate::peer_process::fixture::{FakeOutside, FakeProcess};
+        for answered in [true, false] {
+            let hub =
+                Hub::for_tests_owned_with(omabot_store::Store::open_in_memory().unwrap(), |_| {});
+            let inside = || FakeProcess {
+                image: None,
+                ..FakeProcess::app()
+            };
+            let outside = FakeOutside::new(FakeProcess::app());
+            outside.hang();
+            let capture = PeerProcess::capture_fake_outside(41, &inside(), Some(outside.clone()));
+            let peer = Peer {
+                uid: 1000,
+                pid: Some(41),
+                process: None,
+            };
+            let (client, server) = tokio::io::duplex(65536);
+            let serving = tokio::spawn(handle_conn(
+                hub.clone(),
+                tokio::io::split(server),
+                peer,
+                capture,
+                inside(),
+            ));
+            let (read_half, mut writer) = tokio::io::split(client);
+            let mut client = BufReader::new(read_half);
+            let hello = to_line(&serde_json::json!({"id":1,"req":{"type":"hello",
+                "protocol_version": omabot_proto::PROTOCOL_VERSION, "client":"omabot-cli"}}));
+            writer.write_all(hello.as_bytes()).await.unwrap();
+            let mut line = String::new();
+            let early =
+                tokio::time::timeout(Duration::from_millis(100), client.read_line(&mut line)).await;
+            assert!(early.is_err(), "contestado sin identidad: {line}");
+            assert_eq!(hub.list_clients()[0].process_executable, None);
+            if answered {
+                outside.release();
+            } else {
+                outside.silence();
+                outside.drop_waiting();
+            }
+            client.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                line.contains(omabot_proto::update::UPDATE_CAPABILITY),
+                answered,
+                "{line}"
+            );
+            let mut id = 1;
+            let bot_id = uuid::Uuid::now_v7();
+            let request = Request::DismissOnboarding { bot_id };
+            let reply = socket_request(&mut client, &mut writer, &mut id, request).await;
+            let denied = matches!(&reply, Reply::Error { code: ErrorCode::Forbidden, message, .. }
+                if message.contains("omabot doctor"));
+            assert_eq!(denied, !answered, "{reply:?}");
+            assert_eq!(hub.list_clients()[0].process_executable.is_some(), answered);
+            let reply = socket_request(&mut client, &mut writer, &mut id, Request::Status).await;
+            assert!(matches!(reply, Reply::Status { .. }));
+            drop((writer, client));
+            serving.await.unwrap().unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn manager_list_is_private_to_the_installed_desktop() {
+        let hub = Hub::for_tests_owned_with(omabot_store::Store::open_in_memory().unwrap(), |_| {});
+        let mut reader = crate::peer_process::fixture::FakeProcess::app();
+        reader.image.as_mut().unwrap().exe = std::env::current_exe()
+            .unwrap()
+            .with_file_name("omabot-desktop");
+        let conn = hub.connect_client(Some(41), PeerProcess::capture_fake(41, &reader));
+        let client = PrivateClient {
+            hub: &hub,
+            id: conn.conn_id,
+            reader: &reader,
+            selector: Default::default(),
+        };
+        hub.identify_client(conn.conn_id, crate::hub::merge::MCP_CLIENT, None);
+        assert!(!client.desktop(&reader));
+        hub.identify_client(conn.conn_id, "omabot-desktop", None);
+        assert!(client.desktop(&reader));
+        let raw = r#"{"id":7,"req":{"type":"manager_list"}}"#;
+        assert!(serde_json::from_str::<ClientMessage>(raw).is_err());
+        let (mut input, mut writer, serving) = manager_socket(&hub).await;
+        writer
+            .write_all(format!("{raw}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        input.read_line(&mut line).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+            serde_json::json!({"kind":"reply","id":7,"reply":{"state":"links","links":[]}})
+        );
+        writer.shutdown().await.unwrap();
+        serving.await.unwrap().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn manager_socket(
+        hub: &Arc<Hub>,
+    ) -> (
+        BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+    ) {
+        let mut reader = crate::peer_process::fixture::FakeProcess::app();
+        reader.image.as_mut().unwrap().exe = std::env::current_exe()
+            .unwrap()
+            .with_file_name("omabot-desktop");
+        let (socket, server) = tokio::io::duplex(65536);
+        let peer = Peer {
+            uid: 1000,
+            pid: Some(41),
+            process: None,
+        };
+        let serving = tokio::spawn(handle_conn(
+            hub.clone(),
+            tokio::io::split(server),
+            peer,
+            PeerProcess::capture_fake(41, &reader),
+            reader,
+        ));
+        let (input, mut writer) = tokio::io::split(socket);
+        let mut input = BufReader::new(input);
+        let mut id = 0;
+        let hello = socket_request(
+            &mut input,
+            &mut writer,
+            &mut id,
+            Request::Hello {
+                protocol_version: omabot_proto::PROTOCOL_VERSION,
+                client: "omabot-desktop".into(),
+                client_version: None,
+            },
+        )
+        .await;
+        assert!(matches!(hello, Reply::Hello { capabilities, .. }
+            if capabilities.iter().any(|c| c == omabot_proto::vault::MANAGER_CAPABILITY)));
+        (input, writer, serving)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn manager_select_busy_and_cancel_over_socket() {
+        use serde_json::json;
+        use std::{fs, os::unix::fs::PermissionsExt};
+        async fn state(input: &mut (impl AsyncBufRead + Unpin), id: u64, expected: &str) {
+            let mut line = String::new();
+            input.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+                json!({"kind":"reply","id":id,"reply":{"state":expected}})
+            );
+        }
+        let hub = Hub::for_tests_with(|_| {});
+        let op = hub.fake_op_path();
+        let pidfile = op.with_extension("pid");
+        fs::write(
+            &op,
+            r#"#!/bin/sh
+echo "contenido_descartado"
+echo "$$" >> "$0.pid"
+exec /usr/bin/sleep 30
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&op, fs::Permissions::from_mode(0o700)).unwrap();
+        let select =
+            to_line(&json!({"id":2,"req":{"type":"manager_select","site":"portal.example"}}));
+        let cancel = to_line(&json!({"id":3,"req":{"type":"manager_cancel"}}));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut first, mut a, server_a) = manager_socket(&hub).await;
+            let (mut second, mut b, server_b) = manager_socket(&hub).await;
+            a.write_all(select.as_bytes()).await.unwrap();
+            let pid = loop {
+                if let Some(pid) = fs::read_to_string(&pidfile)
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                {
+                    break pid;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            b.write_all(select.as_bytes()).await.unwrap();
+            state(&mut second, 2, "busy").await;
+            assert_eq!(fs::read_to_string(&pidfile).unwrap().lines().count(), 1);
+            a.write_all(cancel.as_bytes()).await.unwrap();
+            state(&mut first, 2, "cancelled").await;
+            state(&mut first, 3, "cancelled").await;
+            // Un proceso zombi ya terminó aunque siga pendiente de recogida.
+            while let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+                if stat.contains(") Z ") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(hub.manager_lock.try_lock().is_ok());
+            assert!(
+                hub.db(omabot_store::Store::password_manager_links)
+                    .unwrap()
+                    .is_empty()
+            );
+            fs::remove_file(&op).unwrap();
+            b.write_all(select.as_bytes()).await.unwrap();
+            state(&mut second, 2, "not_installed").await;
+            a.shutdown().await.unwrap();
+            b.shutdown().await.unwrap();
+            server_a.await.unwrap().unwrap();
+            server_b.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -2477,6 +2810,9 @@ mod tests {
     #[test]
     fn a_peer_without_its_process_handle_has_no_process() {
         let me = Some(std::process::id() as i32);
-        assert!(PeerProcess::from_peer(me, None).is_none());
+        assert!(matches!(
+            PeerProcess::from_peer(me, None),
+            Capture::Failed(_)
+        ));
     }
 }

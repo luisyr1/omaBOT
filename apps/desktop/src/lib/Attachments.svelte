@@ -1,25 +1,28 @@
 <script lang="ts">
   // Adjuntos de un mensaje del historial: las imágenes como miniaturas (se piden a omabotd)
   // y el resto como fichas con nombre y tamaño. Una miniatura se amplía al pulsarla.
-  import { SvelteSet } from 'svelte/reactivity';
+  import { SvelteMap } from 'svelte/reactivity';
   import { api } from './api';
+  import { language, t } from './i18n';
   import { humanSize, store } from './store.svelte';
   import type { Attachment } from './types';
 
   let { items, mine = false, botId }: { items: Attachment[]; mine?: boolean; botId?: string } = $props();
   let zoom = $state<Attachment | null>(null);
-  const failedIds = new SvelteSet<string>();
+  /** Por qué no se abrió cada archivo. */
+  const failures = new SvelteMap<string, string>();
   const attempts = new Map<string, number>();
 
   async function openFile(id: string) {
-    if (!botId) return;
     const attempt = (attempts.get(id) ?? 0) + 1;
     attempts.set(id, attempt);
-    failedIds.delete(id);
+    failures.delete(id);
     try {
-      await api.openBotLibraryFile(botId, { source: 'attachment', id });
-    } catch {
-      if (attempt === attempts.get(id)) failedIds.add(id);
+      if (botId) await api.openBotLibraryFile(botId, { source: 'attachment', id });
+      else await api.openAttachment(id);
+    } catch (error) {
+      const reason = (error instanceof Error ? error.message : `${error ?? ''}`).replace(/\.$/, '');
+      if (attempt === attempts.get(id)) failures.set(id, reason || t('attachment.noReason', {}, $language));
     }
   }
 
@@ -66,18 +69,14 @@
           <span class="loading" aria-label="cargando"></span>
         {/if}
       </button>
-    {:else if botId}
-      <button type="button" class="file open" title="Abrir {a.name} en el sistema"
+    {:else}
+      <button type="button" class="file open" title={t('attachment.open', { name: a.name }, $language)}
         onclick={() => openFile(a.id)}>
         {@render caption(a)}
       </button>
-      {#if failedIds.has(a.id)}
-        <span class="error" role="alert">No se pudo abrir «{a.name}». Pulsa el archivo para volver a intentarlo.</span>
+      {#if failures.has(a.id)}
+        <span class="error" role="alert">{t('attachment.failed', { name: a.name, reason: failures.get(a.id) ?? '' }, $language)}</span>
       {/if}
-    {:else}
-      <span class="file" title="{a.name} · {a.mime}">
-        {@render caption(a)}
-      </span>
     {/if}
   {/each}
 </div>
@@ -105,8 +104,8 @@
   }
   .thumb {
     padding: 0;
-    border: 2px solid var(--line);
-    border-radius: 14px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-3);
     overflow: hidden;
     background: var(--bg-dark);
     cursor: zoom-in;
@@ -115,14 +114,19 @@
     display: flex;
     align-items: center;
     justify-content: center;
+    transition: border-color var(--t-1), transform var(--t-2) var(--ease-spring);
+  }
+  .thumb:active {
+    transform: scale(0.98);
   }
   .thumb:hover {
-    border-color: var(--blue);
+    border-color: var(--control-line);
   }
   .thumb img {
     width: 100%;
     height: 100%;
     object-fit: cover;
+    animation: show var(--t-2) var(--ease-out);
   }
   .loading {
     width: 22px;
@@ -130,29 +134,37 @@
     border-radius: 50%;
     border: 3px solid var(--line);
     border-top-color: var(--blue);
-    animation: spin 0.9s linear infinite;
+    animation: spin 0.9s steps(12) infinite;
   }
   @keyframes spin {
     to {
       transform: rotate(360deg);
     }
   }
+  @keyframes show {
+    from { opacity: 0; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .thumb img, .loading, .zoom[open], .zoom[open] img { animation: none; }
+  }
   .file {
     display: inline-flex;
     align-items: center;
     gap: 10px;
     padding: 8px 14px 8px 8px;
-    border-radius: 14px;
+    border-radius: var(--r-2);
     background: var(--surface-2);
-    border: 2px solid var(--line);
-    max-width: 280px;
+    border: 1px solid var(--line);
+    max-width: min(320px, 100%);
+    transition: border-color var(--t-1), background var(--t-1);
   }
   .open {
     cursor: pointer;
     text-align: left;
   }
   .open:hover {
-    border-color: var(--blue);
+    border-color: var(--control-line);
+    background: var(--surface);
   }
   .error {
     flex-basis: 100%;
@@ -163,7 +175,7 @@
     flex: none;
     width: 38px;
     height: 38px;
-    border-radius: 10px;
+    border-radius: var(--r-1);
     background: var(--bg-dark);
     color: var(--cyan);
     font-family: var(--mono);
@@ -205,6 +217,7 @@
     justify-content: center;
     gap: 12px;
     padding: 32px;
+    animation: show var(--t-2) var(--ease-out);
   }
   /* Conserva el cierre al pulsar la imagen o el fondo. */
   .zoom button::after {
@@ -217,8 +230,12 @@
     max-width: 100%;
     min-height: 0;
     object-fit: contain;
-    border-radius: 12px;
-    box-shadow: 0 12px 40px var(--shadow-deep);
+    border-radius: var(--r-2);
+    box-shadow: var(--lift-3);
+    animation: grow var(--t-3) var(--ease-out);
+  }
+  @keyframes grow {
+    from { transform: scale(0.94); }
   }
   .caption {
     overflow-wrap: anywhere;

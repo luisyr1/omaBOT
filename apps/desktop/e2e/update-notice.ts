@@ -106,6 +106,13 @@ export async function checkUpdateNotice(target: HTMLElement) {
     response = { state: 'checked', result: available };
     await notice.check();
     await verify('solo información', 'Hay una actualización');
+    if (target.innerText.includes('instalador completo')) throw new Error('Explica un bloqueo que no consta');
+    for (const [blocked, why] of [['no_service', 'no tiene instalado el servicio'], ['incomplete_service', 'se añadió a mano']] as const) {
+      response = { state: 'checked', result: { ...available, blocked } };
+      await notice.check();
+      await verify('instalación sin actualización: ' + blocked, why);
+      if (!target.innerText.includes('instalador completo')) throw new Error('No dice cómo seguir');
+    }
     void notice.install();
     if (requests.length) throw new Error('Se instaló sin permiso');
     response = { state: 'checked', result: offer };

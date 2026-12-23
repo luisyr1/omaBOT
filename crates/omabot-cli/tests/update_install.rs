@@ -129,6 +129,8 @@ esac
     let (stop, _) = tail.split_once("\n  }").unwrap();
     let (_, tail) = script.split_once("  rollback_install() {").unwrap();
     let (rollback, _) = tail.split_once("\n  trap finish_install EXIT").unwrap();
+    let (_, tail) = script.split_once("  forget_old_unit() {").unwrap();
+    let (forget, _) = tail.split_once("\n  }").unwrap();
     let (_, tail) = script.split_once("cli_package=0\n").unwrap();
     let (options, _) = tail.split_once("\nfi\n").unwrap();
     executable(
@@ -187,6 +189,8 @@ stop_service
 if [[ $(/bin/cat "$HOME/case") == failure ]]; then
     # La trampa y la reversión son las del instalador. Solo se simulan
     # los cerrojos, el registro y las operaciones del servicio.
+    forget_old_unit() {FORGET_BODY
+    }
     rollback_install() {ROLLBACK_BODY
     phase="arrancar omaBOT" operation_dir=$HOME/previous old_version=0.3.0
     build=0 migration_backup=
@@ -196,6 +200,9 @@ if [[ $(/bin/cat "$HOME/case") == failure ]]; then
     declare -A attempted previous published
     publication_identity() { /bin/stat -c '%d:%i' "$1"; }
     unit=packaging/systemd/omabotd.service
+    # Una carpeta no se deja borrar: la copia que sobra no puede impedir la vuelta atrás.
+    old_unit=$HOME/sobra new_unit=
+    /bin/mkdir "$old_unit"
     unit_after=$(publication_identity "$unit")
     ln() { /bin/ln "$@"; }
     mv() { /bin/mv "$@"; }
@@ -237,6 +244,7 @@ esac
         .replace("CLI_OPTIONS", options)
         .replace("STOP_BODY", stop)
         .replace("ROLLBACK_BODY", rollback)
+        .replace("FORGET_BODY", forget)
         .replace("AUTHORIZE_BODY", authorize),
     );
     tmp

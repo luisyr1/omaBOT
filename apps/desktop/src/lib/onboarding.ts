@@ -193,9 +193,9 @@ export function asksForKey(engine: EngineEntry) {
   return engine.needs_api_key && !engine.has_api_key;
 }
 
-export function coordinatorEngine(bot: Bot, engine: string, mascot?: MascotLook, model?: string | null): BotSpec {
+export function coordinatorEngine(bot: Bot, engine: string, mascot?: MascotLook, model?: string | null, name = bot.name): BotSpec {
   return {
-    name: bot.name, template: bot.template, is_front: !!bot.is_front,
+    name, template: bot.template, is_front: !!bot.is_front,
     engine, model: model === null ? undefined : model ?? bot.model, workdir: bot.workdir, capabilities: bot.capabilities ?? [],
     mascot, keep_mascot: !mascot,
   };
@@ -216,13 +216,27 @@ interface GuideContext {
   forgeFromConfig?: boolean;
 }
 
-function readGuide(botId: string): GuideContext & { engine?: string; access?: string; progress?: GuideProgress } {
+/** La IA y el modelo de un bot, para saber si han cambiado. */
+export interface EngineSetup {
+  engine: string;
+  model: string;
+}
+
+export const engineSetup = (bot: Pick<Bot, 'engine' | 'model'>): EngineSetup => ({ engine: bot.engine, model: bot.model ?? '' });
+
+export function sameSetup(a: EngineSetup, b: EngineSetup): boolean {
+  return a.engine === b.engine && a.model === b.model;
+}
+
+function readGuide(botId: string): GuideContext & { engine?: string; unsaved?: EngineSetup; access?: string; progress?: GuideProgress } {
   try {
     const data = JSON.parse(localStorage.getItem(key(botId)) ?? '{}');
     if (!data || typeof data !== 'object') return {};
     return {
       ...(typeof data.engine === 'string' ? { engine: data.engine } : {}),
       ...(typeof data.access === 'string' ? { access: data.access } : {}),
+      ...(typeof data.unsaved?.engine === 'string' && typeof data.unsaved.model === 'string'
+        ? { unsaved: { engine: data.unsaved.engine, model: data.unsaved.model } } : {}),
       ...(data.review === true ? { review: true } : {}),
       ...(data.progress === 'forge' && data.forgeFromConfig === true ? { forgeFromConfig: true } : {}),
       ...(['engine', 'team', 'forge', 'complete'].includes(data.progress) ? { progress: data.progress } : {}),
@@ -236,9 +250,15 @@ export function guideEngine(botId: string): string | undefined {
   return readGuide(botId).engine;
 }
 
-export function saveGuideEngine(botId: string, engine: string) {
+/** Si se eligió una IA en la guía y aún no está en el bot, lo que el bot tenía al elegirla. */
+export function guideEngineUnsaved(botId: string): EngineSetup | undefined {
+  return readGuide(botId).unsaved;
+}
+
+/** `before`: lo que el bot tenía al elegir. Si luego cambia en sus ajustes, la elección ya no vale. */
+export function saveGuideEngine(botId: string, engine: string, before?: EngineSetup) {
   try {
-    localStorage.setItem(key(botId), JSON.stringify({ ...readGuide(botId), engine, progress: 'engine' }));
+    localStorage.setItem(key(botId), JSON.stringify({ ...readGuide(botId), engine, unsaved: before, progress: 'engine' }));
   } catch {
     // El almacenamiento local puede estar desactivado; la app sigue funcionando.
   }
@@ -258,9 +278,9 @@ export function saveGuideAccess(botId: string, engine: string) {
 }
 
 /** Texto del paso 2 cuando la IA elegida no necesita clave. */
-export function accessReadyText(engine: EngineEntry): string {
+export function accessReadyText(engine: EngineEntry, who = 'tu asistente'): string {
   if (engine.personal_session_only && engine.status.state === 'ready') {
-    return `Tu sesión personal de ${engine.display_name} está activa. El acceso de Coordi aún no se ha comprobado.`;
+    return `Tu sesión personal de ${engine.display_name} está activa. El acceso de ${who} aún no se ha comprobado.`;
   }
   return installedWithoutSessionCheck(engine)
     ? `${engine.display_name} está instalado. omaBOT no puede confirmar la sesión; si falla, inicia sesión y vuelve a probar.`
@@ -283,9 +303,11 @@ export function guideInSettings(botId: string): boolean {
 
 export function saveGuideProgress(botId: string, progress: GuideProgress, { review, forgeFromConfig }: GuideContext = {}) {
   try {
-    const { engine, access } = readGuide(botId);
+    const { engine, access, unsaved } = readGuide(botId);
     localStorage.setItem(key(botId), JSON.stringify({
       engine, access, progress,
+      // Al equipo o al final se llega con el bot ya guardado.
+      ...(unsaved && (progress === 'engine' || progress === 'forge') ? { unsaved } : {}),
       ...((progress === 'team' || progress === 'forge') && review ? { review: true } : {}),
       ...(progress === 'forge' && forgeFromConfig ? { forgeFromConfig: true } : {}),
     }));

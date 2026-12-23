@@ -29,7 +29,7 @@ use tokio::sync::{Notify, broadcast};
 
 use super::merge::{MCP_CLIENT, valid_sha};
 use super::{Failure, Hub, bad, lock, not_found, store_failure};
-use crate::peer_process::{Denial, ProcReader, ProcessReader};
+use crate::peer_process::{Denial, ProcessReader};
 use crate::redact;
 
 /// Cuánto se espera tras un cambio antes de recalcular (agrupa ráfagas de eventos).
@@ -42,6 +42,9 @@ fn live_work(d: &Dispatch, bot: BotId) -> bool {
 
 /// Origen de las preguntas de aprobación que no llevan `approval` (lo sabe quien pregunta).
 pub(crate) const SOURCE_WORKTREE_SETUP: &str = "worktree_setup";
+
+/// Origen del aviso de un bot parado en una tarea.
+pub(crate) const SOURCE_TASK_STOPPED: &str = "task_stopped";
 
 /// Fuente de elementos de la bandeja que no conoce el núcleo (un complemento, la fusión con
 /// aprobación de #68…). Se llama con el store libre; no debe bloquear.
@@ -307,7 +310,13 @@ impl Hub {
         ) = self.dbx(|s| {
             Ok((
                 s.list_questions(true)?,
-                s.list_tasks(None, None)?,
+                // Las fallidas, solo mientras salen en la bandeja. Las cerradas, nunca.
+                s.tasks_in_or_since(
+                    None,
+                    super::review::reviewable,
+                    |state| state == TaskState::Failed,
+                    now - FAILED_TASK_WINDOW_MS,
+                )?,
                 s.list_profile_proposals(true)?,
                 s.list_bot_proposals(true, None)?,
                 s.list_routine_proposals(true)?,
@@ -470,6 +479,40 @@ impl Hub {
                         summary.and_then(|text| detail(self, &text, MAX_ATTENTION_DETAIL_CHARS));
                 }
             }
+            items.push(item);
+        }
+
+        // Bots que terminaron un turno sin entregar, preguntar ni dejar nada en marcha (#1643).
+        for s in self.stopped_tasks(now, super::turn_root::STOPPED_NOTICE_MS) {
+            let mut item = AttentionItem::new(
+                format!("blocked:{}:{}", s.task.id, s.stop_ms),
+                AttentionKind::Blocked,
+                one_line(
+                    self,
+                    &format!("{} se ha parado en «{}»", bot_name(&s.bot_id), s.task.title),
+                    MAX_ATTENTION_TITLE_CHARS,
+                ),
+                s.since_ms,
+            );
+            item.source = SOURCE_TASK_STOPPED.into();
+            let said = s
+                .said
+                .map(|text| format!("\n\nLo último que dijo: {text}"))
+                .unwrap_or_default();
+            item.detail = detail(
+                self,
+                &format!(
+                    "Terminó su turno sin entregar la tarea, sin preguntar y sin dejar nada en \
+                     marcha. Escríbele para que siga.{said}"
+                ),
+                MAX_ATTENTION_DETAIL_CHARS,
+            );
+            item.bot_id = Some(s.bot_id);
+            item.channel_id = bot_channel.get(&s.bot_id).copied().flatten();
+            item.task_id = Some(s.task.id);
+            item.ref_id = Some(s.bot_id.to_string());
+            item.repo = s.task.repo.clone();
+            item.pr_number = s.task.pr_number;
             items.push(item);
         }
 
@@ -743,6 +786,7 @@ impl Hub {
             items.push(item);
         }
 
+        items.extend(self.backup_attention_item(now));
         items.extend(self.gateway_attention_items(now));
 
         let providers = lock(&self.attention.providers).clone();
@@ -778,16 +822,26 @@ impl Hub {
     }
 
     /// La atadura del par no demuestra presencia humana ni abre un diálogo.
-    pub(crate) fn dismiss_attention_from(&self, conn_id: u64, key: &str) -> Reply {
-        self.attention_action_with(conn_id, Some(key), None, &ProcReader)
+    pub(crate) fn dismiss_attention_from(
+        &self,
+        conn_id: u64,
+        key: &str,
+        reader: &impl ProcessReader,
+    ) -> Reply {
+        self.attention_action_with(conn_id, Some(key), None, reader)
     }
 
-    pub(crate) fn clear_attention_from(&self, conn_id: u64) -> Reply {
-        self.attention_action_with(conn_id, None, None, &ProcReader)
+    pub(crate) fn clear_attention_from(&self, conn_id: u64, reader: &impl ProcessReader) -> Reply {
+        self.attention_action_with(conn_id, None, None, reader)
     }
 
-    pub(crate) fn restore_attention_from(&self, conn_id: u64, keys: &[String]) -> Reply {
-        self.attention_action_with(conn_id, None, Some(keys), &ProcReader)
+    pub(crate) fn restore_attention_from(
+        &self,
+        conn_id: u64,
+        keys: &[String],
+        reader: &impl ProcessReader,
+    ) -> Reply {
+        self.attention_action_with(conn_id, None, Some(keys), reader)
     }
 
     fn attention_action_with(
@@ -817,7 +871,6 @@ impl Hub {
         }
         let checked = self
             .client_process(conn_id)
-            .ok_or(Denial::Unreadable)
             .and_then(|process| process.verify(reader));
         match checked {
             // #532: hasta disponer de la excepción segura de desarrollo, «Hecho, quitar»
@@ -1147,6 +1200,7 @@ mod tests {
             client_id: None,
             recipient_bot_id: None,
             in_reply_to: None,
+            replies_to: None,
             created_at_ms: now,
             attachments: vec![],
         };
@@ -1831,6 +1885,7 @@ mod tests {
                 client_id: None,
                 recipient_bot_id: None,
                 in_reply_to: None,
+                replies_to: None,
                 created_at_ms: now_ms(),
                 attachments: vec![],
             })

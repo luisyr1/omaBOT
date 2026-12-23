@@ -1,10 +1,64 @@
-# Bóveda de logins (#208)
+# Bóveda
+
+La pantalla **Bóveda** tiene dos partes que no comparten datos ni permisos. Arriba,
+las entradas de 1Password que has vinculado. Debajo, los logins que guardas tú en
+el llavero de este ordenador.
+
+## 1Password (#1619)
+
+Sirve para decirle a omaBOT qué entrada de 1Password corresponde a cada web. Por
+ahora solo eso: no lee ni guarda la contraseña, no da permiso a ningún bot y
+todavía no entra en ninguna web. Solo está disponible en Linux y desde la
+aplicación de escritorio.
+
+**Una sola vez, en 1Password**
+
+1. Abre la aplicación y desbloquéala.
+2. En sus ajustes, en **Seguridad**, activa el desbloqueo con la contraseña o la
+   huella del ordenador.
+3. En **Desarrollador**, activa la integración con **1Password CLI**. Es un
+   complemento oficial que se instala aparte y que omaBOT busca en `/usr/bin/op`.
+
+**Vincular**
+
+1. En **Bóveda**, pulsa **Conectar 1Password**.
+2. Escribe la web o pega su dirección entera. Solo se usa el nombre del sitio.
+   Si lleva tildes o eñes verás también cómo se escribe en internet (`xn--…`).
+3. Acepta en 1Password si pide permiso.
+4. Elige la cuenta, si hay varias, y la entrada. Si solo hay una, ya sale elegida.
+5. Ponle un nombre y pulsa **Vincular**. Queda en la lista como **Vinculada**.
+
+Tienes unos dos minutos para confirmar. Después hay que buscar otra vez, y la
+pantalla conserva lo que habías puesto. **Cancelar** funciona en cualquier momento,
+también mientras 1Password pregunta. Si la entrada se acababa de
+guardar, se quita. Si no consta que la guardara esa petición, no se borra nada y la
+pantalla pide que mires la lista. Salir de Bóveda también cancela. Si cierras la ventana en ese mismo
+instante, mira la lista al volver a abrirla.
+
+**Desvincular** hace que omaBOT olvide la entrada. En 1Password no se borra nada.
+
+| Qué ves | Qué hacer |
+| --- | --- |
+| 1Password está bloqueado o no ha dado permiso | Desbloquéalo, acepta su aviso y vuelve a intentarlo. |
+| Falta instalar «1Password CLI» | Instálalo con el instalador de programas de tu sistema. El paquete suele llamarse `1password-cli`. |
+| 1Password no está disponible | Repasa los tres pasos de arriba. |
+| Ya hay otra búsqueda en marcha | Espera a que termine y vuelve a intentarlo. |
+| No hay ninguna entrada para esta web | La web debe coincidir con la apuntada en 1Password: `www.ejemplo.com` y `ejemplo.com` son distintas. Si no aparece ninguna de ninguna web, repasa también la integración. |
+| Entradas que no se enseñan | Su título es muy largo o lleva caracteres que no se ven. Cámbialo en 1Password. |
+| Este omaBOT todavía no puede conectar 1Password | La aplicación y el servicio son de versiones distintas, o la aplicación se abrió desde otra carpeta. Cierra omaBOT y ábrelo desde el menú de aplicaciones. Si sigue igual, actualízalo. |
+
+omaBOT guarda la web, el nombre que le pones, la fecha y los identificadores de la
+cuenta, la caja fuerte y la entrada. Los títulos solo están en memoria mientras
+eliges. La aplicación no los escribe en registros, almacenamiento local, direcciones
+ni historial. Detalles en [referencias privadas](protocolo-referencias-gestor.md).
+
+## Logins guardados en este ordenador (#208)
 
 Guarda un usuario y una contraseña por dominio exacto en el llavero del sistema.
 La bóveda no es lo mismo que «Secretos» del agente. Una credencial de la bóveda
 no se incorpora al entorno del motor ni a las órdenes ordinarias del bot.
 
-1. Abre **Bóveda** en la barra lateral y guarda el dominio, un programa de confianza
+1. Abre **Bóveda** en Ajustes y, en **Logins guardados en este ordenador**, guarda el dominio, un programa de confianza
    con ruta absoluta y sus argumentos literales, el usuario y la contraseña.
 2. En la configuración del agente, activa **Usar la bóveda de logins**. Está
    desactivado por defecto.

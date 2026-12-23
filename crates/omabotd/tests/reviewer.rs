@@ -86,6 +86,63 @@ async fn wait_state(c: &mut Client, id: TaskId, state: TaskState) {
 }
 
 #[tokio::test]
+async fn reviewer_reads_and_publishes_an_external_pr_by_number_without_a_task() {
+    let dir = TempDir::new("revisor-externo");
+    let forges = FakeForges::default();
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    {
+        let mut s = forges.0.lock().unwrap();
+        s.open_pr(27, "saludo");
+        s.set_head(27, sha, CiStatus::Failure);
+        s.diffs.insert(27, "diff --git a/saludo.txt b/saludo.txt\n--- a/saludo.txt\n+++ b/saludo.txt\n@@ -0,0 +1 @@\n+Hola\n".into());
+        s.checks.insert(
+            sha.into(),
+            vec![omabot_forge::Check {
+                name: "Prueba de saludo".into(),
+                state: omabot_forge::CheckState::Failure,
+                url: None,
+                job_id: Some(5),
+            }],
+        );
+        s.logs.insert(5, "Falta el nombre en el saludo".into());
+    }
+    let daemon = TestDaemon::start(&dir.0, &forges, |_| {});
+    let mut c = Client::connect(&daemon.cfg).await;
+    c.request(Request::Subscribe { after_seq: None }).await;
+    let plugin = save_plugin_with(&mut c, "Forja", None, REVIEWER_TOKEN).await;
+    make_coordinator(&mut c, &[]).await;
+    c.create_bot("Revi", &[CAP_REVIEW, &plugin]).await;
+    let text = c
+        .delegate("Revi", r#"/tool pr_diff {"number":27}"#.into())
+        .await;
+    assert!(
+        text.contains("+    1 | Hola") && text.contains(sha),
+        "{text}"
+    );
+    let args = json!({"number": 27, "expected_head_sha": sha});
+    let text = c.delegate("Revi", format!("/tool pr_ci_log {args}")).await;
+    assert!(text.contains("Falta el nombre en el saludo"), "{text}");
+    let args = json!({"number": 27, "expected_head_sha": sha,
+        "event": "request_changes", "body": "Falta el nombre."});
+    let text = c.delegate("Revi", format!("/tool pr_review {args}")).await;
+    assert!(
+        text.contains("Revisión publicada en el PR #27 de equipo/proyecto"),
+        "{text}"
+    );
+    {
+        let s = forges.0.lock().unwrap();
+        assert_eq!(s.log_reads, [5]);
+        assert_eq!(s.submitted.len(), 1);
+        let (number, login, review) = &s.submitted[0];
+        assert_eq!((*number, login.as_str()), (27, "revi-bot"));
+        assert_eq!(review.action, ReviewAction::RequestChanges);
+        assert_eq!(review.commit_id.as_deref(), Some(sha));
+        assert_eq!(s.merges, 0);
+    }
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn the_coordinator_assigns_a_reviewer_who_publishes_and_the_dev_gets_it_once() {
     let dir = TempDir::new("revisor");
     let repo = repo_with_checks(&dir.0);
@@ -113,7 +170,9 @@ async fn the_coordinator_assigns_a_reviewer_who_publishes_and_the_dev_gets_it_on
     let pixel = c.create_bot("Pixel", &[CAP_DEV, &dev_forge]).await;
     c.create_bot("Revi", &[CAP_REVIEW, &review_forge]).await;
 
-    // Pixel: issue, worktree, fichero, commit y PR en borrador.
+    // La forja observa el SHA publicado. El daemon decide el borrador según
+    // si ya terminó el control del turno anterior.
+    forges.0.lock().unwrap().remote = Some(dir.0.join("remoto.git"));
     let text = c
         .say(r#"/tool issue_assign {"issue":2,"bot":"Pixel"}"#)
         .await;
@@ -128,15 +187,15 @@ async fn the_coordinator_assigns_a_reviewer_who_publishes_and_the_dev_gets_it_on
     let args = json!({"message": "Añade un saludo"});
     c.delegate("Pixel", format!("/tool task_commit_push {args}"))
         .await;
-    let args = json!({"title": "Saludo", "body": "Añade saludo.txt.", "draft": true});
+    let args = json!({"title": "Saludo", "body": "Añade saludo.txt."});
     let text = c.delegate("Pixel", format!("/tool pr_create {args}")).await;
-    assert!(text.contains("PR #101 abierto en borrador"), "{text}");
+    assert!(text.contains("PR #101 abierto"), "{text}");
 
     // Controles en verde: el PR pasa a listo y el Coordinador sabe a quién encargar la revisión.
     let ready = wait_notice(&mut c, &coordi, "listo para revisión").await;
     assert!(ready.contains("pueden revisar: Revi."), "{ready}");
     assert!(ready.contains(&task_id.to_string()), "{ready}");
-    assert_eq!(forges.0.lock().unwrap().readied, [101]);
+    assert!(!forges.0.lock().unwrap().pulls[&101].draft);
     let worktree = get_task(&mut c, task_id).await.worktree_path.unwrap();
     let head = git(Path::new(&worktree), &["rev-parse", "HEAD"]);
     forges

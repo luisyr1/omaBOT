@@ -13,6 +13,22 @@ fn main() -> std::process::ExitCode {
         eprintln!("No se pudo iniciar el motor con Landlock: {error}");
         return std::process::ExitCode::FAILURE;
     }
+    // `omabotd peer-image`: lo ejecuta el gestor de usuario, fuera del servicio, para decirle al
+    // daemon qué programa hay detrás de cada conexión.
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().skip(1).eq(["peer-image"]) {
+        return omabotd::serve_peer_images();
+    }
+    // `omabotd outside-run`: lo ejecuta el gestor de usuario para lanzar fuera del servicio un
+    // programa que necesita su setgid.
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "outside-run")
+    {
+        let args: Vec<_> = std::env::args_os().skip(2).collect();
+        return omabotd::serve_outside_run(&args);
+    }
     // `omabotd mcp --bot <id>`: servidor MCP por stdio que lanzan los motores. Síncrono y sin
     // runtime de tokio, para que arranque al instante. Su log va solo a stderr (lo recoge el
     // motor), también redactado.

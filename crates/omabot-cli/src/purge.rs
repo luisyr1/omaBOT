@@ -37,6 +37,7 @@ use rustix::io::Errno;
 use super::{Res, human_size, program::quoted};
 
 const CONFIRM: &str = "mover mis datos";
+const NAME_ATTEMPTS: u32 = 1000;
 
 /// Lo que depende del entorno.
 pub(crate) struct World {
@@ -82,6 +83,8 @@ enum Step {
     Rename,
     /// Después del rename y antes de comprobar qué objeto llegó.
     Moved,
+    /// La devolución a la reserva necesita otro nombre porque el suyo ya está ocupado.
+    Rescue,
     /// Ya en la papelera, antes de asegurarlo en el disco.
     Settle,
 }
@@ -91,13 +94,14 @@ type Hook<'a> = &'a mut dyn FnMut(Step) -> io::Result<()>;
 #[derive(Clone)]
 enum PublishError {
     Returnable(String),
-    KeptInTrash(String),
+    /// No intentar devolver la entrada de la reserva al perfil. Puede ser de un tercero.
+    Interrupted(String),
 }
 
 impl std::fmt::Display for PublishError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Returnable(message) | Self::KeptInTrash(message) => f.write_str(message),
+            Self::Returnable(message) | Self::Interrupted(message) => f.write_str(message),
         }
     }
 }
@@ -550,22 +554,60 @@ fn where_it_stopped(data: &Path, reserve: &Path) -> Res<String> {
     let name = data.file_name().ok_or("la ruta de los datos no vale")?;
     let tidy = tidy(reserve, data);
     let kept = reserve.join(name);
-    if let Some(meta) = look(&kept)? {
+    let meta = look(reserve)?
+        .filter(|m| m.is_dir() && m.uid() == me())
+        .ok_or_else(|| format!("no se pudo verificar la carpeta auxiliar {reserve:?}"))?;
+    let clue = reserve.join(clue_name(name));
+    let clue = match look(&clue)? {
+        Some(entry) if entry.is_file() => {
+            let text =
+                fs::read(&clue).map_err(|e| format!("no se pudo leer la pista {clue:?}: {e}"))?;
+            Some(parse_clue(&text).ok_or_else(|| format!("no se entiende la pista {clue:?}"))?)
+        }
+        Some(_) => return Err(format!("la pista {clue:?} no es un fichero normal")),
+        None => None,
+    };
+    // Si hay varias entradas o alguien ocupó el hueco, «mv» podría instalar una carpeta
+    // ajena en el perfil. Tampoco se debe ofrecer quitar una reserva que contiene datos.
+    let mut entries = Vec::new();
+    let read_error = |e: io::Error| format!("no se pudo leer la reserva {reserve:?}: {e}");
+    for entry in fs::read_dir(reserve).map_err(read_error)? {
+        let entry = entry.map_err(read_error)?;
+        if entry.file_name() != clue_name(name) {
+            entries.push(entry.path());
+        }
+    }
+    let original = |entry: &fs::Metadata, id: u64| {
+        entry.is_dir() && entry.dev() == meta.dev() && entry.ino() == id
+    };
+    let slot = look(&kept)?;
+    if entries.iter().any(|entry| entry != &kept)
+        || matches!((&slot, &clue), (Some(entry), Some((id, _))) if !original(entry, *id))
+    {
+        entries.sort();
+        let mut out = format!(
+            "La reserva ha cambiado. Conserva estas rutas: {entries:?}. No arranques omaBOT ni \
+             restaures nada en {data:?} hasta identificar cada carpeta."
+        );
+        if let Some((id, place)) = clue {
+            for entry in entries {
+                if look(&entry)?.as_ref().is_some_and(|m| original(m, id)) {
+                    let _ = write!(out, "\nLa carpeta acreditada está en {entry:?}.");
+                }
+            }
+            if look(&place)?.is_some() {
+                let _ = write!(out, "\nNo vacíes la papelera. Revisa también {place:?}.");
+            }
+        }
+        return Ok(out);
+    }
+    if let Some(meta) = slot {
         return Ok(format!(
             "Tus datos pueden estar en {kept:?}: no arranques omaBOT todavía.\nPara devolverlos a su \
              sitio: {}",
             by_hand(meta.ino(), &kept, data, None, reserve)
         ));
     }
-    let clue = reserve.join(clue_name(name));
-    let clue = match look(&clue)? {
-        Some(_) => {
-            let text =
-                fs::read(&clue).map_err(|e| format!("no se pudo leer la pista {clue:?}: {e}"))?;
-            Some(parse_clue(&text).ok_or_else(|| format!("no se entiende la pista {clue:?}"))?)
-        }
-        None => None,
-    };
     let now = look(data)?;
     let Some((id, place)) = clue else {
         // La pista se asegura antes de ir a la papelera: sin ella, no llegó o ya había terminado.
@@ -846,10 +888,9 @@ impl Trash {
         }
         let name = match self.publish(world, &reserve, hook) {
             Ok(name) => name,
-            Err(PublishError::KeptInTrash(why)) => {
-                return Err(format!(
-                    "{why}. No se ha quitado el servicio; no continúes hasta resolverlo."
-                ));
+            Err(PublishError::Interrupted(why)) => {
+                let state = where_it_stopped(data, &reserve.path).unwrap_or_else(|e| e);
+                return Err(format!("{why}. No se ha quitado el servicio.\n{state}"));
             }
             Err(PublishError::Returnable(why)) => return Err(reserve.give_back(&why)),
         };
@@ -873,6 +914,79 @@ impl Trash {
         self.path.join("files").join(name)
     }
 
+    /// Deshacer el traslado sin sobrescribir una entrada que apareciera en la reserva.
+    /// Si el nombre de siempre está ocupado, se conserva todo apartado para revisión.
+    fn take_back(&self, reserve: &Reserve, chosen: &OsStr, hook: Hook) -> io::Result<OsString> {
+        for n in 0..=NAME_ATTEMPTS {
+            let target = if n == 0 {
+                reserve.name.to_owned()
+            } else {
+                hook(Step::Rescue)?;
+                OsString::from(format!("rescatada-{n}"))
+            };
+            match renameat_with(
+                &self.files,
+                chosen,
+                &reserve.dir,
+                &target,
+                RenameFlags::NOREPLACE,
+            ) {
+                Ok(()) => return Ok(target),
+                Err(Errno::EXIST | Errno::NOTEMPTY) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(io::Error::other("no queda un nombre libre en la reserva"))
+    }
+
+    fn undo_publish(
+        &self,
+        reserve: &Reserve,
+        chosen: &OsStr,
+        note: &OsStr,
+        problem: &str,
+        hook: Hook,
+    ) -> PublishError {
+        let place = self.place(chosen);
+        let info = self.path.join("info").join(note);
+        let target = match self.take_back(reserve, chosen, hook) {
+            Ok(target) => target,
+            Err(e) => {
+                return PublishError::Interrupted(format!(
+                    "{problem}. No se pudo revertir sin sobrescribir ({e}). No vacíes la papelera. \
+                     Comprueba {place:?}, su apunte {info:?} y la reserva {:?}",
+                    reserve.path
+                ));
+            }
+        };
+        // El apunte sigue siendo necesario hasta asegurar las dos caras del cambio de nombre.
+        let saved = reserve.path.join(&target);
+        if let Err(e) = reserve.dir.sync_all().and_then(|()| self.files.sync_all()) {
+            return PublishError::Interrupted(format!(
+                "{problem}. Se apartó la carpeta en {saved:?}, pero el disco no lo confirmó ({e}). \
+                 Si hay un corte, revisa también {place:?} y el apunte {info:?}"
+            ));
+        }
+        if target == reserve.name {
+            return PublishError::Returnable(format!("{problem}. No se ha dejado en la papelera"));
+        }
+        let mut message = format!(
+            "{problem}. Se ha sacado de la papelera y se conserva en {saved:?}. \
+             Otra entrada ocupa {:?} y sigue intacta",
+            reserve.path.join(reserve.name)
+        );
+        let removed = unlinkat(&self.info, note, AtFlags::empty())
+            .map_err(io::Error::from)
+            .and_then(|()| self.info.sync_all());
+        if let Err(e) = removed {
+            let _ = write!(
+                message,
+                ". Revisa el apunte {info:?}. No se pudo confirmar su retirada ({e})"
+            );
+        }
+        PublishError::Interrupted(message)
+    }
+
     /// Pasa lo reservado a la papelera con el primer nombre libre, que devuelve. Antes deja el
     /// apunte con el que el gestor de archivos sabe devolverlo a su sitio. Si falla, sigue en la
     /// reserva.
@@ -882,14 +996,13 @@ impl Trash {
         reserve: &Reserve,
         hook: Hook,
     ) -> Result<OsString, PublishError> {
-        const TRIES: u32 = 1000;
         let name = reserve.name;
         let text = format!(
             "[Trash Info]\nPath={}\nDeletionDate={}\n",
             encode(&world.data),
             jiff::ZonedDateTime::now().strftime("%Y-%m-%dT%H:%M:%S")
         );
-        for n in 1..=TRIES {
+        for n in 1..=NAME_ATTEMPTS {
             let chosen = if n == 1 {
                 name.to_owned()
             } else {
@@ -926,15 +1039,13 @@ impl Trash {
                     hook(Step::Publish).map_err(|e| PublishError::Returnable(e.to_string()))
                 })
                 .and_then(|()| {
-                    hook(Step::Rename)
-                        .map_err(|e| PublishError::Returnable(e.to_string()))?;
+                    hook(Step::Rename).map_err(|e| PublishError::Returnable(e.to_string()))?;
                     let free = RenameFlags::NOREPLACE;
                     match renameat_with(&reserve.dir, name, &self.files, &chosen, free) {
                         Ok(()) => {
-                            let identity = hook(Step::Moved)
-                                .and_then(|()| {
-                                    same_folder(&self.files, &chosen, reserve.opened.directory())
-                                });
+                            let identity = hook(Step::Moved).and_then(|()| {
+                                same_folder(&self.files, &chosen, reserve.opened.directory())
+                            });
                             let problem = match identity {
                                 Ok(true) => return Ok(true),
                                 Ok(false) => "la carpeta movida no era la acreditada".to_owned(),
@@ -942,28 +1053,7 @@ impl Trash {
                                     "no se pudo comprobar la identidad de la carpeta movida ({e})"
                                 ),
                             };
-                            match renameat_with(
-                                &self.files,
-                                &chosen,
-                                &reserve.dir,
-                                name,
-                                RenameFlags::NOREPLACE,
-                            ) {
-                                Ok(()) => Err(PublishError::Returnable(format!(
-                                    "{problem}; no se ha dejado en la papelera"
-                                ))),
-                                Err(e) => {
-                                    Err(PublishError::KeptInTrash(format!(
-                                        "{problem} y no se pudo \
-                                         revertir sin sobrescribir ({e}); la carpeta sigue en {:?}, \
-                                         con su apunte en {:?}. La carpeta acreditada puede seguir \
-                                         apartada en {:?}",
-                                        self.place(&chosen),
-                                        self.path.join("info").join(&note),
-                                        reserve.path
-                                    )))
-                                }
-                            }
+                            Err(self.undo_publish(reserve, &chosen, &note, &problem, hook))
                         }
                         Err(Errno::EXIST) => Ok(false),
                         Err(Errno::XDEV) => Err(PublishError::Returnable(
@@ -975,7 +1065,7 @@ impl Trash {
             if matches!(done, Ok(true)) {
                 return Ok(chosen);
             }
-            if let Err(error @ PublishError::KeptInTrash(_)) = &done {
+            if let Err(error @ PublishError::Interrupted(_)) = &done {
                 return Err(error.clone());
             }
             if let Err(left) = unlinkat(&self.info, &note, AtFlags::empty()) {

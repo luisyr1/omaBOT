@@ -18,6 +18,7 @@ La app y la CLI son clientes del mismo protocolo por socket. Proceso completo:
 | `crates/omabotd` | Daemon: hub, herramientas MCP, worktrees, log redactado. |
 | `crates/omabot-cli` | CLI `omabot`. |
 | `apps/desktop` | Svelte + Vite; `src-tauri` es parte del workspace Rust. |
+| `integrations/omarchy/` | Complemento de la barra de Omarchy (QML); guía en `docs/barra-omarchy.md`. |
 | `prompts/` | Prompts embebidos en el daemon (ver abajo). |
 | `scripts/` | `check.sh` (controles), `dev.sh` (bucle de la app), `install-hooks.sh` (hooks optativos). |
 | `docs/adr/` | Decisiones de arquitectura aceptadas: no se reabren sin un ADR nuevo. |
@@ -48,8 +49,9 @@ la app no cambia). A mano: `cargo fmt --all`, `cargo clippy --workspace --all-ta
 corre en el runner de Gitea (`.gitea/workflows/`) con los mismos controles, gitleaks y
 `cargo deny check` (licencias y avisos, `deny.toml`). Guía de entorno: `docs/desarrollo.md`.
 
-Para probar el daemon usa `OMABOT_ENGINE=fake` con `OMABOT_DATA_DIR` y
-`OMABOT_SOCKET` temporales, o `scripts/dev.sh` (todo en `./data/dev`).
+Prueba los cambios del daemon en una instancia aislada: configura `OMABOT_ENGINE=fake` y
+usa valores temporales para `OMABOT_DATA_DIR` y `OMABOT_SOCKET`, o `scripts/dev.sh` (todo en
+`./data/dev`). Nunca pruebes contra la instancia habitual de la persona.
 
 ## Ramas, commits y PR
 

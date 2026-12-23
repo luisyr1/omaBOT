@@ -40,7 +40,10 @@ Ninguna necesita un proveedor real ni el daemon de la persona.
   de los que lance un bot. La separación prepara el confinamiento de los motores;
   hasta que se active, no es una barrera.
 - **Secretos codificados.** El filtro es literal (a partir de 8 bytes) más
-  patrones, no un decodificador de base64 o percent-encoding. La protección
+  patrones; no decodifica base64 ni codificación porcentual antes de buscar
+  secretos. Es una decisión (#452): las codificaciones posibles no tienen fin,
+  descodificar todo el texto daría falsos positivos y prometería una cobertura
+  que no existe. Un secreto codificado puede llegar al log. La protección
   nueva cubre fragmentos consecutivos del mismo flujo, no valores reconstruidos
   a partir de campos, mensajes o eventos distintos. Los historiales originales
   de la persona no se reescriben y la inyección autorizada en el entorno de una

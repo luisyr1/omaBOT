@@ -12,7 +12,7 @@ impl Store {
         title: &str,
         markdown: &str,
     ) -> Result<Uuid> {
-        let id = Uuid::now_v7();
+        let id = crate::new_id();
         self.conn.execute(
             "INSERT INTO channel_page_versions (id, version, channel_id, author_id, title, markdown)
              VALUES (?1, 1, ?2, ?3, ?4, ?5)",

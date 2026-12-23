@@ -29,7 +29,10 @@ mod codex;
 mod codex_app;
 mod environment;
 mod executable;
+pub use environment::{rejected_tool_dirs, tool_path};
 pub use executable::exclude_daemon_data;
+#[cfg(target_os = "linux")]
+pub use executable::{outside_is_hidden, user_manager_run, user_manager_start};
 mod fake;
 mod grok;
 pub mod homes;
@@ -56,6 +59,7 @@ pub use attachments::{
 };
 pub use catalog::{
     EngineInfo, EngineKind, EngineSpec, EngineStatus, ModelInfo, build_engine, detect_engines,
+    probe_slow_engine,
 };
 pub use claude::{ClaudeCodeConfig, ClaudeCodeEngine, ClaudeStreamParser};
 pub use codex::{CodexApprovalPolicy, CodexConfig, CodexEngine, CodexSandbox, CodexStreamParser};

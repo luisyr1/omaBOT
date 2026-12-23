@@ -116,6 +116,24 @@ impl Hub {
             .or_else(|| lock(&self.jobs.finished).get(&id).map(|r| r.bot_id))
     }
 
+    /// ¿Tiene el bot alguna orden en segundo plano en marcha?
+    pub(crate) fn has_background_job(&self, bot: BotId) -> bool {
+        lock(&self.jobs.running).values().any(|r| r.bot_id == bot)
+    }
+
+    /// Hace como si `bot` tuviera una orden en marcha.
+    #[cfg(test)]
+    pub(crate) fn fake_background_job(&self, bot: BotId) {
+        let task = tokio::spawn(std::future::pending::<()>());
+        lock(&self.jobs.running).insert(
+            JobId::now_v7(),
+            Running {
+                bot_id: bot,
+                _task: task.abort_handle(),
+            },
+        );
+    }
+
     /// Resultado de una orden terminada hace poco.
     pub(crate) fn finished_job(&self, id: JobId) -> Option<JobResult> {
         lock(&self.jobs.finished).get(&id).cloned()

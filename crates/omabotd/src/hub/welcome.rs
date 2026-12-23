@@ -13,7 +13,6 @@ use omabot_proto::{
     RoutineTrigger, TurnOrigin, Urgency, now_ms,
 };
 use tokio::sync::watch;
-use uuid::Uuid;
 
 use super::{Failure, Hub, TurnId, TurnStatus, cancel_requested};
 
@@ -115,12 +114,13 @@ impl Hub {
             client_id: None,
             recipient_bot_id: None,
             in_reply_to: None,
+            replies_to: None,
             created_at_ms: now_ms(),
             attachments: vec![],
         };
         let form = welcome_form();
         let question = Question {
-            id: Uuid::now_v7(),
+            id: omabot_store::new_id(),
             bot_id: bot.id,
             channel_id: Some(channel.id),
             question: format!("{}\n\n{}", form.prompt, form.fallback_text()),

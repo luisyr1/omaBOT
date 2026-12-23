@@ -77,7 +77,7 @@ impl Hub {
         self.skills.preview_file(name, file).map_err(lib_failure)
     }
 
-    fn skills_changed(&self, bot: Option<BotId>) {
+    pub(super) fn skills_changed(&self, bot: Option<BotId>) {
         // La biblioteca ha podido cambiar: al índice de búsqueda (#412).
         if bot.is_none() {
             self.sync_skill_index();
@@ -484,6 +484,7 @@ mod tests {
             client_id: None,
             recipient_bot_id: None,
             in_reply_to: None,
+            replies_to: None,
             created_at_ms: 0,
             attachments: vec![],
         }

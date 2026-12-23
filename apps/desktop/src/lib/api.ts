@@ -6,6 +6,8 @@ import { invoke, listen, type UnlistenFn } from './transport';
 import { ActionGate } from './action-gate';
 import type { BotLibrary, LibraryFileRef } from './library-view';
 import type { MinutesDraft } from './minutes';
+import type { ContactsCsvReview } from './contacts-review';
+import { searchReportRequest, type SearchEvaluation, type SearchReportInput } from './search-report';
 import type {
   Accepted,
   Attachment,
@@ -86,6 +88,7 @@ import type {
   StopSummary,
   Task,
   GoalSpec,
+  TaskBot,
   TaskGoal,
   TaskDiff,
   Checkpoint,
@@ -255,6 +258,11 @@ export const api = {
   /** Bytes de un adjunto, para miniaturas. */
   botLibrary: async (botId: string) =>
     (await request<{ library: BotLibrary }>({ type: 'list_bot_library', bot_id: botId })).library,
+  /** Solo lectura: el daemon clasifica el CSV y no lo guarda ni lo registra (#916). */
+  reviewContactsCsv: async (csv: string) =>
+    (await request<{ review: ContactsCsvReview }>({ type: 'review_contacts_csv', csv })).review,
+  /** Solo lectura: el daemon compara los dos CSV en memoria y no los guarda ni los registra (#920). */
+  evaluateSearchReport: (input: SearchReportInput) => request<SearchEvaluation>(searchReportRequest(input)),
   exportOfficeReportDocx: (input: {
     botId: string; title: string; revision: number; markdown: string; allowedOrigins?: string[];
     comments: { quote: string; occurrence: number; note: string; stale: boolean }[];
@@ -277,6 +285,8 @@ export const api = {
   }),
   botLibraryBytes: (botId: string, file: LibraryFileRef) => invoke<ArrayBuffer>('bot_library_bytes', { botId, file }),
   openBotLibraryFile: (botId: string, file: LibraryFileRef) => invoke<void>('open_bot_library_file', { botId, file }),
+  /** Abre fuera de omaBOT una copia de un adjunto guardado, sea de quien sea. */
+  openAttachment: (id: string) => invoke<void>('open_attachment', { id }),
   attachmentBytes: (id: string) => invoke<ArrayBuffer>('attachment_bytes', { id }),
   /** Plan B del pegado en Wayland: sube la imagen del portapapeles (`wl-paste`), si la hay. */
   pasteClipboardImage: () => invoke<Attachment | null>('paste_clipboard_image'),
@@ -599,6 +609,10 @@ export const api = {
     request<{ settings: import('./types').UtilityModels }>({ type: 'set_utility_model', usage, choice }).then((r) => r.settings),
   testUtilityModel: (usage: import('./types').UtilityUse) =>
     request<import('./types').UtilityModelTest>({ type: 'test_utility_model', usage }),
+  /** Propone un bot a partir de una frase (#1605). No crea ni concede nada. Falla con `CredentialError` y `message`. */
+  draftBot: async (requestId: string, wish: import('./types').BotDraftRequest) =>
+    (await invoke<{ outcome: import('./types').BotDraftOutcome }>('request_structured', { req: { type: 'draft_bot', request_id: requestId, ...wish } })).outcome,
+  cancelBotDraft: (requestId: string) => request<unknown>({ type: 'cancel_bot_draft', request_id: requestId }),
   getApprovalDescription: () =>
     request<import('./types').ApprovalDescriptionStatus>({ type: 'get_approval_description' }),
   setApprovalDescription: (enabled: boolean) =>
@@ -634,6 +648,8 @@ export const api = {
   /** Intentos de una tarea, del primero al último, con el informe de cada bot. */
   listDispatches: async (taskId: string) =>
     (await request<{ dispatches: Dispatch[] }>({ type: 'list_dispatches', task_id: taskId })).dispatches,
+  /** Dónde está el bot de cada tarea abierta y desde cuándo. */
+  listTaskBots: async () => (await request<{ tasks: TaskBot[] }>({ type: 'list_task_bots' })).tasks,
   taskGoal: async (taskId: string) =>
     (await request<{ goal: TaskGoal | null }>({ type: 'get_task_goal', task_id: taskId })).goal,
   startTaskGoal: async (taskId: string, spec: GoalSpec) =>

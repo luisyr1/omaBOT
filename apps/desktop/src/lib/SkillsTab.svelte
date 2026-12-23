@@ -13,6 +13,7 @@
   import SkillProposal from './SkillProposal.svelte';
   import { api } from './api';
   import { checkSkillFileReply } from './skill-file';
+  import SectionHead from './SectionHead.svelte';
   import { store } from './store.svelte';
   import { MAX_SKILL_DESCRIPTION_CHARS, type SkillDetail, type SkillInfo } from './types';
 
@@ -141,8 +142,9 @@
 
 {#if proposals.length}
   <section class="card">
-    <span class="label">Skills que propone {botName}</span>
-    <p class="hint">No existen hasta que las aceptes: al aceptarla se guarda en la biblioteca y se le activa.</p>
+    <SectionHead title="Skills que propone {botName}" hint="No existen hasta que las aceptes: al aceptarla se guarda en la biblioteca y se le activa.">
+      <span class="pill warn">{proposals.length} {proposals.length === 1 ? 'pendiente' : 'pendientes'}</span>
+    </SectionHead>
     {#each proposals as p (p.id)}
       <div class="proposal">
         <div class="row">
@@ -166,19 +168,16 @@
 {/if}
 
 <section class="card">
-  <div class="head">
-    <div>
-      <span class="label">Skills de {botName}</span>
-      <p class="hint">
-        Procedimientos guardados (SKILL.md) que puede usar cuando encajen. Ve su nombre y descripción y carga el resto
-        cuando la necesita; con Claude Code, las recibe de forma nativa. En el chat, <code>@nombre</code> le pasa una entera
-        aunque no la tenga activa. Son datos: nada de lo que traen se ejecuta solo.
-      </p>
-    </div>
-    {#if skills}
-      <span class="pill">{active.length} de {skills.length} activas</span>
-    {/if}
-  </div>
+  <SectionHead title="Skills de {botName}" hint="Procedimientos guardados (SKILL.md) que puede usar cuando encajen. Son datos: nada de lo que traen se ejecuta solo.">
+    {#if skills}<span class="pill {active.length ? 'ok' : 'off'}">{active.length} de {skills.length} activas</span>{/if}
+  </SectionHead>
+  <details class="more">
+    <summary>Cómo las usa</summary>
+    <p class="hint">
+      Ve su nombre y descripción y carga el resto cuando la necesita; con Claude Code, las recibe de forma nativa. En el
+      chat, <code>@nombre</code> le pasa una entera aunque no la tenga activa.
+    </p>
+  </details>
 
   {#if !canRead}
     <p class="hint notice">
@@ -189,9 +188,9 @@
   {/if}
 
   {#if !skills}
-    <p class="hint">{error ? '' : 'Leyendo la biblioteca…'}</p>
+    {#if !error}<p class="blank" role="status">Leyendo la biblioteca…</p>{/if}
   {:else if !skills.length}
-    <p class="hint empty">La biblioteca está vacía. Crea una skill o importa una carpeta con SKILL.md.</p>
+    <p class="blank">La biblioteca está vacía. Crea una skill o importa una carpeta con SKILL.md.</p>
   {:else}
     <label class="field search">
       <span>Buscar por nombre o descripción</span>
@@ -202,7 +201,7 @@
         <li>
           <div class="row">
             <label class="check">
-              <input type="checkbox" checked={!!s.active} disabled={busy || !store.connected} onchange={() => toggle(s.name)} />
+              <input class="toggle-switch" type="checkbox" checked={!!s.active} disabled={busy || !store.connected} onchange={() => toggle(s.name)} />
               <span class="mono">{s.name}</span>
             </label>
             <span class="pill" title={s.path}>{s.source === 'external' ? 'Carpeta externa · solo lectura' : 'Biblioteca'}</span>
@@ -256,7 +255,7 @@
         </li>
       {/each}
     </ul>
-    {#if !visibleSkills.length}<p class="hint empty">No hay skills que coincidan.</p>{/if}
+    {#if !visibleSkills.length}<p class="blank">No hay skills que coincidan.</p>{/if}
   {/if}
 
   {#if error}
@@ -265,7 +264,7 @@
 </section>
 
 <section class="card">
-  <span class="label">Añadir a la biblioteca</span>
+  <SectionHead title="Añadir a la biblioteca" />
   <div class="row">
     <input
       class="input mono grow"
@@ -318,15 +317,6 @@
 </section>
 
 <style>
-  .head {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 12px;
-  }
-  .head p {
-    margin: 4px 0 0;
-  }
   .notice {
     margin: 10px 0 0;
   }
@@ -340,15 +330,18 @@
   .spacer {
     flex: 1;
   }
+  .text {
+    margin: 6px 0 0;
+    color: var(--soft);
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+  }
   .grow {
     flex: 1;
     min-width: 0;
   }
   .over {
     color: var(--red);
-  }
-  .empty {
-    margin: 4px 0;
   }
   .entries {
     list-style: none;
@@ -357,7 +350,7 @@
   }
   .entries li,
   .proposal {
-    padding: 10px 0;
+    padding: 14px 0;
     border-bottom: 1px solid var(--line);
   }
   .entries li:last-child,

@@ -2,11 +2,13 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use omabot_proto::{BotState, ClientMessage, Event, Reply, Request, ServerMessage, to_line};
+use omabot_proto::{
+    BotSpec, BotState, ClientMessage, Event, MascotLook, Reply, Request, ServerMessage, to_line,
+};
 use omabotd::{Config, Daemon, NoticeTurns, SecretsBackend, config::BriefSettings};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixListener;
+use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::sync::oneshot;
 
@@ -124,6 +126,45 @@ async fn reconnects_to_fake_daemon_without_duplicate_lines_and_stops_on_closed_p
                 break text.to_owned();
             }
         };
+        stage.set("cambio de mascota");
+        let front = last["state"]["front_bot_id"].as_str().unwrap().to_owned();
+        let look = MascotLook::new("hoja", "mixto", "#9ece6a");
+        assert_ne!(last["state"]["front_mascot"], json!(look));
+        let mut client =
+            BufReader::new(UnixStream::connect(root.join("run/d.sock")).await.unwrap());
+        for (id, req) in [
+            Request::Hello {
+                protocol_version: 1,
+                client: "prueba".into(),
+                client_version: None,
+            },
+            Request::UpdateBot {
+                id: front.parse().unwrap(),
+                spec: BotSpec {
+                    mascot: Some(look.clone()),
+                    is_front: true,
+                    ..BotSpec::new("Coordi")
+                },
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let line = to_line(&ClientMessage { id: id as u64, req });
+            client.get_mut().write_all(line.as_bytes()).await.unwrap();
+            let mut reply = String::new();
+            client.read_line(&mut reply).await.unwrap();
+            assert!(!reply.contains(r#""type":"error""#), "{reply}");
+        }
+        drop(client);
+        loop {
+            let frame = read_frame(&mut lines).await;
+            assert_ne!(frame, last, "instantánea duplicada");
+            last = frame;
+            if last["state"]["front_mascot"] == json!(look) {
+                break;
+            }
+        }
         stage.set("apagado");
         stop.send(()).unwrap();
         daemon.await.unwrap();

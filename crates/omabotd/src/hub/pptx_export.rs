@@ -171,11 +171,63 @@ fn transliterate(ch: char) -> Vec<char> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{office_export, pptx};
     use super::pptx_slug;
 
     #[test]
     fn translitera_tildes_en_el_nombre_pptx() {
         assert_eq!(pptx_slug("Datos de campaña"), "datos-de-campana");
         assert_eq!(pptx_slug("Educación física"), "educacion-fisica");
+    }
+
+    #[test]
+    fn pptx_generado_incluye_cifra_unidad_y_fuente_en_las_notas() {
+        let presentation = pptx::Presentation {
+            title: "Campaña de prueba".into(),
+            objective: "Evaluar resultados".into(),
+            results: vec![pptx::ResultValue {
+                label: "Ingresos".into(),
+                value: Some("240".into()),
+                unit: Some("€".into()),
+                source: "informe-campana.csv, fila 4".into(),
+                period: "1–7 de diciembre".into(),
+            }],
+            explanation: "Resultados del periodo".into(),
+            proposals: vec!["Mantener la campaña".into()],
+            decision: "Aprobar continuidad".into(),
+            assumptions: vec!["Los ingresos se atribuyen a esta campaña".into()],
+        };
+        let parts = pptx::build_parts(&presentation, &pptx::SlideKind::DEFAULT_ORDER).unwrap();
+        let entries: Vec<_> = parts
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+            .collect();
+        let archive = office_export::stored_zip(&entries, "PPTX").unwrap();
+        let notes = stored_zip_entry(&archive, "ppt/notesSlides/notesSlide2.xml");
+        let notes = String::from_utf8(notes).unwrap();
+
+        assert!(notes.contains("Ingresos: 240 €"));
+        assert!(notes.contains("fuente: informe-campana.csv, fila 4"));
+        assert!(notes.contains("periodo: 1–7 de diciembre"));
+        assert!(notes.contains("Los ingresos se atribuyen a esta campaña"));
+    }
+
+    fn stored_zip_entry(bytes: &[u8], wanted: &str) -> Vec<u8> {
+        let mut offset = 0;
+        while bytes.get(offset..offset + 4) == Some(b"PK\x03\x04") {
+            let name_len =
+                u16::from_le_bytes(bytes[offset + 26..offset + 28].try_into().unwrap()) as usize;
+            let extra_len =
+                u16::from_le_bytes(bytes[offset + 28..offset + 30].try_into().unwrap()) as usize;
+            let size =
+                u32::from_le_bytes(bytes[offset + 18..offset + 22].try_into().unwrap()) as usize;
+            let name_start = offset + 30;
+            let data_start = name_start + name_len + extra_len;
+            if &bytes[name_start..name_start + name_len] == wanted.as_bytes() {
+                return bytes[data_start..data_start + size].to_vec();
+            }
+            offset = data_start + size;
+        }
+        panic!("falta la parte {wanted}")
     }
 }

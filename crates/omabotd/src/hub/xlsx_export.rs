@@ -268,7 +268,11 @@ pub(crate) fn workbook_parts(source: &SheetData) -> Result<Vec<(String, Vec<u8>)
             "los datos contienen caracteres no permitidos por XML 1.0".into(),
         ));
     }
-    let sheets = [source_sheet(source), calculations(source), summary()];
+    let sheets = [
+        source_sheet(source),
+        calculations(source),
+        summary(metric_results(source)),
+    ];
     let names = ["Origen", "Cálculos", "Resumen"];
     let mut parts = vec![
         ("[Content_Types].xml", content_types()),
@@ -331,6 +335,7 @@ fn calculations(data: &SheetData) -> String {
             Cell::Text("Tipo".into()),
         ],
     )];
+    let results = metric_results(data);
     for (i, (name, num, den, kind)) in [
         ("CTR", "Clics", "Impresiones", "Porcentaje"),
         ("CPA", "Gasto", "Conversiones", "Moneda"),
@@ -368,14 +373,73 @@ fn calculations(data: &SheetData) -> String {
             "CPA" => 3,
             _ => 4,
         };
-        rows.push(format!("<row r=\"{r}\"><c r=\"A{r}\" t=\"inlineStr\"><is><t>{name}</t></is></c><c r=\"B{r}\" s=\"{style}\"><f>{formula}</f></c><c r=\"C{r}\" t=\"inlineStr\"><is><t>{kind}</t></is></c></row>"));
+        let (cell_type, cached) = cached_result(results[i]);
+        rows.push(format!("<row r=\"{r}\"><c r=\"A{r}\" t=\"inlineStr\"><is><t>{name}</t></is></c><c r=\"B{r}\" s=\"{style}\"{cell_type}><f>{formula}</f><v>{cached}</v></c><c r=\"C{r}\" t=\"inlineStr\"><is><t>{kind}</t></is></c></row>"));
     }
     worksheet(&rows.join(""), 3, 4)
 }
 
-fn summary() -> String {
-    let rows = "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Métrica</t></is></c><c r=\"B1\" t=\"inlineStr\"><is><t>Resultado</t></is></c><c r=\"C1\" t=\"inlineStr\"><is><t>Tipo</t></is></c></row><row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>CTR</t></is></c><c r=\"B2\" s=\"2\"><f>'Cálculos'!B2</f></c><c r=\"C2\" t=\"inlineStr\"><is><t>Porcentaje</t></is></c></row><row r=\"3\"><c r=\"A3\" t=\"inlineStr\"><is><t>CPA</t></is></c><c r=\"B3\" s=\"3\"><f>'Cálculos'!B3</f></c><c r=\"C3\" t=\"inlineStr\"><is><t>Moneda</t></is></c></row><row r=\"4\"><c r=\"A4\" t=\"inlineStr\"><is><t>ROAS</t></is></c><c r=\"B4\" s=\"4\"><f>'Cálculos'!B4</f></c><c r=\"C4\" t=\"inlineStr\"><is><t>Multiplicador</t></is></c></row>";
-    worksheet(rows, 3, 4)
+fn summary(results: [Option<f64>; 3]) -> String {
+    let mut rows = String::from(
+        "<row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Métrica</t></is></c><c r=\"B1\" t=\"inlineStr\"><is><t>Resultado</t></is></c><c r=\"C1\" t=\"inlineStr\"><is><t>Tipo</t></is></c></row>",
+    );
+    for (i, name) in ["CTR", "CPA", "ROAS"].iter().enumerate() {
+        let row = i + 2;
+        let style = i + 2;
+        let kind = ["Porcentaje", "Moneda", "Multiplicador"][i];
+        let (cell_type, value) = cached_result(results[i]);
+        rows.push_str(&format!("<row r=\"{row}\"><c r=\"A{row}\" t=\"inlineStr\"><is><t>{name}</t></is></c><c r=\"B{row}\" s=\"{style}\"{cell_type}><f>'Cálculos'!B{row}</f><v>{value}</v></c><c r=\"C{row}\" t=\"inlineStr\"><is><t>{kind}</t></is></c></row>"));
+    }
+    worksheet(&rows, 3, 4)
+}
+
+/// Tipo de la celda y resultado guardado. Al dividir por cero la fórmula devuelve un texto vacío, y
+/// si las cifras desbordan, el error de Excel: «inf» o «NaN» no son números válidos en el XML.
+fn cached_result(value: Option<f64>) -> (&'static str, String) {
+    match value {
+        Some(value) if value.is_finite() => ("", value.to_string()),
+        Some(_) => (" t=\"e\"", "#NUM!".into()),
+        None => (" t=\"str\"", String::new()),
+    }
+}
+
+fn metric_results(data: &SheetData) -> [Option<f64>; 3] {
+    [
+        ("Clics", "Impresiones"),
+        ("Gasto", "Conversiones"),
+        ("Ingresos", "Gasto"),
+    ]
+    .map(|(numerator, denominator)| {
+        let numerator = data
+            .headers
+            .iter()
+            .position(|h| h.eq_ignore_ascii_case(numerator))?;
+        let denominator = data
+            .headers
+            .iter()
+            .position(|h| h.eq_ignore_ascii_case(denominator))?;
+        if data.rows.is_empty() {
+            return None;
+        }
+        // Como `SUM`: una fecha cuenta por su número de serie y el texto no cuenta.
+        let sum = |column| {
+            data.rows
+                .iter()
+                .filter_map(|row| match row.get(column) {
+                    Some(Cell::Number(value)) => Some(*value),
+                    Some(Cell::Date { year, month, day }) if valid_date(*year, *month, *day) => {
+                        Some(f64::from(date_serial(*year, *month, *day)))
+                    }
+                    _ => None,
+                })
+                .fold(0.0, |total: f64, value| total + value)
+        };
+        let (numerator, denominator) = (sum(numerator), sum(denominator));
+        if !denominator.is_finite() {
+            return Some(f64::NAN);
+        }
+        (denominator != 0.0).then(|| numerator / denominator)
+    })
 }
 
 fn row(index: usize, cells: &[Cell]) -> String {
@@ -490,6 +554,33 @@ mod tests {
     }
 
     #[test]
+    fn cached_results_follow_excel_with_dates_and_overflow() {
+        let results = |rows: Vec<Vec<Cell>>| {
+            metric_results(&SheetData {
+                headers: vec!["Gasto".into(), "Conversiones".into()],
+                rows,
+            })[1]
+        };
+        let date = Cell::Date {
+            year: 1900,
+            month: 1,
+            day: 10,
+        };
+        assert_eq!(results(vec![vec![date, Cell::Number(2.0)]]), Some(5.0));
+        let text = Cell::Text("sin dato".into());
+        let none = results(vec![vec![text, Cell::Number(2.0)]]);
+        assert_eq!(cached_result(none), ("", "0".into()));
+        let huge = || Cell::Number(1e308);
+        for rows in [
+            vec![vec![huge(), Cell::Number(1.0)]; 2],
+            vec![vec![Cell::Number(1.0), huge()]; 2],
+        ] {
+            assert_eq!(cached_result(results(rows)), (" t=\"e\"", "#NUM!".into()));
+        }
+        assert_eq!(cached_result(None), (" t=\"str\"", String::new()));
+    }
+
+    #[test]
     fn date_serial_matches_excel_1900_system_on_both_sides_of_fake_leap_day() {
         assert_eq!(date_serial(1900, 1, 1), 1);
         assert_eq!(date_serial(1900, 2, 28), 59);
@@ -592,10 +683,16 @@ mod tests {
         assert!(calc.contains("<c r=\"B2\" s=\"2\"><f>"));
         assert!(calc.contains("<c r=\"B3\" s=\"3\"><f>"));
         assert!(calc.contains("<c r=\"B4\" s=\"4\"><f>"));
+        assert!(calc.contains("<v>0.04</v>"));
+        assert!(calc.contains("<v>20</v>"));
+        assert!(calc.contains("<v>3</v>"));
         let summary = read("xl/worksheets/sheet3.xml");
         assert!(summary.contains("<c r=\"B2\" s=\"2\"><f>"));
         assert!(summary.contains("<c r=\"B3\" s=\"3\"><f>"));
         assert!(summary.contains("<c r=\"B4\" s=\"4\"><f>"));
+        assert!(summary.contains("<v>0.04</v>"));
+        assert!(summary.contains("<v>20</v>"));
+        assert!(summary.contains("<v>3</v>"));
         let styles = read("xl/styles.xml");
         assert!(styles.contains("formatCode=\"0.00%\""));
         assert!(styles.contains("formatCode=\"#,##0.00 &quot;€&quot;\""));
@@ -614,6 +711,108 @@ mod tests {
                 && source.contains("&lt;tag&gt;")
         );
         assert!(!source.contains("<f>"));
+    }
+
+    #[test]
+    fn generated_xlsx_caches_every_formula_result_in_extracted_xml() {
+        let data =
+            parse_csv("Impresiones,Clics,Conversiones,Gasto,Ingresos\n0,2,4,80,240\n").unwrap();
+        let parts = workbook_parts(&data).unwrap();
+        let entries: Vec<_> = parts
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+            .collect();
+        let archive = super::super::office_export::stored_zip(&entries, "XLSX").unwrap();
+        let extract = |wanted: &str| {
+            let mut offset = 0;
+            while offset + 30 <= archive.len()
+                && u32::from_le_bytes(archive[offset..offset + 4].try_into().unwrap()) == 0x04034b50
+            {
+                let name_len =
+                    u16::from_le_bytes(archive[offset + 26..offset + 28].try_into().unwrap())
+                        as usize;
+                let extra_len =
+                    u16::from_le_bytes(archive[offset + 28..offset + 30].try_into().unwrap())
+                        as usize;
+                let size = u32::from_le_bytes(archive[offset + 18..offset + 22].try_into().unwrap())
+                    as usize;
+                let name_start = offset + 30;
+                let data_start = name_start + name_len + extra_len;
+                let name =
+                    std::str::from_utf8(&archive[name_start..name_start + name_len]).unwrap();
+                if name == wanted {
+                    return std::str::from_utf8(&archive[data_start..data_start + size])
+                        .unwrap()
+                        .to_owned();
+                }
+                offset = data_start + size;
+            }
+            panic!("no se encontró {wanted}");
+        };
+        let calc = extract("xl/worksheets/sheet2.xml");
+        let summary = extract("xl/worksheets/sheet3.xml");
+        let cached_cells = |xml: &str| {
+            let mut cells = Vec::new();
+            let mut rest = xml;
+            while let Some(start) = rest.find("<c r=\"B") {
+                rest = &rest[start..];
+                let end = rest.find("</c>").unwrap() + 4;
+                let cell = &rest[..end];
+                if cell.contains("<f>") {
+                    let formula = cell
+                        .split_once("<f>")
+                        .unwrap()
+                        .1
+                        .split_once("</f>")
+                        .unwrap()
+                        .0;
+                    let value = cell
+                        .split_once("<v>")
+                        .unwrap()
+                        .1
+                        .split_once("</v>")
+                        .unwrap()
+                        .0;
+                    cells.push((formula.to_owned(), value.to_owned()));
+                }
+                rest = &rest[end..];
+            }
+            cells
+        };
+        assert_eq!(
+            cached_cells(&calc),
+            [
+                (
+                    "IF(SUM('Origen'!A2:A2)=0,\"\",SUM('Origen'!B2:B2)/SUM('Origen'!A2:A2))".into(),
+                    "".into()
+                ),
+                (
+                    "IF(SUM('Origen'!C2:C2)=0,\"\",SUM('Origen'!D2:D2)/SUM('Origen'!C2:C2))".into(),
+                    "20".into()
+                ),
+                (
+                    "IF(SUM('Origen'!D2:D2)=0,\"\",SUM('Origen'!E2:E2)/SUM('Origen'!D2:D2))".into(),
+                    "3".into()
+                )
+            ]
+        );
+        assert_eq!(
+            cached_cells(&summary),
+            [
+                ("'Cálculos'!B2".into(), "".into()),
+                ("'Cálculos'!B3".into(), "20".into()),
+                ("'Cálculos'!B4".into(), "3".into())
+            ]
+        );
+        for xml in [&calc, &summary] {
+            assert_eq!(
+                xml.matches(" t=\"str\"><f>").count(),
+                1,
+                "solo la vacía es texto"
+            );
+        }
+        let book = extract("xl/workbook.xml");
+        assert!(book.contains("fullCalcOnLoad=\"1\"") && book.contains("forceFullCalc=\"1\""));
     }
 
     #[test]

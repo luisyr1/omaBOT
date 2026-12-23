@@ -94,14 +94,14 @@
   {#if readiness}
     {@const r = readiness}
     {@const conflicts = conflictsFact(r)}
-    <div class="head" class:ready={r.ready}>
+    <div class="head" class:ready={r.ready || r.merged}>
       <span class="badge">{r.merged ? 'Fusionado' : r.ready ? 'PR listo' : 'PR sin terminar'}</span>
       <button class="link title" onclick={() => open(r.pr_url)} title={r.pr_url}>PR #{r.pr_number} · {r.pr_title}</button>
       <span class="branch">{r.head} → {r.base} · <code>{shortSha(r.head_sha)}</code></span>
     </div>
 
     <ul class="facts">
-      <li>Comprobaciones del servidor <strong style:color={CI_COLORS[r.ci]}>{CI_LABELS[r.ci]}</strong></li>
+      <li class:bad={r.ci === 'failure'} class:unknown={r.ci !== 'success' && r.ci !== 'failure'}>Comprobaciones del servidor <strong style:color={CI_COLORS[r.ci]}>{CI_LABELS[r.ci]}</strong></li>
       <li class:bad={conflicts.tone === 'bad'} class:unknown={conflicts.tone === 'warn'}>{conflicts.text}</li>
       <li class:bad={r.changes_requested}>{r.changes_requested ? 'Cambios pedidos' : 'Sin cambios pedidos'}</li>
       {#if r.draft}<li class="bad">Borrador</li>{/if}
@@ -117,16 +117,15 @@
     {/if}
 
     <div class="actions">
+      {#if notice && !r.merged}
+        <button class="btn primary" onclick={() => (store.view = { kind: 'inbox', key: notice.key })}>Ver «PR listo» en Te necesita</button>
+      {/if}
       {#if onShowDiff && task?.worktree_path}
         <button class="btn" onclick={onShowDiff}>Ver los cambios</button>
       {/if}
       <button class="btn" onclick={() => open(r.pr_url)}>Abrir en la forja</button>
       <button class="btn" onclick={() => refresh++} disabled={loading}>Recargar</button>
     </div>
-
-    {#if notice && !r.merged}
-      <button class="btn" onclick={() => (store.view = { kind: 'inbox', key: notice.key })}>Ver «PR listo» en Te necesita</button>
-    {/if}
 
     {#if r.approvals?.length}
       <section class="log">
@@ -154,7 +153,7 @@
   .merge {
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 16px;
     min-height: 0;
     overflow-y: auto;
   }
@@ -176,23 +175,26 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
-    border: 2px solid var(--line);
-    border-radius: 14px;
-    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-3);
+    padding: 14px 16px;
     background: var(--surface-2);
   }
   .head.ready {
-    border-color: var(--yellow);
+    border-color: color-mix(in srgb, var(--green) 60%, var(--line));
+  }
+  .head.ready .badge {
+    color: var(--green);
   }
   .badge {
     font-size: 12px;
     font-weight: 800;
     color: var(--yellow);
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
   }
   .title {
     text-align: left;
+    font-size: 17px;
+    overflow-wrap: anywhere;
     font-weight: 900;
     color: var(--text-strong);
   }
@@ -214,9 +216,24 @@
     font-size: 13px;
   }
   .facts li {
-    border: 2px solid var(--line);
+    border: 1px solid var(--line);
     border-radius: 999px;
-    padding: 2px 10px;
+    padding: 4px 12px;
+  }
+  /* La forma acompaña al color. */
+  .facts li::before {
+    content: '✓' / '';
+    margin-right: 6px;
+    font-weight: 800;
+    color: var(--green);
+  }
+  .facts li.bad::before {
+    content: '✕' / '';
+    color: var(--red);
+  }
+  .facts li.unknown::before {
+    content: '•' / '';
+    color: var(--yellow);
   }
   .bad {
     color: var(--red);
@@ -225,11 +242,35 @@
     color: var(--yellow);
   }
   .kicker {
-    font-size: 12px;
+    font-size: 13px;
     font-weight: 800;
     color: var(--muted);
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
+  }
+  .md :global(.h) {
+    margin: 1.1em 0 0.3em;
+    font-weight: 800;
+    color: var(--text-strong);
+  }
+  .md :global(blockquote) {
+    margin: 0 0 0.8em;
+    padding-left: 1em;
+    border-left: 3px solid var(--line);
+    color: var(--soft);
+  }
+  .md :global(hr) {
+    border: 0;
+    border-top: 1px solid var(--line);
+  }
+  .md :global(:is(ul, ol)) {
+    margin: 0.4em 0 0.8em;
+    padding-left: 1.4em;
+  }
+  .md :global(li > :is(ul, ol)) {
+    margin: 0.2em 0 0;
+  }
+  .md :global(> :last-child),
+  .md :global(blockquote > :last-child) {
+    margin-bottom: 0;
   }
   .summary .md {
     font-size: 14px;
@@ -251,8 +292,9 @@
     color: var(--muted);
   }
   .log ul {
-    margin: 4px 0 0;
-    padding-left: 18px;
+    margin: 6px 0 0;
+    padding: 0;
+    list-style: none;
     font-size: 13px;
   }
   .detail {

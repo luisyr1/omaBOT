@@ -12,6 +12,10 @@ use std::sync::Arc;
 use super::{Hub, SYNC_LOCK, forge_call};
 
 const NO_CHECKS_MS: i64 = 15 * 60 * 1000;
+/// Un repositorio sin CI nunca llega a «PR listo» (#1646): se dice por qué y qué hacer.
+const NO_CHECKS_MERGE: &str = "la forja no muestra ninguna comprobación para esta versión y sin una \
+     en verde omaBOT no ofrece fusionar. Si este repositorio no tiene CI, revisa el PR y fusiónalo \
+     tú en la forja";
 const RUNNING_MS: i64 = 90 * 60 * 1000;
 const PR_CONVENTIONS: &str =
     "Convenciones de PR / Comprobar convenciones de bots (pull_request_target)";
@@ -270,6 +274,9 @@ impl Hub {
         repo: &RepoRef,
         pr: &PullRequest,
     ) -> Result<(), String> {
+        if pr.ci_status == Some(CiStatus::NoChecks) {
+            return Err(NO_CHECKS_MERGE.into());
+        }
         if !green_summary(pr) {
             return Err(if pr.ci_status == Some(CiStatus::Success) {
                 "el recuento del estado agregado falta o no acredita controles en verde".into()
@@ -345,9 +352,15 @@ impl Hub {
         self.ci_policy(task, number)
             .is_ok_and(|policy| policy.is_some())
     }
+    pub(super) fn stop_managing_ci(&self, task: &Task, number: u64) -> Result<(), String> {
+        self.db(|s| s.put_setting(&policy_key(task, number), ""))
+            .map_err(|e| e.to_string())
+    }
+
     fn ci_policy(&self, task: &Task, number: u64) -> Result<Option<CiPolicy>, String> {
         self.db(|s| {
             s.get_setting(&policy_key(task, number))?
+                .filter(|value| !value.is_empty())
                 .map(|value| serde_json::from_str(&value).map_err(Into::into))
                 .transpose()
         })
@@ -615,7 +628,7 @@ impl Hub {
             ),
             _ => (
                 NO_CHECKS_MS,
-                "La forja sigue sin mostrar ningún control de CI tras 15 minutos.",
+                "La forja sigue sin mostrar ningún control de CI tras 15 minutos. Sin uno en verde omaBOT no ofrece fusionar: si este repositorio no tiene CI, la persona puede revisar el PR y fusionarlo en la forja.",
             ),
         };
         let kind = if reason.starts_with("forja") || reason == "borrador-inestable" {

@@ -60,7 +60,7 @@ Coste: bajo de código, alto de falsa seguridad. Dependencia: la que ya exige el
 
 Cubre: un cliente que habla el protocolo desde Python, `nc` o el puente MCP, aunque mienta en `hello`. También un `LD_PRELOAD` visible en el entorno, si se mira.
 
-No cubre: el bot que ejecuta el binario real de `omabot` o de la app. `/proc/<pid>/exe` sigue siendo el binario bueno con `LD_PRELOAD` si no se mira el entorno, y con ptrace. Carrera de PID: el proceso puede hacer `exec` entre el connect y la lectura; se cierra leyendo pid e instante de arranque en el `accept`, antes de ceder el hilo, y otra vez al ejecutar la acción. Sigue sin distinguir a la persona de un `exec` del binario oficial. Si el binario está en `target/debug` o en `~/.local`, el usuario (y el bot) pueden sustituirlo: por eso la decisión niega binarios escribibles por el usuario.
+No cubre: el bot que ejecuta el binario real de `omabot` o de la app. `/proc/<pid>/exe` sigue siendo el binario bueno con `LD_PRELOAD` si no se mira el entorno, y con ptrace. Comprobar el PID y el instante de arranque en `accept` y de nuevo al ejecutar la acción no cubre la carrera entre `connect` y `accept`. El proceso puede dejar el socket a un hijo y hacer `exec` del binario oficial antes de la primera comprobación. El par sigue siendo el padre y conserva el instante de arranque. No hace falta sustituir el binario. Si el binario está en `target/debug` o en `~/.local`, el usuario (y el bot) pueden sustituirlo: por eso la decisión niega binarios escribibles por el usuario.
 
 Coste: bajo. Dependencia: Linux. En los tests el par es el propio test: hace falta un doble, no un polkit real. Si `/proc` no se puede leer, se niega.
 

@@ -537,7 +537,7 @@ def onboarding(driver, session, child, daemon_socket, scan_a11y=False, capture=N
     capture("paso-2-prepara-acceso")
     until("pasar a Coordi con Siguiente", lambda: click("Siguiente"), child)
     until("paso de Coordi sin clave", lambda: script("""
-        return document.querySelector('#guide-title')?.textContent.trim() === 'Prepara a Coordi'
+        return document.querySelector('#guide-title')?.textContent.trim() === 'Ponle nombre a tu asistente'
             && !document.querySelector('#guide-key') && !!document.querySelector('#guide-mascot');
     """), child)
     until("elegir una forma distinta", lambda: script("""
@@ -546,6 +546,13 @@ def onboarding(driver, session, child, daemon_socket, scan_a11y=False, capture=N
         select.selectedIndex = 1;
         select.dispatchEvent(new Event('change', { bubbles: true }));
         return Boolean(select.value);
+    """), child)
+    until("ponerle nombre", lambda: script("""
+        const field = document.querySelector('#guide-name');
+        if (!field) return false;
+        field.value = 'Coordi';
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+        return true;
     """), child)
     capture("paso-3-prepara-coordi")
     def open_chat_below_mascot():

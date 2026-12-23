@@ -51,6 +51,30 @@ pub(crate) fn engine_command(
     Ok(resolved_engine_command(&search, &program, engine, extra))
 }
 
+/// El PATH que reciben los motores, para lo demás que se ejecuta en nombre de un bot: los
+/// controles y la preparación del worktree. Acaba siempre en `/usr/bin`, donde está el propio
+/// intérprete, aunque no se pueda acreditar su dueño. Lee el disco y puede preguntar al
+/// gestor de usuario.
+pub fn tool_path() -> std::ffi::OsString {
+    with_system(Search::for_user().path())
+}
+
+/// Carpetas de programas que quedan fuera de [`tool_path`] solo porque otros pueden escribir en ellas.
+pub fn rejected_tool_dirs() -> Vec<std::path::PathBuf> {
+    Search::for_user().writable_by_others()
+}
+
+fn with_system(path: std::ffi::OsString) -> std::ffi::OsString {
+    let system = Path::new("/usr/bin");
+    let mut dirs: Vec<_> = env::split_paths(&path)
+        .filter(|dir| dir != Path::new("/dev/null"))
+        .collect();
+    if !dirs.iter().any(|dir| dir == system) {
+        dirs.push(system.into());
+    }
+    env::join_paths(dirs).unwrap_or(path)
+}
+
 fn resolved_engine_command(
     search: &Search,
     program: &Path,

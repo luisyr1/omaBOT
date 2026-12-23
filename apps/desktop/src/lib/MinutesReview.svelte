@@ -3,6 +3,7 @@
   import { api } from './api';
   import { chooseMinutesEntry, parseTextMinutes, type MinutesDraft, type MinutesStatus } from './minutes';
   import { store } from './store.svelte';
+  import './work-views.css';
 
   let text = $state('');
   let source = $state('acta-pegada.txt');
@@ -97,15 +98,15 @@
   }
 </script>
 
-<main class="minutes">
+<main class="minutes wv">
   <header>
     <div><h1>Revisar acta</h1><p>Importación local de texto. Solo se proponen como tareas los acuerdos que aceptes.</p></div>
-    <button class="btn" type="button" onclick={() => { store.view = { kind: 'tasks' }; }}>Volver al tablero</button>
+    <button class="btn quiet" type="button" onclick={() => { store.view = { kind: 'tasks' }; }}>Volver al tablero</button>
   </header>
 
   {#if !draft}
     <label for="minute-source">Pegar texto del acta</label>
-    <textarea bind:this={editor} bind:value={text} id="minute-source" rows="12" placeholder="ACUERDO: Enviar el resumen\nPENDIENTE: Confirmar fecha"></textarea>
+    <textarea bind:this={editor} bind:value={text} id="minute-source" rows="12" placeholder={'ACUERDO: Enviar el resumen\nPENDIENTE: Confirmar fecha'}></textarea>
     <div class="actions">
       <button class="btn" type="button" onclick={() => fileInput?.click()}>Abrir TXT</button>
       <input bind:this={fileInput} class="file-input" aria-label="Elegir fichero TXT" type="file" accept=".txt,text/plain" onchange={(event) => void readFile(event.currentTarget.files?.[0])} />
@@ -117,7 +118,7 @@
     {#if !draft.entries.length}<p>No se encontraron líneas etiquetadas. Puedes volver y completar el texto; no se creará ninguna tarea.</p>{/if}
     <section aria-label="Acuerdos y pendientes">
       {#each draft.entries as entry, index (index)}
-        <article class:current={active === index}
+        <article class={entry.status} class:current={active === index}
           onfocusin={() => { active = index; }}>
           <div class="row">
             <label for={`text-${index}`}>Texto</label>
@@ -153,7 +154,7 @@
       {/if}
     </div>
     {#if prepared}
-      <section class="proposal" aria-label="Propuestas preparadas">
+      <section class="proposal appear" aria-label="Propuestas preparadas">
         <h2>Confirma estas tareas</h2>
         {#each draft.entries.filter((entry) => entry.status === 'accepted' && entry.text.trim()) as entry}
           <p><strong>{entry.text}</strong> · línea {entry.line_start}{entry.owner ? ` · ${entry.owner}` : ' · responsable por confirmar'}{entry.due_date ? ` · ${entry.due_date}` : ' · fecha por confirmar'}</p>
@@ -162,30 +163,48 @@
     {/if}
   {/if}
   {#if result}
-    <div role="status">
+    <div class="notice done appear" role="status">
       <p>{result.already_imported ? 'Esta versión ya estaba importada.' : `Importación: ${result.created} tareas nuevas y ${result.changes.length} diferencias.`}</p>
       {#each result.changes as change}
         <p>{change.previous_title ? `${change.previous_title} → ${change.title}` : `Nuevo: ${change.title}`}</p>
       {/each}
     </div>
   {/if}
-  {#if error}<p role="alert">{error}</p>{/if}
+  {#if error}<p class="notice bad" role="alert">{error}</p>{/if}
   <p class="help">El formato reconoce líneas <code>ACUERDO:</code> y <code>PENDIENTE:</code>. Flechas arriba/abajo seleccionan; Alt+A, Alt+P o Alt+R cambia el estado.</p>
 </main>
 
 <style>
-  .minutes { max-width: 900px; margin: auto; padding: 2rem; overflow: auto; height: 100%; }
-  header, .actions, .row, .choices { display: flex; align-items: center; gap: .75rem; }
-  header, .actions { justify-content: space-between; }
-  textarea, input { box-sizing: border-box; width: 100%; padding: .65rem; }
-  textarea { margin: .5rem 0 1rem; }
+  .minutes { min-width: 0; height: 100%; overflow: auto; padding: 34px clamp(12px, 3vw, 32px) 48px; font-weight: 500; }
+  .minutes > :global(*) { max-width: 780px; margin-inline: auto; }
+  header, .actions { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+  header { margin-bottom: 22px; }
+  h1 { margin: 0; font-size: 28px; font-weight: 800; letter-spacing: -.01em; color: var(--text-strong); }
+  h2 { margin: 0 0 8px; font-size: 16px; color: var(--text-strong); }
+  p { margin: 0; overflow-wrap: anywhere; }
+  header p, .citation, .help, .source { color: var(--muted); font-size: 13.5px; }
+  .minutes > label { display: block; margin-bottom: 6px; font-size: 13.5px; color: var(--soft); }
+  .minutes > textarea { display: block; width: 100%; padding: 18px 20px; border-radius: var(--r-2); }
+  .minutes > .actions { margin-top: 14px; }
+  .minutes > .help { margin-top: 20px; }
   .file-input { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
-  article { border: 1px solid var(--border, #888); border-radius: .6rem; padding: 1rem; margin: .75rem 0; }
-  article.current { outline: 2px solid var(--accent, #6477c8); }
-  .row { margin: .5rem 0; }
-  .row label { min-width: 12rem; }
-  .citation, .help, .source { color: var(--muted, #777); }
-  .notice { padding: .75rem; background: var(--surface-warn, #fff4d8); }
-  .choices { flex-wrap: wrap; margin-top: .75rem; }
-  button[aria-pressed="true"] { font-weight: 700; outline: 2px solid currentColor; }
+  article { display: grid; gap: 10px; margin-top: 10px; padding: 16px 18px; border-radius: var(--r-3); background: var(--surface); box-shadow: var(--edge), var(--lift-1); transition: box-shadow var(--t-2), background-color var(--t-3); }
+  article.current { box-shadow: 0 0 0 1px var(--control-line), var(--lift-2); }
+  article.rejected { background: var(--neutral-wash); }
+  .row { display: grid; grid-template-columns: 11rem minmax(0, 1fr); align-items: center; gap: 4px 12px; }
+  .row label { font-size: 13px; color: var(--soft); }
+  .row input { width: 100%; }
+  .notice { margin-block: 12px; padding: 10px 14px; border-radius: var(--r-2); background: var(--warning-wash); color: var(--text-strong); font-size: 14px; }
+  .notice.bad { background: var(--error-wash); }
+  .notice.done { background: var(--success-wash); }
+  .choices { display: flex; flex-wrap: wrap; gap: 2px; width: fit-content; padding: 3px; border-radius: 12px; background: var(--bg-dark); }
+  .choices button { min-height: 34px; padding: 5px 16px; border: 0; border-radius: 9px; background: none; color: var(--muted); font-size: 13.5px; font-weight: 600; cursor: pointer; transition: background-color var(--t-2), color var(--t-1); }
+  .choices button:hover { color: var(--text-strong); }
+  .choices button[aria-pressed='true'] { background: var(--surface); color: var(--text-strong); box-shadow: var(--edge), var(--lift-1); }
+  .choices button[aria-pressed='true']::before { content: ''; display: inline-block; width: 7px; height: 7px; margin-inline-end: 7px; border-radius: 50%; background: var(--yellow); vertical-align: 1px; }
+  .accepted .choices button[aria-pressed='true']::before { background: var(--green); }
+  .rejected .choices button[aria-pressed='true']::before { background: var(--muted); }
+  .proposal { display: grid; gap: 6px; margin-top: 16px; padding: 16px 18px; border-radius: var(--r-3); background: var(--success-wash); font-size: 14px; }
+  .proposal strong { color: var(--text-strong); }
+  @media (max-width: 600px) { .row { grid-template-columns: minmax(0, 1fr); } }
 </style>

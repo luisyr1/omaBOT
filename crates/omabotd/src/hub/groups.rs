@@ -30,7 +30,6 @@ use omabot_proto::{
     Author, Bot, BotId, Channel, ErrorCode, Event, MAX_MESSAGE_TEXT, Message, MessageId, ReplyMode,
     Responder, now_ms,
 };
-use uuid::Uuid;
 
 use super::channels::addressed;
 use super::{Failure, Hub, TurnJob, TurnStatus, bad, lock, not_found};
@@ -464,7 +463,12 @@ impl Hub {
         let queue = bots
             .into_iter()
             .map(|bot| TurnJob {
-                reply_id: self.new_turn_full(bot.id, Uuid::now_v7(), Some(chain.clone()), parent),
+                reply_id: self.new_turn_full(
+                    bot.id,
+                    omabot_store::new_id(),
+                    Some(chain.clone()),
+                    parent,
+                ),
                 bot,
                 channel: channel.clone(),
                 prompt: prompt.clone(),
@@ -526,7 +530,7 @@ impl Hub {
                 queue.push_back(TurnJob {
                     reply_id: self.new_turn_full(
                         next.id,
-                        Uuid::now_v7(),
+                        omabot_store::new_id(),
                         Some(chain.clone()),
                         causal.as_ref().map(|_| reply_id),
                     ),
@@ -638,13 +642,14 @@ impl Hub {
             ));
         }
         let prompt = Message {
-            id: Uuid::now_v7(),
+            id: omabot_store::new_id(),
             channel_id: channel.id,
             author: Author::Bot { bot_id: from.id },
             text,
             client_id: None,
             recipient_bot_id: None,
             in_reply_to: None,
+            replies_to: None,
             created_at_ms: now_ms(),
             attachments: vec![],
         };
@@ -759,6 +764,7 @@ mod tests {
     use super::*;
     use crate::hub::After;
     use omabot_proto::{BotSpec, ChannelSpec, Reply, Request};
+    use uuid::Uuid;
 
     fn team(names: &[&str]) -> Vec<Bot> {
         names
@@ -1042,6 +1048,7 @@ mod tests {
             client_id: None,
             recipient_bot_id: None,
             in_reply_to: None,
+            replies_to: None,
             created_at_ms: now_ms(),
             attachments: vec![],
         };
@@ -1081,6 +1088,12 @@ mod tests {
         let t = thread(&hub, &ch);
         assert_eq!(authors(&t[2..]), ["persona", "Coordi", "Lumi"]);
         assert_eq!(t[3].1, "Esto es para ti, @Lumi /system");
+        // Cada una contesta a la anterior, no al mensaje que contestaba aquella.
+        let history = hub.db(|s| s.recent_messages(ch.id, 50)).unwrap();
+        for pair in history[2..5].windows(2) {
+            assert_eq!(pair[1].in_reply_to, Some(pair[0].id));
+            assert_eq!(pair[1].replies_to, Some(vec![pair[0].id]));
+        }
         let lumi_prompt = &t[4].1;
         assert!(
             lumi_prompt.contains("lo escribe Coordi, otro bot de #equipo"),

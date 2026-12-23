@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Con llavero, la descarga puede quedarse esperando a que alguien lo desbloquee.
+const KEYRING_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
 // Solo el proceso aislado de la prueba de extremo a extremo sustituye Git.
 #[cfg(test)]
@@ -42,8 +44,12 @@ impl Revision {
     /// Devuelve un árbol nuevo con HEAD separado. El llamante se encarga
     /// de eliminarlo cuando termine de usarlo.
     pub fn download(&self) -> io::Result<PathBuf> {
-        let tree = Scratch::new(&self.cache)?;
-        if tree.fetch(&self.origin.url, &self.sha)? != self.sha {
+        let mut tree = Scratch::new(&self.cache)?;
+        tree.deadline = self
+            .origin
+            .keyring
+            .then(|| Instant::now() + KEYRING_DOWNLOAD_TIMEOUT);
+        if tree.fetch(&self.origin, &self.sha)? != self.sha {
             return Err(Error::other("La descarga no coincide con la revisión"));
         }
         tree.git(&["checkout", "--detach", &self.sha])?;
@@ -82,7 +88,7 @@ pub(super) fn query_with(
     tree.deadline = Some(deadline);
     let branch = format!("refs/heads/{}", origin.branch);
     tree.git(&["check-ref-format", &branch])?;
-    let sha = tree.fetch(&origin.url, &branch)?;
+    let sha = tree.fetch(origin, &branch)?;
     // Leer el manifiesto como datos. Ni Cargo ni scripts del repositorio.
     let bytes = tree.git(&["cat-file", "blob", &format!("{sha}:Cargo.toml")])?;
     let manifest: toml::Value =
@@ -100,6 +106,26 @@ pub(super) fn query_with(
         version: version.into(),
         cache: cache.into(),
     })
+}
+
+/// Ayudante de Git para Secret Service, donde lo dejan las distribuciones.
+const KEYRING_HELPERS: [&str; 2] = [
+    "/usr/lib/git-core/git-credential-libsecret",
+    "/usr/libexec/git-core/git-credential-libsecret",
+];
+
+/// Git también pide a su ayudante que guarde o borre: aquí solo puede leer. Sin redirecciones, el
+/// acceso no sale del servidor configurado.
+pub(crate) fn credential_args(helper: &Path) -> [String; 4] {
+    [
+        "-c".into(),
+        "http.followRedirects=false".into(),
+        "-c".into(),
+        format!(
+            "credential.helper=!f() {{ test \"$1\" = get && exec {} get; }}; f",
+            helper.display()
+        ),
+    ]
 }
 
 struct Scratch {
@@ -160,6 +186,11 @@ impl Scratch {
     }
 
     fn git(&self, args: &[&str]) -> io::Result<Vec<u8>> {
+        self.git_with(args, None)
+    }
+
+    /// `helper` es el único acceso posible a una credencial, y solo lo recibe la descarga.
+    fn git_with(&self, args: &[&str], helper: Option<&Path>) -> io::Result<Vec<u8>> {
         // Sin configuración heredada, credenciales, plantillas ni hooks.
         let git = &self.git_path;
         #[cfg(test)]
@@ -182,7 +213,16 @@ impl Scratch {
                 "core.hooksPath=/dev/null",
                 "-c",
                 "fetch.fsckObjects=true",
-            ])
+            ]);
+        if let Some(helper) = helper {
+            command.args(credential_args(helper));
+            for name in ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"] {
+                if let Some(value) = env::var_os(name) {
+                    command.env(name, value);
+                }
+            }
+        }
+        command
             .args(args)
             .stdin(Stdio::null())
             .stderr(Stdio::null());
@@ -198,17 +238,31 @@ impl Scratch {
         Ok(stdout)
     }
 
-    fn fetch(&self, url: &str, reference: &str) -> io::Result<String> {
+    fn fetch(&self, origin: &UpdateSettings, reference: &str) -> io::Result<String> {
         self.git(&["init", "--template="])?;
-        self.git(&[
-            "fetch",
-            "--depth=1",
-            "--no-tags",
-            "--no-recurse-submodules",
-            "--",
-            url,
-            reference,
-        ])?;
+        let helper = if origin.keyring {
+            Some(
+                KEYRING_HELPERS
+                    .iter()
+                    .map(Path::new)
+                    .find(|path| path.is_file())
+                    .ok_or_else(|| Error::other("Falta el ayudante de Git para el llavero"))?,
+            )
+        } else {
+            None
+        };
+        self.git_with(
+            &[
+                "fetch",
+                "--depth=1",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--",
+                &origin.url,
+                reference,
+            ],
+            helper,
+        )?;
         let sha = String::from_utf8(self.git(&["rev-parse", "--verify", "FETCH_HEAD^{commit}"])?)
             .map_err(|_| Error::other("Revisión inválida"))?;
         let sha = sha.trim();

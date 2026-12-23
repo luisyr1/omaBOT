@@ -372,6 +372,67 @@ export function systemNotice(text: string): { head: string; body: string } {
   return { head: clean.slice(0, cut).trim(), body: clean.slice(cut).trim() };
 }
 
+/** Marca con la que omabotd separa su explicación de lo que dijo el motor. */
+const ORIGINAL = 'Mensaje original: ';
+
+/** Un fallo en dos partes: qué ha pasado y qué hacer, y lo que dijo el motor. Sin explicación, va todo a la vista. */
+export function failureParts(text: string): { what: string; original: string } {
+  const at = text.indexOf(`\n\n${ORIGINAL}`);
+  return at < 0 ? { what: text, original: '' } : { what: text.slice(0, at), original: text.slice(at + 2 + ORIGINAL.length) };
+}
+
+/** El motivo de un aviso de turno sin respuesta, sin su encabezado. */
+export function failureReason(notice: string): string {
+  return notice.replace(/^El turno de [^\n]*? terminó sin respuesta: /, '');
+}
+
+/**
+ * El adjunto de la conversación al que se refiere `path`, si el bot lo nombra (`contrato.pdf`) o da la
+ * ruta de la copia que recibió (`…/<id>/contrato.pdf`). Con dos del mismo nombre, `several`.
+ */
+export function attachmentNamed(
+  messages: readonly { attachments?: readonly { id: string; name: string }[] }[], path: string,
+): { id: string } | 'several' | undefined {
+  const all = new Map(messages.flatMap((m) => m.attachments ?? []).map((a) => [a.id, a]));
+  const parts = path.replace(/^\.\//, '').split('/');
+  const name = parts.pop();
+  const folder = parts.pop();
+  if (folder !== undefined) {
+    const exact = all.get(folder);
+    return exact?.name === name ? { id: exact!.id } : undefined;
+  }
+  const found = [...all.values()].filter((a) => a.name === name);
+  return found.length > 1 ? 'several' : found[0] && { id: found[0].id };
+}
+
+/**
+ * Abre el archivo que nombra un bot: el suyo y, si no lo tiene, el adjunto de la conversación con ese
+ * nombre. Devuelve por qué no se ha podido, como clave y datos del texto, o `null`.
+ */
+export async function openNamedFile(
+  path: string, messages: Parameters<typeof attachmentNamed>[0],
+  open: { own: () => Promise<unknown>; attachment: (id: string) => Promise<unknown> },
+): Promise<{ key: string; params: Record<string, string> } | null> {
+  const name = path.split('/').pop() || path;
+  const failed = (error: unknown) => ({ key: 'attachment.refused', params: { name, reason: String(error instanceof Error ? error.message : error).replace(/\.$/, '') } });
+  try {
+    await open.own();
+    return null;
+  } catch (error) {
+    // Cualquier otro fallo (no hay visor, es un programa…) ya dice qué pasa.
+    if (!/no se encuentra el fichero|ruta no permitida/.test(String(error))) return failed(error);
+  }
+  const match = attachmentNamed(messages, path);
+  if (match === 'several') return { key: 'attachment.several', params: { name } };
+  if (!match) return { key: 'attachment.missing', params: { name } };
+  try {
+    await open.attachment(match.id);
+    return null;
+  } catch (error) {
+    return failed(error);
+  }
+}
+
 const pad = (n: number) => String(n).padStart(2, '0');
 const MONTHS = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
 

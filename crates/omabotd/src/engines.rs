@@ -2,12 +2,12 @@
 //! en memoria hasta que se pide refrescar) más la configuración de cada motor de API y el
 //! resultado de su última prueba de conexión.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use omabot_engines::{AcpConfig, EngineInfo, EngineKind, detect_engines};
+use omabot_engines::{AcpConfig, EngineInfo, EngineKind, detect_engines, probe_slow_engine};
 use omabot_proto::{
     ConnectionTest, EngineEntry, EngineInstallHint, EngineStatus, ModelEntry, now_ms,
 };
@@ -103,10 +103,14 @@ struct Tested {
     models: Vec<ModelEntry>,
 }
 
+type Detected = Option<(i64, Vec<EngineInfo>)>;
+
 pub struct Catalog {
     claude_program: PathBuf,
     acp: Option<AcpConfig>,
-    detected: tokio::sync::Mutex<Option<(i64, Vec<EngineInfo>)>>,
+    detected: Arc<tokio::sync::Mutex<Detected>>,
+    /// Motores que no contestaron a tiempo y se están volviendo a comprobar.
+    checking: Arc<Mutex<HashSet<String>>>,
     tested: Mutex<HashMap<String, Tested>>,
 }
 
@@ -116,6 +120,7 @@ impl Catalog {
             claude_program,
             acp,
             detected: Default::default(),
+            checking: Default::default(),
             tested: Default::default(),
         }
     }
@@ -130,9 +135,48 @@ impl Catalog {
                 ms = started.elapsed().as_millis() as u64,
                 "motores detectados"
             );
+            self.recheck_slow(&engines);
             *guard = Some((now_ms(), engines));
         }
         guard.clone().unwrap_or_default()
+    }
+
+    /// Da más tiempo, sin que nadie espere, a los motores instalados que no contestaron en el plazo
+    /// corto de la detección (#1668). Cada uno se comprueba una vez a la vez, y uno tras otro para
+    /// no ocupar las plazas de las sondas.
+    fn recheck_slow(&self, engines: &[EngineInfo]) {
+        let slow: Vec<EngineInfo> = {
+            let mut checking = lock(&self.checking);
+            engines
+                .iter()
+                .filter(|e| e.timed_out() && checking.insert(e.id.clone()))
+                .cloned()
+                .collect()
+        };
+        if slow.is_empty() {
+            return;
+        }
+        let (detected, checking) = (self.detected.clone(), self.checking.clone());
+        let claude_program = self.claude_program.clone();
+        tokio::spawn(async move {
+            for engine in slow {
+                let found = probe_slow_engine(&engine, &claude_program).await;
+                tracing::info!(engine = %engine.id, answered = !found.iter().any(EngineInfo::timed_out),
+                    "motor lento: comprobado de nuevo");
+                let mut guard = detected.lock().await;
+                // Una detección posterior que sí obtuvo respuesta es más reciente: manda.
+                if let Some((_, engines)) = guard.as_mut()
+                    && engines.iter().any(|e| e.id == engine.id && e.timed_out())
+                {
+                    for info in found {
+                        if let Some(old) = engines.iter_mut().find(|e| e.id == info.id) {
+                            *old = info;
+                        }
+                    }
+                }
+                lock(&checking).remove(&engine.id);
+            }
+        });
     }
 
     fn tested(&self) -> std::sync::MutexGuard<'_, HashMap<String, Tested>> {
@@ -168,6 +212,7 @@ impl Catalog {
                     available: false,
                     status: EngineStatus::Unchecked,
                     personal_session_only: false,
+                    checking: false,
                     version: None,
                     models: Vec::new(),
                     detail: None,
@@ -180,7 +225,10 @@ impl Catalog {
                 });
             }
         }
+        let checking = lock(&self.checking).clone();
         for e in &mut out {
+            // `codex-app` es la misma CLI que `codex`.
+            e.checking = checking.contains(e.id.strip_suffix("-app").unwrap_or(&e.id));
             let Some((_, default_url, needs_key)) = api_engine(&e.id) else {
                 continue;
             };
@@ -225,6 +273,10 @@ impl Catalog {
     }
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 fn entry_from_info(i: &EngineInfo) -> EngineEntry {
     let status = match &i.status {
         omabot_engines::EngineStatus::Ready => EngineStatus::Ready,
@@ -247,6 +299,7 @@ fn entry_from_info(i: &EngineInfo) -> EngineEntry {
         available: i.available,
         status,
         personal_session_only: i.personal_session_only,
+        checking: false,
         version: i.version.clone(),
         models: i
             .models
@@ -409,6 +462,62 @@ mod tests {
     use super::*;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// Una CLI más lenta que el plazo de la detección se vuelve a comprobar sola (#1668).
+    #[tokio::test]
+    async fn a_slow_cli_is_checked_again_in_the_background() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("claude");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\nsleep 1\n[ \"$1\" = auth ] && echo '{\"loggedIn\":true}' || echo '2.1.0 (Claude Code)'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let slow = EngineInfo {
+            id: "claude".into(),
+            display_name: "Claude Code".into(),
+            kind: EngineKind::Cli,
+            available: false,
+            status: omabot_engines::EngineStatus::Unchecked,
+            personal_session_only: false,
+            version: None,
+            models: Vec::new(),
+            detail: Some("El motor no respondió a tiempo.".into()),
+            next_step: None,
+            install: None,
+        };
+        let catalog = Catalog::new(program, None);
+        *catalog.detected.lock().await = Some((1, vec![slow.clone()]));
+        catalog.recheck_slow(std::slice::from_ref(&slow));
+        // Pedirlo otra vez mientras tanto no lanza otra sonda ni espera.
+        catalog.recheck_slow(&[slow]);
+        let claude = async || {
+            let (_, detected) = catalog.detected(false).await;
+            catalog
+                .entries(&detected, &[])
+                .into_iter()
+                .find(|e| e.id == "claude")
+                .unwrap()
+        };
+        let first = claude().await;
+        assert!(first.checking, "{first:?}");
+        assert_eq!(first.status, EngineStatus::Unchecked);
+        let last = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let now = claude().await;
+                if !now.checking {
+                    break now;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(last.status, EngineStatus::Ready, "{last:?}");
+        assert_eq!(last.version.as_deref(), Some("2.1.0"));
+    }
 
     /// Contrato JSON del campo `install` (#230): opcional, se omite si no hay sugerencia y
     /// los clientes antiguos (sin el campo) siguen leyéndose.

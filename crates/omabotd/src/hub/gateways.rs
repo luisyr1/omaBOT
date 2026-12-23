@@ -1211,9 +1211,14 @@ impl Hub {
             Some(q) => super::chat::quoted(q, text.trim()),
             None => text,
         };
+        let mut own_task = None;
         let text = if let Some(thread) = &thread {
             match self.gateway_thread_task(kind, chat, thread) {
-                Ok(task) => format!("[Hilo de {}, tarea {}]\n\n{text}", kind.label(), task),
+                Ok(task) => {
+                    // El hilo es de una tarea: si es de este bot, el turno se abre en ella.
+                    own_task = self.usable_task(bot.id, task);
+                    format!("[Hilo de {}, tarea {}]\n\n{text}", kind.label(), task)
+                }
                 Err((_, error)) => {
                     tracing::warn!(
                         pasarela = kind.as_str(),
@@ -1232,16 +1237,27 @@ impl Hub {
         } else {
             text
         };
-        let req = Request::SendMessage {
-            in_reply_to: None,
-            client_id: None,
-            channel: channel.to_string(),
-            text,
-            attachments,
-            mode: Default::default(),
-            effort: None,
-        };
-        let (reply, after) = self.handle(req).await;
+        let (reply, after) = self
+            .accept_message_once(
+                &channel.to_string(),
+                text,
+                attachments,
+                Default::default(),
+                None,
+                None,
+                None,
+                own_task,
+            )
+            .await
+            .unwrap_or_else(|(code, message)| {
+                let message = self.redact(&message);
+                let reply = Reply::Error {
+                    code,
+                    message,
+                    keyring_status: None,
+                };
+                (reply, After::Nothing)
+            });
         // La respuesta se apunta antes de lanzar el turno: así ningún trozo se pierde.
         match &reply {
             Reply::MessageAccepted {

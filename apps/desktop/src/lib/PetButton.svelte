@@ -11,22 +11,30 @@
   let show = $state(false);
   let timer: ReturnType<typeof setTimeout> | undefined;
 
-  function pet() {
+  let mascot: Mascot | undefined = $state();
+  /** El foco que trae un clic no cuenta: esa reacción ya la da la mano. */
+  let byPointer = false;
+
+  function pet(e: MouseEvent) {
     // Solo en esta vista. No cambia el estado del bot ni llama al daemon.
     clearTimeout(timer);
     reaction++;
     show = true;
     timer = setTimeout(() => (show = false), 850);
+    // Con el teclado no hay pulsación que la aplaste.
+    if (e.detail === 0) mascot?.react('pet');
   }
 
   $effect(() => () => clearTimeout(timer));
 </script>
 
-<button type="button" class="pet" aria-label="Acariciar a {nameOf(bot)}" title="Acariciar a {nameOf(bot)}" onclick={pet}>
-  <span aria-hidden="true"><Mascot {...lookFor(bot)} state={botState} {size} {pad} {still} /></span>
+<button type="button" class="pet" aria-label="Acariciar a {nameOf(bot)}" title="Acariciar a {nameOf(bot)}" onclick={pet}
+  onpointerdown={() => (byPointer = true)} onblur={() => (byPointer = false)}
+  onfocus={() => { if (!byPointer) mascot?.react('focus'); }}>
+  <span aria-hidden="true"><Mascot bind:this={mascot} {...lookFor(bot)} state={botState} {size} {pad} {still} /></span>
   {#if show}
     {#key reaction}
-      <span class="heart" aria-hidden="true">♥</span>
+      <span class="heart" aria-hidden="true" style:color={lookFor(bot).color}>♥</span>
     {/key}
   {/if}
 </button>
@@ -49,25 +57,18 @@
   }
   .heart {
     position: absolute;
-    inset-block-start: 10%;
-    inset-inline-end: 8%;
-    display: grid;
-    place-items: center;
-    width: 1.65rem;
-    height: 1.65rem;
-    border: 2px solid var(--text-strong);
-    border-radius: 50%;
-    background: var(--surface);
-    color: var(--text-strong);
-    font-size: 1rem;
+    inset-block-start: 12%;
+    inset-inline-end: 12%;
+    font-size: 0.95rem;
+    line-height: 1;
     pointer-events: none;
-    animation: pet-heart 850ms ease-out both;
+    animation: pet-heart 850ms var(--ease-out) both;
   }
   @keyframes pet-heart {
-    0% { transform: translateY(3px) scale(0.75); }
-    30% { transform: translateY(-4px) scale(1.05); }
-    75% { opacity: 1; }
-    100% { transform: translateY(-12px); opacity: 0; }
+    0% { transform: translateY(6px) scale(0.4); opacity: 0; }
+    25% { transform: translateY(-2px) scale(1.1); opacity: 1; }
+    60% { opacity: 1; }
+    100% { transform: translateY(-16px) scale(0.9); opacity: 0; }
   }
   @media (prefers-reduced-motion: reduce) {
     .heart { animation: none; }

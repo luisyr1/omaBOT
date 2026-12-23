@@ -94,6 +94,12 @@ export function reconcileAnswered(answered: string[], items: readonly AttentionI
   return kept.length === answered.length ? answered : kept;
 }
 
+/** Con riesgo alto o sin clasificar, nada puede tapar la orden exacta mientras se decide. */
+export function mustSeeOrder(explain: ApprovalExplain | undefined, isApproval: boolean): boolean {
+  if (!explain) return isApproval;
+  return !!explain.unclassified || !['low', 'medium'].includes(explain.risk ?? '');
+}
+
 /** Frase que abre la tarjeta y quién la dice, igual que `ApprovalExplain::lead` en el daemon. */
 export function approvalLead(e: ApprovalExplain): { text: string; caption?: string } {
   if (e.ai_summary) return { text: e.ai_summary, caption: 'Explicación de IA, orientativa' };

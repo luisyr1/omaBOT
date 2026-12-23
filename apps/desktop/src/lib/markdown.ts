@@ -1,5 +1,6 @@
 // Markdown ligero y seguro para las respuestas de los bots: se escapa TODO el HTML y luego
-// se reconocen bloques de código, código en línea, negrita, cursiva, enlaces, títulos y listas.
+// se reconocen bloques de código, código en línea, negrita, cursiva, enlaces, títulos, citas,
+// separadores y listas (también anidadas).
 
 import { flowchartSvg } from './library-mermaid.ts';
 import { asFilePath, inlineFileParts } from './library-view.ts';
@@ -99,7 +100,9 @@ function emphasis(parts: InlinePart[], renderText = escape): string {
 }
 
 // `[texto](https://…)` o una URL suelta. Solo http(s): cualquier otro esquema queda como texto.
-const LINK = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>()]+)/g;
+// Sin corchetes dentro del texto y con tope en la dirección: miles de aperturas sin cerrar no
+// vuelven a recorrer el resto de la línea una y otra vez.
+const LINK = /\[([^[\]\n]{1,1000})\]\((https?:\/\/[^\s)]{1,2048})\)|(https?:\/\/[^\s<>()]+)/g;
 
 /** Trocea el texto en partes sueltas y enlaces http(s). */
 function scanLinks(text: string, explicit = true): { text: string; url?: string; bare?: boolean }[] {
@@ -111,8 +114,9 @@ function scanLinks(text: string, explicit = true): { text: string; url?: string;
     let url = bare ? raw : m[2];
     if (bare) {
       // La puntuación final suele cerrar la frase, no la URL.
-      const tail = url.match(/[.,;:!?'"]+$/)?.[0] ?? '';
-      url = url.slice(0, url.length - tail.length);
+      let end = url.length;
+      while (end && '.,;:!?\'"'.includes(url[end - 1])) end--;
+      url = url.slice(0, end);
       raw = url;
     }
     // `![alt](url)` es una imagen: ni se carga ni se enlaza.
@@ -147,7 +151,8 @@ function inline(s: string, filePaths: boolean, links: boolean, mentions: readonl
       let at = start;
       for (const part of inlineFileParts(value.slice(start, end))) {
         const next = at + part.text.length;
-        parts.push(part.path ? {
+        // «48.200», «1.2.3» o «10.30»: una cifra, no un fichero.
+        parts.push(part.path && !/^\d+(?:\.\d+)+$/.test(part.text) ? {
           file: part.text, path: part.path,
           afterOpen: value[at - 1] === '*', beforeClose: value[next] === '*',
         } : { text: part.text });
@@ -269,12 +274,16 @@ function stripIndentColumns(line: string, target: number): string {
 }
 
 const LIST_ITEM = /^(\s*)([-*•]|\d+[.)])\s+/;
+/** Separador: tres o más `-`, `*` o `_`. Va antes que las listas (`- - -`). */
+const RULE = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
+const QUOTE = /^ {0,3}>[ \t]?/;
+/** Tope de citas y listas dentro de otras: un texto hostil no agota la pila. Más hondo, sigue plano. */
+const MAX_DEPTH = 8;
 const ITEM_FENCE = /^ {0,3}(`{3,})[\t ]*(\S*)/;
 const ITEM_FENCE_CLOSE = /^ {0,3}(`{3,})[\t ]*$/;
 
 function itemLine(line: string, contentIndent: number) {
   if (/^\s*$/.test(line)) return 'blank';
-  // El analizador ligero aplana las listas anidadas, igual que main.
   if (LIST_ITEM.test(line)) return 'item';
   if (indentColumns(line) >= contentIndent) return 'inside';
   return /^\s*`{3}/.test(line) ? 'outside' : 'short';
@@ -329,7 +338,16 @@ function scanItemFence(lines: string[], from: number, length: number, contentInd
   return { end: firstBoundary ?? end, closed: false };
 }
 
-export function renderMarkdown(src: string, options: { filePaths?: boolean; diagrams?: boolean; links?: boolean; mentions?: readonly string[]; tables?: boolean; tableLabel?: string; scrollCodeBlocks?: boolean; chatCode?: 'complete' | 'streaming' } = {}): string {
+interface MarkdownOptions {
+  filePaths?: boolean; diagrams?: boolean; links?: boolean; mentions?: readonly string[];
+  tables?: boolean; tableLabel?: string; scrollCodeBlocks?: boolean; chatCode?: 'complete' | 'streaming';
+}
+
+export function renderMarkdown(src: string, options: MarkdownOptions = {}): string {
+  return renderBlocks(src, options, 0);
+}
+
+function renderBlocks(src: string, options: MarkdownOptions, depth: number): string {
   const format = (text: string) => inline(text, options.filePaths ?? false, options.links ?? true, options.mentions ?? []);
   const out: string[] = [];
   const rawLines = src.split('\n');
@@ -340,6 +358,74 @@ export function renderMarkdown(src: string, options: { filePaths?: boolean; diag
     if (para.length) out.push(`<p>${para.map(format).join('<br>')}</p>`);
     para = [];
   };
+  /** Lista que empieza en `i`. Termina en la primera viñeta a la izquierda de `floor`. */
+  function list(floor: number, level: number): string {
+    const marker = lines[i].match(LIST_ITEM)?.[2] ?? '-';
+    const ordered = /^\d/.test(marker);
+    const startNumber = ordered ? marker.slice(0, -1) : '1';
+    const items: string[] = [];
+    while (i < lines.length) {
+      const item = lines[i].match(LIST_ITEM);
+      if (!item || RULE.test(lines[i]) || indentColumns(lines[i]) < floor) break;
+      const continuationIndent = columnWidth(item[0]);
+      const blocks = [format(lines[i].slice(item[0].length))];
+      i++;
+      let afterFence = false;
+      let openFence = false;
+      let paragraph: string[] = [];
+      const flushItemParagraph = () => {
+        if (paragraph.length) blocks.push(`<p>${paragraph.map(format).join('<br>')}</p>`);
+        paragraph = [];
+      };
+      while (i < lines.length) {
+        let next = i;
+        let kind = itemLine(lines[next], continuationIndent);
+        while (kind === 'blank' && ++next < lines.length) {
+          kind = itemLine(lines[next], continuationIndent);
+        }
+        if (kind !== 'inside') break;
+        const continuation = stripIndentColumns(lines[next], continuationIndent);
+        const nestedFence = continuation.match(ITEM_FENCE);
+        if (!nestedFence && !afterFence) break;
+        if (next !== i) flushItemParagraph();
+        i = next;
+        if (nestedFence) {
+          flushItemParagraph();
+          const start = i + 1;
+          const { end, closed } = scanItemFence(lines, start, nestedFence[1].length, continuationIndent);
+          const code = lines.slice(start, end).map((part) => stripIndentColumns(part, continuationIndent));
+          const original = closed && options.chatCode === 'complete'
+            ? code.map((part, at) => part + (rawLines[start + at].endsWith('\r') ? '\r\n' : '\n')).join('') : undefined;
+          i = closed ? end + 1 : end;
+          const body = code.join('\n');
+          const diagram = closed && options.diagrams && nestedFence[2].toLowerCase() === 'mermaid' ? flowchartSvg(body) : null;
+          const scroll = (options.scrollCodeBlocks ?? (options.tables || options.chatCode)) ? ' tabindex="0" aria-label="Bloque de código"' : '';
+          blocks.push(diagram ? `<div class="md-diagram">${diagram}</div>` : renderCodeBlock(code, nestedFence[2], original, scroll));
+          if (!closed) {
+            openFence = true;
+            break;
+          }
+          afterFence = true;
+          continue;
+        }
+        paragraph.push(continuation);
+        i++;
+      }
+      flushItemParagraph();
+      // Las viñetas que llegan a su columna son suyas. Tras una valla sin cerrar no se sabe de
+      // quién son: siguen en esta lista.
+      while (!openFence && level < MAX_DEPTH) {
+        let next = i;
+        while (next < lines.length && /^\s*$/.test(lines[next])) next++;
+        if (next >= lines.length || RULE.test(lines[next]) || !LIST_ITEM.test(lines[next])
+          || indentColumns(lines[next]) < continuationIndent) break;
+        i = next;
+        blocks.push(list(continuationIndent, level + 1));
+      }
+      items.push(`<li>${blocks.join('')}</li>`);
+    }
+    return ordered ? `<ol${startNumber === '1' ? '' : ` start="${startNumber}"`}>${items.join('')}</ol>` : `<ul>${items.join('')}</ul>`;
+  }
   while (i < lines.length) {
     const line = lines[i];
     const fence = line.match(/^\s*(`{3,})[\t ]*(\S*)/);
@@ -383,6 +469,20 @@ export function renderMarkdown(src: string, options: { filePaths?: boolean; diag
         continue;
       }
     }
+    if (RULE.test(line)) {
+      flush();
+      out.push('<hr>');
+      i++;
+      continue;
+    }
+    if (depth < MAX_DEPTH && QUOTE.test(line)) {
+      flush();
+      const quoted: string[] = [];
+      // El contenido pasa por el mismo escapado y las mismas reglas de enlaces.
+      while (i < lines.length && QUOTE.test(lines[i])) quoted.push(rawLines[i++].replace(QUOTE, ''));
+      out.push(`<blockquote>${renderBlocks(quoted.join('\n'), options, depth + 1)}</blockquote>`);
+      continue;
+    }
     const heading = line.match(/^#{1,6}\s+(.*)$/);
     if (heading) {
       flush();
@@ -390,59 +490,9 @@ export function renderMarkdown(src: string, options: { filePaths?: boolean; diag
       i++;
       continue;
     }
-    const firstItem = line.match(LIST_ITEM);
-    if (firstItem) {
+    if (LIST_ITEM.test(line)) {
       flush();
-      const ordered = /^\d/.test(firstItem[2]);
-      const startNumber = ordered ? firstItem[2].slice(0, -1) : '1';
-      const items: string[] = [];
-      while (i < lines.length) {
-        const item = lines[i].match(LIST_ITEM);
-        if (!item) break;
-        const continuationIndent = columnWidth(item[0]);
-        const blocks = [format(lines[i].slice(item[0].length))];
-        i++;
-        let afterFence = false;
-        let paragraph: string[] = [];
-        const flushItemParagraph = () => {
-          if (paragraph.length) blocks.push(`<p>${paragraph.map(format).join('<br>')}</p>`);
-          paragraph = [];
-        };
-        while (i < lines.length) {
-          let next = i;
-          let kind = itemLine(lines[next], continuationIndent);
-          while (kind === 'blank' && ++next < lines.length) {
-            kind = itemLine(lines[next], continuationIndent);
-          }
-          if (kind !== 'inside') break;
-          const continuation = stripIndentColumns(lines[next], continuationIndent);
-          const nestedFence = continuation.match(ITEM_FENCE);
-          if (!nestedFence && !afterFence) break;
-          if (next !== i) flushItemParagraph();
-          i = next;
-          if (nestedFence) {
-            flushItemParagraph();
-            const start = i + 1;
-            const { end, closed } = scanItemFence(lines, start, nestedFence[1].length, continuationIndent);
-            const code = lines.slice(start, end).map((part) => stripIndentColumns(part, continuationIndent));
-            const original = closed && options.chatCode === 'complete'
-              ? code.map((part, at) => part + (rawLines[start + at].endsWith('\r') ? '\r\n' : '\n')).join('') : undefined;
-            i = closed ? end + 1 : end;
-            const body = code.join('\n');
-            const diagram = closed && options.diagrams && nestedFence[2].toLowerCase() === 'mermaid' ? flowchartSvg(body) : null;
-            const scroll = (options.scrollCodeBlocks ?? (options.tables || options.chatCode)) ? ' tabindex="0" aria-label="Bloque de código"' : '';
-            blocks.push(diagram ? `<div class="md-diagram">${diagram}</div>` : renderCodeBlock(code, nestedFence[2], original, scroll));
-            if (!closed) break;
-            afterFence = true;
-            continue;
-          }
-          paragraph.push(continuation);
-          i++;
-        }
-        flushItemParagraph();
-        items.push(`<li>${blocks.join('')}</li>`);
-      }
-      out.push(ordered ? `<ol${startNumber === '1' ? '' : ` start="${startNumber}"`}>${items.join('')}</ol>` : `<ul>${items.join('')}</ul>`);
+      out.push(list(0, depth));
       continue;
     }
     para.push(line);

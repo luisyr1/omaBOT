@@ -12,11 +12,14 @@
 -->
 <script lang="ts">
   import { onMount, tick } from 'svelte';
-  import { mergeChatHistory, newClientId, settledChat } from './chat';
+  import { failureParts, mergeChatHistory, newClientId, openNamedFile, settledChat } from './chat';
+  import { language, t } from './i18n';
+  import { usageWaitOf, usageWaitTime, type UsageWait } from './usage-wait';
   import { responseAnnouncementState } from './quick-announcements';
   import { quickChatAnnouncementConnection } from './quick-chat-connection';
   import { createLiveAnnouncementQueue } from './live-announcement';
   import { onWindowFocusChanged } from './transport';
+  import ChatActivity from './ChatActivity.svelte';
   import Mascot from './Mascot.svelte';
   import { api, onConnection, onDaemonEvent, onQuickShown } from './api';
   import { setRunning } from './anim';
@@ -26,12 +29,15 @@
   import { channelFor, LAST_BOT_KEY, messageToSend, pendingSecretAsks, promptTarget, quickTargets, updateSecretAsks, type Prefill } from './quick';
   import { DOUBLE_ESC_MS, describeStop, secondEsc } from './stop';
   import { templates } from './templates.svelte';
-  import type { Bot, BotState, Channel, ConnectionInfo, DaemonEvent, Message, Question } from './types';
+  import type { Bot, BotState, Channel, ConnectionInfo, DaemonEvent, Message, Question, TimelineEntry } from './types';
 
   function openMessagePath(line: Line, path: string) {
-    if (!line.bot_id) return;
-    void api.openBotLibraryFile(line.bot_id, { source: 'message_path', message_id: line.id, path })
-      .catch((err) => (notice = `No se pudo abrir el fichero: ${err}`));
+    const { id, bot_id: botId } = line;
+    if (!botId) return;
+    void openNamedFile(path, lines, {
+      own: () => api.openBotLibraryFile(botId, { source: 'message_path', message_id: id, path }),
+      attachment: api.openAttachment,
+    }).then((why) => { if (why) notice = t(why.key, why.params, $language); });
   }
 
   interface Line {
@@ -40,6 +46,7 @@
     system: boolean;
     text: string;
     streaming: boolean;
+    attachments?: Message['attachments'];
     tool?: string;
   }
 
@@ -112,6 +119,7 @@
       system: m.author.kind === 'system',
       text: m.text,
       streaming: false,
+      attachments: m.attachments,
     };
   }
 
@@ -148,6 +156,28 @@
     const history = (await api.listMessages(ch.id, SHOWN)).map(toLine);
     if (channel?.id !== ch.id || revision !== connectionRevision) return;
     lines = mergeChatHistory(history, lines, before).slice(-SHOWN);
+    const sleeper = bot;
+    if (sleeper && states[sleeper.id] === 'sleeping') void recoverWait(ch.id, sleeper.id, revision).catch(() => {});
+    await scrollDown();
+  }
+
+  /** Turnos que esperan a que se reinicie el límite de uso. */
+  let waits = $state<Record<string, UsageWait>>({});
+  function noteWait(entry: TimelineEntry) {
+    const found = usageWaitOf(entry);
+    if (found?.wait) waits[found.turn] = found.wait;
+    else if (found) delete waits[found.turn];
+  }
+  /** Al abrir la ventana con un turno esperando, su actividad dice por qué. */
+  async function recoverWait(channelId: string, botId: string, revision: number) {
+    const [{ active_replies: active = [] }, { entries }] = await Promise.all([
+      api.channelHistory(channelId, 1), api.botTimeline(botId, 50),
+    ]);
+    if (channel?.id !== channelId || revision !== connectionRevision || states[botId] !== 'sleeping') return;
+    for (const { turn_id } of active.filter((reply) => reply.bot_id === botId)) {
+      for (const entry of entries) if (entry.turn_id === turn_id) noteWait(entry);
+      if (waits[turn_id]) ensure(turn_id, botId);
+    }
     await scrollDown();
   }
 
@@ -171,8 +201,11 @@
     const here = (channelId: string) => channel?.id === channelId;
     switch (e.type) {
       case 'message_created':
-        if (here(e.message.channel_id) && !lines.some((l) => l.id === e.message.id)) {
-          lines.push(toLine(e.message));
+        if (here(e.message.channel_id)) {
+          const at = lines.findIndex((l) => l.id === e.message.id);
+          if (at < 0) lines.push(toLine(e.message));
+          // El aviso de un turno fallido trae el id de la burbuja que seguía «Pensando…».
+          else if (e.message.author.kind === 'system') lines[at] = toLine(e.message);
           void scrollDown();
         }
         break;
@@ -200,6 +233,20 @@
             if (e.text) l.text = e.text;
           }
         }
+        break;
+      case 'error': {
+        // Lo cuenta el aviso con el mismo id que deja omabotd. Si no llega, que no siga «pensando».
+        const { message, message_id: id } = e;
+        if (!id || e.bot_id !== bot?.id) break;
+        setTimeout(() => {
+          const at = lines.findIndex((l) => l.id === id);
+          // Sin burbuja, el turno puede ser de otra conversación: lo cuenta la app.
+          if (lines[at]?.streaming) lines[at] = { ...lines[at], system: true, streaming: false, text: message };
+        }, 1500);
+        break;
+      }
+      case 'timeline_entry':
+        noteWait(e.entry);
         break;
       case 'tool_activity': {
         const l = lines.find((x) => x.id === e.message_id);
@@ -444,7 +491,7 @@
     <div class="who">
       <Mascot {...lookFor(bot)} state={botState} size={52} pad={2} />
       <div class="names">
-        <strong>{nameOf(bot)}</strong>
+        <strong>{bot ? nameOf(bot) : 'Tu asistente'}</strong>
         <span class="state">
           {#if !connected}
             sin conexión con omabotd
@@ -474,7 +521,13 @@
   <div class="lines" bind:this={scroller}>
     {#each lines as l (l.id)}
       {#if l.system}
-        <div class="system">{l.text}</div>
+        {@const failure = failureParts(l.text)}
+        <div class="system">
+          {failure.what}
+          {#if failure.original}
+            <details><summary>{t('failure.original', {}, $language)}</summary>{failure.original}</details>
+          {/if}
+        </div>
       {:else if l.bot_id === null}
         <div class="user">{l.text}</div>
       {:else}
@@ -484,8 +537,11 @@
             <div class="md" use:filePathLinks={(path) => openMessagePath(l, path)}>
               {@html renderMarkdown(l.text, { filePaths: !l.streaming, diagrams: !l.streaming, chatCode: l.streaming ? 'streaming' : 'complete' })}
             </div>
+          {:else if waits[l.id]}
+            <p class="wait" role="status">{t('usageWait.title', {}, $language)}
+              {t('usageWait.until', { bot: nameOf(bots.find((b) => b.id === l.bot_id)), time: usageWaitTime(waits[l.id].until, $language) }, $language)}</p>
           {:else}
-            <span class="thinking">{l.tool ? `${l.tool}…` : 'Pensando…'}</span>
+            <ChatActivity label={l.tool ? `${l.tool}…` : 'Pensando…'} />
           {/if}
         </div>
       {/if}
@@ -576,6 +632,7 @@
 </div>
 
 <style>
+  .wait { margin: 0; }
   .sr {
     position: absolute;
     width: 1px;
@@ -674,10 +731,12 @@
     border: 1px solid var(--line);
     color: var(--soft);
     border-radius: 8px;
-    padding: 4px 8px;
+    min-height: 32px;
+    padding: 4px 10px;
     font-size: 12px;
     cursor: pointer;
     white-space: nowrap;
+    transition: border-color var(--t-1), color var(--t-1);
   }
   .halt {
     background: var(--red);
@@ -713,33 +772,31 @@
     padding: 12px 14px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 14px;
   }
   .user {
     align-self: flex-end;
     max-width: 85%;
     background: var(--user);
     color: var(--on-user);
-    border-radius: 14px 14px 4px 14px;
-    padding: 7px 12px;
+    border-radius: 16px 16px 5px 16px;
+    padding: 8px 13px;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     font-size: 14px;
   }
   .reply {
     align-self: flex-start;
-    max-width: 95%;
-    background: var(--surface);
-    border-radius: 14px 14px 14px 4px;
-    padding: 8px 12px;
-    font-size: 14px;
-    line-height: 1.4;
+    max-width: 100%;
+    font-size: 14.5px;
+    font-weight: 450;
+    line-height: 1.55;
     overflow-wrap: anywhere;
   }
   .from {
     display: block;
-    font-size: 11px;
-    color: var(--cyan);
+    font-size: 12px;
+    color: var(--soft);
     font-weight: 800;
   }
   .system {
@@ -747,10 +804,6 @@
     color: var(--muted);
     font-size: 12px;
     text-align: center;
-  }
-  .thinking {
-    color: var(--muted);
-    font-style: italic;
   }
   .empty {
     margin: auto;
@@ -784,23 +837,28 @@
     background: var(--surface);
     color: var(--text);
     border: 1px solid var(--control-line);
-    border-radius: 10px;
-    padding: 8px 10px;
+    border-radius: var(--r-2);
+    padding: 9px 12px;
+    transition: border-color var(--t-1);
     font: inherit;
     font-size: 14px;
   }
   textarea:focus {
     outline: none;
-    border-color: var(--blue);
+    border-color: var(--cyan);
   }
   .send {
     background: var(--blue);
-    color: var(--bg);
+    color: var(--on-accent);
     border: none;
-    border-radius: 10px;
-    padding: 0 14px;
-    font-weight: 900;
+    border-radius: var(--r-2);
+    padding: 0 16px;
+    font-weight: 800;
     cursor: pointer;
+    transition: opacity var(--t-2), transform var(--t-2) var(--ease-spring);
+  }
+  .send:active:not(:disabled) {
+    transform: scale(0.95);
   }
   .send:disabled {
     opacity: 0.5;
@@ -829,6 +887,22 @@
   .md :global(ol) {
     margin: 0 0 0.5em;
     padding-left: 1.2em;
+  }
+  .md :global(li > :is(ul, ol)) {
+    margin: 0.2em 0 0;
+  }
+  .md :global(blockquote) {
+    margin: 0 0 0.5em;
+    padding-left: 0.8em;
+    border-left: 3px solid var(--line);
+    color: var(--soft);
+  }
+  .md :global(blockquote > :last-child) {
+    margin-bottom: 0;
+  }
+  .md :global(hr) {
+    border: 0;
+    border-top: 1px solid var(--line);
   }
   .md :global(.md-file) {
     background: transparent;
@@ -868,8 +942,15 @@
     background: none;
     padding: 0;
   }
-  .streaming .md :global(> :last-child)::after {
-    content: '▍';
-    color: var(--cyan);
+  .streaming .md :global(> :last-child:not(ul, ol, pre)::after),
+  .streaming .md :global(> :is(ul, ol):last-child > li:last-child::after) {
+    content: '' / '';
+    display: inline-block;
+    width: 0.45em;
+    height: 1em;
+    margin-left: 3px;
+    border-radius: 3px;
+    background: var(--cyan);
+    vertical-align: -0.15em;
   }
 </style>

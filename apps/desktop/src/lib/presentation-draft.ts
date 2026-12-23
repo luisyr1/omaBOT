@@ -1,9 +1,24 @@
+import { sameSlide } from './slide-proposal.ts';
+
 export interface SlideElement { id: string; text: string }
 export interface Slide { id: string; title: string; elements: SlideElement[]; notes: string }
 export interface SlideComment { id: string; slideId: string; elementId: string; quote: string; note: string }
 export interface ChartPoint { label: string; value: number; numerator: number; denominator: number }
 export interface PresentationChart { title: string; metric: string; unit: string; source: string; report: { impressions: number; clicks: number; conversions: number; spend: number; revenue: number; currency: string }; points: ChartPoint[] }
-export interface PresentationDraft { slides: Slide[]; comments: SlideComment[]; chart: PresentationChart }
+/**
+ * Lo que la persona aprobó de una diapositiva (#925): su texto y sus notas de ese momento y, si lleva gráfico, sus
+ * datos. Va por el identificador de la diapositiva, nunca por su puesto.
+ */
+export interface SlideApproval {
+  slide: Slide;
+  chart?: PresentationChart;
+  /** Las que iban delante, de la más cercana a la más lejana: si se quita y se recupera, vuelve a su sitio. */
+  follows: string[];
+  /** Con qué diseño se habría exportado entonces. */
+  look: string;
+}
+/** `approved` solo está cuando hay algo aprobado: sin aprobaciones, lo guardado es igual que antes de #925. */
+export interface PresentationDraft { slides: Slide[]; comments: SlideComment[]; chart: PresentationChart; approved?: SlideApproval[] }
 
 export function createPresentationDraft(): PresentationDraft {
   return { slides: [
@@ -69,21 +84,39 @@ const isChart = (value: unknown): value is PresentationChart => isObject(value) 
   && isObject(value.report) && ['impressions', 'clicks', 'conversions', 'spend', 'revenue'].every(key => isNumber((value.report as Record<string, unknown>)[key])) && isText((value.report as Record<string, unknown>).currency)
   && Array.isArray(value.points) && value.points.every(isPoint) && allUnique(value.points.map(point => point.label));
 
+export const isSlideList = (value: unknown): value is Slide[] => Array.isArray(value) && value.every(isSlide) && allUnique(value.map(slide => slide.id));
+
+const isApproval = (value: unknown): value is SlideApproval => isObject(value) && isSlide(value.slide) && (value.chart === undefined || isChart(value.chart))
+  && Array.isArray(value.follows) && value.follows.every(isText) && isText(value.look);
+
+/** Las aprobaciones que se pueden leer, una por diapositiva. Una estropeada no arrastra al borrador ni a las demás. */
+export function readApprovals(value: unknown): SlideApproval[] {
+  const found = new Map<string, SlideApproval>();
+  for (const item of Array.isArray(value) ? value : []) if (isApproval(item) && !found.has(item.slide.id)) found.set(item.slide.id, item);
+  return [...found.values()];
+}
+
+/** ¿Tiene forma de borrador? Los comentarios sueltos que no la tengan se descartan al recuperarlo. */
+export function isPresentationDraft(value: unknown): value is PresentationDraft {
+  return isObject(value) && isSlideList(value.slides)
+    && Array.isArray(value.comments) && isChart(value.chart);
+}
+
 // Un borrador guardado solo se acepta si su forma completa es válida y sus claves son únicas; si no, vuelve al borrador inicial.
 // Los comentarios repetidos (mismo ID) se descartan y se conserva el primero.
 export function restorePresentationDraft(raw: string | null): PresentationDraft {
   if (!raw) return createPresentationDraft();
   try {
     const value: unknown = JSON.parse(raw);
-    if (!isObject(value) || !Array.isArray(value.slides) || !value.slides.every(isSlide) || !allUnique(value.slides.map(slide => slide.id))
-      || !Array.isArray(value.comments) || !isChart(value.chart)) return createPresentationDraft();
+    if (!isPresentationDraft(value)) return createPresentationDraft();
     const seen = new Set<string>();
     const comments = value.comments.filter((comment): comment is SlideComment => {
       if (!isComment(comment) || seen.has(comment.id)) return false;
       seen.add(comment.id);
       return true;
     });
-    return { slides: value.slides, comments, chart: value.chart };
+    const approved = readApprovals(value.approved);
+    return { slides: value.slides, comments, chart: value.chart, ...(approved.length ? { approved } : {}) };
   } catch {
     return createPresentationDraft();
   }
@@ -102,15 +135,21 @@ export function canSendPresentationReview(draft: PresentationDraft): boolean {
   return stalePresentationComments(draft).length === 0;
 }
 
+/** Lo que el bot tiene que devolver para que sus cambios se puedan revisar en su sitio. */
+const REPLY_FORMAT = 'Responde con la presentación completa en un bloque ```json con la forma {"slides":[{"id","title","elements":[{"id","text"}],"notes"}]}. Conserva los id de lo que ya existe, usa un id nuevo para lo que añadas y no omitas nada que deba quedarse.';
+
+const APPROVED_NOTE = 'La persona ya ha aprobado las diapositivas de approved_slides: devuélvelas igual, salvo que un comentario pida cambiarlas.';
+
 export function presentationReviewPayload(draft: PresentationDraft): string {
-  return JSON.stringify({ type: 'presentation_review', slides: draft.slides.map(slide => ({ id: slide.id, title: slide.title, elements: slide.elements, notes: slide.notes })), comments: draft.comments.map(comment => ({ ...comment, stale: isCommentStale(draft, comment) })) }, null, 2);
+  const approved = draft.slides.filter(slide => draft.approved?.some(item => item.slide.id === slide.id && sameSlide(item.slide, slide))).map(slide => slide.id);
+  return JSON.stringify({ type: 'presentation_review', reply_format: REPLY_FORMAT, ...(approved.length ? { approved_slides: approved, approved_note: APPROVED_NOTE } : {}), slides: draft.slides.map(slide => ({ id: slide.id, title: slide.title, elements: slide.elements, notes: slide.notes })), comments: draft.comments.map(comment => ({ ...comment, stale: isCommentStale(draft, comment) })) }, null, 2);
 }
 
-export function createPresentationSender(send: (channelId: string, message: string, clientId: string) => Promise<unknown>, newId: () => string) {
+export function createPresentationSender<T>(send: (channelId: string, message: string, clientId: string) => Promise<T>, newId: () => string) {
   const ids = new Map<string, string>();
   return { async send(channelId: string, message: string) {
     if (!ids.has(message)) ids.set(message, newId());
-    try { await send(channelId, message, ids.get(message)!); return { ok: true as const }; }
+    try { const accepted = await send(channelId, message, ids.get(message)!); return { ok: true as const, accepted }; }
     catch (error) { return { ok: false as const, error: String(error) }; }
   } };
 }

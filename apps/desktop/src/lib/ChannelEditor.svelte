@@ -282,8 +282,9 @@
     gap: 4px;
     padding: 2px 14px 2px 2px;
     border-radius: 14px;
-    border: 2px solid var(--line);
+    border: 2px solid transparent;
     background: var(--bg-dark);
+    transition: border-color var(--t-1), background-color var(--t-1);
     color: var(--text);
     font-weight: 800;
     cursor: pointer;
@@ -309,8 +310,9 @@
     text-align: left;
     padding: 10px 12px;
     border-radius: 14px;
-    border: 2px solid var(--line);
+    border: 2px solid transparent;
     background: var(--bg-dark);
+    transition: border-color var(--t-1), background-color var(--t-1);
     color: var(--text);
     cursor: pointer;
   }

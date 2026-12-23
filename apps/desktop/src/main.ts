@@ -1,3 +1,4 @@
+import '@fontsource/nunito/latin-500.css';
 import '@fontsource/nunito/latin-600.css';
 import '@fontsource/nunito/latin-700.css';
 import '@fontsource/nunito/latin-800.css';
@@ -33,6 +34,10 @@ initSkin();
 initI18n();
 connectOmarchy();
 document.documentElement.classList.toggle('quick', quick);
+// Cada vista con su propia función: con los dos `import()` en la misma condición, el minificador los
+// junta en una sola precarga y el chat rápido sale sin sus estilos (#1668).
+const loadQuickChat = () => import('./lib/QuickChat.svelte');
+const loadApp = () => import('./App.svelte');
 const target = document.getElementById('app')!;
 const cached = renderStartup(target, quick);
 
@@ -44,7 +49,7 @@ void afterStartupFrame().then(async (reason) => {
   if (!web) await invoke('startup_frame', { cached, frame });
   const [{ mount }, { default: View }, { api }, { installLinkHandler, installCodeCopyHandler }] = await Promise.all([
     import('svelte'),
-    quick ? import('./lib/QuickChat.svelte') : import('./App.svelte'),
+    quick ? loadQuickChat() : loadApp(),
     import('./lib/api'),
     import('./lib/markdown'),
   ]);

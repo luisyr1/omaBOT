@@ -4,6 +4,7 @@ use std::fs;
 fn shell_completions_cover_cli_commands_and_subcommands() {
     let bash = fs::read_to_string("completions/omabot.bash").unwrap();
     let zsh = fs::read_to_string("completions/_omabot").unwrap();
+    let fish = fs::read_to_string("completions/omabot.fish").unwrap();
     let main = fs::read_to_string("src/main.rs").unwrap();
     let dispatch = main
         .split_once("let result = match args.first().map(String::as_str)")
@@ -29,6 +30,16 @@ fn shell_completions_cover_cli_commands_and_subcommands() {
                 .filter_map(|(index, part)| (index % 2 == 1).then_some(part.to_owned()))
         })
         .filter(|command| !matches!(command.as_str(), "-h" | "-V"))
+        .collect::<Vec<_>>();
+    let mut fish_commands = fish
+        .split_once("-a '")
+        .unwrap()
+        .1
+        .split_once('\'')
+        .unwrap()
+        .0
+        .split_whitespace()
+        .map(str::to_owned)
         .collect::<Vec<_>>();
     expected.sort();
     expected.dedup();
@@ -59,8 +70,11 @@ fn shell_completions_cover_cli_commands_and_subcommands() {
     bash_commands.dedup();
     zsh_commands.sort();
     zsh_commands.dedup();
+    fish_commands.sort();
+    fish_commands.dedup();
     assert_eq!(bash_commands, expected, "comandos Bash desactualizados");
     assert_eq!(zsh_commands, expected, "comandos Zsh desactualizados");
+    assert_eq!(fish_commands, expected, "comandos Fish desactualizados");
     assert!(
         bash_commands.iter().any(|command| command == "web"),
         "falta el comando web en Bash"

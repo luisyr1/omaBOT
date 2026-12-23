@@ -1,6 +1,6 @@
 // Tareas: columnas del tablero, nombres y colores de los estados y enlaces a la forja.
 
-import type { Dispatch, MergeReadiness, Plugin, Task, TaskState } from './types';
+import type { Dispatch, MergeReadiness, Plugin, Task, TaskBot, TaskState } from './types';
 
 /** Estado de una tarea en castellano (como `TaskState::label` del daemon). */
 export const TASK_LABELS: Record<TaskState, string> = {
@@ -301,6 +301,31 @@ export function taskLinks(plugins: Plugin[], t: Task): { issue?: string; pr?: st
     issue: t.issue_number ? `${repo}/issues/${t.issue_number}` : undefined,
     pr: t.pr_number ? `${repo}/${f.plugin.kind === 'gitea' ? 'pulls' : 'pull'}/${t.pr_number}` : undefined,
   };
+}
+
+/** Tiempo que lleva algo: «menos de 1 min», «23 min», «2 h 5 min», «3 días». */
+export function elapsed(since: number, now = Date.now()): string {
+  const min = Math.floor(Math.max(0, now - since) / 60_000);
+  if (min < 1) return 'menos de 1 min';
+  if (min < 60) return `${min} min`;
+  const h = Math.floor(min / 60);
+  if (h < 24) return min % 60 ? `${h} h ${min % 60} min` : `${h} h`;
+  const days = Math.floor(h / 24);
+  return days === 1 ? '1 día' : `${days} días`;
+}
+
+/** Qué hace el bot de una tarea, dicho desde ella. `other`: título de la tarea en la que está. */
+export function taskBotLine(at: TaskBot, name: string, other?: string, now = Date.now()): { text: string; tone: 'ok' | 'wait' | 'bad' | '' } {
+  const time = at.since_ms ? elapsed(at.since_ms, now) : '';
+  const since = time ? ` desde hace ${time}` : '';
+  switch (at.place) {
+    case 'here': return { text: `${name} trabaja en esta tarea${since}.`, tone: 'ok' };
+    case 'asking': return { text: `${name} espera una respuesta${since}.`, tone: 'wait' };
+    case 'queued': return { text: `${name} tiene esta tarea en cola.`, tone: 'wait' };
+    case 'elsewhere': return { text: other ? `${name} está ahora en otra tarea, «${other}»${since && `,${since}`}.` : `${name} está ahora con otra cosa, fuera de esta tarea${since}.`, tone: 'wait' };
+    case 'stopped': return { text: `${name} está parado${since}: terminó su turno sin entregar ni preguntar. Escríbele para que siga.`, tone: 'bad' };
+    default: return { text: at.since_ms ? `${name} no trabaja en ella ahora. Su último turno aquí fue hace ${time}.` : `${name} aún no ha empezado.`, tone: '' };
+  }
 }
 
 /** Hora (y fecha si no es de hoy) de un instante. */

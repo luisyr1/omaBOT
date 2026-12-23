@@ -12,6 +12,7 @@ use std::io::Seek;
 use std::io::{self, Error};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -93,6 +94,7 @@ pub fn prepare_candidate_in(
             .current_dir(tree)
             .stdin(Stdio::null())
             .stdout(Stdio::from(io::stderr()));
+        lower_priority(&mut cmd);
         cmd
     };
 
@@ -116,6 +118,7 @@ pub fn prepare_candidate_in(
     let status = command("cargo")
         .env("CARGO_BUILD_BUILD_DIR", &cargo_target)
         .env("RUSTUP_AUTO_INSTALL", "0")
+        .env("CARGO_BUILD_JOBS", build_jobs().to_string())
         .args(["build", "--release", "--locked", "--target-dir"])
         .arg(&cargo_target)
         .args([
@@ -185,6 +188,23 @@ pub fn prepare_candidate_in(
         sha: sha.to_owned(),
         digests,
     })
+}
+
+/// La persona sigue usando el equipo mientras se compila: lo suyo va siempre primero.
+fn lower_priority(cmd: &mut Command) {
+    // SAFETY: tras el `fork` solo se llama a `setpriority`, que no reserva memoria ni usa cerrojos.
+    unsafe {
+        cmd.pre_exec(|| {
+            // Si no se puede bajar, se compila igual: no es motivo para dejar de actualizar.
+            libc::setpriority(libc::PRIO_PROCESS as _, 0, 19);
+            Ok(())
+        });
+    }
+}
+
+/// Un cuarto de los núcleos: cada compilador ocupa memoria, y la prioridad no la libera.
+fn build_jobs() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| (n.get() / 4).max(1))
 }
 
 pub(crate) const EXECUTABLES: [&str; 3] = ["omabot", "omabotd", "omabot-desktop"];

@@ -30,7 +30,6 @@ use omabot_proto::{
     Author, Bot, BotId, Channel, Event, FallbackConfig, MAX_FALLBACK_ENGINES, Message, MessageId,
     Reply, now_ms,
 };
-use uuid::Uuid;
 
 use super::{Failure, Hub, TurnEnd, bad, not_found};
 use crate::config::{ENGINE_DEFAULT, KNOWN_ENGINES};
@@ -75,7 +74,7 @@ pub(super) fn blocked(detail: &str) -> TurnEnd {
 pub(super) fn auxiliary_end(end: TurnEnd, label: &str) -> TurnEnd {
     let detail = match end {
         TurnEnd::Empty { .. } => "sin respuesta".to_owned(),
-        TurnEnd::Failed(msg) => msg,
+        TurnEnd::Failed(msg) | TurnEnd::LostSession(msg) => msg,
         // Conserva en particular el diagnóstico de sesión perdida y la cancelación.
         other => return other,
     };
@@ -333,13 +332,14 @@ impl Hub {
     /// Deja `text` como mensaje de sistema en `channel`, sin turno de nadie.
     pub(super) fn post_channel_note(&self, channel: &Channel, text: &str) {
         let msg = Message {
-            id: Uuid::now_v7(),
+            id: omabot_store::new_id(),
             channel_id: channel.id,
             author: Author::System,
             text: text.to_owned(),
             client_id: None,
             recipient_bot_id: None,
             in_reply_to: None,
+            replies_to: None,
             created_at_ms: now_ms(),
             attachments: vec![],
         };

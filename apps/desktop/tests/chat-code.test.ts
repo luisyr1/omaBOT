@@ -82,12 +82,11 @@ test('una lista admite varios bloques en un punto y un bloque streaming sin cier
   assert.match(mixedIndent, /<\/li><li>Punto siguiente\.<\/li><\/ol>$/);
 });
 
-test('sin bloques dentro de listas, el HTML coincide con main', () => {
-  // Salidas de main para mensajes sin bloques de código dentro de listas.
+test('sin bloques dentro de listas, el HTML es el esperado y las viñetas sangradas se anidan', () => {
   const baseline = [
     ['1. primero\n2. segundo', '<ol><li>primero</li><li>segundo</li></ol>', ['primero', 'segundo']],
-    ['- padre\n  - hijo\n    - nieto', '<ul><li>padre</li><li>hijo</li><li>nieto</li></ul>', ['padre', 'hijo', 'nieto']],
-    ['\t- hijo\n- padre\n\t- nieto', '<ul><li>hijo</li><li>padre</li><li>nieto</li></ul>', ['hijo', 'padre', 'nieto']],
+    ['- padre\n  - hijo\n    - nieto', '<ul><li>padre<ul><li>hijo<ul><li>nieto</li></ul></li></ul></li></ul>', ['padre', 'hijo', 'nieto']],
+    ['\t- hijo\n- padre\n\t- nieto', '<ul><li>hijo</li><li>padre<ul><li>nieto</li></ul></li></ul>', ['hijo', 'padre', 'nieto']],
     ['- punto\n\ttexto normal\n\n\totro párrafo', '<ul><li>punto</li></ul><p>\ttexto normal</p><p>\totro párrafo</p>', ['punto', 'texto normal', 'otro párrafo']],
     ['texto normal\ncontinúa aquí', '<p>texto normal<br>continúa aquí</p>', ['texto normal', 'continúa aquí']],
     ['```txt\nbloque suelto\n```', '<div class="md-code-block"><div class="md-code-tools"><button type="button" class="md-copy" data-code="&quot;bloque suelto\\n&quot;" aria-label="Copiar código">Copiar</button><span role="status"></span></div><pre tabindex="0" aria-label="Bloque de código"><code>bloque suelto</code></pre></div>', ['bloque suelto']],

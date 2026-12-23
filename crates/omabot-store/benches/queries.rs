@@ -72,6 +72,7 @@ fn message(id: Uuid, channel_id: ChannelId, text: &str, created_at_ms: i64) -> M
         text: text.into(),
         recipient_bot_id: None,
         in_reply_to: None,
+        replies_to: None,
         created_at_ms,
         attachments: Vec::new(),
     }

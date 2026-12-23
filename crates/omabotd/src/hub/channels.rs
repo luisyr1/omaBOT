@@ -236,6 +236,7 @@ impl Hub {
             reply_mode: spec.reply_mode,
             max_bot_replies: Self::check_max_bot_replies(spec.max_bot_replies)?,
         };
+        super::check_chosen_folder(fields.workdir.as_deref(), None, false)?;
         let channel = self.dbx(|s| s.create_team_channel(&fields))?;
         if !instructions.is_empty() {
             self.identity
@@ -269,6 +270,11 @@ impl Hub {
         }
         if let Some(w) = changes.workdir {
             fields.workdir = trimmed(Some(w)).map(expand_home).transpose()?;
+            super::check_chosen_folder(
+                fields.workdir.as_deref(),
+                current.workdir.as_deref(),
+                false,
+            )?;
         }
         if let Some(m) = changes.members {
             fields.members = self.validate_members(m)?;

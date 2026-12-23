@@ -110,6 +110,10 @@ export async function checkFinder(target: HTMLElement) {
 
   check(calls.length === 0, `Llamadas al daemon: ${calls.join()}`);
   check(document.documentElement.scrollWidth <= innerWidth, `Desborda: ${document.documentElement.scrollWidth} px`);
+  // La ficha entra desvaneciéndose: medir el contraste a medias da un falso fallo.
+  for (const animation of document.getAnimations()) {
+    if (Number.isFinite(Number(animation.effect?.getComputedTiming().endTime))) animation.finish();
+  }
   const { violations } = await axe.run(target.querySelector('.finder')!);
   check(!violations.length, violations.map((v) => `${v.id}: ${v.nodes[0].html}`).join(' / '));
 }

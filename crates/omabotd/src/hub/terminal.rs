@@ -432,13 +432,14 @@ impl Hub {
     /// Mensaje de sistema en `channel`, apuntado en la línea de tiempo de `bot`.
     fn terminal_notice(&self, bot: &Bot, channel: &Channel, text: String) {
         let msg = Message {
-            id: Uuid::now_v7(),
+            id: omabot_store::new_id(),
             channel_id: channel.id,
             author: Author::System,
             text,
             client_id: None,
             recipient_bot_id: None,
             in_reply_to: None,
+            replies_to: None,
             created_at_ms: now_ms(),
             attachments: vec![],
         };

@@ -6,8 +6,11 @@
   `approve_merge` de siempre con la cabecera que se ve y pide confirmación.
 -->
 <script lang="ts">
+  import DecisionFailure from './DecisionFailure.svelte';
   import { tick } from 'svelte';
   import { api } from './api';
+  import { DECISION_WAIT_MS, decisionIgnored } from './decision-guard';
+  import { composerBusy } from './inbox';
   import { lookFor, nameOf } from './look';
   import Mascot from './Mascot.svelte';
   import { renderMarkdown } from './markdown';
@@ -28,8 +31,11 @@
     onPostpone: () => void;
     /** Aviso de que esta versión sustituye a la que se miraba (lo anuncia la bandeja). */
     moved?: string;
+    /** Por qué no salió la última acción de esta tarjeta. */
+    failure?: string;
+    onFailureClose?: () => void;
   }
-  let { item, readiness, files, busy, act, onPostpone, moved = '' }: Props = $props();
+  let { item, readiness, files, busy, act, onPostpone, moved = '', failure = '', onFailureClose }: Props = $props();
 
   let open = $state(false);
   let confirming = $state(false);
@@ -65,11 +71,18 @@
   async function confirm(on: boolean) {
     if (on && blocked) return;
     confirming = on;
+    asked = performance.now();
     await tick();
     (on ? cancelButton : mergeButton)?.focus();
   }
 
-  function merge() {
+  /** Cuándo se pidió confirmar: «Sí, fusionar» sale casi donde estaba «Fusionar». */
+  let asked = 0;
+
+  function merge(event: MouseEvent) {
+    // El segundo clic de un doble clic en «Fusionar» no confirma nada. Con el teclado (`detail` 0) hay
+    // que llegar hasta aquí a propósito: el foco está en «Cancelar». Cuenta cuándo se pulsó, no cuándo se atiende.
+    if (event.detail && event.timeStamp - asked < DECISION_WAIT_MS) return decisionIgnored();
     if (!item.task_id || !sha || blocked) return;
     const taskId = item.task_id;
     const head = sha;
@@ -84,7 +97,7 @@
   async function askChanges() {
     if (!bot) return;
     const channel = bot.is_front ? store.channels.find((c) => c.name === 'general')?.id : bot.channel_id;
-    if (channel && !store.draftOf(channel)?.text.trim()) {
+    if (channel && !composerBusy(store.draftOf(channel), store.drafts[channel]?.length ?? 0, store.hasPendingClipboardPaste(channel), '')) {
       store.setDraft(channel, `Cambios para el PR #${item.pr_number ?? r?.pr_number ?? ''}${sha ? ` (${shortSha(sha)})` : ''}: `);
     }
     await store.openBot(bot);
@@ -115,8 +128,7 @@
     <div class="heading">
       <p class="eyebrow">
         <span class="kicker">PR listo para fusionar</span> ·
-        <span class="who" style:color={lookFor(bot).color}>{nameOf(bot)}</span>{#if bot && !bot.is_front}
-          · <span>{botLabel(bot)}</span>{/if} · <span>{ago(item.created_at_ms)}</span>
+        <span class="who" style:color={lookFor(bot).color}>{nameOf(bot)}</span>{#if bot && !bot.is_front}{' '}· <span>{botLabel(bot)}</span>{/if} · <span>{ago(item.created_at_ms)}</span>
       </p>
       <h3>{title}</h3>
       <p class="mono">
@@ -199,7 +211,7 @@
     <p class="hint">El Coordinador está preparando el resumen…</p>
   {/if}
   {#if folded}
-    <button class="fold" aria-expanded={folded.shown} onclick={() => (open = !open)}>{folded.label}</button>
+    <button class="fold" aria-expanded={folded.shown} onclick={() => (open = !open)}>{folded.label}<svg class:open={folded.shown} viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg></button>
     {#if folded.shown}
       <div class="more">
         {#if parts.rest}<div class="md">{@html renderMarkdown(parts.rest, { filePaths: false, diagrams: false })}</div>{/if}
@@ -207,7 +219,7 @@
           <p class="hint">Ficheros cambiados en la copia de la tarea: la rama principal puede haber avanzado desde entonces.</p>
           <ul class="files" aria-label="Ficheros cambiados en la tarea">
             {#each files as f (f.path)}
-              <li><code>{f.path}</code> <span class="add">+{f.additions}</span> <span class="del">−{f.deletions}</span></li>
+              <li><code>{f.path}</code> <span class="nums"><span class="add">+{f.additions}</span> <span class="del">−{f.deletions}</span></span></li>
             {/each}
           </ul>
         {/if}
@@ -219,6 +231,7 @@
   <div class="live" role="status" id={reasonId}>{#if gate.reason && r && !r.merged}<p class="warn">{gate.reason}</p>{/if}</div>
 
   <div class="bar">
+    <DecisionFailure text={failure} onclose={onFailureClose} />
     {#if confirming}
       <span class="ask">¿Fusionar el PR #{item.pr_number ?? r?.pr_number} en <code>{shortSha(sha ?? '')}</code>? Lo hace omaBOT con la credencial de la forja.</span>
       <button class="btn primary merge" aria-disabled={blocked} aria-describedby={reasonId} onclick={merge}>{busy ? 'Fusionando…' : 'Sí, fusionar'}</button>
@@ -235,7 +248,7 @@
       <button class="btn" disabled={!item.task_id} onclick={review}>Ver cambios</button>
       {#if bot}<button class="btn" onclick={askChanges}>Pedir cambios a {nameOf(bot)}</button>{/if}
       {#if r?.pr_url}<button class="btn link" onclick={openForge}>Abrir en la forja</button>{/if}
-      <span class="spacer"></span>
+      <span class="later">
       <button class="btn" onclick={onPostpone}>Posponer</button>
       <button
         class="btn"
@@ -243,6 +256,7 @@
         title={canDismiss(item) ? undefined : 'Aún no se conoce la cabecera del PR: no se puede quitar'}
         onclick={dismiss}>Hecho, quitar</button
       >
+      </span>
     {/if}
   </div>
 </article>
@@ -273,17 +287,15 @@
   .kicker {
     color: var(--green);
     font-weight: 800;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    font-variant: small-caps;
   }
   .who {
     font-weight: 800;
   }
   h3 {
     margin: 0;
-    font-size: 22px;
+    font-size: 20px;
     font-weight: 800;
+    line-height: 1.3;
     color: var(--text-strong);
     overflow-wrap: anywhere;
   }
@@ -320,9 +332,9 @@
     display: flex;
     gap: 10px;
     align-items: flex-start;
-    border: 2px solid var(--line);
-    border-radius: 12px;
-    padding: 10px 12px;
+    border: 1px solid transparent;
+    border-radius: var(--r-2);
+    padding: 12px 14px;
     background: var(--bg-dark);
   }
   .icon {
@@ -406,21 +418,54 @@
     font-size: 14px;
     overflow-wrap: anywhere;
   }
-  .md :global(:first-child) {
+  .md :global(.h) {
+    margin: 1.1em 0 0.3em;
+    font-weight: 800;
+    color: var(--text-strong);
+  }
+  .md :global(blockquote) {
+    margin: 0 0 0.8em;
+    padding-left: 1em;
+    border-left: 3px solid var(--line);
+    color: var(--soft);
+  }
+  .md :global(hr) {
+    border: 0;
+    border-top: 1px solid var(--line);
+  }
+  .md :global(:is(ul, ol)) {
+    margin: 0.4em 0 0.8em;
+    padding-left: 1.4em;
+  }
+  .md :global(> :first-child) {
     margin-top: 0;
   }
-  .md :global(:last-child) {
+  .md :global(li > :is(ul, ol)) {
+    margin: 0.2em 0 0;
+  }
+  .md :global(> :last-child),
+  .md :global(blockquote > :last-child) {
     margin-bottom: 0;
   }
   .fold {
     align-self: flex-start;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     border: 0;
     background: transparent;
     color: var(--blue);
+    font-size: 14px;
     font-weight: 700;
     padding: 0;
     min-height: 32px;
     cursor: pointer;
+  }
+  .fold svg {
+    transition: transform var(--t-2) var(--ease-out);
+  }
+  .fold svg.open {
+    transform: rotate(180deg);
   }
   .more {
     display: flex;
@@ -428,14 +473,29 @@
     gap: 8px;
     max-height: 320px;
     overflow-y: auto;
-    padding: 8px 12px;
-    border-radius: 8px;
+    padding: 14px 16px;
+    border-radius: var(--r-2);
     background: var(--bg-dark);
   }
   .files {
     margin: 0;
-    padding-left: 18px;
+    padding: 0;
+    list-style: none;
     font-size: 13px;
+  }
+  .files li {
+    display: flex;
+    gap: 12px;
+    padding: 4px 0;
+  }
+  .files code {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .files .nums {
+    flex: none;
+    font-family: var(--mono);
   }
   code {
     font-family: var(--mono);
@@ -446,10 +506,14 @@
     font-size: 13px;
     color: var(--muted);
   }
-  .warn {
-    color: var(--yellow);
+  p.warn {
+    padding: 10px 14px;
+    border-radius: var(--r-2);
+    background: var(--warning-wash);
+    color: var(--text);
   }
   .bar {
+    position: relative;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -458,18 +522,36 @@
     padding: 10px 16px;
     background: var(--surface-2);
     border-top: 1px solid var(--line);
-    border-radius: 0 0 12px 12px;
+    border-radius: 0 0 var(--r-2) var(--r-2);
   }
   .bar .btn {
     min-height: 44px;
+  }
+  .bar .btn {
+    transition: border-color var(--t-1), opacity var(--t-2), transform var(--t-2) var(--ease-spring);
+  }
+  .bar .btn:active:not(:disabled, [aria-disabled='true']) {
+    transform: scale(0.97);
+  }
+  .bar .ask {
+    animation: ask var(--t-2) var(--ease-out);
+  }
+  @keyframes ask {
+    from { opacity: 0; transform: translateX(-6px); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .bar .ask { animation: none; }
   }
   .bar .merge {
     background: var(--green);
     border-color: var(--green);
     color: var(--bg-dark);
   }
+  /* Apagado, no un verde a medias: no parece que se pueda fusionar. */
   .bar .merge[aria-disabled='true'] {
-    opacity: 0.5;
+    border-color: var(--line);
+    background: transparent;
+    color: var(--muted);
     cursor: default;
   }
   /* Vacía no ocupa hueco, pero sigue ahí para que se anuncie lo que llegue. */
@@ -481,8 +563,19 @@
     border-color: transparent;
     color: var(--blue);
   }
-  .spacer {
-    flex: 1;
+  .later {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-left: auto;
+  }
+  .later .btn {
+    border-color: transparent;
+    background: transparent;
+    color: var(--soft);
+  }
+  .later .btn:hover:not(:disabled) {
+    border-color: var(--control-line);
   }
   .ask {
     font-size: 13.5px;

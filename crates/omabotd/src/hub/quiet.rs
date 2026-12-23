@@ -14,7 +14,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use omabot_proto::{Author, Bot, Event, Message, TurnOrigin, now_ms};
-use uuid::Uuid;
 
 use super::{Hub, TurnId, TurnJob, lock};
 use crate::silence::TurnMode;
@@ -156,6 +155,7 @@ impl Hub {
             Notice::Published,
             TurnOrigin::Routine,
             None,
+            None,
         )
     }
 
@@ -168,8 +168,9 @@ impl Hub {
         mode: TurnMode,
         origin: TurnOrigin,
         over: Option<TurnOverride>,
+        task_scope: Option<Option<omabot_proto::TaskId>>,
     ) -> Result<TurnId, String> {
-        self.launch_notice(bot, text, mode, Notice::Published, origin, over)
+        self.launch_notice(bot, text, mode, Notice::Published, origin, over, task_scope)
     }
 
     /// Como [`Hub::post_quiet_notice`], pero el aviso **nunca** se publica: en el canal solo
@@ -181,7 +182,16 @@ impl Hub {
         mode: TurnMode,
     ) -> Result<TurnId, String> {
         let _admission = self.update.admit().map_err(|e| e.1)?;
-        self.launch_notice(bot, text, mode, Notice::Hidden, TurnOrigin::System, None)
+        // El parte y lo que no se publica no son de ninguna tarea.
+        self.launch_notice(
+            bot,
+            text,
+            mode,
+            Notice::Hidden,
+            TurnOrigin::System,
+            None,
+            Some(None),
+        )
     }
 
     pub(super) fn start_welcome_turn(
@@ -197,6 +207,7 @@ impl Hub {
             Notice::Welcome,
             TurnOrigin::System,
             None,
+            None,
         )
     }
 
@@ -206,6 +217,7 @@ impl Hub {
             .is_some_and(|q| q.welcome)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn launch_notice(
         self: &Arc<Self>,
         bot: &Bot,
@@ -214,6 +226,7 @@ impl Hub {
         notice: Notice,
         origin: TurnOrigin,
         over: Option<TurnOverride>,
+        task_scope: Option<Option<omabot_proto::TaskId>>,
     ) -> Result<TurnId, String> {
         let channel_id = bot
             .channel_id
@@ -223,13 +236,14 @@ impl Hub {
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("no existe el canal de {}", bot.name))?;
         let prompt = Message {
-            id: Uuid::now_v7(),
+            id: omabot_store::new_id(),
             channel_id: channel.id,
             author: Author::System,
             text,
             client_id: None,
             recipient_bot_id: None,
             in_reply_to: None,
+            replies_to: None,
             created_at_ms: now_ms(),
             attachments: vec![],
         };
@@ -239,6 +253,9 @@ impl Hub {
                 .map_err(|e| e.to_string())?;
         }
         let reply_id = self.new_turn(bot.id);
+        if let Some(task) = task_scope {
+            self.bind_turn_task(reply_id, task);
+        }
         lock(&self.quiet.turns).insert(
             reply_id,
             QuietTurn {

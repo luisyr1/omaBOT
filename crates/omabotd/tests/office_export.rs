@@ -8,6 +8,7 @@ use omabot_proto::{
     Bot, BotSpec, ErrorCode, LibraryFileRef, OfficeReportComment, OfficeReportTemplate,
     OfficeReportTemplateTable, Reply, Request,
 };
+use std::{fs, process::Command};
 use support::{Client, FakeForges, TempDir, TestDaemon};
 
 async fn create_bot(client: &mut Client) -> Bot {
@@ -327,6 +328,110 @@ async fn exports_csv_as_inert_xlsx_and_saves_each_export_as_a_library_version() 
     daemon.stop().await;
 }
 
+#[tokio::test]
+#[ignore = "Requiere LibreOffice y pdftotext en PATH"]
+async fn libreoffice_recalculates_metrics_in_the_generated_xlsx() {
+    let dir = TempDir::new("xlsx-recalc");
+    let daemon = TestDaemon::start(&dir.0, &FakeForges::default(), |_| {});
+    let mut client = Client::connect(&daemon.cfg).await;
+    let bot = create_bot(&mut client).await;
+    let output = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+
+    let Reply::CsvXlsxSaved {
+        file: LibraryFileRef::Workspace { path },
+        ..
+    } = client
+        .request(Request::ExportCsvXlsx {
+            bot_id: bot.id,
+            title: "Campaña sintética".into(),
+            csv: "Impresiones,Clics,Conversiones,Gasto,Ingresos\n1000,40,4,80,240\n".into(),
+        })
+        .await
+    else {
+        panic!("no se generó el XLSX de prueba")
+    };
+    let input = output.path().join("campana.xlsx");
+    fs::write(&input, read_all(&mut client, bot.id, path).await).unwrap();
+
+    let convert_pdf = |file: &std::path::Path| {
+        Command::new("libreoffice")
+            .arg("--headless")
+            .arg(format!(
+                "-env:UserInstallation=file://{}",
+                profile.path().display()
+            ))
+            .arg("--convert-to")
+            .arg("pdf")
+            .arg("--outdir")
+            .arg(output.path())
+            .arg(file)
+            .output()
+            .unwrap()
+    };
+    let converted = convert_pdf(&input);
+    assert!(
+        converted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&converted.stderr)
+    );
+    let first_text = Command::new("pdftotext")
+        .arg(output.path().join("campana.pdf"))
+        .arg("-")
+        .output()
+        .unwrap();
+    assert!(first_text.status.success());
+    let first_text = String::from_utf8_lossy(&first_text.stdout).replace(',', ".");
+    assert!(
+        first_text.contains("4.00%"),
+        "CTR no recalculado: {first_text}"
+    );
+    assert!(first_text.contains("20.00 €"), "CPA esperado: {first_text}");
+    assert!(first_text.contains("3.00x"), "ROAS esperado: {first_text}");
+
+    // Edición mediante LibreOffice UNO: se modifica Gasto (Origen!D2) en el mismo libro.
+    let script = output.path().join("editar_gasto.py");
+    fs::write(&script, format!(
+        "import time, uno\nfrom com.sun.star.beans import PropertyValue\nfrom com.sun.star.connection import NoConnectException\nlocal_ctx = uno.getComponentContext()\nresolver = local_ctx.ServiceManager.createInstanceWithContext('com.sun.star.bridge.UnoUrlResolver', local_ctx)\nfor _ in range(100):\n try:\n  ctx = resolver.resolve('uno:socket,host=localhost,port=2002;urp;StarOffice.ComponentContext'); break\n except NoConnectException: time.sleep(0.1)\nsmgr = ctx.ServiceManager\ndesktop = smgr.createInstanceWithContext('com.sun.star.frame.Desktop', ctx)\ndef prop(n,v):\n p=PropertyValue(); p.Name=n; p.Value=v; return p\ndoc = desktop.loadComponentFromURL(uno.systemPathToFileUrl({:?}), '_blank', 0, (prop('Hidden', True),))\ndoc.Sheets.getByName('Origen').getCellRangeByName('D2').Value = 100\ndoc.calculateAll()\ndoc.store()\ndoc.close(True)\n", input.to_string_lossy()
+    )).unwrap();
+    fs::remove_file(output.path().join("campana.pdf")).unwrap();
+    let mut listener = Command::new("libreoffice")
+        .arg("--headless")
+        .arg(format!(
+            "-env:UserInstallation=file://{}",
+            profile.path().display()
+        ))
+        .arg("--accept=socket,host=localhost,port=2002;urp;StarOffice.ServiceManager")
+        .arg("--norestore")
+        .arg("--nodefault")
+        .spawn()
+        .unwrap();
+    let edited = Command::new("python3").arg(&script).status().unwrap();
+    assert!(
+        edited.success(),
+        "LibreOffice no pudo editar Gasto en el XLSX"
+    );
+    let _ = listener.kill();
+    let _ = listener.wait();
+    let converted = convert_pdf(&input);
+    assert!(
+        converted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&converted.stderr)
+    );
+    let text = Command::new("pdftotext")
+        .arg(output.path().join("campana.pdf"))
+        .arg("-")
+        .output()
+        .unwrap();
+    assert!(text.status.success());
+    let text = String::from_utf8_lossy(&text.stdout).replace(',', ".");
+    assert!(text.contains("4.00%"), "CTR no recalculado: {text}");
+    assert!(text.contains("25.00 €"), "CPA esperado: {text}");
+    assert!(text.contains("2.40x"), "ROAS esperado: {text}");
+    daemon.stop().await;
+}
+
 fn report_template() -> OfficeReportTemplate {
     OfficeReportTemplate {
         sections: vec!["Resumen".into(), "Datos".into(), "Conclusiones".into()],
@@ -361,13 +466,21 @@ async fn template_export_saves_docx_and_pdf_from_one_snapshot_and_rejects_or_rol
     let daemon = TestDaemon::start(&dir.0, &FakeForges::default(), |_| {});
     let mut client = Client::connect(&daemon.cfg).await;
     let bot = create_bot(&mut client).await;
-    let source = "Contexto previo.\n\n## Conclusiones\nCierre citado [^2]. Dato externo [^3].\n\n## Datos\n| Concepto | Valor |\n|---|---|\n| Ventas ficticias | 42 [^1] |\n\n[^1]: https://ejemplo.test/ventas\n[^2]: https://ejemplo.test/cierre\n[^3]: https://otro.test/no";
+    let mut source = String::from(
+        "Contexto previo.\n\n## Encabezado largo con acentos: extraordinariamente detallado para probar el ajuste de línea\n\n| Concepto | Importe |\n|---|---:|\n",
+    );
+    for row in 0..60 {
+        source.push_str(&format!("| Café {row} | 1.234,56 € |\n"));
+    }
+    source.push_str(
+        "\nCitas [^1], [^2] y [^3]. Cita excluida [^4].\n\n[^1]: https://ejemplo.test/uno\n[^2]: https://ejemplo.test/dos\n[^3]: https://ejemplo.test/tres\n[^4]: https://otro.test/no",
+    );
     let export = |title: &str, revision: u32, template: OfficeReportTemplate| {
         Request::ExportOfficeReportTemplate {
             bot_id: bot.id,
             title: title.into(),
             revision,
-            markdown: source.into(),
+            markdown: source.clone(),
             allowed_origins: vec!["https://ejemplo.test".into()],
             template,
         }
@@ -457,28 +570,89 @@ async fn template_export_saves_docx_and_pdf_from_one_snapshot_and_rejects_or_rol
     assert!(docx.starts_with(b"PK\x03\x04"));
     assert!(pdf.starts_with(b"%PDF-"));
     let docx_text = String::from_utf8_lossy(&docx);
-    let pdf_text =
+    let pdf_pages =
         printpdf::PdfDocument::parse(&pdf, &printpdf::PdfParseOptions::default(), &mut Vec::new())
             .unwrap()
-            .extract_text()
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" ");
+            .extract_text();
+    let pdf_text = pdf_pages
+        .iter()
+        .flatten()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" ");
     for text in [
         "Informe de Café — revisión 4",
-        "Resumen",
-        "Ventas ficticias",
-        "Cierre citado [2]",
+        "Encabezado largo con acentos",
+        "Citas [1], [2] y [3]",
         "Documento interno de prueba.",
-        "https://ejemplo.test/ventas",
-        "https://ejemplo.test/cierre",
+        "https://ejemplo.test/uno",
+        "https://ejemplo.test/dos",
+        "https://ejemplo.test/tres",
     ] {
         assert!(docx_text.contains(text), "falta {text:?} en DOCX");
         assert!(pdf_text.contains(text), "falta {text:?} en PDF: {pdf_text}");
     }
+    let find_label = |text: &str, label: &str| {
+        text.match_indices(label)
+            .find(|(index, _)| {
+                text[*index + label.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|character| !character.is_ascii_digit())
+            })
+            .map(|(index, _)| index)
+    };
+    for row in 0..60 {
+        let label = format!("Café {row}");
+        let next_label = format!("Café {}", row + 1);
+        let docx_start =
+            find_label(&docx_text, &label).unwrap_or_else(|| panic!("falta {label:?} en DOCX"));
+        let docx_end = if row < 59 {
+            find_label(&docx_text[docx_start..], &next_label)
+                .map(|offset| docx_start + offset)
+                .unwrap_or_else(|| panic!("falta {next_label:?} después de {label:?} en DOCX"))
+        } else {
+            docx_text.len()
+        };
+        assert!(
+            docx_text[docx_start..docx_end].contains("1.234,56 €"),
+            "falta el importe de {label:?} en DOCX"
+        );
+
+        let pdf_start =
+            find_label(&pdf_text, &label).unwrap_or_else(|| panic!("falta {label:?} en PDF"));
+        let pdf_end = if row < 59 {
+            find_label(&pdf_text[pdf_start..], &next_label)
+                .map(|offset| pdf_start + offset)
+                .unwrap_or_else(|| panic!("falta {next_label:?} después de {label:?} en PDF"))
+        } else {
+            pdf_text.len()
+        };
+        assert!(
+            pdf_text[pdf_start..pdf_end].contains("1.234,56 €"),
+            "falta el importe de {label:?} en PDF"
+        );
+    }
+    assert!(docx_text.contains("ejemplo.test/uno"));
+    assert!(docx_text.contains("ejemplo.test/dos"));
+    assert!(docx_text.contains("ejemplo.test/tres"));
     assert!(!docx_text.contains("otro.test"));
     assert!(!pdf_text.contains("otro.test"));
+    assert!(pdf_pages.len() >= 2, "el PDF debe tener dos páginas");
+    let first_table_row = "Café 0";
+    let last_table_row = "Café 59";
+    let first_page = pdf_pages
+        .iter()
+        .position(|page| page.iter().any(|text| text.contains(first_table_row)))
+        .expect("la primera fila debe aparecer en el PDF");
+    let last_page = pdf_pages
+        .iter()
+        .position(|page| page.iter().any(|text| text.contains(last_table_row)))
+        .expect("la última fila debe aparecer en el PDF");
+    assert!(
+        first_page < last_page,
+        "la tabla debe continuar en otra página: primera fila en {first_page}, última en {last_page}"
+    );
     let saved = report_files(&mut client, bot.id).await;
     assert_eq!(
         saved,

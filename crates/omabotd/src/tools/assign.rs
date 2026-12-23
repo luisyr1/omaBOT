@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use omabot_forge::{Forge, Issue, IssueFilter, RepoRef, ResourceState};
-use omabot_proto::{Bot, CAP_DEV, Task, TaskId, TaskState};
+use omabot_proto::{CAP_DEV, Task, TaskId, TaskState};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -27,8 +27,6 @@ const FORGE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_DEP_LOOKUPS: usize = 30;
 /// Largo máximo del cuerpo de la issue que se copia en la tarea.
 const MAX_BODY: usize = 6000;
-/// Límite global de bots programadores trabajando a la vez, por defecto.
-pub const DEFAULT_MAX_DEV_BOTS: usize = 3;
 
 /// Serializa las asignaciones: el límite de concurrencia se comprueba y se ocupa a la vez.
 static ASSIGN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -52,11 +50,6 @@ impl AssignConfig {
     pub fn from_env() -> Self {
         let auto = std::env::var("OMABOT_AUTO_ASSIGN")
             .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on" | "sí" | "si"));
-        let max_dev_bots = std::env::var("OMABOT_MAX_DEV_BOTS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(DEFAULT_MAX_DEV_BOTS);
         let trusted = std::env::var("OMABOT_TRUSTED_AUTHORS")
             .unwrap_or_default()
             .split(|c: char| c == ',' || c.is_whitespace())
@@ -72,7 +65,7 @@ impl AssignConfig {
         };
         Self {
             auto,
-            max_dev_bots,
+            max_dev_bots: crate::config::max_dev_bots(),
             trusted,
             untrusted,
         }
@@ -124,19 +117,6 @@ fn fail((_, message): (omabot_proto::ErrorCode, String)) -> String {
     message
 }
 
-/// Estados en los que una tarea ocupa a su bot: hasta que abre el PR, o si le piden cambios.
-/// Una tarea parada (#358) también: su worktree sigue y se puede retomar.
-pub(crate) fn is_busy(state: TaskState) -> bool {
-    matches!(
-        state,
-        TaskState::Pending
-            | TaskState::Assigned
-            | TaskState::InProgress
-            | TaskState::ChangesRequested
-            | TaskState::Stopped
-    )
-}
-
 async fn with_timeout<T>(
     what: &str,
     f: impl Future<Output = omabot_forge::Result<T>>,
@@ -168,10 +148,9 @@ fn repo_for(requested: Option<String>, plugin: &omabot_proto::Plugin) -> Result<
 fn taken_issues(hub: &Hub, repo: &RepoRef) -> Result<HashSet<u64>, String> {
     let repo = repo.to_string();
     Ok(hub
-        .list_tasks(None, None)
+        .tasks_in(|state| !state.is_terminal() && state != TaskState::Failed)
         .map_err(fail)?
         .into_iter()
-        .filter(|t| !t.state.is_terminal() && t.state != TaskState::Failed)
         .filter(|t| t.repo.as_deref() == Some(repo.as_str()))
         .filter_map(|t| t.issue_number)
         .collect())
@@ -196,25 +175,6 @@ async fn lookup_deps(
         out.insert(n, state);
     }
     out
-}
-
-/// Bots programadores (capacidad `dev`) y cuántos están ocupados con una tarea.
-fn dev_bots(hub: &Hub) -> Result<(Vec<Bot>, HashSet<omabot_proto::BotId>), String> {
-    let bots: Vec<Bot> = hub
-        .bots_with_states()
-        .map_err(fail)?
-        .into_iter()
-        .map(|(b, _)| b)
-        .filter(|b| b.capabilities.iter().any(|c| c == CAP_DEV))
-        .collect();
-    let busy = hub
-        .list_tasks(None, None)
-        .map_err(fail)?
-        .into_iter()
-        .filter(|t| is_busy(t.state))
-        .filter_map(|t| t.assigned_bot_id)
-        .collect();
-    Ok((bots, busy))
 }
 
 /// Cuenta de la forja a la que se asigna una issue: la de `whoami`, o si falla la configurada
@@ -296,13 +256,14 @@ fn issue_next() -> Tool {
             let total = selection.ready.len();
             selection.ready.truncate(limit);
 
-            let (bots, busy) = dev_bots(&ctx.hub)?;
-            let free: Vec<&str> = bots
+            let devs = ctx.hub.dbx(Hub::dev_bots).map_err(fail)?;
+            let free: Vec<&str> = devs
+                .bots
                 .iter()
-                .filter(|b| !busy.contains(&b.id))
+                .filter(|b| !devs.busy.contains(&b.id))
                 .map(|b| b.name.as_str())
                 .collect();
-            let slots = config.max_dev_bots.saturating_sub(busy.len());
+            let slots = config.max_dev_bots.saturating_sub(devs.occupied);
 
             let mut text = if selection.ready.is_empty() {
                 format!("No hay issues listas para un bot en {repo}.")
@@ -343,7 +304,7 @@ fn issue_next() -> Tool {
                 } else {
                     free.join(", ")
                 },
-                busy.len(),
+                devs.occupied,
                 config.max_dev_bots,
                 if config.auto {
                     "activado: asigna tú las primeras candidatas a los bots libres"
@@ -447,21 +408,14 @@ fn issue_assign() -> Tool {
             let _guard = ASSIGN_LOCK.lock().await;
             // Una tarea activa por bot y un límite global.
             let config = AssignConfig::from_env();
-            let (_, busy) = dev_bots(hub)?;
-            if busy.contains(&dev.id) {
+            let devs = hub.dbx(Hub::dev_bots).map_err(fail)?;
+            if devs.busy.contains(&dev.id) {
                 return Err(format!(
                     "{} ya tiene una tarea en curso: una a la vez (mira task_list)",
                     dev.name
                 ));
             }
-            if busy.len() >= config.max_dev_bots {
-                return Err(format!(
-                    "ya hay {} bots programadores trabajando (límite {}): espera a que alguno \
-                     abra su PR",
-                    busy.len(),
-                    config.max_dev_bots
-                ));
-            }
+            devs.check_limit(config.max_dev_bots)?;
 
             // La issue tiene que poder cogerse (modo manual: bot-ready no es obligatoria).
             let issue = with_timeout(
@@ -493,7 +447,7 @@ fn issue_assign() -> Tool {
             }
 
             let task = hub
-                .create_task(Task {
+                .create_issue_task(Task {
                     id: TaskId::nil(),
                     title: issue.title.clone(),
                     description: Some(description),

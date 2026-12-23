@@ -116,12 +116,16 @@ pub fn build_report<'a>(
 fn discrepancy(invoice: &Invoice) -> Option<&'static str> {
     if invoice.status == PaymentStatus::ToVerify {
         Some("estado de cobro por verificar")
-    } else if invoice.collected_cents + invoice.balance_cents != invoice.total_cents {
-        Some("cobro y saldo no cuadran con el total")
-    } else if invoice.status == PaymentStatus::Partial {
-        Some("pago parcial")
+    } else if let Some(sum) = invoice.collected_cents.checked_add(invoice.balance_cents) {
+        if sum != invoice.total_cents {
+            Some("cobro y saldo no cuadran con el total")
+        } else if invoice.status == PaymentStatus::Partial {
+            Some("pago parcial")
+        } else {
+            None
+        }
     } else {
-        None
+        Some("cobro y saldo desbordan el rango de céntimos")
     }
 }
 
@@ -254,5 +258,28 @@ mod tests {
             48_400
         );
         assert_eq!(report.rows[0].kind, DocumentKind::Invoice);
+    }
+
+    #[test]
+    fn overflow_in_payment_sum_is_reported_without_panicking() {
+        let invoice = Invoice {
+            key: Key {
+                year: 2026,
+                series: "A".into(),
+                number: "001".into(),
+            },
+            line_count: 1,
+            source_rows: vec![2],
+            base_cents: None,
+            vat_cents: None,
+            total_cents: 0,
+            collected_cents: i64::MAX,
+            balance_cents: 1,
+            status: PaymentStatus::Partial,
+        };
+        assert_eq!(
+            discrepancy(&invoice),
+            Some("cobro y saldo desbordan el rango de céntimos")
+        );
     }
 }

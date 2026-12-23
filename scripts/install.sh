@@ -130,8 +130,27 @@ sys.exit(not blocked)
   block_unverified=1
   return 1
 }
+# La salida que da omaBOT para un proyecto fuera de la carpeta personal: un ajuste propio que solo
+# añade carpetas donde escribir. Con cualquier otra línea, una lista vacía o una carpeta del sistema,
+# no se admite. Sin awk: el de cada distribución entiende expresiones distintas.
+only_adds_folders() {
+  local line folder found=0
+  local plain='^ReadWritePaths=-?(/[^[:space:]%$\"'\'']*)$' quoted='^ReadWritePaths="-?(/[^%$\"'\'']*)"$'
+  [[ "$1" == "$unit.d/"* && "${1#"$unit.d/"}" != */* && -f "$1" && ! -L "$1" ]] || return 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ ! "$line" =~ ^[[:space:]]*([#\;].*)?$ && "$line" != '[Service]' ]] || continue
+    [[ "$line" =~ $plain || "$line" =~ $quoted ]] || return 1
+    folder=${BASH_REMATCH[1]}
+    case "$folder/" in
+      //|*//*/|*/./*|*/../*|/usr/*|/etc/*) return 1 ;;
+    esac
+    found=1
+  done < "$1"
+  ((found))
+}
 # Algunas distribuciones ajustan todos los servicios de usuario desde /usr/lib (en Fedora,
-# 10-timeout-abort.conf). Solo se admiten esos ficheros; cualquier otro se rechaza y se recuerda.
+# 10-timeout-abort.conf). Solo se admiten esos ficheros y los que solo añaden carpetas; cualquier
+# otro se rechaza y se recuerda.
 check_dropins() {
   local found=$1 expected=$2 entry entries=() others=()
   # systemctl separa las rutas con espacios y entrecomilla las que llevan alguno dentro:
@@ -139,7 +158,7 @@ check_dropins() {
   read -r -a entries <<< "$found"
   general_dropins=()
   for entry in "${entries[@]}"; do
-    if [[ "$entry" =~ ^/usr/lib/systemd/user/service\.d/[^/]+\.conf$ ]]; then
+    if [[ "$entry" =~ ^/usr/lib/systemd/user/service\.d/[^/]+\.conf$ ]] || only_adds_folders "$entry"; then
       general_dropins+=("$entry")
     else
       others+=("$entry")
@@ -528,6 +547,11 @@ if ((without_service)); then
   printf 'Programas preparados en %q. No se ha publicado ni arrancado nada.\n' "$staged"
   echo "Para actualizar, detén la instancia y verifica una copia de su base antes de cambiar la unidad. Consulta la guía del servicio."
   exit 0
+fi
+
+if ((!uninstall && !complete)); then
+  echo 'Aviso: con DIRECTORIO solo se copian los programas. omaBOT no se podrá actualizar después desde la aplicación ni con «omabot actualizar», aunque añadas el servicio a mano.' >&2
+  echo 'Si quieres actualizaciones, usa la instalación completa: ./install.sh en el paquete o scripts/install.sh --build en el código.' >&2
 fi
 
 requested_bin_dir="$HOME/.local/bin"
@@ -1392,6 +1416,10 @@ if ((complete)); then
       check_loaded_unit "$service_before" "$bin_dir/omabotd" &&
       [[ $(property Environment) =~ (^|[[:space:]])OMABOT_INSTALLATION_ID=([0-9a-f]{32})($|[[:space:]]) ]] || {
       explain_rejected_dropin
+      # La CLI nueva sabe qué lleva la unidad de ahora. Con --simular no toca nada.
+      if [[ "${service_status:-}" == *"(con cambios tuyos)"* ]]; then
+        timeout --kill-after=1s 5s "$source_dir/omabot" service renovar --simular >&2 || true
+      fi
       fail_install "Ya está instalado omaBOT, pero su configuración de arranque no coincide con la original. No se cambiará."
     }
     expected_installation=${BASH_REMATCH[2]}
@@ -1452,6 +1480,8 @@ if ((complete)); then
   guard_pid=
   guard_in=
   guard_uncertain=0
+  old_unit=
+  new_unit=
   unit_before=${expected_unit:-missing}
   unit_after=$unit_before
   installation_id=$(new_token)
@@ -1594,6 +1624,16 @@ if ((complete)); then
     systemd 75s stop omabotd.service &&
       snapshot=$(read_service) && check_service_stopped "$snapshot"
   }
+  # La unidad anterior se guarda junto a la nueva, con un nombre que systemd no carga: así
+  # volver atrás es un cambio de nombre que repone el mismo fichero.
+  forget_old_unit() {
+    local file
+    for file in "$old_unit" "$new_unit"; do
+      [[ -z "$file" || ! -e "$file" ]] || rm -- "$file" || return 1
+    done
+    old_unit=
+    new_unit=
+  }
   restart_previous() {
     ((was_active && stop_attempted)) || return 0
     local snapshot
@@ -1680,10 +1720,19 @@ if ((complete)); then
       current=$(publication_identity "$unit") || return 1
       [[ "$current" == "$unit_before" || "$current" == "$unit_after" ]] || return 1
       if [[ "$current" != "$unit_before" ]]; then
-        rm -- "$unit" || failed=1
+        if [[ "$unit_before" == missing ]]; then
+          rm -- "$unit" || failed=1
+        else
+          [[ $(publication_identity "$old_unit") == "$unit_before" ]] &&
+            mv -fT -- "$old_unit" "$unit" || return 1
+        fi
       fi
+      unit_after=$unit_before
       systemd 15s daemon-reload || failed=1
     fi
+    # También si el corte llegó antes de publicar la nueva o no hacía falta renovarla.
+    # Una copia que no se pueda borrar no impide volver a la versión anterior: systemd no la carga.
+    forget_old_unit || echo "No se pudo borrar la copia de la configuración de arranque: $old_unit" >&2
     if [[ -n "$guard_pid" ]]; then
       if ((restarting_previous && was_active)); then
         release_profile_guard "arrancar $installation_id" || return 1
@@ -1807,6 +1856,32 @@ if ((complete)); then
     phase="cargar la configuración de arranque"
     profile_guard_held
     systemd 15s daemon-reload
+  elif ((service)); then
+    phase="renovar la configuración de arranque de omaBOT"
+    profile_guard_held
+    [[ $(publication_identity "$unit") == "$unit_before" ]]
+    old_unit="${unit%/*}/.omabotd.service.${operation_dir##*.}.anterior"
+    printf 'unidad_anterior=%q\n' "$old_unit" >> "$operation_dir/recovery"
+    ln -T -- "$unit" "$old_unit"
+    new_unit="${unit%/*}/.omabotd.service.${operation_dir##*.}.nueva"
+    "$bin_dir/omabot" service renovar --salida "$new_unit" >/dev/null
+    if [[ -e "$new_unit" ]]; then
+      # Como los programas: la identidad prevista se anota antes de publicar, para que un corte
+      # justo después sepa reconocerla. El cambio de nombre la conserva.
+      unit_after=$(publication_identity "$new_unit")
+      [[ "$unit_after" == file:* ]]
+      printf 'unidad_prevista %q\n' "$unit_after" >> "$operation_dir/recovery"
+      profile_guard_held
+      [[ $(publication_identity "$unit") == "$unit_before" ]]
+      unit_written=1
+      mv -fT -- "$new_unit" "$unit"
+      [[ $(publication_identity "$unit") == "$unit_after" &&
+         $(publication_identity "$old_unit") == "$unit_before" ]]
+      printf 'unidad_publicada %q\n' "$unit_after" >> "$operation_dir/recovery"
+      profile_guard_held
+      systemd 15s daemon-reload
+      echo "Se ha renovado la configuración de arranque de omaBOT."
+    fi
   fi
   if ((service)); then
     phase="arrancar omaBOT"
@@ -1875,6 +1950,7 @@ PY
     fi
   fi
   # A partir de aquí programas, unidad y lanzador ya son utilizables.
+  forget_old_unit || true
   trap 'cleanup_build; cleanup_operation' EXIT
   retain_records=0
   for name in "${names[@]}"; do cleanup_old_records "$name" || true; done

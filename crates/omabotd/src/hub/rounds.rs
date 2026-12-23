@@ -606,13 +606,14 @@ impl Hub {
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("no existe el canal de {}", bot.name))?;
         let prompt = Message {
-            id: Uuid::now_v7(),
+            id: omabot_store::new_id(),
             channel_id: channel.id,
             author: Author::System,
             text,
             client_id: None,
             recipient_bot_id: None,
             in_reply_to: None,
+            replies_to: None,
             created_at_ms: now_ms(),
             attachments: vec![],
         };
@@ -658,7 +659,14 @@ impl Hub {
         };
         let mut out = Vec::new();
         let tasks: Vec<Task> = self
-            .db(|s| s.list_tasks(None, None))
+            .db(|s| {
+                s.tasks_in_or_since(
+                    None,
+                    |state| !state.is_terminal() && state != TaskState::Failed,
+                    |state| state == TaskState::Failed,
+                    now - FAILED_WINDOW_MS,
+                )
+            })
             .unwrap_or_default()
             .into_iter()
             .filter(|t| mine(t.assigned_bot_id))
@@ -898,7 +906,7 @@ impl Hub {
             ));
         }
         let suggestion = Suggestion {
-            id: Uuid::now_v7(),
+            id: omabot_store::new_id(),
             bot_id: proposer.id,
             kind,
             title: self.redact(&title),
@@ -1011,8 +1019,10 @@ impl Hub {
                     .as_ref()
                     .map(|p| p.name.clone())
                     .unwrap_or_else(|| "otro bot".into());
-                self.notify_accepted(
+                let scope = s.task_id.and_then(|id| self.notice_scope(target.id, id));
+                self.notify_accepted_in(
                     &target,
+                    scope,
                     format!(
                         "La persona te da un empujón (lo propuso {who} y ella lo ha aceptado): \
                          «{}».{detail}\n\nRetoma lo que tengas pendiente o di qué te bloquea.",
@@ -1052,7 +1062,18 @@ impl Hub {
 
     /// Aviso con turno al bot por una sugerencia aceptada (lo ha decidido la persona).
     fn notify_accepted(self: &Arc<Self>, bot: &Bot, text: String) {
-        if let Err(e) = self.post_notice(bot, text, true) {
+        self.notify_accepted_in(bot, None, text);
+    }
+
+    /// Como [`Hub::notify_accepted`], en la tarea de la que habla la sugerencia.
+    fn notify_accepted_in(
+        self: &Arc<Self>,
+        bot: &Bot,
+        scope: Option<Option<omabot_proto::TaskId>>,
+        text: String,
+    ) {
+        let origin = omabot_proto::TurnOrigin::System;
+        if let Err(e) = self.post_task_notice_after(bot, text, true, origin, None, scope) {
             tracing::warn!(bot = %bot.id, "no se pudo avisar de la sugerencia aceptada: {e}");
         }
     }
@@ -1332,6 +1353,7 @@ mod tests {
                 client_id: None,
                 recipient_bot_id: None,
                 in_reply_to: None,
+                replies_to: None,
                 created_at_ms: now - 60_000,
                 attachments: vec![],
             })

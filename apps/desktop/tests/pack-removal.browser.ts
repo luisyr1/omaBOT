@@ -66,7 +66,40 @@ test('ExamplePacks: enseña qué se quitaría y qué se conserva, con teclado y 
     await ask(other);
     assert.match(await execute(`return document.querySelector('[data-pack="${other}"] [data-removal]').innerText`), /no consta como instalado/);
     assert.equal(await execute(`return document.querySelectorAll('[data-removal] [role=alert]').length`), 0, 'no estar instalado no es un error');
-    assert.deepEqual(await execute('return window.__packRemovalTest.calls'), ['preview:morning', `preview:${other}`], 'consultar no instala ni cambia nada');
+    assert.deepEqual(await execute('return window.__packRemovalTest.calls'), ['preview:morning', `preview:${other}`], 'consultar no cambia nada');
+    const button = `document.querySelector('${card} [data-removal] button')`;
+    assert.deepEqual(await execute(`const b = ${button}; return [b.textContent.trim(), b.classList.contains('danger'), b.classList.contains('primary')]`),
+      ['Confirmar retirada de estos elementos', true, false], 'es una acción delicada, no la principal');
+    const says = (words: string) => until(() => execute(`return !!document.querySelector('${card} [data-removal]')?.innerText.includes(${JSON.stringify(words)})`));
+
+    // Rechazada por omabotd antes de empezar: no se ha tocado nada.
+    await execute(`window.__packRemovalTest.fail({ kind: 'daemon', code: 'conflict', message: 'el estado del paquete ha cambiado' }); ${button}.click()`);
+    await says('No se ha retirado nada.');
+    // Enviada y sin respuesta: no se sabe, y se puede volver a mirar cuando haya conexión.
+    await ask('morning');
+    await says('Se quitaría');
+    await execute(`window.__packRemovalTest.fail({ kind: 'transport', message: 'la conexión con omabotd se ha cerrado' }, true); window.__packRemovalTest.connected(false); window.__packRemovalTest.connected(true); ${button}.click()`);
+    await says('No se sabe si se ha retirado');
+    assert.doesNotMatch(await execute(`return document.querySelector('${card} [data-removal]').innerText`), /No se ha retirado nada|\[object/);
+    if (process.env.OMABOT_SHOT) writeFileSync(process.env.OMABOT_SHOT.replace('.png', '-corte.png'), Buffer.from(await command('GET', '/screenshot'), 'base64'));
+    await execute('window.__packRemovalTest.connected(false)');
+    await until(() => execute(`return ${button}.disabled`));
+    await execute('window.__packRemovalTest.connected(true)');
+    await until(() => execute(`return !${button}.disabled`));
+    // Si tampoco se puede mirar, sigue sin saberse.
+    await execute(`window.__packRemovalTest.fail('omabotd no responde', true); ${button}.click()`);
+    await says('sigue sin saberse');
+    assert.equal(await execute(`return ${button}.textContent.trim()`), 'Volver a mirar');
+    await execute(`${button}.click()`);
+    await says('ya no consta como instalado');
+    // Si no llegó a hacerse, se vuelve a ver qué se quitaría y se puede confirmar.
+    await execute('window.__packRemovalTest.fail(undefined); window.__packRemovalTest.calls.length = 0');
+    await ask('morning');
+    await says('Se quitaría');
+
+    await execute(`${button}.click()`);
+    await says('Retirada confirmada');
+    assert.deepEqual(await execute('return window.__packRemovalTest.calls'), ['preview:morning', 'remove:morning:vista-1'], 'la retirada solo se envía al confirmar y usa la vista previa mostrada');
   } finally {
     if (session && driver?.exitCode === null) {
       try { const port = driver.spawnargs.find((arg) => arg.startsWith('--port='))?.slice(7); if (port) await fetch(`http://127.0.0.1:${port}/session/${session}`, { method: 'DELETE' }); } catch { /* ChromeDriver se cierra a continuación. */ }

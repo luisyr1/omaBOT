@@ -16,6 +16,10 @@ Esta guía describe lo que permiten los componentes en el código consultado. No
 3. Comprueba si la acción corresponde a una petición o a un grupo. Para una petición individual, pulsa `a` para aprobar; el botón de la tarjeta puede llamarse «Aprobar» o «Aprobar esta», según la petición. En una agrupación aprobable también aparece «Aprobar las N», que actúa sobre el grupo. Si el foco está en el botón adecuado, usa `Enter` o `Espacio` para activarlo. (`InboxView.svelte`, líneas 280–318 y 484–509.)
 4. Para una concesión temporal que la petición permita, el botón «Permitir para esta sesión» aparece aparte; la tecla `s` la aplica a la selección. (`InboxView.svelte`, líneas 298–305 y 507–509.)
 
+Entre una decisión y la siguiente hay medio segundo de margen, con ratón y con teclado, y también cuando
+una petición aparece justo bajo el puntero. No depende del doble clic del sistema. Si una pulsación no
+cuenta por eso, un aviso breve lo dice sin mover el foco (`decision-guard.ts`).
+
 ## Comprobado leyendo el código
 
 - El campo del chat tiene una etiqueta asociada accesible, oculta visualmente, y el envío no depende solo de pulsar un icono.

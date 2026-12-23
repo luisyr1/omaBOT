@@ -1,5 +1,7 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
+  import { flipList } from './work-motion';
+  import './work-views.css';
   import {
     EMPTY_WORK_INBOX,
     discardLocalDraft,
@@ -40,6 +42,13 @@
   const visibleThreads = $derived(inbox.threads.filter((thread) => thread.state === filter));
   const selected = $derived(inbox.threads.find((thread) => thread.key === selectedKey));
 
+  let listEl = $state<HTMLElement | null>(null);
+  const flip = flipList(() => listEl, { item: '.thread', key: (el) => `${filter}:${el.dataset.thread}`, leave: true });
+  // Solo al mover un hilo de estado; al cambiar de pestaña la lista es otra.
+  let flipped: WorkState = 'pending';
+  $effect.pre(() => { void visibleThreads; if (untrack(() => filter) === flipped) untrack(flip.before); });
+  $effect(() => { void visibleThreads; const same = untrack(() => filter) === flipped; flipped = untrack(() => filter); if (same) untrack(flip.after); });
+
   function persist(next: typeof inbox) {
     inbox = next;
     saveWorkInbox(localStorage, inbox);
@@ -70,7 +79,7 @@
 
 <svelte:head><title>Bandeja de trabajo · omaBOT</title></svelte:head>
 
-<main class="work-inbox" aria-labelledby="work-inbox-title">
+<main class="work-inbox wv" aria-labelledby="work-inbox-title">
   <header>
     <div>
       <p class="eyebrow">Buzón ficticio · solo en este dispositivo</p>
@@ -87,9 +96,9 @@
   </nav>
 
   <div class="layout">
-    <section class="thread-list" aria-label={`Conversaciones ${labels[filter].toLocaleLowerCase('es')}`}>
+    <section class="thread-list" bind:this={listEl} aria-label={`Conversaciones ${labels[filter].toLocaleLowerCase('es')}`}>
       {#each visibleThreads as thread (thread.key)}
-        <button class="thread" class:selected={thread.key === selectedKey} type="button" aria-pressed={thread.key === selectedKey} onclick={() => (selectedKey = thread.key)}>
+        <button class="thread" data-thread={thread.key} class:selected={thread.key === selectedKey} type="button" aria-pressed={thread.key === selectedKey} onclick={() => (selectedKey = thread.key)}>
           <span class="thread-top"><strong>{thread.subject}</strong><span class="priority priority-{thread.priority}">{thread.priority === 'high' ? 'Alta' : thread.priority === 'low' ? 'Baja' : 'Normal'}</span></span>
           <span class="account">{thread.accountId} · {thread.messageIds.length} {thread.messageIds.length === 1 ? 'mensaje' : 'mensajes'}</span>
           <span class="reason">{thread.reason}</span>
@@ -136,10 +145,10 @@
         <textarea id="work-draft" rows="4" value={selected.draft?.text ?? ''} oninput={(event) => saveDraft(event.currentTarget.value)} placeholder="Escribe una respuesta para guardar en este dispositivo…"></textarea>
         {#if selected.draft?.needsReview}<p class="review" role="status">Llegó una respuesta después de este borrador. Revísalo antes de usarlo.</p>{/if}
         <div class="actions">
-          <button type="button" onclick={() => moveSelected('pending')}>Pendiente</button>
-          <button type="button" onclick={() => moveSelected('waiting')}>En espera</button>
-          <button type="button" onclick={() => moveSelected('resolved')}>Resuelto</button>
-          {#if selected.draft}<button type="button" class="discard" onclick={() => persist(discardLocalDraft(inbox, selected.key))}>Descartar borrador</button>{/if}
+          <button class="btn" type="button" aria-pressed={selected.state === 'pending'} onclick={() => moveSelected('pending')}>Pendiente</button>
+          <button class="btn" type="button" aria-pressed={selected.state === 'waiting'} onclick={() => moveSelected('waiting')}>En espera</button>
+          <button class="btn" type="button" aria-pressed={selected.state === 'resolved'} onclick={() => moveSelected('resolved')}>Resuelto</button>
+          {#if selected.draft}<button type="button" class="btn quiet discard" onclick={() => persist(discardLocalDraft(inbox, selected.key))}>Descartar borrador</button>{/if}
         </div>
         <p class="local-note">El borrador se guarda automáticamente. No hay botón de envío.</p>
       </article>
@@ -150,43 +159,46 @@
 </main>
 
 <style>
-  .work-inbox { box-sizing: border-box; max-width: 1180px; margin: 0 auto; padding: 28px clamp(16px, 4vw, 48px) 48px; color: var(--text, #242424); }
+  .work-inbox { box-sizing: border-box; width: 100%; max-width: 1120px; margin: 0 auto; padding: 34px clamp(16px, 4vw, 40px) 48px; font-weight: 500; }
   header, .detail-heading, .thread-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
-  h1 { margin: 4px 0; font-size: clamp(1.7rem, 3vw, 2.3rem); }
-  h2 { margin: 4px 0 16px; font-size: 1.4rem; }
-  header p { margin: 5px 0; color: var(--muted, #666); }
-  .eyebrow { margin: 0; color: var(--muted, #666); font-size: .82rem; }
-  .demo-tag, .priority { white-space: nowrap; border-radius: 999px; padding: 4px 9px; background: var(--surface-2, #eee); font-size: .78rem; }
-  .states { display: flex; gap: 8px; margin: 24px 0 16px; border-bottom: 1px solid var(--border, #ddd); }
-  button, select, textarea { font: inherit; }
-  button { cursor: pointer; }
-  .states button { padding: 10px 12px; border: 0; border-bottom: 3px solid transparent; background: transparent; }
-  .states button[aria-pressed="true"] { border-color: var(--accent, #6b55d9); font-weight: 700; }
-  .states span { color: var(--muted, #666); }
-  .layout { display: grid; grid-template-columns: minmax(230px, .75fr) minmax(0, 1.5fr); gap: 18px; align-items: start; }
-  .thread-list, .detail { border: 1px solid var(--border, #ddd); border-radius: 12px; background: var(--surface, #fff); }
-  .thread-list { overflow: hidden; }
-  .thread { display: grid; width: 100%; gap: 5px; padding: 13px; border: 0; border-bottom: 1px solid var(--border, #ddd); text-align: left; color: inherit; background: transparent; }
-  .thread:hover, .thread.selected { background: var(--surface-2, #f3f1fa); }
+  h1 { margin: 2px 0 0; font-size: 28px; font-weight: 800; letter-spacing: -.01em; color: var(--text-strong); }
+  h2 { margin: 2px 0 0; font-size: 20px; font-weight: 700; color: var(--text-strong); }
+  p { margin: 0; overflow-wrap: anywhere; }
+  header p { margin-top: 4px; color: var(--muted); font-size: 14px; }
+  header .eyebrow, .eyebrow { margin: 0; color: var(--muted); font-size: 13px; }
+  .demo-tag { white-space: nowrap; border-radius: 999px; padding: 4px 12px; background: var(--neutral-wash); color: var(--muted); font-size: 12.5px; }
+  .states { display: flex; width: fit-content; max-width: 100%; gap: 2px; margin: 22px 0 16px; padding: 3px; border-radius: 12px; background: var(--neutral-wash); }
+  .states button { min-height: 34px; padding: 5px 14px; border: 0; border-radius: 9px; background: none; color: var(--muted); font-size: 13.5px; font-weight: 600; cursor: pointer; transition: background-color var(--t-2), color var(--t-1); }
+  .states button:hover { color: var(--text-strong); }
+  .states button[aria-pressed='true'] { background: var(--surface); color: var(--text-strong); box-shadow: var(--edge), var(--lift-1); }
+  .states span { margin-inline-start: 4px; color: var(--muted); font-weight: 500; }
+  .layout { display: grid; grid-template-columns: minmax(230px, .75fr) minmax(0, 1.5fr); gap: 22px; align-items: start; }
+  .thread-list { display: grid; gap: 2px; min-width: 0; }
+  .thread { display: grid; width: 100%; gap: 3px; padding: 12px 14px; border: 0; border-radius: 14px; text-align: left; color: inherit; background: transparent; cursor: pointer; transition: background-color var(--t-1); }
+  .thread:hover { background: var(--neutral-wash); }
+  .thread.selected { background: var(--surface); box-shadow: var(--edge), var(--lift-1); }
   .thread-top { align-items: center; }
-  .account, .reason, .local-note { color: var(--muted, #666); font-size: .9rem; }
-  .priority-help { margin-top: -8px; color: var(--muted, #666); font-size: .84rem; }
-  .detail { min-width: 0; padding: 20px; }
-  .detail-heading label { display: grid; gap: 4px; font-size: .82rem; }
-  select, textarea { border: 1px solid var(--border, #bbb); border-radius: 7px; padding: 8px; color: inherit; background: var(--surface, #fff); }
-  .proposal, .review { padding: 10px; border-left: 3px solid #9a6b00; background: #fff7df; }
-  .untrusted { padding: 10px; border-left: 3px solid #ae3c35; background: #fff0ef; }
-  .quote-link { display: block; margin: 16px 0 8px; }
-  .messages { display: grid; gap: 8px; margin: 12px 0 18px; }
-  .message { scroll-margin-top: 20px; padding: 11px; border-radius: 8px; background: var(--surface-2, #f3f3f3); }
-  .message p { margin: 5px 0 0; white-space: pre-wrap; }
-  .draft-label { display: block; margin: 8px 0; font-weight: 700; }
-  textarea { box-sizing: border-box; width: 100%; resize: vertical; }
-  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
-  .actions button { padding: 8px 11px; border: 1px solid var(--border, #bbb); border-radius: 7px; color: inherit; background: var(--surface, #fff); }
+  .thread-top strong { color: var(--text-strong); font-weight: 600; }
+  .priority { font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+  .priority-high { color: var(--red); font-weight: 700; }
+  .account, .thread .reason, .local-note, .priority-help, .empty { color: var(--muted); font-size: 13px; }
+  .detail { display: grid; gap: 14px; min-width: 0; padding: 22px 24px; border-radius: var(--r-3); background: var(--surface); box-shadow: var(--edge), var(--lift-2); }
+  .detail.empty { background: none; box-shadow: none; }
+  .detail-heading label { display: grid; gap: 4px; font-size: 12.5px; color: var(--muted); }
+  .priority-help { margin-top: -8px; }
+  .detail strong { color: var(--text-strong); font-weight: 600; }
+  .proposal, .review, .untrusted { padding: 10px 14px; border-radius: var(--r-2); background: var(--warning-wash); color: var(--text-strong); font-size: 14px; }
+  .untrusted { background: var(--error-wash); }
+  .quote-link { width: fit-content; max-width: 100%; color: var(--blue); font-size: 14px; overflow-wrap: anywhere; text-underline-offset: 3px; }
+  .messages { display: grid; gap: 8px; }
+  .message { scroll-margin-top: 20px; padding: 12px 14px; border-radius: 14px; background: var(--bg-dark); }
+  .message p { margin-top: 3px; white-space: pre-wrap; }
+  .message:target { box-shadow: 0 0 0 2px var(--blue); }
+  .draft-label { margin-bottom: -8px; font-size: 13px; color: var(--soft); }
+  textarea { width: 100%; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  .actions [aria-pressed='true'] { border-color: var(--blue); color: var(--text-strong); }
   .actions .discard { margin-left: auto; }
-  .local-note, .empty { color: var(--muted, #666); }
-  :focus-visible { outline: 3px solid var(--accent, #6b55d9); outline-offset: 2px; }
   @media (max-width: 600px) {
     .work-inbox { padding: 18px 12px 32px; }
     header { display: block; }
@@ -195,9 +207,9 @@
     .states button { flex: 1 0 auto; }
     .layout { grid-template-columns: minmax(0, 1fr); }
     .thread-list { max-height: 34vh; overflow-y: auto; }
-    .detail { padding: 14px; }
+    .detail { padding: 16px; }
     .detail-heading { display: block; }
-    .detail-heading label { display: flex; align-items: center; gap: 10px; }
+    .detail-heading label { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
     .actions .discard { margin-left: 0; }
   }
 </style>

@@ -8,7 +8,6 @@ use omabot_proto::{
 };
 use omabot_store::{Store, StoreError};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use super::{After, Failure, Hub, bad, lock};
 
@@ -259,7 +258,7 @@ impl Hub {
             ));
         }
 
-        let id = Uuid::now_v7();
+        let id = omabot_store::new_id();
         let mode = if automatic { "automática" } else { "manual" };
         let name = self.redact(&bot.name).replace(['\n', '\r'], " ");
         let message = Message {
@@ -273,6 +272,7 @@ impl Hub {
             client_id: None,
             recipient_bot_id: None,
             in_reply_to: None,
+            replies_to: None,
             created_at_ms: now_ms(),
             attachments: vec![],
         };
@@ -342,7 +342,7 @@ impl Hub {
                 return Err(unavailable());
             }
             let message = Message {
-                id: Uuid::now_v7(),
+                id: omabot_store::new_id(),
                 channel_id: channel,
                 author: Author::System,
                 text: format!(
@@ -353,6 +353,7 @@ impl Hub {
                 client_id: None,
                 recipient_bot_id: None,
                 in_reply_to: Some(notice),
+                replies_to: None,
                 created_at_ms: now_ms(),
                 attachments: vec![],
             };

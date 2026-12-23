@@ -122,6 +122,34 @@ pub(crate) fn disk_text(d: &DiskStatus) -> String {
             human_size(n)
         ));
     }
+    if let Some(b) = &d.backup {
+        let last = b.last_at_ms.map_or_else(
+            || {
+                if b.error.is_some() {
+                    "sin datos de la última".into()
+                } else {
+                    "aún no hay ninguna".to_owned()
+                }
+            },
+            |at| {
+                format!(
+                    "la última, {} ({} {}, {})",
+                    crate::gateways::ago(at),
+                    b.count,
+                    if b.count == 1 {
+                        "guardada"
+                    } else {
+                        "guardadas"
+                    },
+                    human_size(b.total_bytes)
+                )
+            },
+        );
+        out.push_str(&format!("\nCopia diaria de tus datos: {last}\n"));
+        if let Some(e) = &b.error {
+            out.push_str(&format!("  El último intento falló: {e}\n"));
+        }
+    }
     out
 }
 
@@ -488,7 +516,7 @@ fn parse_stop(args: &[String]) -> Option<(Vec<u32>, Option<String>, bool)> {
 mod tests {
     use super::*;
     use omabot_proto::{
-        DiskThresholds, DiskUsageItem, FilesystemUsage, FreeSpaceItem, ProcessKind,
+        BackupStatus, DiskThresholds, DiskUsageItem, FilesystemUsage, FreeSpaceItem, ProcessKind,
     };
 
     #[test]
@@ -587,8 +615,19 @@ mod tests {
             freeable_bytes: Some(12 << 30),
             checked_at_ms: 0,
             error: None,
+            backup: Some(BackupStatus {
+                last_at_ms: Some(omabot_proto::now_ms() - 5 * 3_600_000 - 1000),
+                count: 7,
+                total_bytes: 70 << 20,
+                error: Some("no hay sitio en el disco".into()),
+            }),
         };
         let t = disk_text(&d);
+        assert!(
+            t.contains("Copia diaria de tus datos: la última, hace 5 h (7 guardadas, 70.0 MB)"),
+            "{t}"
+        );
+        assert!(t.contains("falló: no hay sitio en el disco"), "{t}");
         assert!(
             t.contains("/: 3.0 GB libres de 100.0 GB  ← poco disco"),
             "{t}"

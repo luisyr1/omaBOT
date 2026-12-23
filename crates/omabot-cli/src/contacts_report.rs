@@ -11,6 +11,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 
+use omabot_proto::contacts_report as contacts;
 use omabot_proto::contacts_report::{
     CONTACT_ID_KEY_LEN, CombinedRow, ContactClass, ContactRow, ContactsReport, ExclusionCause,
     ListOrigin, MAX_POSSIBLE_MATCHES, PossibleMatch, RankingRule, combine_csv_lists_with_ids,
@@ -584,14 +585,15 @@ pub(super) fn class_pair(
     class: ContactClass,
     cause: Option<ExclusionCause>,
 ) -> (&'static str, &'static str) {
+    let label = contacts::class_label(class, cause);
     // Sin un correo válido no hay con qué comparar: no cuenta entre los únicos.
     if cause == Some(ExclusionCause::InvalidEmail) {
-        return ("not_compared", "Sin comparar");
+        return ("not_compared", label);
     }
     match class {
-        ContactClass::Unique => ("unique", "Única o primera aparición"),
-        ContactClass::ExactDuplicate => ("exact_duplicate", "Duplicado exacto"),
-        ContactClass::UncertainMatch => ("uncertain_match", "Coincidencia dudosa"),
+        ContactClass::Unique => ("unique", label),
+        ContactClass::ExactDuplicate => ("exact_duplicate", label),
+        ContactClass::UncertainMatch => ("uncertain_match", label),
     }
 }
 
@@ -607,46 +609,11 @@ pub(super) fn cause_id(cause: ExclusionCause) -> &'static str {
 }
 
 pub(super) fn cause_label(cause: ExclusionCause) -> &'static str {
-    match cause {
-        ExclusionCause::InvalidEmail => "Correo vacío o no válido",
-        ExclusionCause::UnsubscribeConflict => "Bajas discrepantes: aclarar antes de contactar",
-        ExclusionCause::Unsubscribed => "Consta una baja",
-        ExclusionCause::PermissionUnknown => "Permiso desconocido",
-        ExclusionCause::PermissionDenied => "Sin permiso",
-        ExclusionCause::UnsubscribeUnknown => "Baja desconocida",
-    }
+    cause.label()
 }
 
 fn reason(row: &ContactRow) -> String {
-    let mut text = String::from(match row.exclusion_cause {
-        None => "El archivo indica permiso y no consta baja.",
-        Some(ExclusionCause::InvalidEmail) => "El correo está vacío o no es válido.",
-        Some(ExclusionCause::UnsubscribeConflict) => {
-            "Bajas discrepantes: aclarar antes de contactar."
-        }
-        Some(ExclusionCause::Unsubscribed) => {
-            "Consta una baja en esta fila o en otra con el mismo correo."
-        }
-        Some(ExclusionCause::PermissionUnknown) => {
-            "No se sabe si hay permiso, en esta fila o en otra con el mismo correo."
-        }
-        Some(ExclusionCause::PermissionDenied) => {
-            "El archivo indica que no hay permiso, en esta fila o en otra con el mismo correo."
-        }
-        Some(ExclusionCause::UnsubscribeUnknown) => {
-            "No se sabe si hay una baja, en esta fila o en otra con el mismo correo."
-        }
-    });
-    match row.class {
-        ContactClass::Unique => {}
-        ContactClass::ExactDuplicate => {
-            text.push_str(" Repite una fila anterior: es el mismo contacto.");
-        }
-        ContactClass::UncertainMatch => {
-            text.push_str(" Otra fila tiene el mismo correo y datos distintos: revísalas.");
-        }
-    }
-    text
+    contacts::row_reason(row.class, row.exclusion_cause)
 }
 
 /// Sección «Orden de los aptos»: la regla y, por puesto, la primera fila de cada contacto.
@@ -748,14 +715,7 @@ pub(super) fn render_possible_matches(matches: &[PossibleMatch], truncated: bool
 }
 
 pub(super) fn missing_effect(column: &str) -> &'static str {
-    match column {
-        "baja" => "no se puede saber quién pidió la baja, así que ninguna fila es apta.",
-        "permiso" => "no se puede saber quién dio permiso, así que ninguna fila es apta.",
-        "nombre" | "empresa" => {
-            "no se compara; filas que solo se distinguen en ese dato salen como duplicado exacto."
-        }
-        _ => "no se tiene en cuenta en la revisión.",
-    }
+    contacts::missing_column_effect(column)
 }
 
 #[cfg(test)]

@@ -53,7 +53,6 @@ use omabot_proto::{
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, mpsc};
-use uuid::Uuid;
 
 use super::quiet::TurnOverride;
 use super::{Failure, Hub, TurnStatus, bad, lock, not_found};
@@ -462,7 +461,7 @@ impl Hub {
             model: spec.model,
             tools: spec.tools,
             approved_hash: Some(approved),
-            id: Uuid::now_v7(),
+            id: omabot_store::new_id(),
             bot_id: spec.bot_id,
             name: spec.name,
             instruction: spec.instruction,
@@ -887,7 +886,7 @@ impl Hub {
             replaces,
             base,
             changes,
-            id: Uuid::now_v7(),
+            id: omabot_store::new_id(),
             proposed_by: proposer.id,
             reason: self.redact(&reason),
             spec,
@@ -1385,7 +1384,7 @@ impl Hub {
         let run = RoutineRun {
             engine: None,
             model: None,
-            id: Uuid::now_v7(),
+            id: omabot_store::new_id(),
             routine_id: routine.id,
             bot_id: routine.bot_id,
             reason,
@@ -1886,7 +1885,7 @@ impl Hub {
         let run = RoutineRun {
             engine: None,
             model: None,
-            id: Uuid::now_v7(),
+            id: omabot_store::new_id(),
             routine_id: routine.id,
             bot_id: routine.bot_id,
             reason,
@@ -2088,7 +2087,12 @@ impl Hub {
         } else {
             TurnOrigin::Routine
         };
-        let turn = match self.post_routine_notice(&bot, text, mode, origin, Some(over)) {
+        // Un suceso de una tarea del propio bot se atiende en ella (#1643).
+        let scope = event
+            .as_ref()
+            .and_then(|e| e.task_id)
+            .and_then(|id| self.notice_scope(bot.id, id));
+        let turn = match self.post_routine_notice(&bot, text, mode, origin, Some(over), scope) {
             Ok(turn) => turn,
             Err(e) => return RunEnd::new(S::Failed, Some(e)),
         };
@@ -2445,6 +2449,7 @@ mod tests {
     use super::*;
     use omabot_forge::Check;
     use omabot_proto::{Author, CAP_COORDINATION, Reply, Request};
+    use uuid::Uuid;
 
     #[tokio::test(start_paused = true)]
     async fn idle_scheduler_waits_for_a_change_and_wakes_the_forge_for_a_branch() {

@@ -9,6 +9,9 @@
 <script lang="ts">
   import { api } from './api';
   import { store } from './store.svelte';
+  import { lookFor } from './look';
+  import Mascot from './Mascot.svelte';
+  import './work-views.css';
   import type { BudgetStatus, UsageBudget, UsageRange, UsageReport, UsageRow } from './types';
   import { HEALTH_LABEL, budgetHealth, costText, fmtTokens, fmtUsd, tokens, untilText } from './usage';
 
@@ -80,6 +83,70 @@
 
   $effect(() => {
     if (!store.engines && !store.enginesLoading) void store.loadEngines(false);
+  });
+
+  // Gráfico por día: una sola serie (entrada y salida, sin caché), con todos los días de la ventana.
+  // Se dibuja al ancho real de la tarjeta: en una ventana estrecha los rótulos no encogen.
+  let plotWidth = $state(640);
+  const CHART = $derived({ w: Math.max(240, plotWidth), h: 190, top: 14, bottom: 26, left: 44 });
+  /** Escalón «redondo» de los ejes: 1, 2 o 5 por su potencia de diez. */
+  function niceStep(max: number, ticks = 4): number {
+    const raw = Math.max(1, max / ticks);
+    const base = 10 ** Math.floor(Math.log10(raw));
+    return base * ([1, 2, 5, 10].find((m) => m * base >= raw) ?? 10);
+  }
+  const days = $derived.by(() => {
+    if (!byDay?.rows.length) return null;
+    const known = new Map(byDay.rows.map((row) => [row.key, row]));
+    const keys = byDay.rows.map((row) => row.key).sort();
+    const filled: { key: string; row?: UsageRow }[] = [];
+    // Los días sin turnos también se ven: un hueco en el eje, no una barra que falta.
+    if (keys.every((key) => /^\d{4}-\d{2}-\d{2}$/.test(key))) {
+      const end = Date.parse(`${keys.at(-1)}T00:00:00Z`);
+      for (let at = Date.parse(`${keys[0]}T00:00:00Z`); at <= end && filled.length < 62; at += 86_400_000) {
+        const key = new Date(at).toISOString().slice(0, 10);
+        filled.push({ key, row: known.get(key) });
+      }
+    } else for (const key of keys) filled.push({ key, row: known.get(key) });
+    const values = filled.map(({ row }) => (row ? tokens(row.totals) : 0));
+    const step = niceStep(Math.max(...values));
+    const max = Math.max(step, Math.ceil(Math.max(...values) / step) * step);
+    const slot = (CHART.w - CHART.left) / filled.length;
+    const plot = CHART.h - CHART.top - CHART.bottom;
+    const bar = Math.min(34, Math.max(3, slot * 0.6));
+    // En una ventana larga no caben todas las fechas: se rotula una de cada tantas.
+    const every = Math.ceil(filled.length / Math.max(1, Math.floor((CHART.w - CHART.left) / 46)));
+    return {
+      ticks: Array.from({ length: Math.round(max / step) + 1 }, (_, i) => ({ value: i * step, y: CHART.h - CHART.bottom - (plot * i * step) / max })),
+      bars: filled.map(({ key, row }, i) => {
+        const height = (plot * values[i]) / max;
+        const x = CHART.left + slot * i;
+        return { key, row, value: values[i], slot: x, slotWidth: slot, x: x + (slot - bar) / 2, width: bar, height, y: CHART.h - CHART.bottom - height,
+          label: dayLabel(key, filled.length > 7), named: i % every === 0 };
+      }),
+      peak: Math.max(...values),
+    };
+  });
+  function dayLabel(key: string, short: boolean): string {
+    const at = Date.parse(`${key}T12:00:00Z`);
+    if (Number.isNaN(at)) return key;
+    return new Date(at).toLocaleDateString('es-ES', short ? { day: 'numeric', month: 'numeric', timeZone: 'UTC' } : { weekday: 'short', day: 'numeric', timeZone: 'UTC' });
+  }
+  /** Barra con la punta redondeada y la base recta. */
+  function barPath(b: { x: number; y: number; width: number; height: number }): string {
+    const r = Math.min(4, b.width / 2, b.height);
+    return `M${b.x} ${b.y + b.height}V${b.y + r}q0 ${-r} ${r} ${-r}h${b.width - 2 * r}q${r} 0 ${r} ${r}V${b.y + b.height}z`;
+  }
+  let picked = $state<string | null>(null);
+  const pickedBar = $derived(days?.bars.find((b) => b.key === picked));
+  const maxBotTokens = $derived(Math.max(1, ...(byBot?.rows ?? []).map((r) => tokens(r.totals))));
+
+  // La entrada de los gráficos se ve una vez, con los primeros datos; al cambiar de ventana, no.
+  let entrance = $state<'wait' | 'play' | 'done'>('wait');
+  $effect(() => {
+    if (!byEngine || entrance !== 'wait') return;
+    entrance = 'play';
+    setTimeout(() => (entrance = 'done'), 1200);
   });
 
   function budgetFor(row: UsageRow): BudgetStatus | undefined {
@@ -162,6 +229,7 @@
 
 {#snippet table(report: UsageReport | null, first: string)}
   {#if report && report.rows.length}
+    <div class="scroll">
     <table>
       <thead>
         <tr>
@@ -191,25 +259,25 @@
         </tfoot>
       {/if}
     </table>
+    </div>
   {:else}
     <p class="hint">Sin turnos con uso informado.</p>
   {/if}
 {/snippet}
 
-<section class="page">
+<section class="page wv" class:enter={entrance === 'play'}>
   <div class="page-inner">
     <header>
       <div>
         <h1>Uso</h1>
         <p class="lede">
-          Lo que gastan tus agentes, por motor y por bot. El coste es el que informa cada motor (hoy, Claude Code); si
-          no lo da, verás «—»: omaBOT no inventa precios. Con un límite, la raya de la barra marca el ritmo: cuánto de
-          la ventana ha pasado.
+          Lo que gastan tus agentes. El coste es el que informa cada motor (hoy, Claude Code); si no lo da, verás «—»:
+          omaBOT no inventa precios.
         </p>
       </div>
       <div class="ranges" role="tablist" aria-label="Ventana">
         {#each RANGES as r (r.id)}
-          <button class="btn" class:primary={range === r.id} role="tab" aria-selected={range === r.id} onclick={() => (range = r.id)}>
+          <button role="tab" aria-selected={range === r.id} onclick={() => (range = r.id)}>
             {r.label}
           </button>
         {/each}
@@ -220,7 +288,10 @@
     {#if !store.connected}
       <p class="hint">Sin conexión con omabotd.</p>
     {:else if !byEngine}
-      <p class="hint">{loading ? 'Sumando…' : ''}</p>
+      {#if loading}
+        <p class="hint" role="status">Sumando…</p>
+        <div class="skeleton" aria-hidden="true"><span></span><span></span><span></span></div>
+      {/if}
     {:else}
       {#if byEngine.limits.length}
         <div class="card limits" role="status">
@@ -232,6 +303,50 @@
                 : 'sin hora de reinicio conocida'}
             </p>
           {/each}
+        </div>
+      {/if}
+
+      <dl class="figures">
+        <div class="lead"><dt>Tokens</dt><dd>{fmtTokens(tokens(byEngine.total))}
+          <small>{fmtTokens(byEngine.total.input_tokens)} de entrada, {fmtTokens(byEngine.total.output_tokens)} de salida</small></dd></div>
+        <div><dt>Coste informado</dt><dd>{byEngine.total.cost_micros == null ? '—' : fmtUsd(byEngine.total.cost_micros)}
+          {#if byEngine.total.cost_micros != null && byEngine.total.unpriced}<small>+ {byEngine.total.unpriced} sin precio</small>{/if}</dd></div>
+        <div><dt>Turnos</dt><dd>{byEngine.total.turns}</dd></div>
+        <div><dt>Tiempo</dt><dd>{minutes(byEngine.total.duration_ms)}</dd></div>
+      </dl>
+
+      {#if byDay}
+        <h2 id="usage-days">Por día</h2>
+        <div class="card">
+          {#if days}
+            <div class="plot" bind:clientWidth={plotWidth}>
+              <svg viewBox="0 0 {CHART.w} {CHART.h}" role="img" aria-labelledby="usage-days" aria-describedby="usage-days-text">
+                {#each days.ticks as tick (tick.value)}
+                  <line class:base={!tick.value} x1={CHART.left} x2={CHART.w} y1={tick.y} y2={tick.y} />
+                  <text class="tick" x={CHART.left - 8} y={tick.y + 4}>{fmtTokens(tick.value)}</text>
+                {/each}
+                {#each days.bars as b, i (b.key)}
+                  {#if b.height}<path class="column" class:dim={picked && picked !== b.key} d={barPath(b)} style:--i={i} />{/if}
+                  {#if b.named}<text class="day" x={b.slot + b.slotWidth / 2} y={CHART.h - 8}>{b.label}</text>{/if}
+                  {#if b.value === days.peak && !picked}<text class="value" x={b.slot + b.slotWidth / 2} y={b.y - 5}>{fmtTokens(b.value)}</text>{/if}
+                  <!-- El ratón apunta a toda la franja del día; con teclado y lector está la tabla. -->
+                  <rect class="hit" role="presentation" x={b.slot} y="0" width={b.slotWidth} height={CHART.h}
+                    onpointerenter={() => (picked = b.key)} onpointerleave={() => (picked = null)} />
+                {/each}
+              </svg>
+              {#if pickedBar}
+                <div class="tip" aria-hidden="true" style:left="{((pickedBar.slot + pickedBar.slotWidth / 2) / CHART.w) * 100}%"
+                  class:end={pickedBar.slot > CHART.w * 0.75} class:start={pickedBar.slot < CHART.w * 0.2}>
+                  <b>{pickedBar.label}</b>
+                  {#if pickedBar.row}
+                    <span>{fmtTokens(pickedBar.value)} tokens</span><span>{pickedBar.row.totals.turns} {pickedBar.row.totals.turns === 1 ? 'turno' : 'turnos'} · {costText(pickedBar.row.totals)}</span>
+                  {:else}<span>Sin turnos</span>{/if}
+                </div>
+              {/if}
+            </div>
+            <p class="hint" id="usage-days-text">Tokens de entrada y salida, sin caché. El día con más: {days.bars.find((b) => b.value === days.peak)?.label}, {fmtTokens(days.peak)}.</p>
+            <details><summary>Ver la tabla por día</summary>{@render table(byDay, 'Día')}</details>
+          {:else}<p class="hint">Sin turnos con uso informado.</p>{/if}
         </div>
       {/if}
 
@@ -267,7 +382,7 @@
                   aria-valuenow={Math.round(fill * 100)}
                   aria-label={b ? `${row.label}: ${percent(b.used_fraction)} del límite` : `${row.label}: parte del uso`}
                 >
-                  <span class="fill" style="width: {fill * 100}%"></span>
+                  <svg viewBox="0 0 100 10" preserveAspectRatio="none" aria-hidden="true"><rect class="fill" width={fill * 100} height="10" /></svg>
                   {#if b}
                     <span class="pace" style="left: {b.elapsed_fraction * 100}%" title="Ha pasado el {percent(b.elapsed_fraction)} de la ventana"
                     ></span>
@@ -279,22 +394,31 @@
               </li>
             {/each}
           </ul>
-          <p class="hint">
-            Total: {fmtTokens(tokens(byEngine.total))} tokens ({fmtTokens(byEngine.total.input_tokens)} de entrada,
-            {fmtTokens(byEngine.total.output_tokens)} de salida) · {costText(byEngine.total)}
-          </p>
+          {#if byEngine.rows.some((row) => budgetFor(row))}
+            <p class="hint">La raya vertical marca el ritmo: cuánto de la ventana ha pasado. Si la barra va por delante, el límite llega antes que el reinicio.</p>
+          {/if}
         {:else}
           <p class="hint">Aún no hay turnos con uso informado en esta ventana.</p>
         {/if}
       </div>
 
       <h2>Por bot</h2>
-      <div class="card">{@render table(byBot, 'Bot')}</div>
-
-      {#if byDay}
-        <h2>Por día</h2>
-        <div class="card">{@render table(byDay, 'Día')}</div>
-      {/if}
+      <div class="card">
+        {#if byBot?.rows.length}
+          <ul class="bots" aria-label="Tokens por bot">
+            {#each byBot.rows as row (row.key)}
+              {@const bot = store.botById(row.key)}
+              <li>
+                <span class="face" aria-hidden="true">{#if bot}<Mascot {...lookFor(bot)} state="idle" size={26} pad={0} still />{/if}</span>
+                <span class="name">{row.label}</span>
+                <span class="track" aria-hidden="true"><svg viewBox="0 0 100 10" preserveAspectRatio="none"><rect class="fill" width={(tokens(row.totals) / maxBotTokens) * 100} height="10" /></svg></span>
+                <span class="amount">{fmtTokens(tokens(row.totals))}</span>
+              </li>
+            {/each}
+          </ul>
+          <details><summary>Ver la tabla por bot</summary>{@render table(byBot, 'Bot')}</details>
+        {:else}<p class="hint">Sin turnos con uso informado.</p>{/if}
+      </div>
 
       <h2>Límites</h2>
       <div class="card budgets">
@@ -313,7 +437,7 @@
                   {percent(s.used_fraction)} · {HEALTH_LABEL[health]}
                   {#if s.used.unverified_turns} · incluye uso no fiable{/if}
                 </span>
-                <button class="btn" disabled={saving} onclick={() => removeBudget(s.budget)}>Quitar</button>
+                <button class="btn quiet" disabled={saving} onclick={() => removeBudget(s.budget)}>Quitar</button>
               </li>
             {/each}
           </ul>
@@ -368,23 +492,103 @@
     gap: 20px;
     flex-wrap: wrap;
   }
+  .page-inner { max-width: 860px; gap: 16px; font-weight: 500; }
+  h1 { font-size: 28px; font-weight: 800; letter-spacing: -0.01em; }
+  .lede { font-size: 14px; max-width: 480px; }
   h2 {
-    margin: 8px 0 -6px;
-    font-size: 13px;
-    font-weight: 800;
-    color: var(--muted);
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
+    margin: 14px 0 -4px;
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--text-strong);
+  }
+  .card { border: 0; box-shadow: var(--edge), var(--lift-1); min-width: 0; }
+  .hint { font-weight: 500; }
+  .figures { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 14px 44px; margin: 6px 0; }
+  .figures dt, .figures small { font-size: 12.5px; color: var(--muted); }
+  .figures small { display: block; min-height: 1.3em; font-weight: 500; letter-spacing: 0; line-height: 1.3; }
+  .figures div { display: grid; align-content: end; min-height: 74px; }
+  .figures div:not(:has(small)) { padding-bottom: 1.3em; }
+  .figures dd { margin: 0; font-size: 22px; font-weight: 700; color: var(--text-strong); line-height: 1.25; }
+  .figures .lead dd { font-size: 40px; letter-spacing: -0.02em; line-height: 1.1; }
+
+  .plot { position: relative; }
+  .plot svg { display: block; width: 100%; height: auto; overflow: visible; }
+  .plot line { stroke: var(--line); stroke-width: 1; opacity: 0.6; }
+  .plot line.base { opacity: 1; }
+  .plot text { font-size: 11px; font-weight: 500; fill: var(--muted); }
+  .plot .tick { text-anchor: end; }
+  .plot .day, .plot .value { text-anchor: middle; }
+  .plot .value { fill: var(--text-strong); font-weight: 700; }
+  .column { fill: var(--blue); transform-origin: 0 164px; transition: opacity var(--t-1); }
+  .column.dim { opacity: 0.4; }
+  .hit { fill: transparent; }
+  .tip {
+    position: absolute;
+    top: -8px;
+    display: grid;
+    padding: 8px 12px;
+    border-radius: 10px;
+    background: var(--bg-dark);
+    box-shadow: var(--edge), var(--lift-3);
+    font-size: 12.5px;
+    color: var(--soft);
+    white-space: nowrap;
+    pointer-events: none;
+    transform: translateX(-50%);
+  }
+  .tip.start { transform: translateX(-10%); }
+  .tip.end { transform: translateX(-90%); }
+  .tip b { color: var(--text-strong); }
+  details { margin-top: 12px; }
+  summary { min-height: 28px; width: fit-content; font-size: 13px; color: var(--soft); cursor: pointer; }
+  .scroll { overflow-x: auto; padding-top: 10px; }
+
+  .bots { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+  .bots li { display: grid; grid-template-columns: 28px minmax(4rem, 7rem) minmax(0, 1fr) 4rem; align-items: center; gap: 12px; font-size: 14px; }
+  .bots .name { font-weight: 600; color: var(--text-strong); overflow: hidden; text-overflow: ellipsis; }
+  .bots .track { height: 10px; }
+  .track svg, .bar svg { display: block; width: 100%; height: 100%; border-radius: 0 4px 4px 0; overflow: hidden; }
+  .bots .fill { fill: var(--blue); }
+  .amount { text-align: end; font-variant-numeric: tabular-nums; color: var(--soft); }
+
+  /* Entrada breve con los primeros datos: crecen desde su base. */
+  .enter .column { animation: grow-up var(--t-4) calc(min(var(--i), 8) * 35ms) var(--ease-out) backwards; }
+  .enter .fill { animation: grow-right var(--t-4) var(--ease-out) backwards; }
+  @keyframes grow-up { from { transform: scaleY(0); } }
+  @keyframes grow-right { from { transform: scaleX(0); } }
+  @media (prefers-reduced-motion: reduce) {
+    .enter .column, .enter .fill { animation: none; }
   }
   .ranges {
     display: flex;
-    gap: 6px;
+    gap: 2px;
+    padding: 3px;
+    border-radius: 12px;
+    background: var(--neutral-wash);
+  }
+  .ranges button {
+    min-height: 34px;
+    padding: 5px 14px;
+    border: 0;
+    border-radius: 9px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 13.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color var(--t-2), color var(--t-1);
+  }
+  .ranges button:hover { color: var(--text-strong); }
+  .ranges button[aria-selected='true'] {
+    background: var(--surface);
+    color: var(--text-strong);
+    box-shadow: var(--edge), var(--lift-1);
   }
   .soft {
     color: var(--muted);
   }
   .limits {
-    border-color: var(--red);
+    background: var(--error-wash);
   }
   .limits p {
     margin: 0;
@@ -406,34 +610,32 @@
   }
   .bar-head b {
     color: var(--text-strong);
-    font-family: var(--mono);
+    font-size: 14.5px;
   }
+  .bar-head .soft { font-size: 13px; }
+  .bar-head .pill { white-space: normal; background: var(--neutral-wash); font-weight: 600; }
   .bar {
     position: relative;
-    height: 12px;
-    border-radius: 999px;
-    background: var(--bg-dark);
-    overflow: visible;
+    height: 10px;
+    border-radius: 0 4px 4px 0;
+    background: var(--neutral-tint);
   }
   .fill {
-    position: absolute;
-    inset: 0 auto 0 0;
-    border-radius: 999px;
-    background: var(--blue);
+    fill: var(--blue);
+    transition: fill var(--t-3);
   }
-  .bar.share .fill {
-    background: var(--cyan);
-    opacity: 0.7;
+  .bar.share {
+    background: none;
   }
   .bar.ok .fill {
-    background: var(--green);
+    fill: var(--green);
   }
   .bar.ahead .fill,
   .bar.warn .fill {
-    background: var(--yellow);
+    fill: var(--yellow);
   }
   .bar.over .fill {
-    background: var(--red);
+    fill: var(--red);
   }
   .pace {
     position: absolute;
@@ -450,12 +652,13 @@
   table {
     width: 100%;
     border-collapse: collapse;
-    font-size: 13.5px;
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
   }
   th {
     text-align: left;
     color: var(--muted);
-    font-weight: 800;
+    font-weight: 600;
     font-size: 12px;
     padding: 0 8px 8px;
   }
@@ -464,12 +667,11 @@
     border-top: 1px solid var(--line);
   }
   tfoot td {
-    font-weight: 900;
+    font-weight: 700;
     color: var(--text-strong);
   }
   .num {
     text-align: right;
-    font-family: var(--mono);
     white-space: nowrap;
   }
   td.soft {
@@ -496,11 +698,12 @@
   }
   .budget-list li {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 12px;
   }
   .budget-list li > span:first-child {
-    flex: 1;
+    flex: 1 1 200px;
   }
   .add {
     display: grid;

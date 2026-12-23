@@ -9,9 +9,14 @@
   import ShortcutsHelp from './lib/ShortcutsHelp.svelte';
   import SkillView from './lib/SkillView.svelte';
   import { globalKey } from './lib/palette';
+  import { farewell, slideAside } from './lib/motion';
   import { api } from './lib/api';
-  import { guideAccess, guideEngine, guideInSettings, guideProgress, onboardingBot, resumeOnboardingBot, saveGuideAccess, saveGuideEngine, saveGuideProgress } from './lib/onboarding';
+  import { awaitsName } from './lib/bot-name';
+  import { engineSetup, guideAccess, guideEngine, guideEngineUnsaved, guideInSettings, guideProgress, onboardingBot, resumeOnboardingBot, saveGuideAccess, saveGuideEngine, saveGuideProgress } from './lib/onboarding';
   import { rememberStartup } from './lib/startup';
+  import CloseQuestion from './lib/CloseQuestion.svelte';
+  import ContactsLeft from './lib/ContactsLeft.svelte';
+  import { draftPlace, unsavedText, watchUnsaved, type DraftPlace, type UnsavedCause } from './lib/draft-keeper';
   import { store } from './lib/store.svelte';
   import type { Bot } from './lib/types';
 
@@ -19,6 +24,24 @@
   let updates = $state<Awaited<ReturnType<typeof desktopUpdateNotice>>>();
   // Actualizar es cosa del escritorio: la versión web no lo ofrece.
   if (!isWeb()) void desktopUpdateNotice().then(notice => { updates = notice; });
+  /** Borradores que no se han podido guardar y cuya vista ya no está: solo viven en memoria. */
+  let unsaved = $state.raw<(DraftPlace & { cause: UnsavedCause })[]>([]);
+  const CAUSES: Record<UnsavedCause, string> = {
+    failed: 'No cabe en este equipo, o su almacenamiento no está disponible.',
+    conflict: 'También se ha cambiado en otra ventana: ábrelo para elegir con cuál te quedas.',
+    split: 'Hay otra copia, escrita con otra versión de la aplicación: ábrelo para elegir con cuál te quedas.',
+  };
+  const causes = $derived([...new Set(unsaved.map(({ cause }) => cause))].map((cause) => CAUSES[cause]).join(' '));
+  /** Lo último que se pidió copiar. Sin portapapeles, el texto se enseña para copiarlo a mano. */
+  let copied = $state.raw<{ key: string; text?: string }>();
+  async function copyDraft(key: string) {
+    const text = unsavedText(key);
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = { key };
+    } catch { copied = { key, text }; }
+  }
+  const draftName = (place: DraftPlace) => `${place.kind === 'documento' ? 'el documento' : `la ${place.kind}`} de ${store.channels.find((c) => c.id === place.channelId)?.name ?? 'un chat'}`;
   let panelOpen = $state(false);
   let narrow = $state(false);
   let compact = $state(false);
@@ -51,9 +74,9 @@
     }
   });
 
-  function rememberGuide(id: string, engine: string) {
-    localGuide = { id, engine };
-    saveGuideEngine(id, engine);
+  function rememberGuide(bot: Bot, engine: string) {
+    localGuide = { id: bot.id, engine };
+    saveGuideEngine(bot.id, engine, engineSetup(bot));
   }
 
   function rememberProgress(id: string, progress: 'engine' | 'team' | 'forge' | 'complete') {
@@ -88,11 +111,20 @@
     document.getElementById('msg')?.focus();
   }
 
+  /** Lo centrado del chat y los botones de su cabecera: el panel les cambia el hueco. */
+  const chatParts = () => [...document.querySelectorAll<HTMLElement>(
+    '.chat-area main > :not(header, .thread), .chat-area .thread .inner, .chat-area .header-actions')];
+
+  async function openPanel() {
+    await slideAside(chatParts, () => { panelOpen = true; return tick(); });
+  }
+
   async function closePanel() {
-    panelOpen = false;
-    await tick();
+    await slideAside(chatParts, () => { panelOpen = false; return tick(); });
     document.getElementById('right-panel-toggle')?.focus();
   }
+
+  onMount(() => watchUnsaved((drafts) => (unsaved = drafts.flatMap(({ key, cause }) => { const place = draftPlace(key); return place ? { ...place, cause } : []; }))));
 
   onMount(() => {
     void store.start();
@@ -135,6 +167,16 @@
     await tick();
     navigationToggle?.focus();
   }
+
+  // Lo que se cierra se despide un instante; el foco y los atajos ya son de lo que queda.
+  let shown = { palette: false, help: false, panel: false };
+  $effect.pre(() => {
+    const next = { palette: store.paletteOpen, help: store.helpOpen, panel: panelOpen && store.view.kind === 'chat' };
+    if (shown.palette && !next.palette) farewell(document.querySelector('.overlay.palette'));
+    if (shown.help && !next.help) farewell(document.querySelector('.overlay.help'));
+    if (shown.panel && !next.panel) farewell(document.getElementById('right-panel'), 'right');
+    shown = next;
+  });
 
   $effect(() => {
     if (store.status) rememberStartup(store.bots.length, store.publicChannels.length);
@@ -220,6 +262,7 @@
     <button class="nav-toggle" type="button" bind:this={navigationToggle}
       aria-controls="compact-navigation" aria-expanded={navigationOpen}
       onclick={() => void toggleNavigation()}>
+      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d={navigationOpen ? 'M6 6l12 12 M18 6L6 18' : 'M4 7h16 M4 12h16 M4 17h10'} /></svg>
       {navigationOpen ? 'Cerrar menú' : 'Menú'}
     </button>
     {#if navigationOpen}
@@ -231,18 +274,41 @@
     class:open={navigationOpen} bind:this={navigation}
     inert={overlay || (compact && !navigationOpen)} aria-hidden={compact && !navigationOpen}>
     <Sidebar
+      naming={store.view.kind === 'chat' && !!guideBot && dismissedGuide !== guideBot.id && awaitsName(guideBot, store.status)}
       onNavigate={() => { if (compact) void closeNavigation(); }}
       onOpenPalette={() => { if (compact) navigationOpen = false; }}
     />
   </div>
   <div class="main-content" inert={compact && navigationOpen}>
-  <div>{#if updates}<UpdateNotice notice={updates} />{/if}</div>
+  <div>
+    {#if updates}<UpdateNotice notice={updates} />{/if}
+    <ContactsLeft />
+    {#if unsaved.length}
+      <aside class="unsaved" aria-label="Borradores sin guardar">
+        <p role="alert"><strong>{unsaved.length === 1 ? 'Hay un borrador sin guardar.' : `Hay ${unsaved.length} borradores sin guardar.`}</strong>
+          {causes} Si cierras la aplicación, {unsaved.length === 1 ? 'se pierde' : 'se pierden'}.</p>
+        {#each unsaved as place (place.key)}
+          <button class="btn" type="button" onclick={() => void store.openDraft(place.channelId, place.pageId)}>
+            {unsaved.length === 1 ? 'Abrir el borrador' : `Abrir ${draftName(place)}`}
+          </button>
+          <!-- También sin abrirlo: puede que su página ya no se pueda leer. -->
+          <button class="btn" type="button" onclick={() => void copyDraft(place.key)}>
+            {unsaved.length === 1 ? 'Copiar el texto' : `Copiar ${draftName(place)}`}
+          </button>
+        {/each}
+        <span role="status">{copied && unsaved.some(({ key }) => key === copied?.key) ? (copied.text === undefined ? 'Texto copiado.' : 'No se pudo copiar. Selecciónalo aquí y pulsa Ctrl+C.') : ''}</span>
+        {#if copied?.text !== undefined && unsaved.some(({ key }) => key === copied?.key)}
+          <textarea class="unsaved-text" readonly rows="4" aria-label="Texto del borrador sin guardar" onfocus={(event) => event.currentTarget.select()}>{copied.text}</textarea>
+        {/if}
+      </aside>
+    {/if}
+  </div>
   {#if store.view.kind === 'chat' && guideBot && dismissedGuide !== guideBot.id}
     {@const bot = guideBot}
     {#await import('./lib/Onboarding.svelte') then { default: Onboarding }}
       {#key bot.id}
-        <Onboarding {bot} {savedEngine} confirmedAccess={guideAccess(bot.id)}
-          onEngine={(engine) => { rememberGuide(bot.id, engine); rememberProgress(bot.id, 'engine'); }}
+        <Onboarding {bot} {savedEngine} engineUnsaved={guideEngineUnsaved(bot.id)} confirmedAccess={guideAccess(bot.id)}
+          onEngine={(engine) => { rememberGuide(bot, engine); rememberProgress(bot.id, 'engine'); }}
           onAccess={(engine) => saveGuideAccess(bot.id, engine)}
           onProgress={(progress) => rememberProgress(bot.id, progress)}
           resumeAt={guideProgress(bot.id)}
@@ -269,7 +335,7 @@
   {:else if store.view.kind === 'chat'}
     <div class="chat-area" class:panel-open={panelOpen}>
       <div class="grid-content" inert={overlay}>
-        <Chat {panelOpen} onTogglePanel={() => panelOpen ? closePanel() : (panelOpen = true)} />
+        <Chat {panelOpen} onTogglePanel={() => panelOpen ? closePanel() : openPanel()} />
       </div>
       {#if panelOpen}
         {#await import('./lib/RightPanel.svelte') then { default: RightPanel }}
@@ -323,10 +389,11 @@
   </div>
 </div>
 
+<CloseQuestion />
 {#if store.saveNotice}
   <div class="save-notice">
     <span role="alert">{store.saveNotice}</span>
-    <button type="button" aria-label="Cerrar aviso" onclick={() => (store.saveNotice = null)}>×</button>
+    <button type="button" aria-label="Cerrar aviso" onclick={() => (store.saveNotice = null)}><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12 M18 6L6 18" /></svg></button>
   </div>
 {/if}
 {#if store.paletteOpen}
@@ -355,6 +422,19 @@
     min-height: 0;
     overflow: hidden;
   }
+  /* Cada pantalla sube un poco al llegar; al cambiar de chat, la pantalla es la misma y no se repite. */
+  .main-content > :global(:not(:first-child)) {
+    animation: view-in var(--t-2) var(--ease-out) backwards;
+  }
+  @keyframes view-in {
+    from { transform: translateY(8px); }
+  }
+  .chat-area > :global(#right-panel) {
+    animation: panel-in var(--t-3) var(--ease-out) backwards;
+  }
+  @keyframes panel-in {
+    from { opacity: 0; transform: translateX(36px); }
+  }
   .chat-area {
     position: relative;
     display: grid;
@@ -367,43 +447,97 @@
     .chat-area.panel-open {
       grid-template-columns: minmax(0, 1fr) 320px;
     }
+    /* Por encima de lo que viaja bajo su sitio al abrirse. */
+    .chat-area > :global(#right-panel) {
+      position: relative;
+      z-index: 4;
+    }
   }
   @media (max-width: 1200px) {
+    .chat-area.panel-open::after {
+      content: '';
+      position: absolute;
+      inset: 0;
+      z-index: 3;
+      background: var(--overlay);
+      animation: fade-in var(--t-2) backwards;
+    }
     .chat-area > :global(#right-panel) {
       position: absolute;
       inset-block: 0;
       inset-inline-end: 0;
       width: min(320px, 100%);
       z-index: 4;
-      box-shadow: -8px 0 24px var(--shadow);
+      box-shadow: var(--lift-3);
     }
+  }
+  .unsaved {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px 10px;
+    padding: 10px 20px;
+    background: var(--error-bg);
+    color: var(--error-text);
+    font-size: 14px;
+    line-height: 1.45;
+  }
+  .unsaved p {
+    flex: 1 1 260px;
+    margin: 0;
+  }
+  .unsaved [role='status']:empty {
+    display: none;
+  }
+  .unsaved-text {
+    flex: 1 1 100%;
+    max-height: 30vh;
+    padding: 8px 10px;
+    border: 1px solid var(--error-line);
+    border-radius: var(--r-2);
+    background: var(--bg-dark);
+    color: var(--text);
+    font: 13px/1.5 var(--mono);
   }
   .save-notice {
     position: fixed;
     z-index: 40;
     top: 16px;
     left: 50%;
-    transform: translateX(-50%);
+    translate: -50% 0;
+    animation: notice-in var(--t-3) var(--ease-spring) backwards;
     width: max-content;
     max-width: min(640px, calc(100% - 32px));
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 10px 14px;
-    border: 1px solid var(--line);
-    border-radius: 12px;
+    padding: 8px 8px 8px 16px;
+    border: 1px solid var(--error-line);
+    border-radius: 14px;
+    box-shadow: var(--lift-3);
     background: var(--error-bg);
     color: var(--error-text);
     font-size: 14px;
     overflow-wrap: anywhere;
   }
+  @keyframes notice-in {
+    from { opacity: 0; transform: translateY(-16px); }
+  }
   .save-notice button {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    padding: 0;
     border: 0;
+    border-radius: 9px;
     background: none;
     color: inherit;
-    font-size: 18px;
     cursor: pointer;
+    transition: background-color var(--t-1);
   }
+  .save-notice button:hover { background: var(--neutral-tint); }
   @media (max-width: 1080px) {
     .app {
       grid-template-columns: clamp(216px, 33vw, 344px) minmax(0, 1fr);
@@ -419,17 +553,25 @@
       grid-row: 1;
       justify-self: start;
       align-self: center;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
       min-width: 44px;
-      min-height: 44px;
+      min-height: 40px;
       margin-inline-start: 8px;
-      padding: 6px 12px;
-      border: 1px solid var(--line);
-      border-radius: 8px;
-      background: var(--surface);
+      padding: 4px 12px 4px 10px;
+      border: 0;
+      border-radius: 12px;
+      background: transparent;
       color: var(--text-strong);
       font: inherit;
+      font-size: 14.5px;
+      font-weight: 700;
       cursor: pointer;
+      transition: background-color var(--t-1), transform var(--t-2) var(--ease-spring);
     }
+    .nav-toggle:hover { background: var(--neutral-wash); }
+    .nav-toggle:active { transform: scale(0.96); }
     .nav-toggle:focus-visible,
     .nav-backdrop:focus-visible {
       outline: 2px solid var(--blue);
@@ -440,8 +582,9 @@
       z-index: 19;
       inset: var(--compact-header-height) 0 0;
       border: 0;
-      background: rgb(0 0 0 / 45%);
+      background: var(--overlay);
       cursor: default;
+      animation: fade-in var(--t-2) backwards;
     }
     :global(.app > .grid-content.compact-navigation) {
       position: absolute;
@@ -450,7 +593,8 @@
       display: block;
       width: min(280px, calc(100% - 24px));
       background: var(--bg-dark);
-      box-shadow: 8px 0 24px var(--shadow);
+      box-shadow: var(--lift-3);
+      animation: fade-in var(--t-2) var(--ease-out) backwards;
     }
     :global(.app > .grid-content.compact-navigation:not(.open)) {
       display: none;

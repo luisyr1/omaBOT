@@ -15,6 +15,7 @@
   import WorktreeFiles from './WorktreeFiles.svelte';
   import MergePanel from './MergePanel.svelte';
   import Mascot from './Mascot.svelte';
+  import TaskBot from './TaskBot.svelte';
   import TaskCi from './TaskCi.svelte';
   import { api } from './api';
   import { isWeb } from './transport';
@@ -22,6 +23,8 @@
   import { STATE_COLORS, STATE_SHORT } from './mascot';
   import { store } from './store.svelte';
   import { CLOSED_PAGE, COLUMNS, DISPATCH_LABELS, closedTaskPage, taskBoardColumn, taskColumn, taskLinks, taskStatus, when } from './tasks';
+  import { flipList, reveal } from './work-motion';
+  import './work-views.css';
   import type { Task } from './types';
 
   interface Props {
@@ -57,8 +60,7 @@
       // Se lleva a la vista la propia tarjeta, aunque tenga otras terminadas por delante: mueve
       // la sección (si tiene alto máximo) y el tablero. Sin desplazamiento lateral, porque el
       // tablero apila columnas antes de desbordar a lo ancho.
-      void tick().then(() => document.getElementById(`task-title-${key}`)?.closest('article')
-        ?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' }));
+      void tick().then(() => reveal(document.getElementById(`task-title-${key}`)?.closest('article')));
     }
     followed = key;
   });
@@ -90,6 +92,41 @@
   }
   /** Columna de la tarjeta: las entregadas sin PR salen de «En curso» (solo presentación). */
   const columnOf = (t: Task) => taskColumn(t, store.workDispatchOf(t.id));
+  // La tarjeta que cambia de columna viaja hasta la nueva (FLIP); el foco lo recoloca el efecto de abajo.
+  let board = $state<HTMLElement | null>(null);
+  let page = $state<HTMLElement | null>(null);
+  const flip = flipList(() => board, { item: 'article.card', key: (el) => el.dataset.task, stage: () => page });
+  /** Lo vacío ocupa menos: el sitio es para las columnas con tarjetas. */
+  const widths = $derived(COLUMNS.filter((col) => !col.closed)
+    .map((col) => ({ id: col.id, count: store.tasks.filter((t) => columnOf(t) === col.id).length }))
+    .filter(({ id, count }) => id !== 'delivered' || count)
+    .map(({ count }) => count ? 'minmax(150px, 1fr)' : 'minmax(104px, 0.45fr)').join(' '));
+  const layout = $derived(`${store.tasks.map((t) => `${t.id}:${columnOf(t)}`).join()}|${showClosed}|${closedLimit}|${store.taskLoadState === 'ready'}`);
+  $effect.pre(() => {
+    void layout;
+    untrack(flip.before);
+  });
+  $effect(() => {
+    void layout;
+    untrack(flip.after);
+  });
+
+  /** Recorrido de una tarea. Sin PR no hay revisión ni aprobación: se entrega y ya está. */
+  const STEPS = ['Pendiente', 'En curso', 'Revisión', 'Tu visto bueno', 'Hecha'];
+  function progressOf(t: Task): { step: number; of: string[]; tone: 'go' | 'you' | 'fix' | 'bad' | 'done' } {
+    const column = columnOf(t);
+    if (column === 'delivered') return { step: 3, of: ['Pendiente', 'En curso', 'Entregada'], tone: 'done' };
+    if (t.state === 'merged') return { step: 5, of: STEPS, tone: 'done' };
+    if (t.state === 'failed' || t.state === 'cancelled') return { step: t.pr_number ? 3 : 2, of: STEPS, tone: 'bad' };
+    const step = { todo: 1, doing: 2, review: 3, changes: 3, merge: 4 }[column] ?? 1;
+    const blocked = !t.pr_number && store.workDispatchOf(t.id)?.state === 'blocked';
+    return { step, of: STEPS, tone: column === 'merge' || t.state === 'stopped' || blocked ? 'you' : column === 'changes' ? 'fix' : 'go' };
+  }
+  /** Explicación en la tarjeta solo cuando pide algo o es la elegida; si no, queda para el lector. */
+  const explains = (t: Task) => taskId === t.id || unseenDelivered.has(t.id)
+    || ['awaiting_merge', 'changes_requested', 'stopped', 'failed'].includes(t.state)
+    || (!t.pr_number && store.workDispatchOf(t.id)?.state === 'blocked');
+
   type TaskAnnouncement = { id: number; text: string };
   let announcements = $state<TaskAnnouncement[]>([]);
   // Tarjeta con el foco y cuál de sus controles: si la tarjeta cambia de columna se vuelve a
@@ -180,8 +217,7 @@
     const task = store.taskById(taskId);
     const key = task ? `${task.id}:${columnOf(task)}` : '';
     if (key && key !== followedColumn && followedColumn.startsWith(`${task?.id}:`)) {
-      void tick().then(() => document.getElementById(`task-title-${task?.id}`)?.closest('article')
-        ?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' }));
+      void tick().then(() => reveal(document.getElementById(`task-title-${task?.id}`)?.closest('article')));
     }
     followedColumn = key;
   });
@@ -252,8 +288,7 @@
   $effect(() => {
     const id = taskId;
     void selectedColumn;
-    if (id) void tick().then(() => document.getElementById(`task-title-${id}`)?.closest('article')
-      ?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' }));
+    if (id) void tick().then(() => reveal(document.getElementById(`task-title-${id}`)?.closest('article')));
   });
   const target = $derived(
     taskId ? ({ kind: 'task', id: taskId } as const) : botId ? ({ kind: 'bot', id: botId } as const) : null,
@@ -294,7 +329,16 @@
 
 <svelte:document onkeydowncapture={forgetResultFocus} onpointerdowncapture={forgetResultFocus} />
 
-<main class="tasks" class:wide={panel !== 'activity'}>
+{#snippet steps(t: Task, named = false)}
+  {@const p = progressOf(t)}
+  <span class="steps {p.tone}" class:named aria-hidden="true">
+    {#each p.of as name, i (name)}
+      <span class:on={i < p.step} class:now={i === p.step - 1}><i></i>{#if named}{name}{/if}</span>
+    {/each}
+  </span>
+{/snippet}
+
+<main class="tasks wv" class:wide={panel !== 'activity'} bind:this={page}>
   <div class="board-wrap">
     <div class="task-announcements" aria-live="polite" aria-relevant="additions" aria-atomic="false">
       {#each announcements as announcement (announcement.id)}
@@ -307,10 +351,10 @@
         <p class="lede">Lo que tiene entre manos el equipo. Pulsa una tarea o un bot para ver su actividad.</p>
       </div>
       <div class="actions">
-        <button class="btn" onclick={() => store.loadTasks()} disabled={!store.connected || store.taskLoadState === 'loading'}>
+        <button class="btn quiet" onclick={() => store.loadTasks()} disabled={!store.connected || store.taskLoadState === 'loading'}>
           {store.taskLoadState === 'loading' ? 'Actualizando…' : 'Recargar'}
         </button>
-        <button class="btn" type="button" onclick={() => { store.view = { kind: 'minutes' }; }}>Revisar acta</button>
+        <button class="btn quiet" type="button" onclick={() => { store.view = { kind: 'minutes' }; }}>Revisar acta</button>
       </div>
     </header>
 
@@ -330,14 +374,17 @@
             {@const links = taskLinks(store.plugins, t)}
             {@const bot = store.botById(t.assigned_bot_id)}
             {@const status = statusOf(t)}
-            <article class="card" class:current={taskId === t.id} aria-labelledby={`task-title-${t.id}`}
+            {@const work = store.workDispatchOf(t.id)}
+            <article class="card" class:current={taskId === t.id} data-task={t.id} style:--tone={status.color} aria-labelledby={`task-title-${t.id}`}
               onfocusin={(e) => cardFocusIn(t.id, e)} onfocusout={() => cardFocusOut(t.id)}>
               <span class="task-status">
-                <span class="state" style:color={status.color}>{status.label}</span>
-                <span class="guidance">{status.guidance}</span>
+                <span class="state">{status.label}</span>
+                <span class="guidance" class:unseen={!explains(t)}>{status.guidance}</span>
               </span>
               <button type="button" class="title" id={`task-title-${t.id}`} aria-pressed={taskId === t.id}
                 onclick={() => store.openTasks({ taskId: t.id })}>{t.title}</button>
+              {@render steps(t)}
+              {#if t.issue_number || t.pr_number || t.repo}
               <div class="refs">
                 {#if t.issue_number}
                   {#if links.issue}
@@ -351,14 +398,15 @@
                 {/if}
                 {#if t.repo}<span class="repo">{t.repo}</span>{/if}
               </div>
+              {/if}
               <TaskCi task={t} />
-              {#if t.branch}<span class="branch" title={t.branch}>{t.branch}</span>{/if}
+              {#if t.branch && taskId === t.id}<span class="branch" title={t.branch}>{t.branch}</span>{/if}
               {#if t.waiting_for_check}
                 <span class="check-wait" role="status">Esperando turno de compilación</span>
               {/if}
               {#if t.note}
                 <!-- Nota de progreso (#363): la deja el bot sin despertar a nadie. -->
-                <span class="note" title="Nota de progreso · {when(t.note.at_ms)}">✎ {t.note.text}</span>
+                <span class="note" title="Nota de progreso · {when(t.note.at_ms)}">{t.note.text}</span>
               {/if}
               {#if t.state === 'awaiting_merge' && t.pr_number}
                 <button class="ready" onclick={(e) => openMerge(t.id, e)}>Ver «PR listo» en Te necesita</button>
@@ -380,7 +428,7 @@
               <div class="foot">
                 {#if bot}
                   <button class="who" onclick={(e) => pickBot(bot.id, e)} title="Actividad de {nameOf(bot)}">
-                    <Mascot {...lookFor(bot)} state="idle" size={22} pad={0} still />
+                    <Mascot {...lookFor(bot)} state={t.state === 'in_progress' && !(work && work.state !== 'running') && store.connected ? store.stateOf(bot.id) : 'idle'} size={24} pad={0} still />
                     {nameOf(bot)}
                   </button>
                 {:else}
@@ -396,7 +444,8 @@
     {#if !store.connected && !store.tasks.length}
       <p class="board-message" role="status">Conéctate con el servicio de omaBOT para cargar las tareas del equipo.</p>
     {:else if (store.taskLoadState === 'loading' || (store.taskLoadState === 'idle' && store.connected)) && !store.tasks.length}
-      <p class="board-message" role="status">Cargando las tareas del equipo…</p>
+      <p class="board-message plain" role="status">Cargando las tareas del equipo…</p>
+      <div class="skeleton ghosts" aria-hidden="true"><span></span><span></span><span></span></div>
     {:else if store.taskLoadState === 'error' && !store.tasks.length}
       <div class="board-message" role="alert">
         <p>No se pudieron cargar las tareas. Comprueba la conexión e inténtalo de nuevo.</p>
@@ -410,7 +459,8 @@
         </div>
       {/if}
       {#if store.taskLoadState === 'ready' && !store.tasks.length}
-        <section class="board-message empty-state" aria-labelledby="tasks-empty-title">
+        <section class="calm empty-state" aria-labelledby="tasks-empty-title">
+          <Mascot {...lookFor(frontBot)} state={store.connected ? 'idle' : 'sleeping'} size={96} pad={10} />
           <h2 id="tasks-empty-title">Todavía no hay tareas</h2>
           <p>Encarga un trabajo desde el chat. Cuando un bot lo tome, podrás seguir aquí su avance y resultado.</p>
           {#if frontBot}
@@ -418,7 +468,7 @@
           {/if}
         </section>
       {/if}
-    <div class="board">
+    <div class="board" class:bare={!store.tasks.length} style:--columns={widths} bind:this={board}>
       {#each COLUMNS as col (col.id)}
         {#if col.closed}
           <details class="col closed" bind:open={showClosed}>
@@ -464,14 +514,16 @@
             >{titles[panel]}</span
           >
           <span class="atitle">{selectedTask.title}</span>
+          {@render steps(selectedTask, true)}
           <span class="asub">
-            <span style:color={statusOf(selectedTask).color}>{statusOf(selectedTask).label}</span>
+            <span class="state" style:--tone={statusOf(selectedTask).color}>{statusOf(selectedTask).label}</span>
             {#if selectedTask.assigned_bot_id}
               · <button class="link" onclick={() => pickBot(selectedTask.assigned_bot_id)}
                 >{nameOf(store.botById(selectedTask.assigned_bot_id))}</button
               >
             {/if}
           </span>
+          {#if selectedTask.assigned_bot_id}<TaskBot task={selectedTask} />{/if}
           {#if selectedTask.state === 'merged' && selectedTask.assigned_bot_id}
             <button
               class="btn"
@@ -502,7 +554,7 @@
           {:else}
             <p class="rtext">El bot no dejó un informe escrito; consulta su actividad.</p>
           {/if}
-          {#if result.next}<p class="rtext">Siguiente paso que propone: {result.next}</p>{/if}
+          {#if result.next}<p class="rtext next">Siguiente paso que propone: {result.next}</p>{/if}
           {#if frontBot}
             <button class="link" type="button" onclick={() => store.openBot(frontBot)}>Abrir el chat de {nameOf(frontBot)}</button>
           {/if}
@@ -579,7 +631,10 @@
         {/key}
       {/if}
     {:else}
+      <div class="calm">
+      <Mascot {...lookFor(frontBot)} state={store.connected ? 'idle' : 'sleeping'} size={64} pad={6} />
       <p class="hint">Elige una tarea o un bot para ver su línea de tiempo: mensajes, herramientas con sus argumentos y resultados (con los secretos tapados), errores y cambios de estado.</p>
+      </div>
     {/if}
   </aside>
   {/key}
@@ -594,40 +649,58 @@
     overflow: hidden;
   }
   .tasks:has(aside) { grid-template-columns: minmax(0, 1fr) minmax(300px, 400px); }
+  /* Sin nada elegido, el panel solo lo explica: el sitio es del tablero. */
+  @media (min-width: 1051px) {
+    .tasks:not(.wide):not(:has(aside > .ahead)) { grid-template-columns: minmax(0, 1fr) 270px; }
+  }
   .tasks.wide {
     grid-template-columns: minmax(0, 1fr) minmax(420px, 55%);
   }
   .tabs {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px;
+    gap: 2px;
+    align-self: flex-start;
+    padding: 3px;
+    border-radius: 12px;
+    background: var(--neutral-wash);
   }
   .tabs button {
-    border: 2px solid var(--line);
-    background: var(--bg-dark);
-    border-radius: 999px;
-    padding: 3px 12px;
+    min-height: 32px;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    border-radius: 9px;
+    padding: 4px 12px;
     font-size: 13px;
-    font-weight: 800;
+    font-weight: 600;
     cursor: pointer;
+    transition: background-color var(--t-2), color var(--t-1);
+  }
+  .tabs button:hover {
+    color: var(--text-strong);
   }
   .tabs button[aria-selected='true'] {
-    border-color: var(--blue);
+    background: var(--surface);
     color: var(--text-strong);
+    box-shadow: var(--edge), var(--lift-1);
   }
   .ready {
     align-self: flex-start;
-    border: 2px solid var(--yellow);
-    background: transparent;
+    min-height: 32px;
+    border: 0;
+    background: var(--warning-wash);
     color: var(--yellow);
-    border-radius: 999px;
-    padding: 2px 10px;
+    border-radius: 9px;
+    padding: 5px 11px;
     font-size: 12.5px;
-    font-weight: 800;
+    font-weight: 700;
+    text-align: start;
     cursor: pointer;
+    transition: background-color var(--t-1);
   }
   .ready:hover {
-    background: var(--surface);
+    background: var(--warning-tint);
   }
   .board-wrap {
     display: flex;
@@ -647,16 +720,21 @@
     justify-content: space-between;
     gap: 16px;
   }
+  header .actions {
+    flex: none;
+  }
   h1 {
     margin: 0;
-    font-size: 26px;
-    font-weight: 900;
+    font-size: 28px;
+    font-weight: 800;
+    letter-spacing: -0.01em;
     color: var(--text-strong);
   }
   .lede {
     margin: 4px 0 0;
     color: var(--muted);
-    font-size: 15px;
+    font-size: 14px;
+    font-weight: 500;
   }
   .team {
     display: flex;
@@ -666,35 +744,35 @@
   .chip {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    border: 2px solid var(--line);
-    background: var(--bg-dark);
+    gap: 7px;
+    min-height: 36px;
+    border: 0;
+    background: transparent;
     border-radius: 999px;
     padding: 2px 12px 2px 4px;
-    font-weight: 800;
+    font-weight: 600;
     font-size: 13.5px;
     cursor: pointer;
+    transition: background-color var(--t-1);
   }
-  .chip:hover,
+  .chip:hover {
+    background: var(--neutral-wash);
+  }
   .chip[aria-pressed='true'] {
-    border-color: var(--blue);
+    background: var(--surface);
+    box-shadow: var(--edge), var(--lift-1);
+    color: var(--text-strong);
   }
   .chip .st {
     font-size: 12px;
   }
   .board {
     display: grid;
-    grid-template-columns: repeat(5, minmax(180px, 1fr));
+    grid-template-columns: var(--columns);
     grid-template-rows: minmax(0, 1fr) auto;
-    flex: 1;
-    min-height: 0;
-    overflow: auto;
-  }
-  .board:has(#tasks-delivered) {
-    grid-template-columns: repeat(6, minmax(160px, 1fr));
     gap: 12px;
-    min-height: 0;
     flex: 1;
+    min-height: 0;
     overflow: auto;
   }
   .col {
@@ -703,9 +781,18 @@
     gap: 8px;
     min-height: 0;
     overflow-y: auto;
-    background: var(--bg-dark);
-    border-radius: 16px;
-    padding: 12px 10px;
+    border-radius: var(--r-3);
+    padding: 10px 8px;
+    background: var(--neutral-wash);
+  }
+  .board.bare {
+    display: none;
+  }
+  .ghosts {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .ghosts span {
+    height: 132px;
   }
   .col.closed {
     grid-column: 1 / -1;
@@ -713,44 +800,99 @@
   }
   .closed article { margin-top: 8px; }
   h2, summary {
-    margin: 0 2px 2px;
-    font-size: 12px;
-    font-weight: 800;
-    color: var(--muted);
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
+    margin: 0 4px 4px;
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--soft);
+  }
+  summary {
+    min-height: 24px;
+    cursor: pointer;
   }
   .count {
-    color: var(--soft);
-    margin-left: 4px;
+    color: var(--muted);
+    font-weight: 500;
+    margin-left: 3px;
   }
   .review {
     color: var(--green);
-    letter-spacing: 0.02em;
-    text-transform: none;
-    font-weight: 700;
+    font-weight: 600;
+    white-space: nowrap;
   }
   .review.pending { color: var(--yellow); }
   .card {
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 7px;
     background: var(--surface-2);
-    border: 2px solid var(--line);
     border-radius: 14px;
-    padding: 10px 12px;
+    padding: 12px 13px;
+    box-shadow: var(--edge), var(--lift-1);
+    transition: box-shadow var(--t-2), background-color var(--t-2);
   }
   .card:hover {
-    border-color: var(--control-line);
+    box-shadow: var(--edge), var(--lift-2);
   }
   .card.current {
-    border-color: var(--blue);
-    background: var(--surface);
+    box-shadow: inset 0 0 0 2px var(--blue), var(--lift-2);
   }
   .state {
-    font-size: 12px;
-    font-weight: 800;
+    align-self: flex-start;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--tone);
+    font-size: 12.5px;
+    font-weight: 600;
   }
+  .state::before {
+    content: '';
+    width: 7px;
+    height: 7px;
+    flex: none;
+    border-radius: 50%;
+    background: currentColor;
+  }
+  /* Avance: un tramo por etapa. Al cambiar, el tramo nuevo se llena. */
+  .steps {
+    --step: var(--blue);
+    display: flex;
+    gap: 3px;
+    margin-block: 2px;
+  }
+  .steps.you { --step: var(--yellow); }
+  .steps.fix { --step: var(--orange); }
+  .steps.bad { --step: var(--red); }
+  .steps.done { --step: var(--green); }
+  .steps > span { flex: 1; min-width: 0; }
+  .steps i {
+    display: block;
+    height: 3px;
+    border-radius: 2px;
+    background: var(--neutral-tint);
+    overflow: hidden;
+  }
+  .steps i::after {
+    content: '';
+    display: block;
+    height: 100%;
+    border-radius: inherit;
+    background: color-mix(in srgb, var(--step) 55%, transparent);
+    transform: scaleX(0);
+    transform-origin: left;
+    transition: transform var(--t-4) var(--ease-out), background-color var(--t-3);
+  }
+  .steps .on i::after { transform: none; }
+  .steps .now i::after { background: var(--step); }
+  .steps.named { gap: 5px; margin-block: 8px 4px; }
+  .steps.named > span {
+    font-size: 11.5px;
+    font-weight: 500;
+    line-height: 1.3;
+    color: var(--muted);
+  }
+  .steps.named .now { color: var(--text-strong); font-weight: 700; }
+  .steps.named i { height: 4px; margin-bottom: 5px; }
   .task-status {
     display: flex;
     flex-direction: column;
@@ -770,28 +912,38 @@
   .guidance {
     color: var(--muted);
     font-size: 12.5px;
-    line-height: 1.35;
+    font-weight: 500;
+    line-height: 1.4;
+  }
+  .guidance.unseen {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
   }
   .board-message {
     margin: 0;
-    padding: 14px 16px;
-    border: 1px solid var(--line);
-    border-radius: 14px;
+    padding: 14px 18px;
+    border-radius: var(--r-3);
     background: var(--surface);
+    box-shadow: var(--edge), var(--lift-1);
     color: var(--text);
+    font-weight: 500;
   }
+  .board-message.plain { padding: 0; background: none; box-shadow: none; color: var(--muted); font-size: 14px; }
   .board-message .btn { margin-top: 8px; }
-  .empty-state h2 { color: var(--text-strong); letter-spacing: normal; }
-  .empty-state p { margin: 6px 0 0; color: var(--muted); }
   .title {
     background: transparent;
     border: 0;
     padding: 0;
     text-align: start;
     cursor: pointer;
-    font-weight: 800;
+    font-size: 14.5px;
+    font-weight: 700;
     color: var(--text-strong);
-    line-height: 1.3;
+    line-height: 1.35;
     overflow-wrap: anywhere;
   }
   .board :is(button, a, summary):focus-visible {
@@ -807,6 +959,15 @@
     /* Con una tarea o un bot elegido, el tablero solo tiene medio alto: sin la entradilla cabe
        el estado y el título de la tarjeta seguida encima de su actividad. */
     .tasks:has(.ahead) .lede { display: none; }
+    /* Y al lado, el resultado tiene que verse sin bajar: menos aire y las etapas, sin nombre. */
+    .tasks > aside { gap: 10px; padding: 14px 16px 10px; }
+    .tasks .result { gap: 4px; padding: 10px 13px; }
+    .result .rtext { font-size: 14px; line-height: 1.4; }
+    .result .rtext.next { padding: 6px 10px; }
+    .ahead .atitle { font-size: 17px; line-height: 1.25; }
+    .tasks .ahead { gap: 0; }
+    .ahead .steps.named > span { font-size: 0; }
+    .ahead .steps.named i { margin-bottom: 0; }
   }
   @media (max-width: 1050px) and (max-height: 700px) {
     .tasks:has(aside .ahead) .board-wrap { gap: 8px; padding-block: 8px; }
@@ -830,9 +991,10 @@
   .refs {
     display: flex;
     flex-wrap: wrap;
-    gap: 4px 10px;
-    font-size: 13px;
-    color: var(--soft);
+    gap: 2px 10px;
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--muted);
   }
   .refs a {
     color: var(--blue);
@@ -861,12 +1023,13 @@
   .who {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    gap: 6px;
+    min-height: 28px;
     border: 0;
     background: transparent;
     padding: 0;
     font-size: 13px;
-    font-weight: 800;
+    font-weight: 600;
     cursor: pointer;
   }
   .who:hover {
@@ -878,22 +1041,27 @@
   }
   time {
     margin-left: auto;
-    font-size: 11.5px;
+    font-size: 12px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
     color: var(--muted);
   }
   .none {
     margin: 0 4px;
     color: var(--muted);
+    font-size: 13px;
+    font-weight: 500;
   }
   aside {
     background: var(--bg-dark);
-    padding: 18px 16px 10px;
+    padding: 26px 20px 12px;
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 16px;
     min-height: 0;
     overflow: hidden;
   }
+  .calm .hint { font-size: 13.5px; }
   aside:has(> .result) {
     overflow-y: auto;
   }
@@ -907,11 +1075,9 @@
     gap: 2px;
   }
   .kicker {
-    font-size: 12px;
-    font-weight: 800;
+    font-size: 13px;
+    font-weight: 500;
     color: var(--muted);
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
   }
   .atitle {
     font-size: 19px;
@@ -920,10 +1086,15 @@
     overflow-wrap: anywhere;
   }
   .asub {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
     font-size: 13.5px;
-    font-weight: 800;
+    font-weight: 500;
     color: var(--soft);
   }
+  .asub .state { font-size: 13.5px; align-self: center; }
   .link {
     border: 0;
     background: transparent;
@@ -936,30 +1107,46 @@
     display: flex;
     flex-direction: column;
     align-items: flex-start;
-    gap: 4px;
-    padding: 10px 12px;
-    border: 2px solid var(--line);
-    border-radius: 14px;
+    gap: 8px;
+    padding: 16px 18px;
+    border-radius: var(--r-3);
     background: var(--surface);
+    box-shadow: var(--edge), var(--lift-2);
+    animation: wv-rise var(--t-3) var(--ease-out) backwards;
+  }
+  .result h2 {
+    margin: 0;
+    font-size: 16px;
+    color: var(--text-strong);
   }
   .result:focus-visible {
     outline: 2px solid var(--text-strong);
     outline-offset: 2px;
   }
   .rmeta {
-    margin: 0;
-    font-size: 13px;
-    font-weight: 800;
-    color: var(--soft);
+    margin: -6px 0 0;
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--muted);
   }
   .rtext {
     margin: 0;
     color: var(--text-strong);
-    line-height: 1.4;
+    font-size: 14.5px;
+    font-weight: 500;
+    line-height: 1.55;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     max-height: 30vh;
     overflow: auto;
+  }
+  .rtext.next {
+    align-self: stretch;
+    flex: none;
+    padding: 10px 13px;
+    border-radius: var(--r-2);
+    background: var(--success-wash);
+    font-weight: 600;
   }
   .hint {
     margin: 0;
@@ -971,14 +1158,20 @@
     font-size: 12px;
   }
   .note {
-    font-size: 12px;
+    padding-inline-start: 9px;
+    border-inline-start: 2px solid var(--neutral-tint);
+    font-size: 12.5px;
+    font-weight: 500;
+    line-height: 1.4;
     color: var(--soft);
-    font-style: italic;
     overflow-wrap: anywhere;
     display: -webkit-box;
     -webkit-line-clamp: 3;
     line-clamp: 3;
     -webkit-box-orient: vertical;
     overflow: hidden;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .result { animation: none; }
   }
 </style>

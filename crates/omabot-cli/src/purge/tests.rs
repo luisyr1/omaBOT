@@ -604,23 +604,38 @@ fn a_move_verification_error_restores_the_original_without_mentioning_the_reserv
 }
 
 #[test]
-fn a_replacement_that_cannot_be_rolled_back_stays_in_the_trash_with_its_note() {
+fn a_replacement_with_an_occupied_return_slot_is_kept_out_of_the_trash() {
+    check_occupied_return_slot(false, false);
+    check_occupied_return_slot(true, false);
+}
+
+#[test]
+fn a_failed_rescue_keeps_the_trash_note_and_identifies_each_folder() {
+    check_occupied_return_slot(false, true);
+}
+
+fn check_occupied_return_slot(extra_collision: bool, fail_rescue: bool) {
     let mut s = Sandbox::new();
     let original = snapshot(&s.world.data);
     let reserve = s.reserve();
     let saved = reserve.join("original-acreditada");
-    let substitute = reserve.join("omabot");
+    let slot = reserve.join("omabot");
+    let first = reserve.join("rescatada-1");
     let place = s.trash().join("files/omabot");
     let note = s.trash().join("info/omabot.trashinfo");
     let mut hook = |step| {
         if step == Step::Rename {
-            fs::rename(&substitute, &saved)?;
-            private(&substitute);
-            put(&substitute.join("sustituta.txt"), "ficticio");
+            fs::rename(&slot, &saved)?;
+            put(&slot.join("sustituta.txt"), "ficticio");
         }
         if step == Step::Moved {
-            private(&substitute);
-            put(&substitute.join("bloqueo.txt"), "ficticio");
+            put(&slot.join("bloqueo.txt"), "ocupada");
+            if extra_collision {
+                put(&first.join("ajeno.txt"), "conservar");
+            }
+        }
+        if step == Step::Rescue && fail_rescue {
+            return Err(io::Error::other("fallo de disco ficticio"));
         }
         Ok(())
     };
@@ -629,20 +644,47 @@ fn a_replacement_that_cannot_be_rolled_back_stays_in_the_trash_with_its_note() {
         .run_with(&mut Script::new(CONFIRM), &mut hook)
         .unwrap_err();
 
-    assert!(err.contains(&format!("{place:?}")), "{err}");
-    assert!(err.contains(&format!("{note:?}")), "{err}");
+    let substitute = if fail_rescue {
+        assert!(err.contains("fallo de disco ficticio"), "{err}");
+        assert!(err.contains(&format!("{note:?}")), "{err}");
+        assert!(note.exists());
+        place
+    } else {
+        s.assert_empty_trash();
+        if extra_collision {
+            assert_eq!(
+                fs::read_to_string(first.join("ajeno.txt")).unwrap(),
+                "conservar"
+            );
+            reserve.join("rescatada-2")
+        } else {
+            first
+        }
+    };
     assert!(err.contains("No se ha quitado el servicio"), "{err}");
-    assert!(note.exists());
+    assert!(!s.world.data.exists());
     assert_eq!(
-        snapshot(&place),
+        snapshot(&substitute),
         BTreeMap::from([(PathBuf::from("sustituta.txt"), b"ficticio".to_vec())])
     );
     assert_eq!(snapshot(&saved), original);
     assert_eq!(
-        fs::read_to_string(substitute.join("bloqueo.txt")).unwrap(),
-        "ficticio"
+        fs::read_to_string(slot.join("bloqueo.txt")).unwrap(),
+        "ocupada"
     );
     assert_eq!(s.service.removed, 0);
+
+    // Tampoco tras reiniciar se ofrece trasladar el bloqueo al sitio del perfil.
+    for text in [err, preview(&s.world)] {
+        assert!(
+            text.contains(&format!("La carpeta acreditada está en {saved:?}")),
+            "{text}"
+        );
+        assert!(text.contains(&format!("{substitute:?}")), "{text}");
+        assert!(text.contains(&format!("{slot:?}")), "{text}");
+        assert!(!text.contains("mv -nT"), "{text}");
+    }
+    s.refused("La reserva ha cambiado");
 }
 
 /// La carpeta ya está en la papelera, pero el disco no lo confirma: no es un éxito.
@@ -1049,4 +1091,112 @@ fn other_disk_inside_namespace() {
         unsafe { libc::umount2(path.as_ptr(), libc::MNT_DETACH) };
     }
     println!("otro disco probado");
+}
+
+/// Solo bajo la cuenta ficticia. La limpieza de TempDir usa rmdir sobre el subvolumen vacío.
+fn btrfs_subvolume(s: &Sandbox, path: &Path, source: Option<&Path>) {
+    assert!(
+        Path::new("/sys/fs/btrfs/features/rmdir_subvol").is_file(),
+        "se necesita soporte para retirar subvolúmenes vacíos con rmdir"
+    );
+    let parent = path.parent().unwrap();
+    assert!(parent.canonicalize().unwrap().starts_with(s.home()));
+    assert!(!path.try_exists().unwrap());
+    let mut command = Command::new("btrfs");
+    command.arg("subvolume");
+    if let Some(source) = source {
+        assert!(source.canonicalize().unwrap().starts_with(s.home()));
+        command.arg("snapshot").arg(source);
+    } else {
+        command.arg("create");
+    }
+    let out = command.arg(path).output().unwrap();
+    assert!(out.status.success(), "se necesita TMPDIR en Btrfs: {out:?}");
+    let child = File::open(path).unwrap();
+    let parent = File::open(parent).unwrap();
+    // Debe ser el mismo montaje. Otro montaje ya lo cubre a_trash_on_another_disk_is_not_used.
+    assert_eq!(volume(&child).unwrap().2, volume(&parent).unwrap().2);
+    assert_ne!(
+        child.metadata().unwrap().dev(),
+        parent.metadata().unwrap().dev()
+    );
+    assert_eq!(child.metadata().unwrap().uid(), me());
+    // La privacidad del padre del perfil no debe depender de la umask de la cuenta.
+    child
+        .set_permissions(fs::Permissions::from_mode(0o700))
+        .unwrap();
+}
+
+#[test]
+#[ignore = "necesita TMPDIR en Btrfs y btrfs-progs"]
+fn btrfs_rejects_trash_in_another_subvolume_before_confirmation() {
+    // Comprueba también el caso de que solo una parte de la papelera cambie de subvolumen.
+    for at in ["", "Trash", "Trash/files", "Trash/info"] {
+        let mut s = Sandbox::new();
+        let share = s.home().join("otro destino");
+        let target = share.join(at);
+        private(target.parent().unwrap());
+        btrfs_subvolume(&s, &target, None);
+        s.world.trash = Some(share.join("Trash"));
+        put(&s.trash().join("files/conservar"), "fichero ajeno");
+        put(&s.trash().join("info/conservar.trashinfo"), "apunte ajeno");
+
+        let before = snapshot(&s.home());
+        let plan = preview(&s.world);
+        assert!(plan.contains("otro disco o volumen"), "{at}: {plan}");
+        assert_eq!(snapshot(&s.home()), before);
+        let mut console = Script::new(CONFIRM);
+        let err = s.run(&mut console).unwrap_err();
+        assert_eq!(err, plan);
+        assert!(console.said.is_empty(), "se pidió confirmación para {at}");
+        assert_eq!(snapshot(&s.home()), before);
+        assert_eq!(s.service.removed, 0);
+        s.temp.close().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "necesita TMPDIR en Btrfs y btrfs-progs"]
+fn btrfs_rejects_a_snapshot_swapped_in_during_confirmation() {
+    let mut s = Sandbox::new();
+    let active = s.home().join("volumen");
+    let other = s.home().join("instantánea");
+    let saved = s.home().join("original");
+    btrfs_subvolume(&s, &active, None);
+    s.world.data = active.join("omabot");
+    s.world.trash = Some(active.join("Trash"));
+    assert!(ownership::create_for_new_directory(&s.world.data).unwrap());
+    put(&s.data("omabot.sqlite"), "base original");
+    btrfs_subvolume(&s, &other, Some(&active));
+    let copied = other.join("omabot");
+    put(&copied.join("omabot.sqlite"), "base de la instantánea");
+
+    // Ambas carpetas se acreditarían por separado. La segunda conserva la marca y el inodo.
+    let original = fs::metadata(&s.world.data).unwrap();
+    let replacement = fs::metadata(&copied).unwrap();
+    assert_eq!(original.ino(), replacement.ino());
+    assert_ne!(original.dev(), replacement.dev());
+    assert_eq!(
+        fs::read(s.data(ownership::MARKER_FILE)).unwrap(),
+        fs::read(copied.join(ownership::MARKER_FILE)).unwrap()
+    );
+    assert!(matches!(ownership::read(&copied), Ok(ReadResult::Valid(_))));
+
+    let before = snapshot(&active);
+    let alternative = snapshot(&other);
+    let mut console = Script::new(CONFIRM);
+    console.meanwhile = Some(Box::new({
+        let active = active.clone();
+        let saved = saved.clone();
+        move || {
+            fs::rename(&active, &saved).unwrap();
+            fs::rename(&other, &active).unwrap();
+        }
+    }));
+    let err = s.run(&mut console).unwrap_err();
+    assert!(err.contains("ha cambiado"), "{err}");
+    assert_eq!(snapshot(&saved), before);
+    assert_eq!(snapshot(&active), alternative);
+    assert_eq!(s.service.removed, 0);
+    s.temp.close().unwrap();
 }

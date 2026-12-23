@@ -13,6 +13,7 @@
 -->
 <script lang="ts">
   import { api } from './api';
+  import SectionHead from './SectionHead.svelte';
   import { store } from './store.svelte';
   import {
     MAX_MEMORY_ENTRY_CHARS,
@@ -186,21 +187,15 @@
 </script>
 
 <section class="card">
-  <div class="head">
-    <div>
-      <span class="label">Lo que recuerda {botName}</span>
-      <p class="hint">
-        Entra en su prompt en cada mensaje, después de lo que sabe de ti. Los cambios de esta pestaña se guardan al
-        momento.
-      </p>
-    </div>
+  <SectionHead title="Lo que recuerda {botName}"
+    hint="Entra en su prompt en cada mensaje, después de lo que sabe de ti. Los cambios de esta pestaña se guardan al momento.">
     {#if memory}
       <span class="pill" class:warn={memory.bytes > memory.max_bytes * 0.9}>
         {entries.length}
         {entries.length === 1 ? 'entrada' : 'entradas'} · {(memory.bytes / 1024).toFixed(1)} de {memory.max_bytes / 1024} KiB
       </span>
     {/if}
-  </div>
+  </SectionHead>
 
   {#if !canRemember}
     <p class="hint notice">
@@ -211,8 +206,7 @@
   {/if}
   {#if outside > 0 && memory}
     <p class="result warn" role="status">
-      Solo las {memory.in_prompt} entradas más recientes caben en su prompt ({memory.prompt_limit_chars} caracteres); las
-      {outside} más antiguas no las ve. Borra o resume las que ya no sirvan.
+      Solo las {memory.in_prompt} entradas más recientes caben en su prompt ({memory.prompt_limit_chars} caracteres); {outside === 1 ? 'la más antigua no la ve' : `las ${outside} más antiguas no las ve`}. Borra o resume las que ya no sirvan.
     </p>
   {/if}
 
@@ -254,11 +248,11 @@
   {/if}
 
   {#if !memory}
-    <p class="hint">{error ? '' : 'Leyendo su memoria…'}</p>
+    {#if !error}<p class="blank" role="status">Leyendo su memoria…</p>{/if}
   {:else if !entries.length}
-    <p class="hint empty">Todavía no recuerda nada.</p>
+    <p class="blank">Todavía no recuerda nada.</p>
   {:else if !shown.length}
-    <p class="hint empty">Nada contiene «{query.trim()}».</p>
+    <p class="blank">Nada contiene «{query.trim()}».</p>
   {:else}
     <ul class="entries">
       {#each shown as { e, i } (e.id)}
@@ -352,16 +346,21 @@
 </section>
 
 <section class="card">
-  <span class="label">Ordenado de la memoria</span>
-  <p class="hint">
-    Cada cierto tiempo, omaBOT pide a un modelo, sin herramientas, una versión ordenada: fusiona lo repetido, saca al
-    archivo lo que ya no sirve y señala lo que se contradice. Llega como una tarjeta en «Ahora mismo» que aceptas o
-    descartas; lo tuyo, lo fijado y tus decisiones no se tocan. Lo caducado («hasta») sale solo cada día, sin modelo.
-  </p>
+  <SectionHead title="Ordenado de la memoria" hint="Cada cierto tiempo, un modelo propone una versión ordenada y tú decides.">
+    {#if tidy}<span class="pill {tidy.config.enabled ? 'ok' : 'off'}">{tidy.config.enabled ? `Cada ${tidy.config.every_days} días` : 'Apagado'}</span>{/if}
+  </SectionHead>
+  <details class="more">
+    <summary>Cómo funciona</summary>
+    <p class="hint">
+      Cada cierto tiempo, omaBOT pide a un modelo, sin herramientas, una versión ordenada: fusiona lo repetido, saca al
+      archivo lo que ya no sirve y señala lo que se contradice. Llega como una tarjeta en «Ahora mismo» que aceptas o
+      descartas; lo tuyo, lo fijado y tus decisiones no se tocan. Lo caducado («hasta») sale solo cada día, sin modelo.
+    </p>
+  </details>
   {#if tidy}
     <div class="row tidy">
       <label class="check">
-        <input type="checkbox" checked={tidy.config.enabled} onchange={(ev) => setTidy({ enabled: ev.currentTarget.checked })} />
+        <input class="toggle-switch" type="checkbox" checked={tidy.config.enabled} onchange={(ev) => setTidy({ enabled: ev.currentTarget.checked })} />
         Ordenar cada
       </label>
       <input
@@ -419,7 +418,7 @@
 
 <section class="card about">
   <div>
-    <span class="label">Sobre ti</span>
+    <h2>Sobre ti</h2>
     <p class="hint">
       Lo que todos tus agentes saben de ti (nombre, idioma, cómo prefieres que te hablen) va aparte, en tu
       <code>USER.md</code>, compartido por todo el equipo.
@@ -429,15 +428,6 @@
 </section>
 
 <style>
-  .head {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 12px;
-  }
-  .head p {
-    margin: 4px 0 0;
-  }
   .notice {
     margin: 10px 0 0;
   }
@@ -456,8 +446,9 @@
   .row {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 10px;
-    margin-top: 6px;
+    margin-top: 8px;
   }
   .spacer {
     flex: 1;
@@ -469,9 +460,6 @@
     width: 100%;
     margin-bottom: 10px;
   }
-  .empty {
-    margin: 4px 0;
-  }
   .entries {
     list-style: none;
     margin: 0;
@@ -479,8 +467,13 @@
     display: flex;
     flex-direction: column;
   }
+  h2 {
+    margin: 0;
+    font-size: 17px;
+    color: var(--text-strong);
+  }
   .entries li {
-    padding: 10px 0;
+    padding: 14px 0;
     border-bottom: 1px solid var(--line);
   }
   .entries li:last-child {

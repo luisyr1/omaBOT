@@ -30,6 +30,8 @@ use omabot_proto::{
     MAX_SKILL_FILES, SKILL_FILE, SKILL_INDEX_DESCRIPTION_CHARS, SkillDetail, SkillInfo,
     SkillSource, skill_name_error, valid_skill_name,
 };
+use rustix::fd::OwnedFd;
+use rustix::fs::{Dir, FileType, Mode, OFlags, RenameFlags, mkdirat, renameat_with};
 
 /// Variable con carpetas extra de skills, de solo lectura, separadas por `:`. Sin ella,
 /// `~/.agents/skills` (la carpeta común de los agentes, si existe); vacía, ninguna.
@@ -331,6 +333,83 @@ struct Scanned {
     root: rustix::fd::OwnedFd,
 }
 
+struct RetiredSkill {
+    retired_name: String,
+    moved_by_this_attempt: bool,
+}
+
+fn ensure_real_directory(path: &Path, metadata: &fs::Metadata) -> Result<(), String> {
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(format!(
+            "{} debe ser una carpeta real, no un enlace simbólico",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn find_retired_skill(
+    root: &OwnedFd,
+    root_path: &Path,
+    name: &str,
+) -> Result<Option<(String, PathBuf)>, String> {
+    let prefix = format!("{name}-");
+    let mut found = Vec::new();
+    // `root` solo ancla la ruta (`O_PATH`): para listarla hay que abrirla en lectura.
+    let listing = rustix::fs::openat(
+        root,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .and_then(Dir::new)
+    .map_err(|error| format!("no se pudo leer .retiradas: {error}"))?;
+    for entry in listing {
+        let entry = entry.map_err(|error| format!("no se pudo leer .retiradas: {error}"))?;
+        let Ok(candidate) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(mark) = candidate.strip_prefix(&prefix) else {
+            continue;
+        };
+        if uuid::Uuid::parse_str(mark).is_err() {
+            continue;
+        }
+        let opened = crate::anchored::open_below(
+            root,
+            Path::new(&candidate),
+            crate::anchored::DIR,
+            Mode::empty(),
+        )
+        .map_err(|error| format!("no se pudo revisar una skill apartada: {error}"))?;
+        if FileType::from_raw_mode(
+            rustix::fs::fstat(&opened)
+                .map_err(|error| error.to_string())?
+                .st_mode,
+        ) != FileType::Directory
+        {
+            return Err("la skill apartada no es una carpeta real".into());
+        }
+        found.push((candidate.clone(), root_path.join(candidate)));
+    }
+    found.sort();
+    Ok(found.into_iter().next())
+}
+
+fn restore_retired(root_path: &Path, retired_name: &str, name: &str) -> Result<(), String> {
+    let root = crate::anchored::open_dir_no_symlinks(root_path)
+        .map_err(|error| format!("no se pudo abrir la biblioteca para restaurar: {error}"))?;
+    let retired = crate::anchored::open_below(
+        &root,
+        Path::new(".retiradas"),
+        crate::anchored::DIR,
+        Mode::empty(),
+    )
+    .map_err(|error| format!("no se pudo abrir .retiradas para restaurar: {error}"))?;
+    renameat_with(&retired, retired_name, &root, name, RenameFlags::NOREPLACE)
+        .map_err(|error| error.to_string())
+}
+
 /// Biblioteca de skills: la carpeta propia y las extra, de solo lectura.
 #[derive(Debug, Clone)]
 pub struct SkillLibrary {
@@ -364,7 +443,7 @@ impl SkillLibrary {
                 .flatten()
                 .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
                 .filter_map(|e| e.file_name().into_string().ok())
-                .filter(|n| valid_skill_name(n))
+                .filter(|n| n != ".retiradas" && valid_skill_name(n))
                 .collect();
             names.sort();
             for name in names {
@@ -606,6 +685,160 @@ impl SkillLibrary {
             ));
         }
         fs::remove_dir_all(&s.dir).map_err(|e| format!("no se pudo borrar la skill: {e}"))
+    }
+
+    /// Una carpeta con este nombre ya apartada se puede anotar tras una interrupción del daemon.
+    pub(crate) fn has_retired_skill(&self, name: &str) -> Result<bool, String> {
+        if !valid_skill_name(name) {
+            return Ok(false);
+        }
+        let retired_root = self.root.join(".retiradas");
+        let metadata = match fs::symlink_metadata(&retired_root) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(format!("no se pudo revisar .retiradas: {error}")),
+        };
+        ensure_real_directory(&retired_root, &metadata)?;
+        let root = crate::anchored::open_dir_no_symlinks(&self.root)
+            .map_err(|error| format!("no se pudo abrir la biblioteca: {error}"))?;
+        let retired = crate::anchored::open_below(
+            &root,
+            Path::new(".retiradas"),
+            crate::anchored::DIR,
+            Mode::empty(),
+        )
+        .map_err(|error| format!("no se pudo abrir .retiradas: {error}"))?;
+        find_retired_skill(&retired, &retired_root, name).map(|path| path.is_some())
+    }
+
+    /// Aparta la skill con un único rename y anota solo después de moverla.
+    pub(crate) fn remove_with_record<T>(
+        &self,
+        name: &str,
+        record: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let retirement = self.move_to_retired(name)?;
+        match record() {
+            Ok(audit) => Ok(audit),
+            Err(reason) if !retirement.moved_by_this_attempt => Err(reason),
+            Err(reason) => match restore_retired(&self.root, &retirement.retired_name, name) {
+                Ok(()) => Err(reason),
+                Err(restore_error) => Err(format!(
+                    "{reason}; no se pudo devolver la skill a la biblioteca: {restore_error}"
+                )),
+            },
+        }
+    }
+
+    fn move_to_retired(&self, name: &str) -> Result<RetiredSkill, String> {
+        self.move_to_retired_with_hook(name, || {})
+    }
+
+    fn move_to_retired_with_hook(
+        &self,
+        name: &str,
+        before_rename: impl FnOnce(),
+    ) -> Result<RetiredSkill, String> {
+        if !valid_skill_name(name) {
+            return Err(skill_name_error(name));
+        }
+        let original = self.root.join(name);
+        let retired_root = self.root.join(".retiradas");
+        let skill_metadata = fs::symlink_metadata(&original);
+        let retired_metadata = fs::symlink_metadata(&retired_root);
+
+        if let Ok(metadata) = &skill_metadata {
+            ensure_real_directory(&original, metadata)?;
+        }
+        let retired_exists = match &retired_metadata {
+            Ok(metadata) => {
+                ensure_real_directory(&retired_root, metadata)?;
+                true
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(format!("no se pudo revisar .retiradas: {error}")),
+        };
+
+        match skill_metadata {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if retired_exists {
+                    let root = crate::anchored::open_dir_no_symlinks(&self.root)
+                        .map_err(|error| format!("no se pudo abrir la biblioteca: {error}"))?;
+                    let retired = crate::anchored::open_below(
+                        &root,
+                        Path::new(".retiradas"),
+                        crate::anchored::DIR,
+                        Mode::empty(),
+                    )
+                    .map_err(|error| format!("no se pudo abrir .retiradas: {error}"))?;
+                    if let Some((retired_name, _path)) =
+                        find_retired_skill(&retired, &retired_root, name)?
+                    {
+                        return Ok(RetiredSkill {
+                            retired_name,
+                            moved_by_this_attempt: false,
+                        });
+                    }
+                }
+                Err(format!("no hay ninguna skill «{name}» en la biblioteca"))
+            }
+            Err(error) => Err(format!("no se pudo revisar la skill «{name}»: {error}")),
+            Ok(_) => {
+                let root = crate::anchored::open_dir_no_symlinks(&self.root)
+                    .map_err(|error| format!("no se pudo abrir la biblioteca: {error}"))?;
+                if !retired_exists {
+                    match mkdirat(&root, ".retiradas", Mode::from_bits_truncate(0o700)) {
+                        Ok(()) => {}
+                        Err(rustix::io::Errno::EXIST) => {}
+                        Err(error) => return Err(format!("no se pudo crear .retiradas: {error}")),
+                    }
+                }
+                let retired = crate::anchored::open_below(
+                    &root,
+                    Path::new(".retiradas"),
+                    crate::anchored::DIR,
+                    Mode::empty(),
+                )
+                .map_err(|error| format!(".retiradas debe ser una carpeta real: {error}"))?;
+                // Reabre el origen sin seguir enlaces después de la comprobación inicial.
+                crate::anchored::open_below(
+                    &root,
+                    Path::new(name),
+                    crate::anchored::DIR,
+                    Mode::empty(),
+                )
+                .map_err(|error| format!("la skill cambió antes de apartarla: {error}"))?;
+                before_rename();
+                let current_retired = crate::anchored::open_below(
+                    &root,
+                    Path::new(".retiradas"),
+                    crate::anchored::DIR,
+                    Mode::empty(),
+                )
+                .map_err(|error| format!(".retiradas cambió antes de apartar la skill: {error}"))?;
+                let pinned_stat = rustix::fs::fstat(&retired).map_err(|error| error.to_string())?;
+                let current_stat =
+                    rustix::fs::fstat(&current_retired).map_err(|error| error.to_string())?;
+                if (pinned_stat.st_dev, pinned_stat.st_ino)
+                    != (current_stat.st_dev, current_stat.st_ino)
+                {
+                    return Err(".retiradas cambió antes de apartar la skill".into());
+                }
+                let retired_name = format!("{name}-{}", uuid::Uuid::now_v7());
+                renameat_with(
+                    &root,
+                    name,
+                    &retired,
+                    retired_name.as_str(),
+                    RenameFlags::NOREPLACE,
+                )
+                .map_err(|error| format!("no se pudo apartar la skill: {error}"))?;
+                Ok(RetiredSkill {
+                    retired_name,
+                    moved_by_this_attempt: true,
+                })
+            }
+        }
     }
 
     /// Copia saneada de las skills `names` en `<dest>/.claude/skills/<nombre>/`, para Claude
@@ -962,6 +1195,174 @@ pub fn forced_block(skills: &[SkillDetail]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_removal_annotation_restores_the_original_skill() {
+        let base = tmp();
+        let lib = SkillLibrary::new(base.path().join("skills"), vec![]);
+        lib.create("paquete", "Descripción", "Contenido", false)
+            .unwrap();
+        let result =
+            lib.remove_with_record("paquete", || Err::<(), _>("fallo de auditoría".into()));
+        assert_eq!(result.unwrap_err(), "fallo de auditoría");
+        assert!(lib.exists("paquete"));
+        assert_eq!(lib.get("paquete").unwrap().body, "Contenido");
+        assert_eq!(
+            fs::read_dir(base.path().join("skills/.retiradas"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn retry_after_interruption_between_rename_and_annotation_records_retirement() {
+        let base = tmp();
+        let lib = SkillLibrary::new(base.path().join("skills"), vec![]);
+        lib.create("paquete", "Descripción", "Contenido", false)
+            .unwrap();
+
+        // Simula la salida del proceso justo después del rename y antes de llamar a record.
+        let staged = lib.move_to_retired("paquete").unwrap();
+        assert!(!lib.exists("paquete"));
+        assert!(
+            base.path()
+                .join("skills/.retiradas")
+                .join(&staged.retired_name)
+                .is_dir()
+        );
+
+        // El proceso nuevo no conserva estado en memoria de SkillLibrary.
+        let resumed = SkillLibrary::new(base.path().join("skills"), vec![]);
+        let mut annotated = false;
+        resumed
+            .remove_with_record("paquete", || {
+                annotated = true;
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(annotated);
+        assert!(
+            base.path()
+                .join("skills/.retiradas")
+                .join(&staged.retired_name)
+                .is_dir()
+        );
+        assert!(!lib.exists("paquete"));
+    }
+
+    #[test]
+    fn failed_retry_does_not_restore_a_previously_retired_skill() {
+        let base = tmp();
+        let lib = SkillLibrary::new(base.path().join("skills"), vec![]);
+        lib.create("paquete", "Descripción", "Contenido", false)
+            .unwrap();
+        let staged = lib.move_to_retired("paquete").unwrap();
+
+        let result =
+            lib.remove_with_record("paquete", || Err::<(), _>("fallo de auditoría".into()));
+
+        assert_eq!(result.unwrap_err(), "fallo de auditoría");
+        assert!(!lib.exists("paquete"));
+        assert!(
+            base.path()
+                .join("skills/.retiradas")
+                .join(staged.retired_name)
+                .is_dir()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retired_skill_symlink_is_rejected_before_annotation() {
+        let base = tmp();
+        let lib = SkillLibrary::new(base.path().join("skills"), vec![]);
+        lib.create("paquete", "Descripción", "Contenido", false)
+            .unwrap();
+        let original = base.path().join("original");
+        fs::rename(base.path().join("skills/paquete"), &original).unwrap();
+        std::os::unix::fs::symlink(&original, base.path().join("skills/paquete")).unwrap();
+        let mut annotated = false;
+
+        let result = lib.remove_with_record("paquete", || {
+            annotated = true;
+            Ok(())
+        });
+
+        assert!(result.is_err());
+        assert!(!annotated);
+        assert!(
+            fs::symlink_metadata(base.path().join("skills/paquete"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retired_directory_symlink_is_rejected_before_moving_skill() {
+        let base = tmp();
+        let lib = SkillLibrary::new(base.path().join("skills"), vec![]);
+        lib.create("paquete", "Descripción", "Contenido", false)
+            .unwrap();
+        let outside = sub(&base, "outside");
+        std::os::unix::fs::symlink(&outside, base.path().join("skills/.retiradas")).unwrap();
+        let mut annotated = false;
+
+        let result = lib.remove_with_record("paquete", || {
+            annotated = true;
+            Ok(())
+        });
+
+        assert!(result.is_err());
+        assert!(!annotated);
+        assert!(lib.exists("paquete"));
+        assert!(fs::read_dir(outside).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retired_directory_replacement_race_never_moves_skill_outside_library() {
+        let base = tmp();
+        let lib = SkillLibrary::new(base.path().join("skills"), vec![]);
+        lib.create("paquete", "Descripción", "Contenido", false)
+            .unwrap();
+        let retired = base.path().join("skills/.retiradas");
+        fs::create_dir(&retired).unwrap();
+        let parked = base.path().join("skills/retiradas-original");
+        let outside = sub(&base, "outside");
+        let result = lib.move_to_retired_with_hook("paquete", || {
+            fs::rename(&retired, &parked).unwrap();
+            std::os::unix::fs::symlink(&outside, &retired).unwrap();
+        });
+        assert!(result.is_err());
+        assert!(lib.exists("paquete"));
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        fs::remove_file(&retired).unwrap();
+        fs::rename(parked, retired).unwrap();
+    }
+
+    #[test]
+    fn repeated_retirement_of_same_name_is_idempotent_and_hidden_from_library() {
+        let base = tmp();
+        let lib = SkillLibrary::new(base.path().join("skills"), vec![]);
+        lib.create("paquete", "Descripción", "Contenido", false)
+            .unwrap();
+        lib.remove_with_record("paquete", || Ok(())).unwrap();
+        lib.remove_with_record("paquete", || Ok(())).unwrap();
+
+        assert!(!lib.exists("paquete"));
+        assert!(lib.get(".retiradas").is_err());
+        assert!(lib.list().iter().all(|skill| skill.name != ".retiradas"));
+        assert_eq!(
+            fs::read_dir(base.path().join("skills/.retiradas"))
+                .unwrap()
+                .count(),
+            1
+        );
+    }
 
     #[test]
     fn skill_support_allows_a_linked_external_root_but_not_its_children() {

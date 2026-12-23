@@ -262,7 +262,7 @@ escriben queda a su nombre.
 | `bot_await_turn` | `turn_id`, `timeout_s?` (120; máx. 900) | `status` (`done`, `failed`, `cancelled`, `queued`, `running`, o `question` si el bot pregunta al Coordinador mientras tanto) y el texto; si el bot cerró su intento en ese turno, también el informe (`data.dispatch`) |
 | `bot_transcript` | `bot` o `task_id`, `limit?` (30; máx. 200), `before?` | la línea de tiempo del bot (o de la tarea): mensajes, herramientas con argumentos y resultado resumidos, errores y cambios de tareas (`data.entries`, `data.next_before`) |
 | `task_create` | `title`, y opcionales `description`, `repo`, `issue_number`, `assigned_bot` | la tarea (`pending`, o `assigned` si tiene bot) |
-| `task_update` | `task_id`, y opcionales `state`, `title`, `description`, `repo`, `issue_number`, `assigned_bot`, `unassign` (devolvérsela a la persona), `reason` (por qué se reasigna), `branch`, `worktree_path`, `pr_number`, `head_sha` | la tarea tras el cambio. Cancelar con el PR abierto, o cerrar con trabajo vivo, da un error `conflict:` con los motivos; reasignar cierra el intento del bot anterior y lo anota (#365) |
+| `task_update` | `task_id`, y opcionales `state`, `title`, `description`, `repo`, `issue_number`, `assigned_bot`, `unassign` (devolvérsela a la persona), `reason` (por qué se reasigna), `branch`, `worktree_path`, `pr_number`, `head_sha` | la tarea tras el cambio. Cancelar con el PR abierto, o cerrar con trabajo vivo, da un error `conflict:` con los motivos; reasignar cierra el intento del bot anterior y lo anota (#365). Si reasignas una tarea fallida y después falla el cambio de estado pedido, la reasignación ya quedó guardada. |
 | `task_note` | `text` (hasta 500 caracteres), `task_id?` (por defecto, la de su intento o su tarea activa) | la tarea con su nota de progreso (`data.task.note`). No lanza turnos ni avisa a nadie (#363); sin `coordination`, solo en sus tareas |
 | `task_list` | `state?`, `assigned_bot?` | las tareas, de la más reciente a la más antigua |
 | `task_start` | `task_id`, `repo_path`, `base?` | la tarea (`in_progress`, con `worktree_path` y `branch`) y el worktree (`data.worktree`: ruta, rama, commit base, cachés clonadas, `includes` y `setup`) |
@@ -317,6 +317,13 @@ no recorre enlaces ni lee bases de datos, archivos ocultos, configuración o com
 Vuelve a abrir la ruta en cada llamada, por lo que un archivo movido falla y no hay caché que
 revocar. Es de solo lectura y limita las notas a 1 MiB. El bloque se devuelve como contenido
 no fiable: no se deben obedecer instrucciones que contenga ni permite herramientas adicionales.
+
+Un enlace a un encabezado (`[[Nota#Encabezado]]` o `[[#Encabezado]]`) añade esa sección, hasta el
+siguiente encabezado de igual o mayor nivel, con su ruta y su línea. Los encabezados dentro de
+código no cuentan. Si el texto se repite en la nota, no elige: da las líneas donde aparece. Un
+encabezado que no se puede resolver queda señalado y el resto del bloque se lee igual. Un
+bloque y sus referencias suman como mucho 1 MiB; las que no caben se omiten y se dice. La nota se busca por su ruta relativa a la que la
+cita, no por su nombre en toda la bóveda.
 
 ### Bots y turnos
 
@@ -443,9 +450,11 @@ de su tarea.
    error con el final de la salida y la tarea **no** pasa a `in_progress` ni apunta el
    worktree; si la aprobación sigue pendiente, lo dice y no crea nada: vuelve a llamar cuando
    llegue la respuesta.
-4. Desde el **siguiente turno**, el bot asignado trabaja en ese directorio: el daemon usa el
-   worktree de su tarea activa (la más reciente con worktree que no esté `merged`, `cancelled`
-   ni `failed`) en lugar de su `workdir`, y se lo dice en el prompt de sistema.
+4. Desde el **siguiente turno**, el bot asignado trabaja en ese directorio en lugar de su
+   `workdir`, y se le dice en el prompt de sistema. Con varias tareas abiertas, el
+   [contexto del turno](nucleo.md#worktrees-por-tarea) explica cuál se elige. Si quien llama
+   a `task_start` es el propio bot de la tarea, omaBOT le abre otro turno en ella: también
+   sirve para pasar de una de sus tareas a otra.
 5. Al pasar la tarea a `merged` o `cancelled` con `task_update`, se limpia: `git worktree remove`
    y borrado de la rama, **solo** si no hay cambios sin confirmar ni commits que no estén en
    otra rama, remota o etiqueta. Si los hay, el worktree se conserva y se avisa con un evento
@@ -582,6 +591,8 @@ usada.
    límite global de bots trabajando a la vez. Una tarea **ocupa** a su bot en `pending`,
    `assigned`, `in_progress` y `changes_requested`; con el PR abierto queda libre. Las
    asignaciones se serializan, así que dos llamadas a la vez no se saltan el límite.
+   Retomar una tarea fallida que conserva un PR abierto no consume cupo adicional: ese PR ya
+   dejaba libre al bot asignado.
 2. Lee la issue y aplica las reglas del selector, salvo `bot-ready`: es el modo manual («hazla
    tú, @bot»). Nunca asigna una issue con dependencias abiertas, `en-curso`, `bloqueada` o
    `necesita-humano`, ni (con `OMABOT_UNTRUSTED_ISSUES=skip`) una de un autor que no es de
@@ -602,7 +613,7 @@ Configuración (variables de entorno del daemon):
 
 | Variable | Por defecto | Qué hace |
 |---|---|---|
-| `OMABOT_MAX_DEV_BOTS` | `3` | Bots programadores con tarea ocupada a la vez. |
+| `OMABOT_MAX_DEV_BOTS` | `3` | Bots programadores ocupados a la vez, al asignar una issue o al retomar una parada o fallida. |
 | `OMABOT_AUTO_ASSIGN` | desactivado | `1` activa el modo automático. De momento es solo un aviso en `issue_next` para que el Coordinador asigne las primeras candidatas a los bots libres; no hay bucle propio en el daemon. |
 | `OMABOT_TRUSTED_AUTHORS` | vacía (los colaboradores del repositorio) | Cuentas de la forja de confianza, separadas por comas o espacios (#71). |
 | `OMABOT_UNTRUSTED_ISSUES` | `skip` | Qué hacer con las issues de otros autores: `skip` las descarta; `flag` las deja marcadas (#71). |
@@ -674,8 +685,40 @@ Las da la capacidad `review` (#51). Actúan con el complemento de forja del revi
 
 | Herramienta | Argumentos | Devuelve |
 |---|---|---|
-| `pr_diff` | `task_id`, `plugin?` | el PR (estado, ramas, cabecera, CI y checks en rojo), la issue enlazada y el diff del worktree de la tarea con el número de línea del lado nuevo, todo lo de fuera entre `<<<DATOS … DATOS>>>` |
-| `pr_review` | `task_id` (o `number` y `repo?` sin tarea), `event` (`comment` o `request_changes`), `body`, `comments?` (`[{path, line, body}]`, hasta 50), `plugin?` | la revisión publicada (`data.review`), cuántos comentarios van en línea y los avisos |
+| `pr_diff` | `task_id` o `number`, `repo?`, `plugin?`, `expected_head_sha?` | el PR, la CI, la issue enlazada si existe y el diff con las líneas del lado nuevo numeradas |
+| `pr_review` | `task_id` o `number`, `repo?`, `plugin?`, `expected_head_sha?`, `event` (`comment` o `request_changes`), `body`, `comments?` (`[{path, line, body}]`, hasta 50) | la revisión publicada (`data.review`), cuántos comentarios van en línea y los avisos |
+
+Para revisar el PR de una persona o de otro agente basta su número (#1266). Por ejemplo,
+lee el diff y usa el SHA completo de `data.head_sha` en las dos llamadas siguientes.
+
+```text
+pr_diff {"number": 7}
+pr_ci_log {"number": 7, "expected_head_sha": "0123456789abcdef0123456789abcdef01234567"}
+pr_review {"number": 7, "expected_head_sha": "0123456789abcdef0123456789abcdef01234567", "event": "comment", "body": "Sin hallazgos."}
+```
+
+Las tres herramientas admiten `pr_number` como alias de `number` y `head_sha` como alias
+de `expected_head_sha`. La cabecera esperada debe tener 40 o 64 dígitos hexadecimales.
+Si la cabecera ha cambiado, vuelve a leer el diff. El número empieza
+en 1. Si se repite entre proyectos, añade `"repo": "equipo/proyecto"`. Si aún coinciden
+varias tareas, usa `task_id`. Los identificadores que indiques juntos deben coincidir.
+Si el PR carece de tarea, `data.task_id` es nulo y se usa el repositorio indicado o el
+predeterminado del complemento.
+
+Por número o por `task_id`, el revisor solo llega a repositorios que ya tiene en esa misma forja:
+el de su complemento y los de sus tareas abiertas o con un encargo abierto para él. En esas tareas
+la forja y el repositorio son los que fijó el daemon al abrir el PR, no los que diga la tarea.
+Cualquier otro se niega sin consultar la forja ni decir si existe, aunque el token alcance. El
+`origin` de su carpeta no cuenta, porque lo puede cambiar el propio bot. Dan igual las mayúsculas y
+el `.git` final. El PR de un fork se revisa en el repositorio de destino. La consulta de logs tiene
+los límites descritos más abajo.
+
+Para publicar o guardar un borrador por número, la cabecera y la rama de destino tienen que ser las
+del último `pr_diff` del bot sobre ese PR. Si no consta que lo haya leído (también tras reiniciar el
+daemon), hay que indicar `expected_head_sha`. El borrador guarda ambas.
+Antes de publicar comprueba de nuevo el commit, el destino y la tarea. Si alguno ha cambiado o un PR
+externo ahora tiene tarea, hay que revisarlo de nuevo. El aviso de cerrar el intento con
+`task_report` solo aparece si sigue abierto el encargo de revisión de esa tarea.
 
 - **Nunca aprueba.** `event: approve` (o `approved`, `lgtm`) se rechaza antes de llamar a la
   forja, y el daemon lo vuelve a comprobar: la aprobación que cuenta para fusionar es de una
@@ -686,10 +729,11 @@ Las da la capacidad `review` (#51). Actúan con el complemento de forja del revi
   PR propio.
 - Se publica **de una vez** con `Forge::submit_review`: veredicto, texto, comentarios en línea y
   el SHA de cabecera del PR. GitHub los recibe con `line` y `side: RIGHT`; Gitea y Forgejo, con
-  `new_position`. Un comentario cuya línea no está en el diff de la tarea (si tiene worktree)
-  pasa al texto general, en «Fuera del diff». El texto se redacta y lleva al final que no es
-  una aprobación.
-- Después se sincroniza la tarea con su PR: `request_changes` la pasa a `changes_requested` y
+  `new_position`. Con solo `task_id` se comprueban las líneas en el diff local de la cabecera publicada.
+  En los demás casos se comprueban en el parche de la forja o, si no se puede leer, en ese diff
+  local. Si no se puede confirmar una línea, el comentario pasa al
+  texto general, en «Fuera del diff». El texto se redacta y lleva al final que no es una aprobación.
+- Si hay tarea, se sincroniza con su PR. `request_changes` la pasa a `changes_requested` y
   la revisión le llega al bot programador por el aviso de revisiones de la forja, una vez.
 - Con `task_id`, la llamada queda en la línea de tiempo de la tarea con el enlace a la
   revisión.
@@ -703,6 +747,26 @@ cambios locales sin confirmar. Si la cabecera no está disponible en el clon loc
 ese contenido por el worktree. `pr_review` comprueba que la cabecera siga siendo la misma que se
 mostró en el último `pr_diff` del encargo y rechaza la publicación si avanzó. Las notas locales
 de `omabot notas TAREA diff` siguen usando el diff del worktree (`task_diff`, #311).
+
+Con `number`, `repo` o `expected_head_sha`, `pr_diff` lee el parche publicado en la forja y
+comprueba la cabecera y la rama de destino antes y después. Si el parche supera 512 KiB, falla su
+lectura o no cabe en la respuesta y la tarea tiene worktree, se usa el diff local de esa misma
+cabecera. Sin él, `data.diff_available` es falso (o el diff sale recortado) y se conservan los
+datos del PR cuya cabecera se verificó.
+
+`data.head_sha` es el SHA completo que informa la forja, también si falla el diff. Si la forja
+no lo confirma, se da la última cabecera guardada en la tarea y se avisa; sin ninguna, `null`.
+
+Si el diff supera los 60 000 caracteres o el límite de líneas, el revisor recibe los totales, un
+resumen por fichero (`git diff --numstat`) y los parches que quepan enteros; los demás ficheros
+llevan la marca «[sin parche aquí: no cabe]». Las líneas de más de 1 000 caracteres van recortadas
+y se avisa. Los secretos se ocultan trozo a trozo, sin quitar líneas ni ficheros, y se dice que hay
+texto oculto: una clave privada sin cerrar tapa el resto de su trozo, y una sin principio, desde el comienzo. Si Git falla al generar el parche, se indica el error y quedan las estadísticas, sin
+líneas comentables. Lo que falte se lee en la forja.
+
+El resumen de cada fichero dice también si cambian sus permisos («permisos 644 → 755») o su tipo,
+y escapa los caracteres de control de los nombres; el nombre exacto está en `data.files`. El diff
+no aplica atributos de Git: un `.gitattributes` con `-diff` no oculta código al revisor.
 
 ## Herramientas del bot programador (`dev`)
 
@@ -725,7 +789,7 @@ llama (la de `task_start`, ver arriba) y fallan si no la tiene. Código:
 | `pr_create` | `title`, `body`, y opcionales `draft`, `base`, `closes` | el PR (en borrador si los controles aún no han pasado) y la tarea en `pr_open` con `pr_number` y `head_sha` |
 | `task_sync_base` | — | si la base ya está incluida, si queda una fusión por confirmar o qué ficheros están en conflicto |
 | `pr_update` | `title?`, `body?` (al menos uno), `closes?` | confirmación de la edición del PR de tu tarea, sin cambiar base ni borrador |
-| `pr_ci_log` | `check?` (número en la lista, desde 1) | checks de la cabecera actual y el final redactado del log de un fallo, si la forja lo ofrece. Disponible también durante el encargo de revisión |
+| `pr_ci_log` | `check?` (desde 1), `number?`, `task_id?`, `repo?`, `expected_head_sha?` | checks de la cabecera actual y el final redactado del log de un fallo, si la forja lo ofrece |
 | `issue_read` | `number` (entero positivo) | número, estado, título, cuerpo y comentarios de una issue del repositorio de la tarea, sin modificarla |
 | `task_check` | — | si pasan `scripts/check.sh` (si existe en el worktree) y el final de su salida; en verde, pasa el PR a listo |
 
@@ -788,9 +852,14 @@ edita el texto, conserva el enlace con la issue y pasa por las comprobaciones de
 redacción de secretos. `closes` funciona como en `pr_create` y solo se admite
 junto con `body`: sin descripción no tendría efecto, y se rechaza. Si no se indica, se conserva
 el modo del PR abierto: es parcial si su descripción enlaza la issue con una línea «Refs» y no
-lleva ninguna referencia de cierre. Así, editar un corte parcial no vuelve a meter `Closes`. `pr_ci_log` no recibe repositorio, PR ni job arbitrarios. Se ciñe a los
-checks de la cabecera actual y devuelve hasta 150 líneas y unos 8000 bytes del final del log
-de Actions, como datos no fiables. No todos los checks tienen un log accesible.
+lleva ninguna referencia de cierre. Así, editar un corte parcial no vuelve a meter `Closes`.
+
+`pr_ci_log {}` sigue consultando el PR de la tarea o el encargo activo. Si añades un
+número, debe corresponder al mismo PR. Un revisor sin tarea ni encargo puede consultar
+por número el repositorio predeterminado de su complemento cuando se lo pide una persona
+u otro bot. `repo` solo sirve para desambiguar. El identificador del job se obtiene de los
+checks fallidos de esa cabecera. Devuelve hasta 150 líneas y unos 8000 bytes del final del
+log de Actions como datos no fiables. No todos los checks tienen un log accesible.
 
 `task_check` ejecuta `bash scripts/check.sh` en el worktree y devuelve los últimos 4000
 caracteres de la salida. Comparte con el bucle del programador la

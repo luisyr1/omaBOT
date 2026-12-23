@@ -133,3 +133,34 @@ test('una página con muchos corchetes abiertos queda literal y sin enlaces acti
   assert.equal(renderPageMarkdown(`${brackets} **sin cerrar https://ejemplo.test/a_*_b`),
     `<p>${brackets} **sin cerrar https://ejemplo.test/a_*_b</p>`);
 });
+
+test('miles de aperturas de enlace sin cerrar no bloquean ni enlazan', { timeout: 5_000 }, () => {
+  for (const [name, makeSource, smallSize] of [
+    ['corchetes', (size: number) => '['.repeat(size), 25_000],
+    ['corchetes con texto', (size: number) => '[a'.repeat(size), 12_500],
+    ['destinos sin cerrar', (size: number) => '[a](https://'.repeat(size), 5_000],
+    ['puntuación', (size: number) => `https://ejemplo.test/${'.'.repeat(size)}x`, 25_000],
+  ] as const) {
+    // La mejor de tres descarta las pausas de un equipo cargado.
+    const render = (size: number) => {
+      const source = makeSource(size);
+      let elapsed = Infinity;
+      let html = '';
+      for (let i = 0; i < 3; i += 1) {
+        const start = performance.now();
+        html = renderMarkdown(source);
+        elapsed = Math.min(elapsed, performance.now() - start);
+      }
+      return { elapsed, html };
+    };
+    const small = render(smallSize);
+    const large = render(smallSize * 4);
+    // Con cuatro veces más texto, un coste lineal se multiplica por 4 y uno cuadrático por 16.
+    assert.ok(large.elapsed < small.elapsed * 10,
+      `${name}: ${small.elapsed.toFixed(1)} ms y ${large.elapsed.toFixed(1)} ms con cuatro veces más texto`);
+    for (const { html } of [small, large]) {
+      assert.doesNotMatch(html, /href="https:\/\/"/, name);
+    }
+  }
+  assert.match(renderMarkdown('[[nota](https://ejemplo.test/n)'), /^<p>\[<a class="md-link" href="https:\/\/ejemplo\.test\/n"[^>]*>nota<\/a><\/p>$/);
+});

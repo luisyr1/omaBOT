@@ -12,7 +12,11 @@
   const reasons = {
     profile_error: 'Solo se puede actualizar la instalación predeterminada de omaBOT.',
     build_error: 'No se pudo preparar la actualización.',
-    unsupported_daemon: 'El servicio de omaBOT instalado no admite la espera segura. Deja terminar los encargos y actualiza manualmente una vez.',
+    unsupported_daemon: 'El servicio de omaBOT instalado no admite la espera segura. Deja terminar los encargos y actualiza manualmente una vez. Si ya usas una versión reciente, ejecuta omabot doctor.',
+  };
+  const blocked = {
+    no_service: 'Esta copia no se puede actualizar desde aquí: no tiene instalado el servicio de omaBOT.',
+    incomplete_service: 'Esta copia no se puede actualizar desde aquí: su servicio se añadió a mano.',
   };
   // La confirmación vale solo para la oferta mostrada: otra comprobación la retira.
   let confirming = $state.raw<object>();
@@ -29,7 +33,7 @@
           <span>Cancelación solicitada…</span>
         {:else}
           {#if $notice.cancellation === 'failed'}<span>No se pudo solicitar la cancelación.</span>{/if}
-          <button onclick={notice.cancel}>Cancelar espera</button>
+          <button class="btn" onclick={notice.cancel}>Cancelar espera</button>
         {/if}
       {/if}
     {:else if $notice.state === 'checked'}
@@ -42,16 +46,18 @@
           {#if confirming === offer}
             <p>¿Instalar esta revisión de ese origen y rama? omaBOT esperará a que terminen los encargos y se reiniciará.</p>
           {/if}
+        {:else if offer.blocked && blocked[offer.blocked]}
+          <p>{blocked[offer.blocked]} Pasa una vez por el instalador completo: conserva tus bots y conversaciones. Los pasos están en la guía de instalación, «Si tu instalación no se puede actualizar».</p>
         {/if}
       </div>
       {#if offer.can_install === true}
         {#if confirming === offer}
           <span class="actions">
-            <button onclick={notice.install}>Confirmar e instalar</button>
-            <button class="secondary" onclick={() => { confirming = undefined; }}>Ahora no</button>
+            <button class="btn primary" onclick={notice.install}>Confirmar e instalar</button>
+            <button class="btn" onclick={() => { confirming = undefined; }}>Ahora no</button>
           </span>
         {:else}
-          <button onclick={() => { confirming = offer; }}>Actualizar</button>
+          <button class="btn primary" onclick={() => { confirming = offer; }}>Actualizar</button>
         {/if}
       {/if}
     {:else if $notice.state === 'updated'}
@@ -64,7 +70,7 @@
       {:else}
         <span>No se pudo completar la actualización.{#if $notice.state === 'failed' && $notice.reason} {reasons[$notice.reason]}{/if}</span>
       {/if}
-      <button onclick={notice.check}>Volver a comprobar</button>
+      <button class="btn" onclick={notice.check}>Volver a comprobar</button>
     {/if}
   </aside>
 {/if}
@@ -75,24 +81,21 @@
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 12px 16px;
+    gap: 10px 16px;
+    padding: 10px 20px;
     background: var(--surface);
     border-bottom: 1px solid var(--line);
     color: var(--text);
+    font-size: 14px;
+    line-height: 1.45;
     overflow-wrap: anywhere;
+    animation: notice-in var(--t-3) var(--ease-out) backwards;
   }
-  strong { color: var(--text-strong); }
-  code { color: var(--muted); }
+  @keyframes notice-in {
+    from { opacity: 0; transform: translateY(-10px); }
+  }
+  strong { color: var(--text-strong); font-size: 15px; }
+  code { color: var(--muted); font-family: var(--mono); font-size: 12.5px; }
   p { margin: 6px 0 0; }
   .actions { display: flex; flex-wrap: wrap; gap: 8px; }
-  button.secondary { background: var(--surface-2); color: var(--text); border: 1px solid var(--line); }
-  button {
-    padding: 8px 14px;
-    border: 0;
-    border-radius: 8px;
-    background: var(--blue);
-    color: var(--on-accent);
-    cursor: pointer;
-  }
 </style>

@@ -1,0 +1,60 @@
+/* Piezas comunes de las vistas de trabajo y sus editores (docs/diseno-visual.md). Todo cuelga de
+   `.wv`: fuera de estas vistas no cambia nada. */
+
+/* Texto corrido en peso normal; lo importante lo pide cada vista. */
+.wv { font-weight: 500; }
+
+/* Campos de texto. */
+.wv :is(input:not([type='checkbox']):not([type='file']), select, textarea):not(.bare) {
+  min-width: 0;
+  box-sizing: border-box;
+  min-height: 36px;
+  padding: 7px 11px;
+  border: 1px solid var(--control-line);
+  border-radius: 10px;
+  background: var(--bg-dark);
+  color: var(--text-strong);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  outline-offset: 1px;
+}
+.wv textarea { line-height: 1.5; resize: vertical; }
+.wv :is(input, textarea)::placeholder { color: var(--muted); opacity: 1; }
+.wv input[type='checkbox'] { width: 16px; height: 16px; margin: 0; accent-color: var(--blue); }
+.wv :is(button, a, summary, input, select, textarea, [tabindex]):focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+/* El segundo `:focus` solo da peso: el marco de la app también pinta el foco de lo que contiene. */
+.wv :is(h1, h2, h3, h4)[tabindex='-1']:focus:focus { outline: none; }
+
+/* Hueco mientras se lee: aparece si la espera se nota y se queda quieto. */
+.wv .skeleton { display: grid; gap: 10px; animation: wv-wait var(--t-3) 180ms var(--ease-out) backwards; }
+.wv .skeleton span { display: block; height: 64px; border-radius: var(--r-3); background: linear-gradient(100deg, var(--neutral-wash), var(--neutral-tint) 45%, var(--neutral-wash)); }
+.wv .skeleton span:nth-child(2) { opacity: 0.7; }
+.wv .skeleton span:nth-child(3) { opacity: 0.4; }
+
+/* Vacío con calma: una mascota, una frase y, si acaso, una salida. */
+.wv .calm {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  max-width: 380px;
+  margin: auto;
+  padding: 32px 16px 48px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.5;
+  animation: wv-rise var(--t-4) var(--ease-out) backwards;
+}
+.wv .calm p { margin: 0; }
+.wv .calm :is(strong, h2) { margin: 0; color: var(--text-strong); font-size: 17px; font-weight: 700; letter-spacing: normal; text-transform: none; }
+.wv .calm .btn { margin-top: 10px; }
+
+.wv .appear { animation: wv-rise var(--t-3) var(--ease-out) backwards; }
+
+@keyframes wv-wait { from { opacity: 0; } }
+@keyframes wv-rise { from { opacity: 0; transform: translateY(8px); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .wv .skeleton, .wv .calm, .wv .appear { animation: none; }
+}

@@ -203,6 +203,7 @@ for (const { label, override } of samples) {
     const flashedUserBubble = over(userBubble, flashedChat);
     verifyAA(label, 'destello persona: .user sobre burbuja',
       color(tokens, rule('Chat', '.user', 'color')), flashedUserBubble);
+    contrast(color(tokens, rule('Chat', '.bubble blockquote', 'color')), userBubble, 4.5, 'Cita dentro del mensaje propio');
     const waiting = draw('Chat', '.waiting-bar', get('bg'));
     contrast(color(tokens, rule('Chat', '.waiting-bar', 'color')), waiting, 4.5, 'Esperando respuestas');
     contrast(color(tokens, rule('Chat', '.waiting-bar strong', 'color')), waiting, 4.5, 'Barra: título');

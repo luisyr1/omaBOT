@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick } from 'svelte';
+  import './settings.css';
   import AgentEditor from './AgentEditor.svelte';
   import AppearanceView from './AppearanceView.svelte';
   import ChannelEditor from './ChannelEditor.svelte';
@@ -10,6 +11,7 @@
   import ModelsView from './ModelsView.svelte';
   import Mascot from './Mascot.svelte';
   import Onboarding from './Onboarding.svelte';
+  import SettingsSummary from './SettingsSummary.svelte';
   import PluginsView from './PluginsView.svelte';
   import SharingView from './SharingView.svelte';
   import SystemView from './SystemView.svelte';
@@ -25,6 +27,8 @@
     agentSetting, channelSetting, groupSettings, matchesSetting, sectionAlerts, sectionForSetting,
     settingsNotices, SETTINGS_PAGES, type SettingsSection,
   } from './settings';
+  import { highlight, hiddenMatches } from './settingsSearch';
+  import { SKINS, skinState } from './skin';
   import { store, type View } from './store.svelte';
   import type { Bot } from './types';
 
@@ -39,6 +43,8 @@
     bot?: Bot;
     availability?: Availability;
     notice?: string;
+    /** Cómo está ahora, si se sabe: se lee sin tener que entrar. */
+    current?: string;
   }
 
   let query = $state('');
@@ -76,11 +82,12 @@
       ...page,
       target: { kind: page.kind },
       notice: notices[page.kind],
+      current: currentValue(page.kind),
     }));
     pages.push(
       ...store.botOrder.map((bot): Entry => ({
         ...agentSetting(nameOf(bot)),
-        hint: `${botLabel(bot)} · ${bot.engine === 'default' ? store.status?.default_engine ?? 'Motor predeterminado' : bot.engine}`,
+        hint: `${botLabel(bot)} · ${bot.engine === 'default' ? engineName ?? 'Motor predeterminado' : engineLabel(bot.engine)}`,
         bot,
         availability: teamAvailability(bot.id),
         target: { kind: 'agent', botId: bot.id },
@@ -92,6 +99,59 @@
       })),
     );
     return groupSettings(pages);
+  });
+
+  function currentValue(kind: string): string | undefined {
+    const count = (n: number, one: string, many: string) => n ? `${n} ${n === 1 ? one : many}` : undefined;
+    if (kind === 'appearance') {
+      const { choice, available } = $skinState;
+      return choice === 'omarchy' ? (available ? 'Omarchy' : SKINS.noche) : SKINS[choice];
+    }
+    if (!store.connected) return undefined;
+    if (kind === 'team') return count(store.bots.length, 'bot en el equipo', 'bots en el equipo');
+    if (kind === 'plugins') return count(store.plugins.length, 'conexión guardada', 'conexiones guardadas');
+    if (kind === 'models') return engineName;
+    return undefined;
+  }
+  const engineName = $derived.by(() => {
+    const id = store.status?.default_engine;
+    return id ? engineLabel(id) : undefined;
+  });
+  function engineLabel(id: string) {
+    return store.engines?.engines.find((entry) => entry.id === id)?.display_name ?? id;
+  }
+
+  const sectionIntro: Record<SettingsSection, string> = {
+    General: 'Cómo se ve omaBOT y qué sabe de ti.',
+    'Bots y permisos': 'Quién está en el equipo, cómo es cada uno y qué puede hacer.',
+    Canales: 'Espacios separados para cada tema, con sus miembros e instrucciones.',
+    Pasarelas: 'Habla con el equipo desde fuera de esta ventana.',
+    Motores: 'La IA con la que piensan tus bots y lo que consume.',
+    'Privacidad y seguridad': 'Tus credenciales y quién puede usarlas.',
+    Avanzado: 'Conexiones, disco y ajustes finos. Casi nunca hace falta tocarlos.',
+  };
+  /** Página abierta desde el índice: lleva «volver» a su sección. La guía y el equipo traen el suyo. */
+  const detail = $derived(!['settings', 'onboarding', 'team'].includes(store.view.kind));
+  const matches = $derived(searching
+    ? sections.reduce((sum, { section, items }) =>
+      sum + items.filter((item) => matchesSetting(query, item)).length + (creation(section) ? 1 : 0), 0)
+    : 0);
+
+  // La marca de sección viaja por la barra: se mide la fila activa y se mueve con `transform`.
+  let nav = $state<HTMLElement>();
+  let marker = $state<{ y: number; h: number }>();
+  $effect(() => {
+    void active;
+    if (!nav) return;
+    const measure = () => {
+      const row = nav?.querySelector<HTMLElement>(`[data-section="${active}"]`);
+      marker = row ? { y: row.offsetTop, h: row.offsetHeight } : undefined;
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(nav);
+    return () => observer.disconnect();
   });
 
   const sectionIcons: Record<SettingsSection, string> = {
@@ -111,6 +171,14 @@
     sharing: 'M12 3v12m-4-4 4 4 4-4M5 15v5h14v-5',
     team: 'M9 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM3 20a6 5 0 0 1 12 0M17 8v6m-3-3h6',
     plugins: 'M8 4h8v4h4v8h-4v4H8v-4H4V8h4z',
+    onboarding: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM15.5 8.5l-2 5-5 2 2-5z',
+    gateways: 'M4 5h16v11H9l-5 4zM8 9h8m-8 3h6',
+    models: 'M7 7h10v10H7zM10 3v4m4-4v4m-4 10v4m4-4v4M3 10h4m-4 4h4m10-4h4m-4 4h4',
+    'aux-models': 'M12 4l1.8 4.7L18.5 10.5l-4.7 1.8L12 17l-1.8-4.7L5.5 10.5l4.7-1.8zM19 16v4m-2-2h4',
+    vault: 'M5 11h14v9H5zM8 11V8a4 4 0 0 1 8 0v3m-4 4v2',
+    checks: 'M4 6h9M4 12h6m-6 6h6m4-3 2.5 2.5L21 12',
+    compaction: 'M4 12h16M12 3v6m-3-3 3 3 3-3m-3 15v-6m-3 3 3-3 3 3',
+    channel: 'M10 4L6 20M18 4l-4 16M5 9h15M3 15h15',
   };
 
   function creation(section: SettingsSection): { label: string; target: View } | undefined {
@@ -141,6 +209,32 @@
     keepFocus = store.view;
   }
 
+  /** Del detalle a su fila del índice: el foco vuelve a donde se abrió. */
+  async function backToIndex() {
+    const view = store.view;
+    const id = view.kind === 'agent' ? view.botId : view.kind === 'channel' ? view.channelId : undefined;
+    choose(active);
+    await tick();
+    const rows = [...(content?.querySelectorAll<HTMLElement>('button.row') ?? [])];
+    (rows.find((row) => row.dataset.target === view.kind && (!id || row.dataset.id === id)) ?? content)?.focus();
+  }
+
+  /** Flecha abajo pasa a los resultados e Intro abre el primero; Escape limpia la búsqueda. */
+  function searchKey(event: KeyboardEvent) {
+    if (!searching || event.isComposing) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      query = '';
+    } else if (event.key === 'ArrowDown' || event.key === 'Enter') {
+      const first = content?.querySelector<HTMLElement>('button.row') ?? content?.querySelector<HTMLElement>('button.create:enabled');
+      if (!first) return;
+      event.preventDefault();
+      if (event.key === 'Enter') first.click();
+      else first.focus();
+    }
+  }
+
   /** «Volver a Ajustes» desaparece al cambiar de vista: el foco vuelve a la fila que abrió la guía. */
   async function backToTeamRow() {
     choose('Bots y permisos');
@@ -159,23 +253,29 @@
   <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
     stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={path} /></svg>
 {/snippet}
+{#snippet marked(text: string)}
+  {#each highlight(text, searching ? query : '') as part}{#if part.hit}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}
+{/snippet}
 {#snippet rowBody(item: Entry)}
-  <span class="tile" aria-hidden="true">
+  {@const found = searching ? hiddenMatches(query, item.keywords, `${item.label} ${item.hint ?? item.keywords}`) : []}
+  <span class="tile" class:face={!!item.bot} aria-hidden="true">
     {#if item.bot}
-      <Mascot {...lookFor(item.bot)} state={item.availability?.tone === 'unknown' ? 'sleeping' : store.stateOf(item.bot.id)} size={32} pad={0} still />
+      <Mascot {...lookFor(item.bot)} state={item.availability?.tone === 'unknown' ? 'sleeping' : store.stateOf(item.bot.id)} size={52} pad={0} />
     {:else}
       {@render icon(rowIcons[item.target.kind] ?? sectionIcons[item.section])}
     {/if}
   </span>
   <span class="row-copy">
-    <strong>{item.label}</strong>
-    <span>{item.hint ?? item.keywords}</span>
+    <strong>{@render marked(item.label)}</strong>
+    <span>{@render marked(item.hint ?? item.keywords)}</span>
     {#if item.availability}
       <span class="availability" data-tone={item.availability.tone}>
         <b>{item.availability.label}</b> · {item.availability.next}
       </span>
     {/if}
+    {#if item.current}<span class="current"><span class="sr-only">Ahora: </span>{item.current}</span>{/if}
     {#if item.notice}<span class="badge">{item.notice}</span>{/if}
+    {#if found.length}<span class="found">Incluye: {#each found as word, i (word)}{i ? ', ' : ''}{@render marked(word)}{/each}</span>{/if}
   </span>
   <span class="arrow" aria-hidden="true">{@render icon('M9 5l7 7-7 7')}</span>
 {/snippet}
@@ -188,13 +288,16 @@
       <label class="search">
         {@render icon('M16 16l4 4m-2-9a7 7 0 1 1-14 0 7 7 0 1 1 14 0z')}
         <input type="search" aria-label="Buscar en todos los ajustes" placeholder="Buscar ajustes"
-          bind:this={search} bind:value={query} oninput={searchFromHere} />
+          bind:this={search} bind:value={query} oninput={searchFromHere} onkeydown={searchKey} />
       </label>
     </header>
-    <nav aria-label="Secciones de Ajustes">
+    <nav aria-label="Secciones de Ajustes" bind:this={nav}>
+      {#if marker && !searching}
+        <span class="marker" aria-hidden="true" style:height="{marker.h}px" style:transform="translateY({marker.y}px)"></span>
+      {/if}
       {#each sections as { section, items } (section)}
         {@const alerts = sectionAlerts(items)}
-        <button type="button" aria-current={!searching && active === section ? 'true' : undefined}
+        <button type="button" data-section={section} aria-current={!searching && active === section ? 'true' : undefined}
           onclick={() => choose(section)}>
           {@render icon(sectionIcons[section])}
           <span>{section}</span>
@@ -210,21 +313,32 @@
       aria-label={store.view.kind === 'onboarding' ? undefined : searching ? 'Resultados de ajustes' : active}>
     {#if store.view.kind === 'settings'}
       <div class="readable">
-        {#if searching}<h2>Resultados de búsqueda</h2>{/if}
+        {#if searching}
+          <h2>Resultados de búsqueda</h2>
+          {#if matches}<p class="count" role="status">{matches === 1 ? '1 ajuste coincide' : `${matches} ajustes coinciden`}</p>{/if}
+        {/if}
         {#each sections.filter(({ section, items }) => searching
           ? items.some((item) => matchesSetting(query, item)) || !!creation(section)
           : section === active) as { section, items } (section)}
           {@const action = creation(section)}
           {@const visible = searching ? items.filter((item) => matchesSetting(query, item)) : items}
-          <section aria-label={section}>
+          {@const pages = visible.filter((item) => !item.bot)}
+          {@const people = visible.filter((item) => item.bot)}
+          <section class="group" class:enter={!searching} aria-label={section}>
             <header class="section-head">
-              <h2>{section}</h2>
+              <span class="hero" aria-hidden="true">{@render icon(sectionIcons[section])}</span>
+              <div class="section-title">
+                <h2>{section}</h2>
+                {#if !searching}<p>{sectionIntro[section]}</p>{/if}
+              </div>
               {#if action}
                 <button class="create" type="button" disabled={!store.connected} onclick={() => open(action.target)}>
                   <span aria-hidden="true">+</span> {action.label}
                 </button>
               {/if}
             </header>
+            {#if section === 'General' && !searching}<SettingsSummary onOpen={open} onTeam={() => choose('Bots y permisos')}
+              notices={[...(notices.gateways ? [{ text: notices.gateways, view: { kind: 'gateways' } as View }] : []), ...(notices.user ? [{ text: `Sobre ti: ${notices.user}`, view: { kind: 'user' } as View }] : [])]} />{/if}
             {#if section === 'Bots y permisos' && !searching}
               <p class="team-state" data-state={teamState} role={teamState === 'team' ? undefined : 'status'}>
                 {#if teamState === 'connecting'}Conectando con omabotd para cargar el equipo…
@@ -234,22 +348,38 @@
                 {:else}Cada bot indica si está disponible, trabajando o esperándote, y qué puedes hacer después.{/if}
               </p>
             {/if}
-            <ul>
-              {#each visible as item}
-                <li>
-                  <button class="row" type="button" data-target={item.target.kind} onclick={() => open(item.target)}>
-                    {@render rowBody(item)}
-                  </button>
-                </li>
-              {/each}
-            </ul>
+            {#each [pages, people] as list}
+              {#if list.length}
+                <ul class:people={list === people}>
+                  {#each list as item}
+                    <li>
+                      <button class="row" type="button" data-target={item.target.kind} onclick={() => open(item.target)}
+                        data-id={item.target.kind === 'agent' ? item.target.botId : item.target.kind === 'channel' ? item.target.channelId : undefined}>
+                        {@render rowBody(item)}
+                      </button>
+                    </li>
+                  {/each}
+                </ul>
+              {/if}
+            {/each}
             {#if !visible.length && !searching}<p class="empty">Todavía no hay entradas en esta sección.</p>{/if}
           </section>
         {:else}
-          <p role="status" class="empty">No hay ajustes que coincidan con la búsqueda.</p>
+          <div class="nothing">
+            <span aria-hidden="true"><Mascot {...lookFor(store.front)} state="sleeping" size={84} pad={6} /></span>
+            <p role="status" class="empty">No hay ajustes que coincidan con la búsqueda.</p>
+          </div>
         {/each}
       </div>
     {:else}
+    <div class="pane" class:still={store.view.kind === 'team'}>
+    {#if detail}
+      <div class="back-bar">
+        <button type="button" class="back" onclick={() => void backToIndex()}>
+          {@render icon('M15 5l-7 7 7 7')}<span class="sr-only">Volver a </span>{active}
+        </button>
+      </div>
+    {/if}
     {#if store.view.kind === 'agent'}
       {#key `${store.view.botId ?? ''}:${store.view.tab ?? ''}`}
         <AgentEditor botId={store.view.botId} />
@@ -300,6 +430,7 @@
     {:else if store.view.kind === 'compaction'}
       <CompactionSettings />
     {/if}
+    </div>
     {/if}
     </svelte:element>
   </div>
@@ -309,7 +440,7 @@
   .settings { min-width: 0; min-height: 0; container-type: inline-size; background: var(--bg); }
   .layout {
     display: grid;
-    grid-template-columns: minmax(190px, 220px) minmax(0, 1fr);
+    grid-template-columns: minmax(200px, 236px) minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr);
     height: 100%;
   }
@@ -320,25 +451,27 @@
     justify-content: space-between;
     flex-wrap: wrap;
     gap: 12px 24px;
-    padding: 18px 24px;
-    border-bottom: 1px solid var(--line);
+    padding: 18px 24px 14px;
   }
   h1, h2 { margin: 0; color: var(--text-strong); }
-  h1 { font-size: 24px; }
-  h2 { font-size: 20px; overflow-wrap: anywhere; }
+  h1 { font-size: 28px; font-weight: 800; letter-spacing: -0.01em; }
+  h2 { font-size: 22px; font-weight: 800; overflow-wrap: anywhere; }
   .search {
     display: flex;
     align-items: center;
     gap: 8px;
-    width: min(100%, 280px);
-    padding: 0 10px;
+    width: min(100%, 320px);
+    padding: 0 12px;
     background: var(--bg-dark);
     color: var(--muted);
     border: 1px solid var(--line);
-    border-radius: 10px;
+    border-radius: 999px;
+    transition: border-color var(--t-1), background-color var(--t-1);
   }
+  .search:hover { border-color: var(--control-line); }
   .search svg { flex: none; }
   .search input { min-width: 0; width: 100%; min-height: 40px; background: transparent; color: var(--text); border: 0; }
+  .search input::placeholder { color: var(--muted); }
   .search input:focus-visible { outline: none; }
   .search:focus-within, button:focus-visible {
     outline: 2px solid var(--blue);
@@ -348,70 +481,135 @@
      lector de pantalla y el teclado partan de ella (#770); no es un control, así que no lleva
      contorno. Los controles de dentro conservan el suyo. */
   .content:focus { outline: none; }
-  nav {
-    min-width: 0;
-    overflow: auto;
-    padding: 16px 10px;
-    border-inline-end: 1px solid var(--line);
-    background: var(--bg-dark);
+  nav { position: relative; min-width: 0; overflow: auto; padding: 10px 12px 16px 16px; }
+  .marker {
+    position: absolute;
+    inset: 0 12px auto 16px;
+    border-radius: var(--r-2);
+    background: var(--surface);
+    box-shadow: var(--edge);
+    transition: transform var(--t-2) var(--ease-in-out);
+    pointer-events: none;
+  }
+  .marker::before {
+    content: '';
+    position: absolute;
+    inset: 12px auto 12px 0;
+    width: 3px;
+    border-radius: 3px;
+    background: var(--blue);
   }
   nav button {
+    position: relative;
     display: grid;
     grid-template-columns: auto minmax(0, 1fr) auto;
     align-items: center;
-    gap: 8px;
+    gap: 12px;
     width: 100%;
     min-height: 44px;
     margin-bottom: 4px;
-    padding: 8px;
-    text-align: start;
-    color: var(--text);
-    background: transparent;
-    border: 1px solid transparent;
-    border-radius: 10px;
-    overflow-wrap: anywhere;
-  }
-  nav button:hover, nav button[aria-current] { background: var(--surface); }
-  nav button[aria-current] { border-color: var(--blue); color: var(--text-strong); font-weight: 700; }
-  .content { min-width: 0; min-height: 0; overflow: auto; }
-  .content > :global(.page) { overflow: visible; }
-  .readable { max-width: 800px; padding: 28px clamp(14px, 3cqw, 36px) 48px; margin-inline: auto; }
-  .readable > :is(h2, section:not(:last-child)) { margin-bottom: 24px; }
-  .section-head { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
-  .create {
-    min-height: 44px;
-    border: 1px solid var(--control-line);
-    border-radius: 10px;
-    background: var(--surface);
-    color: var(--text-strong);
-    padding: 6px 12px;
-  }
-  ul { margin: 0; padding: 0; list-style: none; }
-  ul:not(:empty) { border: 1px solid var(--line); border-radius: 14px; background: var(--surface); }
-  li + li { border-top: 1px solid var(--line); }
-  .row {
-    display: grid;
-    grid-template-columns: 38px minmax(0, 1fr) 20px;
-    align-items: center;
-    gap: 12px;
-    width: 100%;
-    min-height: 66px;
-    padding: 10px 12px;
+    padding: 8px 10px 8px 14px;
     text-align: start;
     color: var(--muted);
     background: transparent;
     border: 0;
-    border-radius: 10px;
+    border-radius: var(--r-2);
+    overflow-wrap: anywhere;
+    transition: color var(--t-1), background-color var(--t-1);
+  }
+  nav button:hover { color: var(--text); background: var(--neutral-wash); }
+  nav button[aria-current] { color: var(--text-strong); font-weight: 700; background: transparent; }
+  nav button[aria-current] :global(svg) { color: var(--blue); }
+  .content { min-width: 0; min-height: 0; overflow: auto; }
+  .pane { min-width: 0; animation: pane-in var(--t-3) var(--ease-out) backwards; }
+  .pane > :global(.page) { overflow: visible; }
+  /* El equipo mide su propia posición para no moverse (#128): solo se funde. */
+  .pane.still { animation-name: fade-in; }
+  .group.enter { animation: group-in var(--t-3) var(--ease-out) backwards; }
+  @keyframes pane-in { from { opacity: 0; transform: translateY(18px); } }
+  @keyframes fade-in { from { opacity: 0; } }
+  @keyframes group-in { from { opacity: 0; transform: translateY(10px); } }
+  .back-bar { max-width: 1100px; margin-inline: auto; padding: 14px 24px 0; }
+  .back-bar + :global(.page > .page-inner) { padding-top: 12px; }
+  .back {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 36px;
+    padding: 4px 14px 4px 6px;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--muted);
+    font-weight: 700;
+    transition: color var(--t-1), background-color var(--t-1);
+  }
+  .back:hover { color: var(--text-strong); background: var(--surface); }
+  .back :global(svg) { transition: transform var(--t-2) var(--ease-spring); }
+  .back:hover :global(svg) { transform: translateX(-3px); }
+  .readable { max-width: 860px; padding: 14px clamp(14px, 3cqw, 36px) 56px; margin-inline: auto; }
+  .readable > section:not(:last-child) { margin-bottom: 32px; }
+  .count { margin: 4px 0 22px; color: var(--muted); font-size: 14px; }
+  .section-head { display: flex; align-items: center; flex-wrap: wrap; gap: 12px 16px; margin-bottom: 20px; }
+  .section-title { flex: 1 1 200px; min-width: 0; }
+  .section-title p { margin: 3px 0 0; color: var(--muted); line-height: 1.45; }
+  .hero, .tile { display: grid; place-items: center; flex: none; color: var(--blue); }
+  .hero {
+    width: 48px;
+    height: 48px;
+    border-radius: var(--r-2);
+    background: color-mix(in srgb, var(--blue) 14%, var(--bg));
+    box-shadow: var(--edge);
+  }
+  .hero :global(svg) { width: 24px; height: 24px; }
+  .create {
+    min-height: 44px;
+    border: 1px solid var(--control-line);
+    border-radius: var(--r-2);
+    background: var(--surface);
+    color: var(--text-strong);
+    padding: 6px 16px;
+    font-weight: 700;
+    transition: background-color var(--t-1), transform var(--t-1);
+  }
+  .create:hover:not(:disabled) { background: var(--selection); }
+  .create:active:not(:disabled) { transform: scale(0.97); }
+  .create:disabled { opacity: 0.5; }
+  ul { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: 12px; margin: 0; padding: 0; list-style: none; }
+  ul + ul { margin-top: 24px; }
+  li { display: grid; min-width: 0; }
+  .row {
+    display: grid;
+    grid-template-columns: 44px minmax(0, 1fr) 20px;
+    align-items: start;
+    gap: 14px;
+    width: 100%;
+    min-height: 92px;
+    padding: 16px 14px 16px 16px;
+    text-align: start;
+    color: var(--muted);
+    background: var(--surface);
+    border: 1px solid transparent;
+    border-radius: var(--r-3);
+    box-shadow: var(--lift-1), var(--edge);
+    transition: transform var(--t-2) var(--ease-out), border-color var(--t-1);
   }
   button { cursor: pointer; }
   button:disabled { cursor: default; }
-  button.row:hover, .create:hover:not(:disabled) { background: var(--surface-2); }
-  .tile { display: grid; place-items: center; width: 38px; height: 38px; border-radius: 10px; background: var(--bg-dark); color: var(--blue); }
-  .row-copy { display: grid; justify-items: start; gap: 3px; min-width: 0; overflow-wrap: anywhere; font-size: 13px; line-height: 1.4; }
-  .row-copy strong { color: var(--text-strong); font-size: 15px; }
-  .badge { background: var(--bg-dark); color: var(--yellow); border: 1px solid var(--line); border-radius: 999px; padding: 2px 6px; font-size: 12px; }
-  .empty { color: var(--muted); }
-  .team-state { margin: 0 0 14px; color: var(--muted); overflow-wrap: anywhere; }
+  .row:hover { border-color: var(--control-line); transform: translateY(-2px); }
+  .row:active { transform: scale(0.985); transition-duration: var(--t-1); }
+  .tile { width: 44px; height: 44px; border-radius: var(--r-2); background: var(--bg-dark); }
+  .people .row { grid-template-columns: 60px minmax(0, 1fr) 20px; align-items: center; }
+  .tile.face { width: 60px; height: 60px; background: transparent; }
+  .row-copy { display: grid; justify-items: start; gap: 4px; min-width: 0; overflow-wrap: anywhere; font-size: 13.5px; line-height: 1.4; }
+  .row-copy strong { color: var(--text-strong); font-size: 16px; }
+  .current { margin-top: 4px; padding: 2px 10px; border-radius: 999px; background: var(--bg-dark); color: var(--text); font-size: 12.5px; font-weight: 700; }
+  .found { color: var(--soft); font-size: 12.5px; }
+  mark { padding: 0 1px; border-radius: 3px; background: color-mix(in srgb, var(--blue) 30%, transparent); color: var(--text-strong); }
+  .badge { background: var(--bg-dark); color: var(--yellow); border: 1px solid var(--line); border-radius: 999px; padding: 2px 8px; font-size: 12px; }
+  .nothing { display: grid; justify-items: center; gap: 8px; padding: 56px 16px; text-align: center; }
+  .empty { margin: 0; color: var(--muted); }
+  .team-state { margin: 0 0 16px; color: var(--muted); overflow-wrap: anywhere; }
   .team-state[data-state='offline'] { color: var(--error-text); }
   .availability { color: var(--text); }
   .availability b { color: var(--text-strong); }
@@ -419,13 +617,24 @@
   .availability[data-tone='busy'] b { color: var(--purple); }
   .availability[data-tone='waiting'] b { color: var(--yellow); }
   .availability[data-tone='problem'] b { color: var(--red); }
-  .arrow { color: var(--muted); }
+  .arrow { align-self: center; color: var(--muted); opacity: 0.55; transition: transform var(--t-2) var(--ease-spring), opacity var(--t-1); }
+  .row:is(:hover, :focus-visible) .arrow { opacity: 1; transform: translateX(3px); }
   .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  @media (prefers-reduced-motion: reduce) {
+    .pane, .group.enter { animation: none; }
+    .row:hover, .row:active, .create:active:not(:disabled), .back:hover :global(svg), .row:is(:hover, :focus-visible) .arrow { transform: none; }
+  }
   @container (max-width: 620px) {
     .settings .layout { display: block; overflow: auto; }
     .masthead { padding: 14px; }
-    nav { padding: 8px 14px; border-inline-end: 0; border-bottom: 1px solid var(--line); }
+    .search { width: 100%; }
+    /* Con poco ancho, las secciones son fichas que saltan de línea: todas a la vista sin empujar tanto. */
+    nav { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 14px 10px; }
+    .marker { display: none; }
+    nav button { flex: none; width: auto; margin: 0; padding: 6px 12px; gap: 7px; background: var(--bg-dark); font-size: 14px; }
+    nav button[aria-current] { background: var(--surface); box-shadow: inset 0 0 0 1px var(--blue); }
     .content { overflow: visible; }
     .content :global(.page-inner) { padding-inline: 14px; }
+    .back-bar { padding: 8px 8px 0; }
   }
 </style>

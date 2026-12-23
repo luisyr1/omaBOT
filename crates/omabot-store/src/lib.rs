@@ -10,13 +10,17 @@
 pub mod approval_stats;
 mod briefs;
 mod chat;
+#[cfg(unix)]
+pub mod daily;
 mod drafts;
 mod gateway_outbox;
 mod gateways;
+mod ids;
 mod initial_team;
 pub use gateway_outbox::{GatewayDelivery, GatewayDeliveryOutcome};
 mod migrations;
 mod pages;
+mod password_manager;
 pub mod receipts;
 mod rounds;
 mod search;
@@ -25,6 +29,7 @@ mod skills;
 mod tidy;
 mod usage;
 
+pub use ids::{follow, new_id};
 pub use migrations::latest as latest_schema_version;
 pub use rounds::StoredRound;
 pub use search::{
@@ -57,6 +62,10 @@ pub const ENV_DATA_DIR: &str = "OMABOT_DATA_DIR";
 pub const DB_FILE: &str = "omabot.sqlite";
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Tamaño al que vuelve el WAL después de crecer (una lectura larga, como la copia diaria,
+/// impide reutilizarlo mientras dura). El punto de control automático salta a los 4 MiB.
+const WAL_LIMIT_BYTES: i64 = 16 * 1024 * 1024;
+
 /// Cuánto se recuerda un elemento de la bandeja quitado a mano (#537): 90 días.
 pub const DISMISSAL_TTL_MS: i64 = 90 * 24 * 60 * 60 * 1000;
 
@@ -72,6 +81,9 @@ pub enum StoreError {
     Json(#[from] serde_json::Error),
     #[error("ya existe: {0}")]
     Conflict(String),
+    /// El estado actual no admite el cambio. El texto se enseña tal cual.
+    #[error("{0}")]
+    Rejected(String),
     #[error("dato corrupto: {0}")]
     Corrupt(String),
     #[error("{0}")]
@@ -245,6 +257,8 @@ pub enum PackItemRetention {
     Missing,
     Edited,
     Shared,
+    HasDeliveries,
+    Protected,
 }
 
 /// Resultado de evaluar un recurso instalado contra su estado actual.
@@ -257,6 +271,7 @@ pub struct PackRemovalItem {
 pub struct Store {
     conn: Connection,
     new_database: bool,
+    clock_behind_ms: i64,
     /// Filtro del texto que entra en el índice de búsqueda (ver [`Store::set_index_filter`]).
     index_filter: search::SharedFilter,
 }
@@ -324,13 +339,21 @@ impl Store {
             // el modo de diario si falla la preparación de la copia.
             conn.pragma_update(None, "journal_mode", "WAL")?;
             conn.pragma_update(None, "synchronous", "NORMAL")?;
+            conn.pragma_update(None, "journal_size_limit", WAL_LIMIT_BYTES)?;
         }
         migrations::apply(&mut conn)?;
+        let clock_behind_ms = ids::start_after_stored(&conn, now_ms())?;
         Ok(Self {
             conn,
+            clock_behind_ms,
             index_filter,
             new_database: disk.is_none_or(|(_, existing)| !existing),
         })
+    }
+
+    /// Cuánto iba el reloj por detrás del último id guardado al abrir; negativo si iba bien.
+    pub fn clock_behind_ms(&self) -> i64 {
+        self.clock_behind_ms
     }
 
     /// Modo de diario actual (`wal`, `memory`…).
@@ -375,9 +398,30 @@ impl Store {
         let bot = self.insert_bot_row(spec, Some(channel))?;
         if self.new_database && fresh {
             self.put_setting("onboarding_bot", &bot.id.to_string())?;
+            self.put_setting("installation_at_ms", &bot.created_at_ms.to_string())?;
         }
         tx.commit()?;
         Ok(bot)
+    }
+
+    /// Momento desde el que el parte puede contar actividad de esta instalación.
+    pub fn installation_at_ms(&self) -> Result<i64> {
+        if let Some(at) = self
+            .get_setting("installation_at_ms")?
+            .and_then(|value| value.parse().ok())
+        {
+            return Ok(at);
+        }
+        // En bases anteriores al marcador, el primer bot conservado es la mejor fecha
+        // disponible. Si no queda ninguno, el parte empieza desde ahora.
+        let at = self
+            .list_bots()?
+            .into_iter()
+            .map(|bot| bot.created_at_ms)
+            .min()
+            .unwrap_or_else(now_ms);
+        self.put_setting("installation_at_ms", &at.to_string())?;
+        Ok(at)
     }
 
     /// Cierra la guía del bot marcado, sin cambiar el bot ni sus datos.
@@ -408,7 +452,7 @@ impl Store {
     }
 
     fn insert_bot_row(&self, spec: &BotSpec, channel: Option<ChannelId>) -> Result<Bot> {
-        let id = Uuid::now_v7();
+        let id = new_id();
         let bot = Bot {
             id,
             name: spec.name.clone(),
@@ -595,11 +639,40 @@ impl Store {
         current_hashes: &[(String, String, String)],
     ) -> Result<Vec<PackRemovalItem>> {
         let items = self.pack_items(pack)?;
-        let package_bots = items
-            .iter()
-            .filter(|owned| owned.kind == "bot")
-            .map(|owned| owned.reference.clone())
-            .collect::<std::collections::HashSet<_>>();
+        // A bot scheduled for removal does not keep its package skill alive. Any package bot
+        // that is edited, shared or has deliveries does keep that skill alive.
+        let mut removing_bots = std::collections::HashSet::new();
+        let mut bot_shared = self.conn.prepare(
+            "SELECT EXISTS(SELECT 1 FROM pack_items other JOIN pack_installs p ON p.id = other.install_id
+             WHERE other.kind = 'bot' AND other.ref = ?2 AND p.pack != ?1)",
+        )?;
+        for owned in items.iter().filter(|owned| owned.kind == "bot") {
+            let Some((_, _, hash)) = current_hashes
+                .iter()
+                .find(|(kind, reference, _)| kind == "bot" && reference == &owned.reference)
+            else {
+                continue;
+            };
+            if hash != &owned.installed_hash {
+                continue;
+            }
+            let shared: bool =
+                bot_shared.query_row(rusqlite::params![pack, owned.reference], |row| row.get(0))?;
+            let has_deliveries: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE author_kind IN ('human', 'bot') AND (bot_id = ?1 OR channel_id IN (SELECT channel_id FROM bots WHERE id = ?1) OR channel_id IN (SELECT c.id FROM channels c WHERE instr(c.members, ?1) > 0)))
+                 OR EXISTS(SELECT 1 FROM channel_page_versions WHERE author_id = ?1 OR channel_id IN (SELECT c.id FROM channels c WHERE instr(c.members, ?1) > 0))",
+                [&owned.reference],
+                |row| row.get(0),
+            )?;
+            let protected: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM bots WHERE id = ?1 AND is_front = 1 AND deleted_at_ms IS NULL)",
+                [&owned.reference],
+                |row| row.get(0),
+            )?;
+            if !shared && !has_deliveries && !protected {
+                removing_bots.insert(owned.reference.clone());
+            }
+        }
         let mut stmt = self.conn.prepare(
             "SELECT EXISTS(
                 SELECT 1 FROM pack_items other
@@ -608,14 +681,8 @@ impl Store {
              )",
         )?;
         let mut skill_users = self.conn.prepare(
-            "SELECT EXISTS(
-                SELECT 1 FROM bot_skills s
-                WHERE s.skill = ?2 AND s.bot_id NOT IN (
-                    SELECT i.ref FROM pack_items i
-                    JOIN pack_installs p ON p.id = i.install_id
-                    WHERE p.pack = ?1 AND i.kind = 'bot'
-                )
-             )",
+            "SELECT s.bot_id FROM bot_skills s JOIN bots b ON b.id = s.bot_id
+             WHERE s.skill = ?1 AND b.deleted_at_ms IS NULL",
         )?;
         let mut channel_members = self
             .conn
@@ -637,10 +704,18 @@ impl Store {
                     |row| row.get(0),
                 )?;
                 let used_outside: bool = match item.kind.as_str() {
-                    "skill" => skill_users.query_row(
-                        rusqlite::params![pack, item.reference],
-                        |row| row.get(0),
-                    )?,
+                    "skill" => {
+                        let mut rows = skill_users.query([&item.reference])?;
+                        let mut used_outside = false;
+                        while let Some(row) = rows.next()? {
+                            let bot_id: String = row.get(0)?;
+                            if !removing_bots.contains(&bot_id) {
+                                used_outside = true;
+                                break;
+                            }
+                        }
+                        used_outside
+                    }
                     "channel" => {
                         if let Some((members, bot_id)) = channel_members
                             .query_row([&item.reference], |row| {
@@ -649,21 +724,19 @@ impl Store {
                             .optional()?
                         {
                             if let Some(bot_id) = bot_id {
-                                !package_bots.contains(&bot_id)
+                                !removing_bots.contains(&bot_id)
                             } else {
                                 let members: Vec<String> = serde_json::from_str(&members)?;
                                 if members.is_empty() {
-                                    let outside: i64 = self.conn.query_row(
-                                        "SELECT COUNT(*) FROM bots WHERE deleted_at_ms IS NULL AND id NOT IN (
-                                            SELECT i.ref FROM pack_items i JOIN pack_installs p ON p.id = i.install_id
-                                            WHERE p.pack = ?1 AND i.kind = 'bot'
-                                        )",
-                                        [pack],
-                                        |row| row.get(0),
+                                    let mut bots = self.conn.prepare(
+                                        "SELECT id FROM bots WHERE deleted_at_ms IS NULL",
                                     )?;
-                                    outside > 0
+                                    let ids = bots
+                                        .query_map([], |row| row.get::<_, String>(0))?
+                                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                                    ids.iter().any(|id| !removing_bots.contains(id))
                                 } else {
-                                    members.iter().any(|id| !package_bots.contains(id))
+                                    members.iter().any(|id| !removing_bots.contains(id))
                                 }
                             }
                         } else {
@@ -673,16 +746,207 @@ impl Store {
                     _ => false,
                 };
                 let shared = package_shared || used_outside;
-                let retention = if shared {
+                let protected: bool = if item.kind == "bot" {
+                    self.conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM bots WHERE id = ?1 AND is_front = 1 AND deleted_at_ms IS NULL)",
+                        [&item.reference],
+                        |row| row.get(0),
+                    )?
+                } else {
+                    false
+                };
+                let has_deliveries: bool = match item.kind.as_str() {
+                    "bot" => self.conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM messages WHERE author_kind IN ('human', 'bot') AND (bot_id = ?1 OR channel_id IN (SELECT channel_id FROM bots WHERE id = ?1) OR channel_id IN (SELECT c.id FROM channels c WHERE instr(c.members, ?1) > 0)))
+                         OR EXISTS(SELECT 1 FROM channel_page_versions WHERE author_id = ?1 OR channel_id IN (SELECT c.id FROM channels c WHERE instr(c.members, ?1) > 0))",
+                        [&item.reference],
+                        |row| row.get(0),
+                    )?,
+                    "channel" => self.conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM messages WHERE author_kind IN ('human', 'bot') AND channel_id = ?1)
+                         OR EXISTS(SELECT 1 FROM channel_page_versions WHERE channel_id = ?1)",
+                        [&item.reference],
+                        |row| row.get(0),
+                    )?,
+                    _ => false,
+                };
+                let retention = if has_deliveries {
+                    Some(PackItemRetention::HasDeliveries)
+                } else if shared {
                     Some(PackItemRetention::Shared)
                 } else if hash != &item.installed_hash {
                     Some(PackItemRetention::Edited)
+                } else if protected {
+                    Some(PackItemRetention::Protected)
                 } else {
                     None
                 };
                 Ok(PackRemovalItem { item, retention })
             })
             .collect()
+    }
+
+    /// Anota una skill antes de borrar su fichero. La fila de propiedad se conserva hasta que
+    /// desaparezca el fichero; el llamador puede deshacer esta anotación si falla el borrado.
+    pub fn record_pack_removal(
+        &self,
+        pack: &str,
+        kind: &str,
+        reference: &str,
+        preview_id: &str,
+    ) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let _install_id: String = self.conn.query_row(
+            "SELECT p.id FROM pack_installs p JOIN pack_items i ON i.install_id = p.id
+             WHERE p.pack = ?1 AND i.kind = ?2 AND i.ref = ?3 ORDER BY p.created_at_ms DESC LIMIT 1",
+            rusqlite::params![pack, kind, reference],
+            |row| row.get(0),
+        )?;
+        let already_recorded: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pack_removals WHERE pack = ?1 AND kind = ?2 AND ref = ?3 AND preview_id = ?4)",
+            rusqlite::params![pack, kind, reference, preview_id],
+            |row| row.get(0),
+        )?;
+        if already_recorded {
+            tx.commit()?;
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO pack_removals (pack, kind, ref, preview_id, removed_at_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![pack, kind, reference, preview_id, now_ms()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Deshace la anotación previa si una skill no pudo borrarse del disco.
+    pub fn undo_pack_removal_record(
+        &self,
+        pack: &str,
+        kind: &str,
+        reference: &str,
+        preview_id: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM pack_removals WHERE id = (
+                SELECT id FROM pack_removals WHERE pack = ?1 AND kind = ?2 AND ref = ?3 AND preview_id = ?4
+                ORDER BY id DESC LIMIT 1
+             )",
+            rusqlite::params![pack, kind, reference, preview_id],
+        )?;
+        Ok(())
+    }
+
+    /// Retira un bot instalado, conservando sus filas históricas y auditando en la misma tx.
+    pub fn remove_pack_bot(&self, pack: &str, reference: &str, preview_id: &str) -> Result<bool> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let Some(id) = reference.parse::<BotId>().ok() else {
+            tx.rollback()?;
+            return Ok(false);
+        };
+        let Some(bot) = self.get_bot(id)? else {
+            tx.rollback()?;
+            return Ok(false);
+        };
+        let hash = pack_bot_hash(&bot);
+        let state = self.preview_pack_removal(pack, &[("bot".into(), reference.into(), hash)])?;
+        if bot.is_front
+            || !state.iter().any(|entry| {
+                entry.item.kind == "bot"
+                    && entry.item.reference == reference
+                    && entry.retention.is_none()
+            })
+        {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        self.conn.execute(
+            "INSERT INTO pack_removals (pack, kind, ref, preview_id, removed_at_ms) VALUES (?1, 'bot', ?2, ?3, ?4)",
+            rusqlite::params![pack, reference, preview_id, now_ms()],
+        )?;
+        let removed = self.soft_delete_bot(id)?;
+        if removed {
+            tx.commit()?;
+        } else {
+            tx.rollback()?;
+        }
+        Ok(removed)
+    }
+
+    /// Archiva un canal instalado sin borrar su historial y guarda la retirada atómicamente.
+    pub fn remove_pack_channel(
+        &self,
+        pack: &str,
+        reference: &str,
+        preview_id: &str,
+        current_hashes: &[(String, String, String)],
+    ) -> Result<bool> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let Some(channel) = self.find_channel(reference)? else {
+            tx.rollback()?;
+            return Ok(false);
+        };
+        let hash = pack_channel_hash(&channel);
+        // Hace falta el paquete entero: sin saber qué bots se van con él, sus canales parecerían
+        // de otros.
+        let mut current = current_hashes.to_vec();
+        current.retain(|(kind, owned, _)| !(kind == "channel" && owned == reference));
+        current.push(("channel".into(), reference.into(), hash));
+        let state = self.preview_pack_removal(pack, &current)?;
+        if !state.iter().any(|entry| {
+            entry.item.kind == "channel"
+                && entry.item.reference == reference
+                && entry.retention.is_none()
+        }) {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        self.conn.execute(
+            "INSERT INTO pack_removals (pack, kind, ref, preview_id, removed_at_ms) VALUES (?1, 'channel', ?2, ?3, ?4)",
+            rusqlite::params![pack, reference, preview_id, now_ms()],
+        )?;
+        let changed = self.conn.execute(
+            "UPDATE channels SET archived_at_ms = ?2 WHERE id = ?1 AND archived_at_ms IS NULL",
+            params![reference, now_ms()],
+        )? > 0;
+        if changed {
+            self.conn.execute(
+                "DELETE FROM pack_items WHERE kind = 'channel' AND ref = ?1",
+                [reference],
+            )?;
+            tx.commit()?;
+        } else {
+            tx.rollback()?;
+        }
+        Ok(changed)
+    }
+
+    /// Auditoría sintética para pruebas y soporte; ordenada según la inserción.
+    pub fn pack_removals(&self, pack: &str) -> Result<Vec<(String, String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT kind, ref, preview_id FROM pack_removals WHERE pack = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map([pack], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Quita instalaciones ya vacías; el historial `pack_removals` es independiente.
+    pub fn forget_empty_pack_installs(&self, pack: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM pack_installs WHERE pack = ?1 AND NOT EXISTS (SELECT 1 FROM pack_items WHERE install_id = pack_installs.id)",
+            [pack],
+        )?;
+        Ok(())
     }
 
     /// Elimina la procedencia de una skill cuando desaparece de la biblioteca.
@@ -832,12 +1096,22 @@ impl Store {
             &self.conn,
             rusqlite::TransactionBehavior::Immediate,
         )?;
+        let removed = self.soft_delete_bot(id)?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Marca el bot retirado y cierra su identidad inicial dentro de la transacción llamadora.
+    fn soft_delete_bot(&self, id: BotId) -> Result<bool> {
         let n = self.conn.execute(
             "UPDATE bots SET deleted_at_ms = ?2 WHERE id = ?1 AND deleted_at_ms IS NULL",
             params![id.to_string(), now_ms()],
         )?;
         self.finish_initial_team_identity(id)?;
-        tx.commit()?;
+        self.conn.execute(
+            "DELETE FROM daemon_settings WHERE substr(key, 1, length(?1)) = ?1",
+            [format!("{TASK_SESSION_PREFIX}{id}:")],
+        )?;
         Ok(n > 0)
     }
 
@@ -1046,6 +1320,30 @@ impl Store {
         Ok(())
     }
 
+    /// Añade el id de un mensaje contestado a una respuesta ya guardada.
+    pub fn add_reply_target(&self, reply: MessageId, target: MessageId) -> Result<()> {
+        let current: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT replies_to FROM messages WHERE id = ?1",
+                [reply.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(current) = current else {
+            return Ok(());
+        };
+        let mut targets = parse_replies_to(current.as_deref()).unwrap_or_default();
+        if !targets.contains(&target) {
+            targets.push(target);
+            self.conn.execute(
+                "UPDATE messages SET replies_to = ?2 WHERE id = ?1",
+                params![reply.to_string(), serde_json::to_string(&targets)?],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Guarda un aviso automático y su origen sin exponerlo en el protocolo.
     pub fn insert_team_notice(&self, m: &Message) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
@@ -1089,6 +1387,12 @@ impl Store {
                 m.created_at_ms
             ],
         )?;
+        if let Some(targets) = m.replies_to.as_ref().filter(|ids| !ids.is_empty()) {
+            tx.execute(
+                "UPDATE messages SET replies_to = ?2 WHERE id = ?1",
+                params![m.id.to_string(), serde_json::to_string(targets)?],
+            )?;
+        }
         if let Some(recipient) = m.recipient_bot_id {
             tx.execute(
                 "UPDATE messages SET recipient_bot_id = ?2 WHERE id = ?1",
@@ -1128,7 +1432,7 @@ impl Store {
     /// Últimos `limit` mensajes de un canal, en orden cronológico, con sus adjuntos.
     pub fn recent_messages(&self, channel: ChannelId, limit: usize) -> Result<Vec<Message>> {
         let mut st = self.conn.prepare_cached(
-            "SELECT id, channel_id, author_kind, bot_id, text, in_reply_to, created_at_ms, recipient_bot_id
+            "SELECT id, channel_id, author_kind, bot_id, text, in_reply_to, created_at_ms, recipient_bot_id, replies_to
              FROM (SELECT * FROM messages WHERE channel_id = ?1 ORDER BY id DESC LIMIT ?2)
              ORDER BY id",
         )?;
@@ -1169,7 +1473,7 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<Message>> {
         let mut st = self.conn.prepare_cached(
-            "SELECT id, channel_id, author_kind, bot_id, text, in_reply_to, created_at_ms, recipient_bot_id
+            "SELECT id, channel_id, author_kind, bot_id, text, in_reply_to, created_at_ms, recipient_bot_id, replies_to
              FROM (SELECT * FROM messages WHERE channel_id = ?1 AND id <= ?2
                    ORDER BY id DESC LIMIT ?3)
              ORDER BY id",
@@ -1192,7 +1496,7 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<Message>> {
         let mut st = self.conn.prepare_cached(
-            "SELECT id, channel_id, author_kind, bot_id, text, in_reply_to, created_at_ms, recipient_bot_id
+            "SELECT id, channel_id, author_kind, bot_id, text, in_reply_to, created_at_ms, recipient_bot_id, replies_to
              FROM messages
              WHERE channel_id = ?1
                  AND (?2 IS NULL OR rowid > (SELECT rowid FROM messages WHERE id = ?2))
@@ -1217,8 +1521,8 @@ impl Store {
     /// para reintentarlo ([`Store::turn_notice_bot`]).
     pub fn insert_turn_notice(&self, m: &Message, bot: BotId, task: Option<TaskId>) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO messages (id, channel_id, author_kind, bot_id, text, in_reply_to, created_at_ms, retry_task_id)
-             VALUES (?1, ?2, 'system', ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO messages (id, channel_id, author_kind, bot_id, text, in_reply_to, created_at_ms, retry_task_id, replies_to)
+             VALUES (?1, ?2, 'system', ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 m.id.to_string(),
                 m.channel_id.to_string(),
@@ -1227,6 +1531,10 @@ impl Store {
                 m.in_reply_to.map(|u| u.to_string()),
                 m.created_at_ms,
                 task.map(|id| id.to_string()),
+                m.replies_to
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?,
             ],
         )?;
         Ok(())
@@ -1264,7 +1572,7 @@ impl Store {
         let message = self
             .conn
             .query_row(
-                "SELECT id, channel_id, author_kind, bot_id, text, in_reply_to, created_at_ms, recipient_bot_id
+                "SELECT id, channel_id, author_kind, bot_id, text, in_reply_to, created_at_ms, recipient_bot_id, replies_to
                  FROM messages WHERE id = ?1",
                 [id.to_string()],
                 message_from_row,
@@ -1576,6 +1884,21 @@ impl Store {
         Ok((entries, next))
     }
 
+    /// Último turno de `bot` en `task`: la última entrada de la línea de tiempo que dejó en ella,
+    /// con su turno. `None` si nunca ha trabajado en la tarea (o ya se podó).
+    pub fn last_task_turn(&self, bot: BotId, task: TaskId) -> Result<Option<TimelineEntry>> {
+        let mut st = self.conn.prepare_cached(&format!(
+            "SELECT {TIMELINE_COLUMNS} FROM timeline
+             WHERE task_id = ?1 AND bot_id = ?2 AND turn_id IS NOT NULL AND kind != 'note'
+             ORDER BY id DESC LIMIT 1"
+        ))?;
+        let mut rows = st.query_map(
+            params![task.to_string(), bot.to_string()],
+            timeline_from_row,
+        )?;
+        rows.next().transpose()?.transpose()
+    }
+
     /// Los últimos `limit` errores de la línea de tiempo de todos los bots, del más reciente al
     /// más antiguo (para `omabot bugreport`, #27). Ya se guardaron redactados.
     pub fn recent_timeline_errors(&self, limit: usize) -> Result<Vec<TimelineEntry>> {
@@ -1623,7 +1946,14 @@ impl Store {
 
     /// Olvida las sesiones de todos los motores de `bot` en `channel` (nueva conversación,
     /// #378): el siguiente turno empieza de cero. Devuelve cuántas había.
+    ///
+    /// Se van también las que cada tarea tenía aparte ([`Store::task_session`]).
     pub fn clear_engine_sessions(&self, bot: BotId, channel: ChannelId) -> Result<usize> {
+        let prefix = format!("{TASK_SESSION_PREFIX}{bot}:{channel}:");
+        self.conn.execute(
+            "DELETE FROM daemon_settings WHERE substr(key, 1, length(?1)) = ?1",
+            [prefix],
+        )?;
         Ok(self.conn.execute(
             "DELETE FROM engine_sessions WHERE bot_id = ?1 AND channel_id = ?2",
             params![bot.to_string(), channel.to_string()],
@@ -1646,6 +1976,21 @@ impl Store {
                 self.set_engine_session(bot, message.channel_id, engine, id)?
             }
             Some((engine, None)) => {
+                // La que se olvida, también en el hueco de su tarea; las de otras siguen.
+                if let Some(id) = self.engine_session(bot, message.channel_id, engine)? {
+                    tx.execute(
+                        "DELETE FROM daemon_settings
+                         WHERE substr(key, 1, length(?1)) = ?1
+                           AND substr(value, -length(?2)) = ?2",
+                        params![
+                            format!(
+                                "{TASK_SESSION_PREFIX}{bot}:{}:{engine}:",
+                                message.channel_id
+                            ),
+                            format!(":{id}")
+                        ],
+                    )?;
+                }
                 tx.execute(
                     "DELETE FROM engine_sessions WHERE bot_id = ?1 AND channel_id = ?2 AND engine = ?3",
                     params![bot.to_string(), message.channel_id.to_string(), engine],
@@ -1688,6 +2033,78 @@ impl Store {
         Ok(())
     }
 
+    /// Sesión del motor que `bot` dejó en una tarea (o en el chat, sin tarea), con la raíz con la
+    /// que se abrió: al volver a la tarea se retoma esa y no la de otra (#1643). `None` si no hay
+    /// ninguna o si `scope` (tarea, carpeta y modo de escritura) ya no coincide.
+    pub fn task_session(
+        &self,
+        bot: BotId,
+        channel: ChannelId,
+        engine: &str,
+        task: Option<TaskId>,
+        scope: &str,
+    ) -> Result<Option<String>> {
+        Ok(self
+            .get_setting(&task_session_key(bot, channel, engine, task))?
+            .and_then(|v| Some(v.strip_prefix(scope)?.strip_prefix(':')?.to_owned())))
+    }
+
+    /// Guarda la sesión de [`Store::task_session`].
+    pub fn set_task_session(
+        &self,
+        bot: BotId,
+        channel: ChannelId,
+        engine: &str,
+        task: Option<TaskId>,
+        scope: &str,
+        session_id: &str,
+    ) -> Result<()> {
+        self.put_setting(
+            &task_session_key(bot, channel, engine, task),
+            &format!("{scope}:{session_id}"),
+        )
+    }
+
+    /// Olvida las sesiones de `bot` en `channel` que cita `error` porque el motor ya no las
+    /// tiene. Las demás siguen. Devuelve si había alguna.
+    pub fn forget_lost_session(&self, bot: BotId, channel: ChannelId, error: &str) -> Result<bool> {
+        let rows = self.conn.execute(
+            "DELETE FROM engine_sessions
+             WHERE bot_id = ?1 AND channel_id = ?2 AND instr(?3, session_id) > 0",
+            params![bot.to_string(), channel.to_string(), error],
+        )?;
+        let prefix = format!("{TASK_SESSION_PREFIX}{bot}:{channel}:");
+        let mut st = self.conn.prepare_cached(
+            "SELECT key, value FROM daemon_settings WHERE substr(key, 1, length(?1)) = ?1",
+        )?;
+        let saved: Vec<(String, String)> = st
+            .query_map([&prefix], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        let mut forgotten = rows;
+        for (key, value) in saved {
+            // El valor es «tarea:escritura:huella:sesión».
+            if value
+                .splitn(4, ':')
+                .nth(3)
+                .is_some_and(|id| !id.is_empty() && error.contains(id))
+            {
+                forgotten += self
+                    .conn
+                    .execute("DELETE FROM daemon_settings WHERE key = ?1", [&key])?;
+            }
+        }
+        Ok(forgotten > 0)
+    }
+
+    /// Olvida las sesiones de una tarea cerrada.
+    pub fn forget_task_sessions(&self, task: TaskId) -> Result<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM daemon_settings
+             WHERE substr(key, 1, length(?1)) = ?1 AND substr(key, -length(?2)) = ?2",
+            params![TASK_SESSION_PREFIX, format!(":{task}")],
+        )?)
+    }
+
     /// Olvida las sesiones de `bot` en los motores `engines` (en todos sus canales). Devuelve
     /// cuántas. Sirve cuando su CLI cambia de carpeta de configuración (#372): las sesiones
     /// viejas ya no se encuentran desde la nueva.
@@ -1698,9 +2115,25 @@ impl Store {
                 "DELETE FROM engine_sessions WHERE bot_id = ?1 AND engine = ?2",
                 params![bot.to_string(), engine],
             )?;
+            self.conn.execute(
+                "DELETE FROM daemon_settings
+                 WHERE substr(key, 1, length(?1)) = ?1 AND instr(key, ?2) > 0",
+                params![
+                    format!("{TASK_SESSION_PREFIX}{bot}:"),
+                    format!(":{engine}:")
+                ],
+            )?;
         }
         Ok(n)
     }
+}
+
+/// Ajuste con la sesión del motor de cada tarea: `…{bot}:{canal}:{motor}:{tarea o «chat»}`.
+const TASK_SESSION_PREFIX: &str = "engine-task-session:";
+
+fn task_session_key(bot: BotId, channel: ChannelId, engine: &str, task: Option<TaskId>) -> String {
+    let task = task.map_or_else(|| "chat".to_owned(), |id| id.to_string());
+    format!("{TASK_SESSION_PREFIX}{bot}:{channel}:{engine}:{task}")
 }
 
 fn startup_io_error(error: &std::io::Error) -> StoreError {
@@ -1998,7 +2431,7 @@ impl Store {
             } else {
                 let at = now_ms();
                 let task = Task {
-                    id: Uuid::now_v7(),
+                    id: new_id(),
                     title: title.to_owned(),
                     description: draft.description.clone(),
                     state: TaskState::Pending,
@@ -2173,6 +2606,63 @@ impl Store {
         )?;
         rows.map(|r| r?).collect()
     }
+
+    /// Lo mismo que filtrar [`Store::list_tasks`] por `state`, sin leer las demás: las tareas
+    /// cerradas no se borran nunca y son casi todas (#1650).
+    pub fn tasks_in(
+        &self,
+        bot: Option<BotId>,
+        state: impl Fn(TaskState) -> bool,
+    ) -> Result<Vec<Task>> {
+        self.tasks_in_or_since(bot, state, |_| false, i64::MAX)
+    }
+
+    /// Como [`Store::tasks_in`], y además las de `recent` cambiadas desde `since_ms`.
+    pub fn tasks_in_or_since(
+        &self,
+        bot: Option<BotId>,
+        state: impl Fn(TaskState) -> bool,
+        recent: impl Fn(TaskState) -> bool,
+        since_ms: i64,
+    ) -> Result<Vec<Task>> {
+        let mut st = self.conn.prepare_cached(&tasks_sql(state, recent))?;
+        let rows = st.query_map(params![bot.map(|b| b.to_string()), since_ms], task_from_row)?;
+        rows.map(|r| r?).collect()
+    }
+
+    /// Tareas con ese número de PR, de la más reciente a la más antigua.
+    pub fn tasks_with_pr(&self, number: u64) -> Result<Vec<Task>> {
+        let Ok(number) = i64::try_from(number) else {
+            return Ok(Vec::new());
+        };
+        let mut st = self.conn.prepare_cached(&format!(
+            "SELECT {TASK_COLS} FROM tasks WHERE pr_number = ?1 ORDER BY id DESC"
+        ))?;
+        let rows = st.query_map([number], task_from_row)?;
+        rows.map(|r| r?).collect()
+    }
+}
+
+/// Los nombres salen del enum. La condición del bot, a propósito, no puede usar su índice:
+/// elegirlo obligaría a leer todas las cerradas de ese bot.
+fn tasks_sql(state: impl Fn(TaskState) -> bool, recent: impl Fn(TaskState) -> bool) -> String {
+    format!(
+        "SELECT {TASK_COLS} FROM tasks
+         WHERE (state IN ({}) OR (state IN ({}) AND updated_at_ms >= ?2))
+           AND (?1 IS NULL OR assigned_bot_id = ?1)
+         ORDER BY id DESC",
+        state_list(state),
+        state_list(recent)
+    )
+}
+
+fn state_list(wanted: impl Fn(TaskState) -> bool) -> String {
+    let names: Vec<_> = TaskState::ALL
+        .into_iter()
+        .filter(|state| wanted(*state))
+        .map(|state| format!("'{}'", state.as_str()))
+        .collect();
+    names.join(", ")
 }
 
 impl Store {
@@ -4678,7 +5168,7 @@ impl ChannelFields {
 
     fn into_channel(self) -> Channel {
         Channel {
-            id: Uuid::now_v7(),
+            id: new_id(),
             name: self.name,
             created_at_ms: now_ms(),
             bot_id: None,
@@ -4731,6 +5221,11 @@ fn attachment_from_row(r: &rusqlite::Row<'_>, at: usize) -> RowResult<Attachment
     })())
 }
 
+/// Es un dato de apoyo: si está dañado se ignora, para no dejar ilegible el historial.
+fn parse_replies_to(raw: Option<&str>) -> Option<Vec<MessageId>> {
+    serde_json::from_str(raw?).ok()
+}
+
 fn message_from_row(r: &rusqlite::Row<'_>) -> RowResult<Message> {
     let id: String = r.get(0)?;
     let channel_id: String = r.get(1)?;
@@ -4740,6 +5235,7 @@ fn message_from_row(r: &rusqlite::Row<'_>) -> RowResult<Message> {
     let in_reply_to: Option<String> = r.get(5)?;
     let created_at_ms: i64 = r.get(6)?;
     let recipient: Option<String> = r.get(7)?;
+    let replies_to: Option<String> = r.get(8)?;
     Ok((|| {
         let author = match (kind.as_str(), bot_id) {
             ("human", _) => Author::Human,
@@ -4757,6 +5253,7 @@ fn message_from_row(r: &rusqlite::Row<'_>) -> RowResult<Message> {
             client_id: None,
             recipient_bot_id: recipient.as_deref().map(parse_uuid).transpose()?,
             in_reply_to: in_reply_to.as_deref().map(parse_uuid).transpose()?,
+            replies_to: parse_replies_to(replies_to.as_deref()),
             created_at_ms,
             attachments: Vec::new(),
         })
@@ -4773,6 +5270,7 @@ mod tests {
         pub(crate) fn raw(conn: Connection) -> Self {
             Store {
                 conn,
+                clock_behind_ms: 0,
                 new_database: false,
                 index_filter: Default::default(),
             }
@@ -4903,6 +5401,202 @@ mod tests {
             s.pack_items("uno").unwrap().len(),
             5,
             "la vista previa no borra filas"
+        );
+    }
+
+    #[test]
+    fn reply_targets_survive_reload_and_a_damaged_list_does_not_hide_history() {
+        let s = Store::open_in_memory().unwrap();
+        let channel = s.create_channel("general").unwrap();
+        let (first, second) = (Uuid::now_v7(), Uuid::now_v7());
+        let reply = Message {
+            id: Uuid::now_v7(),
+            channel_id: channel.id,
+            author: Author::Human,
+            text: "Respuesta".into(),
+            client_id: None,
+            recipient_bot_id: None,
+            in_reply_to: None,
+            replies_to: Some(vec![first]),
+            created_at_ms: now_ms(),
+            attachments: vec![],
+        };
+        s.insert_message(&reply).unwrap();
+        s.add_reply_target(reply.id, second).unwrap();
+        s.add_reply_target(reply.id, second).unwrap();
+        let saved = s.get_message(reply.id).unwrap().unwrap();
+        assert_eq!(saved.replies_to, Some(vec![first, second]));
+
+        s.conn
+            .execute("UPDATE messages SET replies_to = 'dañado'", [])
+            .unwrap();
+        let history = s.recent_messages(channel.id, 10).unwrap();
+        assert_eq!(history[0].text, "Respuesta");
+        assert_eq!(history[0].replies_to, None);
+    }
+
+    #[test]
+    fn pack_removal_preview_keeps_bot_conversations_with_deliveries() {
+        let s = Store::open_in_memory().unwrap();
+        let (bot, channel) = s
+            .create_bot_with_channel(&BotSpec::new("Con historial"))
+            .unwrap();
+        s.conn.execute(
+            "INSERT INTO pack_installs (id, pack, version, content_hash, created_at_ms) VALUES ('inst', 'ejemplo', 1, 'pack', ?1)",
+            [now_ms()],
+        ).unwrap();
+        let hash = pack_bot_hash(&bot);
+        s.conn.execute(
+            "INSERT INTO pack_items (install_id, kind, ref, installed_hash) VALUES ('inst', 'bot', ?1, ?2)",
+            rusqlite::params![bot.id.to_string(), hash],
+        ).unwrap();
+        s.insert_message(&Message {
+            id: Uuid::now_v7(),
+            channel_id: channel.id,
+            author: Author::Human,
+            text: "Entrega anterior".into(),
+            client_id: None,
+            recipient_bot_id: None,
+            in_reply_to: None,
+            replies_to: None,
+            created_at_ms: now_ms(),
+            attachments: vec![],
+        })
+        .unwrap();
+
+        let preview = s
+            .preview_pack_removal("ejemplo", &[("bot".into(), bot.id.to_string(), hash)])
+            .unwrap();
+        assert_eq!(preview[0].retention, Some(PackItemRetention::HasDeliveries));
+        assert!(s.get_bot(bot.id).unwrap().is_some());
+        assert_eq!(s.recent_messages(channel.id, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pack_removal_skill_is_kept_only_for_a_surviving_bot() {
+        let s = Store::open_in_memory().unwrap();
+        let (package_bot, _) = s
+            .create_bot_with_channel(&BotSpec::new("Bot del paquete"))
+            .unwrap();
+        let outside = s.create_bot("Bot ajeno", "fake").unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO pack_installs (id, pack, version, content_hash, created_at_ms) VALUES ('inst', 'ejemplo', 1, 'pack', ?1)",
+                [now_ms()],
+            )
+            .unwrap();
+        let bot_hash = pack_bot_hash(&package_bot);
+        let skill_hash = pack_skill_hash("skill", "descripción", "contenido");
+        for (kind, reference, hash) in [
+            ("bot", package_bot.id.to_string(), bot_hash.clone()),
+            ("skill", "skill".to_owned(), skill_hash.clone()),
+        ] {
+            s.conn
+                .execute(
+                    "INSERT INTO pack_items (install_id, kind, ref, installed_hash) VALUES ('inst', ?1, ?2, ?3)",
+                    rusqlite::params![kind, reference, hash],
+                )
+                .unwrap();
+        }
+        s.conn
+            .execute(
+                "INSERT INTO bot_skills (bot_id, skill, position) VALUES (?1, 'skill', 0)",
+                [package_bot.id.to_string()],
+            )
+            .unwrap();
+        let current = || {
+            vec![
+                ("bot".into(), package_bot.id.to_string(), bot_hash.clone()),
+                ("skill".into(), "skill".into(), skill_hash.clone()),
+            ]
+        };
+        let preview = s.preview_pack_removal("ejemplo", &current()).unwrap();
+        assert!(preview.iter().all(|item| item.retention.is_none()));
+
+        s.conn
+            .execute(
+                "INSERT INTO bot_skills (bot_id, skill, position) VALUES (?1, 'skill', 0)",
+                [outside.id.to_string()],
+            )
+            .unwrap();
+        let preview = s.preview_pack_removal("ejemplo", &current()).unwrap();
+        assert_eq!(
+            preview
+                .iter()
+                .find(|item| item.item.kind == "skill")
+                .unwrap()
+                .retention,
+            Some(PackItemRetention::Shared)
+        );
+
+        s.delete_bot(outside.id).unwrap();
+        let preview = s.preview_pack_removal("ejemplo", &current()).unwrap();
+        assert_eq!(
+            preview
+                .iter()
+                .find(|item| item.item.kind == "skill")
+                .unwrap()
+                .retention,
+            None,
+            "un bot retirado no mantiene la skill"
+        );
+
+        let mut edited = BotSpec::new("Bot del paquete");
+        edited.instructions = Some("instrucciones editadas".into());
+        let package_bot = s.update_bot(package_bot.id, &edited).unwrap().unwrap();
+        let preview = s
+            .preview_pack_removal(
+                "ejemplo",
+                &[
+                    (
+                        "bot".into(),
+                        package_bot.id.to_string(),
+                        pack_bot_hash(&package_bot),
+                    ),
+                    ("skill".into(), "skill".into(), skill_hash),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            preview
+                .iter()
+                .find(|item| item.item.kind == "bot")
+                .unwrap()
+                .retention,
+            Some(PackItemRetention::Edited)
+        );
+        assert_eq!(
+            preview
+                .iter()
+                .find(|item| item.item.kind == "skill")
+                .unwrap()
+                .retention,
+            Some(PackItemRetention::Shared),
+            "un bot conservado mantiene su skill"
+        );
+    }
+
+    #[test]
+    fn retry_after_recorded_pack_removal_is_idempotent() {
+        let s = Store::open_in_memory().unwrap();
+        s.conn.execute(
+            "INSERT INTO pack_installs (id, pack, version, content_hash, created_at_ms) VALUES ('inst', 'ejemplo', 1, 'pack', ?1)",
+            [now_ms()],
+        ).unwrap();
+        s.conn.execute(
+            "INSERT INTO pack_items (install_id, kind, ref, installed_hash) VALUES ('inst', 'skill', 'skill', 'hash')",
+            [],
+        ).unwrap();
+
+        // Simula un segundo intento tras la caída entre la anotación y el cleanup.
+        for _ in 0..2 {
+            s.record_pack_removal("ejemplo", "skill", "skill", "preview")
+                .unwrap();
+        }
+
+        assert_eq!(
+            s.pack_removals("ejemplo").unwrap(),
+            vec![("skill".into(), "skill".into(), "preview".into())]
         );
     }
 
@@ -5127,6 +5821,7 @@ mod tests {
                 client_id: None,
                 recipient_bot_id: None,
                 in_reply_to: ids.last().copied(),
+                replies_to: None,
                 created_at_ms: now_ms(),
                 attachments: vec![],
             };
@@ -5187,6 +5882,7 @@ mod tests {
                 client_id: None,
                 recipient_bot_id: None,
                 in_reply_to: None,
+                replies_to: None,
                 created_at_ms: now_ms(),
                 attachments,
             };
@@ -5412,6 +6108,7 @@ mod tests {
             client_id: None,
             recipient_bot_id: None,
             in_reply_to: None,
+            replies_to: None,
             created_at_ms: now_ms(),
             attachments: vec![],
         };
@@ -5731,6 +6428,101 @@ mod tests {
         assert_eq!(
             s.get_setting(key).unwrap().as_deref(),
             Some("observación-anterior")
+        );
+    }
+
+    #[test]
+    fn task_queries_match_filtering_the_whole_list() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, RngSeed, TestRunner};
+
+        let mut runner = TestRunner::new(Config {
+            cases: 64,
+            rng_seed: RngSeed::Fixed(1650),
+            failure_persistence: None,
+            ..Config::default()
+        });
+        let row = (0..TaskState::ALL.len(), 0..3usize, 0..6i64, 0..4u64);
+        let masks = (
+            0u16..1 << TaskState::ALL.len(),
+            0u16..1 << TaskState::ALL.len(),
+        );
+        let cases = (
+            proptest::collection::vec(row, 0..40),
+            masks,
+            0..3usize,
+            0..7i64,
+        );
+        runner
+            .run(&cases, |(rows, (states, recent), bot, since)| {
+                let s = Store::open_in_memory().unwrap();
+                let bots = [
+                    None,
+                    Some(s.create_bot("Uno", "fake").unwrap().id),
+                    Some(s.create_bot("Dos", "fake").unwrap().id),
+                ];
+                for (state, bot, updated, pr) in rows {
+                    let mut t = task("t", TaskState::ALL[state]);
+                    t.assigned_bot_id = bots[bot];
+                    t.updated_at_ms = updated;
+                    t.pr_number = (pr > 0).then_some(pr);
+                    s.insert_task(&t).unwrap();
+                }
+                let within = |mask: u16| {
+                    move |state: TaskState| {
+                        let i = TaskState::ALL.iter().position(|s| *s == state).unwrap();
+                        mask & (1 << i) != 0
+                    }
+                };
+                let (wanted, late, bot) = (within(states), within(recent), bots[bot]);
+                let all = s.list_tasks(None, None).unwrap();
+                let keep = |f: &dyn Fn(&Task) -> bool| -> Vec<Task> {
+                    all.iter().filter(|t| f(t)).cloned().collect()
+                };
+                let mine = |t: &Task| bot.is_none() || t.assigned_bot_id == bot;
+                prop_assert_eq!(
+                    s.tasks_in(bot, wanted).unwrap(),
+                    keep(&|t| mine(t) && wanted(t.state))
+                );
+                prop_assert_eq!(
+                    s.tasks_in_or_since(bot, wanted, late, since).unwrap(),
+                    keep(&|t| {
+                        mine(t) && (wanted(t.state) || late(t.state) && t.updated_at_ms >= since)
+                    })
+                );
+                for pr in 0..5 {
+                    prop_assert_eq!(
+                        s.tasks_with_pr(pr).unwrap(),
+                        keep(&|t| t.pr_number == Some(pr))
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// Una consulta que recorriera la tabla volvería a costar lo que todas las cerradas.
+    #[test]
+    fn open_tasks_are_read_by_state_and_not_by_scanning() {
+        let s = Store::open_in_memory().unwrap();
+        let sql = tasks_sql(|t| !t.is_terminal(), |t| t == TaskState::Failed);
+        let mut st = s
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        let plan: Vec<String> = st
+            .query_map(params!["un bot", 0], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|step| step.contains("tasks_state")),
+            "{plan:?}"
+        );
+        assert!(!plan.iter().any(|step| step.contains("SCAN")), "{plan:?}");
+        assert!(
+            !plan.iter().any(|step| step.contains("tasks_assigned")),
+            "{plan:?}"
         );
     }
 
@@ -6294,6 +7086,7 @@ mod tests {
             client_id: None,
             recipient_bot_id: None,
             in_reply_to: None,
+            replies_to: None,
             created_at_ms: now_ms(),
             attachments: vec![],
         };
@@ -6440,6 +7233,7 @@ mod tests {
             client_id: None,
             recipient_bot_id: None,
             in_reply_to: None,
+            replies_to: None,
             created_at_ms: now_ms(),
             attachments: vec![],
         };
@@ -7302,6 +8096,61 @@ mod tests {
         );
         assert!(s.list_bot_proposals(true, None).unwrap().is_empty());
         assert_eq!(s.list_bot_proposals(false, None).unwrap(), vec![accepted]);
+    }
+
+    #[test]
+    fn each_task_has_its_engine_session_and_new_conversations_forget_it() {
+        let s = Store::open_in_memory().unwrap();
+        let ch = s.create_channel("general").unwrap();
+        let bot = s.insert_bot(&BotSpec::new("Trazo"), Some(ch.id)).unwrap();
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        let get = |engine: &str, task, scope: &str| {
+            s.task_session(bot.id, ch.id, engine, task, scope).unwrap()
+        };
+        let put = || {
+            for (task, id) in [(Some(a), "sa"), (Some(b), "sb"), (None, "sc")] {
+                s.set_task_session(bot.id, ch.id, "claude", task, "raiz", id)
+                    .unwrap();
+            }
+            s.set_task_session(bot.id, ch.id, "codex", Some(a), "raiz", "x")
+                .unwrap();
+        };
+        put();
+        assert_eq!(get("claude", Some(a), "raiz").as_deref(), Some("sa"));
+        assert_eq!(get("claude", None, "raiz").as_deref(), Some("sc"));
+        // Con otra carpeta u otro modo de escritura no se retoma.
+        assert_eq!(get("claude", Some(a), "otra"), None);
+        assert_eq!(s.forget_task_sessions(a).unwrap(), 2);
+        assert_eq!(get("claude", Some(a), "raiz"), None);
+        assert_eq!(get("claude", Some(b), "raiz").as_deref(), Some("sb"));
+
+        put();
+        s.clear_bot_engine_sessions(bot.id, &["codex"]).unwrap();
+        assert_eq!(get("codex", Some(a), "raiz"), None);
+        assert_eq!(get("claude", Some(a), "raiz").as_deref(), Some("sa"));
+
+        // Olvidar una sesión concreta (compactar) no toca las de las demás tareas.
+        s.set_engine_session(bot.id, ch.id, "claude", "sa").unwrap();
+        let note = Message {
+            id: Uuid::now_v7(),
+            channel_id: ch.id,
+            author: Author::System,
+            text: "aviso".into(),
+            client_id: None,
+            recipient_bot_id: None,
+            in_reply_to: None,
+            replies_to: None,
+            created_at_ms: 1,
+            attachments: vec![],
+        };
+        s.commit_conversation_change(bot.id, &note, Some(("claude", None)), "k", None)
+            .unwrap();
+        assert_eq!(get("claude", Some(a), "raiz"), None);
+        assert_eq!(get("claude", Some(b), "raiz").as_deref(), Some("sb"));
+
+        s.clear_engine_sessions(bot.id, ch.id).unwrap();
+        assert_eq!(get("claude", Some(b), "raiz"), None);
+        assert_eq!(get("claude", None, "raiz"), None);
     }
 
     #[test]

@@ -45,7 +45,35 @@ pub(super) fn run(args: &[String]) -> crate::Res<()> {
         &current_csv,
         options.threshold,
     )
-    .map_err(|error| format!("no se pudo comparar el CSV: {}", error.0))?;
+    .map_err(|error| {
+        let previous_name = previous_path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let current_name = current_path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let detail = error
+            .0
+            .replace(
+                "archivo anterior",
+                &format!("archivo anterior «{previous_name}»"),
+            )
+            .replace(
+                "Archivo anterior",
+                &format!("Archivo anterior «{previous_name}»"),
+            )
+            .replace(
+                "archivo actual",
+                &format!("archivo actual «{current_name}»"),
+            )
+            .replace(
+                "Archivo actual",
+                &format!("Archivo actual «{current_name}»"),
+            );
+        format!("no se pudo comparar el CSV: {detail}")
+    })?;
     filter_report(&mut report, options.device, options.country)?;
     let summary = export_summary(&report);
     let output = if let Some(path) = options.export_tasks {
@@ -241,8 +269,8 @@ const TASK_COMPETITION_SUCCESS: &str = "una página objetivo clara para la consu
 fn task_id(row: &SearchComparison, kind: Option<&str>) -> String {
     let mut hash = Sha256::new();
     for value in [
-        Some(row.key.query.as_str()),
-        Some(row.key.page.as_str()),
+        row.key.query.as_deref(),
+        row.key.page.as_deref(),
         row.key.device.as_deref(),
         row.key.country.as_deref(),
     ] {
@@ -317,8 +345,8 @@ fn export_tasks(
             );
             let fields = [
                 task_id(row, (kind != "ctr_bajo").then_some(kind)),
-                row.key.page.clone(),
-                row.key.query.clone(),
+                row.key.page.clone().unwrap_or_default(),
+                row.key.query.clone().unwrap_or_default(),
                 row.key.device.clone().unwrap_or_default(),
                 row.key.country.clone().unwrap_or_default(),
                 observation,
@@ -409,16 +437,10 @@ fn export_tasks(
 }
 
 #[derive(Serialize)]
-struct JsonComparison<'a> {
-    #[serde(flatten)]
-    comparison: &'a SearchComparison,
-    high_volume_low_ctr: bool,
-}
-
-#[derive(Serialize)]
 struct JsonReport<'a> {
-    comparisons: Vec<JsonComparison<'a>>,
+    comparisons: Vec<SearchComparison>,
     possible_internal_competition: &'a [omabot_proto::search_report::QueryCompetition],
+    competition_available: bool,
     unevaluated_segments: Vec<omabot_proto::search_report::SearchSegment>,
     export_summary: ExportSummary,
 }
@@ -493,17 +515,23 @@ fn json_report<'a>(
     summary: &ExportSummary,
 ) -> JsonReport<'a> {
     let evaluation = omabot_proto::search_report::evaluate(report, volume);
+    let comparisons = report
+        .comparisons
+        .iter()
+        .zip(evaluation.high_volume_low_ctr)
+        .zip(evaluation.clicks_decline)
+        .map(
+            |((row, high_volume_low_ctr), clicks_decline)| SearchComparison {
+                high_volume_low_ctr,
+                clicks_decline,
+                ..row.clone()
+            },
+        )
+        .collect();
     JsonReport {
-        comparisons: report
-            .comparisons
-            .iter()
-            .enumerate()
-            .map(|(index, comparison)| JsonComparison {
-                comparison,
-                high_volume_low_ctr: evaluation.high_volume_low_ctr[index],
-            })
-            .collect(),
+        comparisons,
         possible_internal_competition: &report.possible_internal_competition,
+        competition_available: report.competition_available,
         unevaluated_segments: evaluation.unevaluated_segments,
         export_summary: summary.clone(),
     }
@@ -535,8 +563,14 @@ pub(super) fn render_markdown(
     for row in rows {
         out.push_str(&format!(
             "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
-            cell(&row.key.query),
-            cell(&row.key.page),
+            row.key
+                .query
+                .as_deref()
+                .map_or_else(|| "No disponible".into(), cell),
+            row.key
+                .page
+                .as_deref()
+                .map_or_else(|| "No disponible".into(), cell),
             optional(&row.key.device),
             optional(&row.key.country),
             number(row.previous.clicks),
@@ -604,6 +638,10 @@ pub(super) fn render_markdown(
                 pages
             ));
         }
+    } else if !report.competition_available {
+        out.push_str(
+            "\nCompetencia entre páginas: no disponible con una sola dimensión exportada.\n",
+        );
     }
     out
 }
@@ -654,7 +692,8 @@ mod tests {
     #[test]
     fn csv_field_neutralizes_full_width_and_newline_formula_prefixes() {
         assert_eq!(csv_field("＝1+1"), "\"'＝1+1\"");
-        assert_eq!(csv_field("\n=1+1"), "\"' =1+1\"");
+        // El salto y lo que le sigue se marcan por separado; el salto pasa después a espacio.
+        assert_eq!(csv_field("\n=1+1"), "\"' '=1+1\"");
     }
 
     #[test]

@@ -357,28 +357,33 @@ impl Hub {
         if text.is_empty() {
             return Err(bad("la nota está vacía"));
         }
-        let current = self
-            .dbx(|s| s.get_task(task_id))?
-            .ok_or_else(|| not_found(format!("no existe la tarea {task_id}")))?;
-        if current.state.is_terminal() {
-            return Err((
-                ErrorCode::Conflict,
-                format!(
-                    "la tarea «{}» está {}: ya no lleva notas",
-                    current.title,
-                    current.state.label()
-                ),
-            ));
-        }
         let note = TaskNote {
             text: text.clone(),
             bot_id: bot.map(|b| b.id),
             at_ms: now_ms(),
         };
-        let mut task = current;
-        task.note = Some(note);
-        task.updated_at_ms = now_ms();
-        self.dbx(|s| s.update_task(&task))?;
+        // Leer y guardar van juntos: la nota no puede devolver la tarea a un estado anterior.
+        let task = self
+            .dbx(|s| {
+                let mut task = s.get_task(task_id)?;
+                if let Some(task) = task.as_mut().filter(|t| !t.state.is_terminal()) {
+                    task.note = Some(note);
+                    task.updated_at_ms = now_ms();
+                    s.update_task(task)?;
+                }
+                Ok(task)
+            })?
+            .ok_or_else(|| not_found(format!("no existe la tarea {task_id}")))?;
+        if task.state.is_terminal() {
+            return Err((
+                ErrorCode::Conflict,
+                format!(
+                    "la tarea «{}» está {}: ya no lleva notas",
+                    task.title,
+                    task.state.label()
+                ),
+            ));
+        }
         self.emit(omabot_proto::Event::TaskUpdated { task: task.clone() });
         let turn = bot.and_then(|b| self.turn_of(b.id).0);
         self.record(

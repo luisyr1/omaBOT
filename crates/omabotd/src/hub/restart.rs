@@ -38,7 +38,6 @@ use omabot_proto::{
     Author, BotId, BotState, ChannelId, DispatchKind, DispatchState, Event, Message, QuestionState,
     Task, TaskState, TimelineEntry, TimelineItem, now_ms,
 };
-use uuid::Uuid;
 
 use super::{Hub, TurnId, TurnJob, TurnStatus, USAGE_LIMIT_TOOL, lock};
 use crate::config::InterruptedTasks;
@@ -546,13 +545,14 @@ impl Hub {
             return;
         };
         let prompt = Message {
-            id: Uuid::now_v7(),
+            id: omabot_store::new_id(),
             channel_id: channel.id,
             author: Author::System,
             text: USAGE_RESUME_NOTICE.to_owned(),
             client_id: None,
             recipient_bot_id: None,
             in_reply_to: None,
+            replies_to: None,
             created_at_ms: now_ms(),
             attachments: vec![],
         };

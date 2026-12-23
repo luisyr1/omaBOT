@@ -10,6 +10,7 @@
 -->
 <script lang="ts">
   import { api } from './api';
+  import SectionHead from './SectionHead.svelte';
   import { store } from './store.svelte';
   import { CONFIG_FIELD_LABELS, type Bot, type BotProposal, type BotVersion, type ConfigChange } from './types';
 
@@ -134,14 +135,10 @@
 
 {#if proposals.length}
   <section class="card" aria-labelledby="bp-title">
-    <div class="head">
-      <span class="label" id="bp-title">Cambios propuestos</span>
+    <SectionHead id="bp-title" title="Cambios propuestos"
+      hint="Un agente no puede cambiar la configuración de otro ni la suya: lo propone y tú decides. Lo que aceptes se aplica y queda como versión; siempre puedes volver atrás.">
       <span class="pill warn">{proposals.length} {proposals.length === 1 ? 'pendiente' : 'pendientes'}</span>
-    </div>
-    <p class="hint">
-      Un agente no puede cambiar la configuración de otro ni la suya: lo propone y tú decides. Lo que aceptes se
-      aplica y queda como versión; siempre puedes volver atrás.
-    </p>
+    </SectionHead>
     {#if dirty}
       <p class="result warn" role="status">Guarda o deshaz tus cambios en el formulario antes de aceptar.</p>
     {/if}
@@ -181,17 +178,13 @@
 {/if}
 
 <section class="card" aria-labelledby="bv-title">
-  <div class="head">
-    <span class="label" id="bv-title">Versiones</span>
-    {#if latest}<span class="pill">actual: v{latest}</span>{/if}
-  </div>
-  <p class="hint">
-    Cada cambio de alma, instrucciones, motor, modelo o capacidades queda aquí. Volver a una versión crea otra nueva;
-    no se borra nada.
-  </p>
-  <ul class="list">
+  <SectionHead id="bv-title" title="Versiones"
+    hint="Cada cambio de alma, instrucciones, motor, modelo o capacidades queda aquí. Volver a una versión crea otra nueva; no se borra nada.">
+    {#if latest}<span class="pill ok">actual: v{latest}</span>{/if}
+  </SectionHead>
+  <ul class="list versions">
     {#each versions as v (v.version)}
-      <li>
+      <li class:current={v.version === latest}>
         <div class="meta">
           <span class="who">v{v.version}</span>
           <span>{source(v)}</span>
@@ -223,7 +216,7 @@
         {/if}
       </li>
     {:else}
-      <li class="hint">Aún no hay versiones.</li>
+      <li class="blank">Aún no hay versiones.</li>
     {/each}
   </ul>
   {#if error}
@@ -234,18 +227,6 @@
 </section>
 
 <style>
-  .card + .card {
-    margin-top: 16px;
-  }
-  .head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-  }
-  .hint {
-    margin: 4px 0 0;
-  }
   .result.warn {
     color: var(--yellow);
     margin: 10px 0 0;
@@ -260,6 +241,39 @@
   .list li {
     padding: 10px 0;
     border-bottom: 1px solid var(--line);
+  }
+  /* Las versiones cuelgan de una línea, con la actual marcada. */
+  .versions li {
+    position: relative;
+    padding: 0 0 18px 26px;
+    border-bottom: 0;
+  }
+  .versions li.blank {
+    padding: 20px 16px;
+  }
+  .versions li:not(.blank)::before {
+    content: '';
+    position: absolute;
+    top: 4px;
+    left: 0;
+    width: 10px;
+    height: 10px;
+    border: 2px solid var(--control-line);
+    border-radius: 50%;
+    background: var(--surface);
+  }
+  .versions li.current::before {
+    border-color: var(--green);
+    background: var(--green);
+  }
+  .versions li:not(.blank, :last-child)::after {
+    content: '';
+    position: absolute;
+    top: 18px;
+    bottom: -4px;
+    left: 4.5px;
+    width: 1px;
+    background: var(--line);
   }
   .list li:last-child {
     border-bottom: 0;
@@ -296,6 +310,7 @@
   }
   .field {
     display: flex;
+    flex-direction: row;
     align-items: center;
     gap: 8px;
     font-size: 12.5px;

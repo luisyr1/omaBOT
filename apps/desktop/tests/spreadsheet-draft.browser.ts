@@ -43,7 +43,7 @@ test('SpreadsheetDraft: edita, comenta, recupera y envía al canal actual; fórm
     await execute("const proposal=document.querySelector('#sheet-proposal'); proposal.value='No, lo tengo'; proposal.dispatchEvent(new Event('input',{bubbles:true})); [...document.querySelectorAll('button')].find((button)=>button.textContent.trim()==='Revisar propuesta').click()");
     assert.equal(await execute('return document.querySelector("#sheet-proposal").value'), 'No, lo tengo', 'la frase exacta se conserva con una hoja de dos columnas y dos filas');
     assert.match(await execute('return document.body.textContent'), /No se pudo leer una tabla con 2 columnas/);
-    assert.equal(await execute('return document.querySelectorAll("[aria-label=\\"Cambios propuestos por celda\\"] li").length'), 0, 'la frase exacta no crea propuestas');
+    assert.equal(await execute('return document.querySelectorAll("[data-change]").length'), 0, 'la frase exacta no crea propuestas');
 
     await command('POST', '/url', { url: `http://127.0.0.1:${appPort}/tests/fixtures/spreadsheet-draft.html` });
     await until(() => execute('return !!document.querySelector("#cell-1-2")'));
@@ -51,18 +51,24 @@ test('SpreadsheetDraft: edita, comenta, recupera y envía al canal actual; fórm
     await execute("const proposal=document.querySelector('#sheet-proposal'); proposal.value='No, lo tengo, gracias'; proposal.dispatchEvent(new Event('input',{bubbles:true})); [...document.querySelectorAll('button')].find((button)=>button.textContent.trim()==='Revisar propuesta').click()");
     assert.equal(await execute('return document.querySelector("#sheet-proposal").value'), 'No, lo tengo, gracias', 'la frase con coma se conserva para poder revisarla');
     assert.match(await execute('return document.body.textContent'), /No se pudo leer una tabla con 3 columnas/);
-    assert.equal(await execute('return document.querySelectorAll("[aria-label=\\"Cambios propuestos por celda\\"] li").length'), 0, 'el texto ilegible no crea propuestas');
+    assert.equal(await execute('return document.querySelectorAll("[data-change]").length'), 0, 'el texto ilegible no crea propuestas');
     await execute("const proposal=document.querySelector('#sheet-proposal'); proposal.value='```csv\\nProducto,Coste,Total\\nServicio,12,=B2*2\\n```'; proposal.dispatchEvent(new Event('input',{bubbles:true})); [...document.querySelectorAll('button')].find((button)=>button.textContent.trim()==='Revisar propuesta').click()");
-    await until(() => execute('return document.querySelectorAll("[aria-label=\\\"Cambios propuestos por celda\\\"] li").length === 2'));
-    assert.equal(await execute('return document.activeElement.matches("[data-proposal-action]")'), true, 'tras pegar y revisar la tabla, el foco pasa a la primera decisión');
-    const descriptions = await execute('return [...document.querySelectorAll("[aria-label=\\\"Cambios propuestos por celda\\\"] button")].map(button=>document.getElementById(button.getAttribute("aria-describedby"))?.textContent.trim())');
-    assert.deepEqual(descriptions, ['A1, «Concepto» → «Producto»', 'A1, «Concepto» → «Producto»', 'B2, «10» → «12»', 'B2, «10» → «12»'], 'cada aceptar o rechazar anuncia su celda y sus valores');
-    // Con teclado: Tab lleva de «Aceptar» a «Rechazar» en A1; al decidir, el foco pasa a B2.
+    await until(() => execute('return document.querySelectorAll("[data-change]").length === 2'));
+    assert.equal(await execute('return document.activeElement.dataset.change'), '1', 'tras pegar y revisar la tabla, el foco pasa al primer cambio, no a su botón');
+    const names = await execute('return [...document.querySelectorAll("[data-change] button")].map(button=>button.getAttribute("aria-label"))');
+    assert.deepEqual(names, ['Aceptar: A1', 'Rechazar: A1', 'Aceptar: B2', 'Rechazar: B2'], 'cada aceptar o rechazar anuncia su celda');
+    const descriptions = await execute('return [...document.querySelectorAll("[data-change] button")].map(button=>document.getElementById(button.getAttribute("aria-describedby"))?.textContent.replace(/\\s+/g, " ").trim())');
+    assert.deepEqual(descriptions, ['Se quita: Concepto. Se pone: Producto', 'Se quita: Concepto. Se pone: Producto', 'Se quita: 10. Se pone: 12', 'Se quita: 10. Se pone: 12'], 'y sus valores');
+    // Con teclado: Tab lleva a «Aceptar» y a «Rechazar» en A1; al decidir, el foco pasa a B2.
     await key('\uE004');
-    assert.equal(await execute('return document.activeElement.textContent.trim()'), 'Rechazar');
+    assert.equal(await execute('return document.activeElement.getAttribute("aria-label")'), 'Aceptar: A1');
+    await key('\uE004');
+    assert.equal(await execute('return document.activeElement.getAttribute("aria-label")'), 'Rechazar: A1');
     await key('\uE007');
-    await until(() => execute('return document.querySelectorAll("[data-proposal-action]").length === 1 && document.activeElement.matches("[data-proposal-action]")'));
-    assert.match(await execute('return document.getElementById(document.activeElement.getAttribute("aria-describedby")).textContent'), /B2/, 'tras decidir, el foco pasa a la siguiente propuesta');
+    await until(() => execute('return document.querySelectorAll("[data-proposal-action]").length === 1 && document.activeElement.matches("[data-change]")'));
+    assert.match(await execute('return document.activeElement.getAttribute("aria-label")'), /B2/, 'tras decidir, el foco pasa a la siguiente propuesta');
+    await key('\uE004');
+    await new Promise((resolve) => setTimeout(resolve, 600)); // Entre dos decisiones hace falta medio segundo.
     await key('\uE007');
     await until(() => execute('return document.querySelector("#cell-1-1")?.value === "12"'));
     assert.equal(await execute('return document.activeElement.id'), 'cell-1-1', 'tras la última decisión, el foco vuelve a su celda');

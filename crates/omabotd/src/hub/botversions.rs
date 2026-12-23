@@ -20,7 +20,6 @@ use omabot_proto::{
     PermissionRule, Reply, diff_configs, now_ms,
 };
 use omabot_store::{StoredBotProposal, StoredBotVersion};
-use uuid::Uuid;
 
 use super::{Failure, Hub, bad, identity_failure, lock, not_found};
 use crate::memory::clean_text;
@@ -361,7 +360,7 @@ impl Hub {
         }
         let stored = StoredBotProposal {
             proposal: BotProposal {
-                id: Uuid::now_v7(),
+                id: omabot_store::new_id(),
                 bot_id: target.id,
                 proposed_by: proposer.id,
                 reason,
@@ -596,6 +595,7 @@ fn set_field(c: &mut BotConfig, from: &BotConfig, field: ConfigField) {
 mod tests {
     use super::*;
     use omabot_proto::{CAP_COORDINATION, CAP_DEV, CAP_MEMORY, Request};
+    use uuid::Uuid;
 
     fn caps_patch(add: &[&str]) -> BotPatch {
         BotPatch {

@@ -39,7 +39,7 @@ export function humanTargetMet(day: DailyApprovalStats, today = false): boolean 
   return day.has_data && !day.incomplete && !today && day.human_received < 5;
 }
 
-export function humanDetail(day: DailyApprovalStats): string {
+export function humanDetail(day: DailyApprovalStats, front = 'tu bot principal'): string {
   const coordinatorAnswered = day.human_coordinator_allowed + day.human_coordinator_denied;
-  return `Permitidas ${day.human_allowed} · Denegadas ${day.human_denied} · Caducadas ${day.human_expired} · Pendientes ${day.human_pending} · Respondidas por Coordi ${coordinatorAnswered}`;
+  return `Permitidas ${day.human_allowed} · Denegadas ${day.human_denied} · Caducadas ${day.human_expired} · Pendientes ${day.human_pending} · Respondidas por ${front} ${coordinatorAnswered}`;
 }

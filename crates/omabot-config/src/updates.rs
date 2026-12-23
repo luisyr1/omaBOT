@@ -3,12 +3,23 @@ const DEVELOPMENT: &str = "development";
 /// Origen Git de `[updates]`. Cada clave omitida conserva su valor de desarrollo.
 /// Se admite HTTPS con puerto opcional. En rutas y ramas se aceptan letras y
 /// dígitos ASCII, puntos, guiones, guiones bajos y barras entre componentes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct UpdateSettings {
     pub channel: &'static str,
     pub url: String,
     pub branch: String,
+    /// Deja que Git lea del llavero el acceso que la persona ya guardó para ese servidor.
+    pub keyring: bool,
 }
+
+/// El origen es el mismo se lea como se lea: el consentimiento va por canal, URL y rama.
+impl PartialEq for UpdateSettings {
+    fn eq(&self, other: &Self) -> bool {
+        (self.channel, &self.url, &self.branch) == (other.channel, &other.url, &other.branch)
+    }
+}
+
+impl Eq for UpdateSettings {}
 
 impl Default for UpdateSettings {
     fn default() -> Self {
@@ -16,6 +27,7 @@ impl Default for UpdateSettings {
             channel: DEVELOPMENT,
             url: "https://github.com/luisyr1/omaBOT.git".into(),
             branch: "main".into(),
+            keyring: false,
         }
     }
 }
@@ -48,6 +60,9 @@ impl UpdateSettings {
                         .filter(|branch| valid_branch(branch))
                         .ok_or("branch debe ser un nombre de rama válido")?
                         .into();
+                }
+                "keyring" => {
+                    settings.keyring = value.as_bool().ok_or("keyring debe ser true o false")?;
                 }
                 _ => return Err("campo no admitido"),
             }
@@ -153,6 +168,10 @@ mod tests {
         assert_eq!(updates.branch, "release/v1.2-rc_1");
         assert_eq!(updates.url, UpdateSettings::default().url);
         assert!(!parse("[updates]").unwrap().has_any_setting());
+        assert!(!updates.keyring);
+        let private = resolve(parse("[updates]\nkeyring = true").unwrap(), |_| None).unwrap();
+        assert!(private.updates.keyring);
+        assert_eq!(private.updates, UpdateSettings::default());
     }
 
     #[test]
@@ -195,6 +214,7 @@ mod tests {
             "branch = 42",
             "channel = 'ficticio'",
             "channel = false",
+            "keyring = 'ficticio'",
             "ficticio = 1",
         ] {
             let err = parse(&format!("[updates]\n{entry}")).err().unwrap();

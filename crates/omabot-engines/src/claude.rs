@@ -913,7 +913,15 @@ impl ClaudeStreamParser {
                     out.push(EngineEvent::Usage(usage));
                 }
                 if is_error {
+                    // Al retomar una sesión que ya no existe, el motivo solo llega en `errors`.
+                    let lost = v["errors"].as_array().and_then(|errors| {
+                        errors
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .find(|e| crate::limits::lost_session(e))
+                    });
                     let msg = match str_at(&v, "result") {
+                        "" if let Some(lost) = lost => format!("claude: {lost}"),
                         "" if v["errors"].as_array().is_some_and(|errors| {
                             errors
                                 .iter()
@@ -1277,6 +1285,27 @@ mod tests {
                 "El motor claude devolvió un error. Revisa su configuración y vuelve a intentarlo."
                     .into()
             ))
+        );
+    }
+
+    /// Forma del `result` al retomar una sesión que la CLI ya no tiene: el motivo va en `errors`.
+    #[test]
+    fn a_lost_session_keeps_its_id_and_nothing_else() {
+        let id = "01a2a00c-1443-77c4-b83f-099aebae4de5";
+        let line = format!(
+            r#"{{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"otra","result":"","errors":["No conversation found with session ID: {id} (/ruta/privada)"]}}"#
+        );
+        let Some(EngineEvent::Error(error)) = feed(&[&line]).pop() else {
+            panic!("esperaba un error")
+        };
+        assert!(crate::limits::lost_session(&error), "{error}");
+        assert!(error.contains(id) && !error.contains("privada"), "{error}");
+        // Y los demás errores no se confunden.
+        let other = feed(&[
+            r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["fallo"]}"#,
+        ]);
+        assert!(
+            matches!(other.last(), Some(EngineEvent::Error(e)) if !crate::limits::lost_session(e))
         );
     }
 

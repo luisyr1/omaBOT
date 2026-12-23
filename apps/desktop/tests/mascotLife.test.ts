@@ -54,26 +54,25 @@ function reduce(on: boolean) {
   media.dispatchEvent(new Event('change'));
 }
 
-function mount() {
+function mount(quiet = false) {
   const svg = Object.assign(new Target(), {
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 40, height: 40 }),
   });
-  const seen = { gaze: [0, 0], pressed: false, steps: 0 };
-  const dispose = bringToLife({
+  const seen = { gaze: [0, 0], pressed: false, steps: 0, hover: false, drag: undefined as number[] | undefined, settled: false };
+  const life = bringToLife({
     svg: svg as never,
-    root: {
-      getAnimations: () => {
-        seen.steps++;
-        return [];
-      },
-    },
-    offset: 0,
+    body: { step: () => void seen.steps++ },
     follow: true,
+    touch: true,
+    quiet,
+    settled: () => seen.settled,
     onGaze: (x, y) => (seen.gaze = [x, y]),
     onPress: (on) => (seen.pressed = on),
+    onHover: (on) => (seen.hover = on),
+    onDrag: (offset) => (seen.drag = offset),
   });
   const show = (on: boolean) => intersect([{ target: svg, isIntersecting: on }]);
-  return { svg, seen, dispose, show };
+  return { svg, seen, life, dispose: life.stop, show };
 }
 
 test('solo escucha el puntero con mascotas visibles y la ventana activa', () => {
@@ -130,7 +129,7 @@ test('fuera de la vista o con la ventana oculta no queda ningún trabajo en marc
   };
   const idle = () => timers.size === 0 && frames.size === 0 && listening() === 0;
 
-  const five = Array.from({ length: 5 }, mount);
+  const five = Array.from({ length: 5 }, () => mount());
   const [first, second] = five;
   assert.ok(idle(), 'montadas, pero ninguna a la vista');
   assert.ok(five.every((m) => m.seen.steps === 0));
@@ -241,4 +240,49 @@ test('montada con movimiento reducido, no escucha nada', () => {
   assert.equal(listening(), 0);
   m.dispose();
   reduce(false);
+});
+
+test('cogerla escucha solo mientras dura y nunca cancela ni captura el puntero', () => {
+  const m = mount();
+  m.show(true);
+  const base = listening();
+  const down = Object.assign(new Event('pointerdown', { cancelable: true, bubbles: true }), { button: 0, clientX: 20, clientY: 20 });
+  m.svg.dispatchEvent(down);
+  assert.equal(down.defaultPrevented, false);
+  assert.equal(listening(), base + 1);
+  move(22, 20);
+  assert.equal(m.seen.drag, undefined, 'un temblor al pulsar no es cogerla');
+  move(60, 20);
+  assert.ok(m.seen.drag && m.seen.drag[0] > 0);
+  // El navegador se queda el gesto para desplazar (táctil): la suelta.
+  win.dispatchEvent(new Event('pointercancel'));
+  assert.equal(m.seen.drag, undefined);
+  assert.equal(listening(), base);
+  // Con otro botón no pasa nada.
+  m.svg.dispatchEvent(Object.assign(new Event('pointerdown'), { button: 2 }));
+  assert.equal(listening(), base);
+  m.dispose();
+  assert.equal(win.listeners.pointerup ?? 0, 0);
+});
+
+test('una quieta no tiene reloj hasta que se la toca, y lo suelta al asentarse', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const m = mount(true);
+  m.seen.settled = true;
+  m.show(true);
+  t.mock.timers.tick(500);
+  assert.equal(m.seen.steps, 0);
+  assert.equal(listening(), 0);
+  m.seen.settled = false;
+  m.svg.dispatchEvent(new Event('pointerenter'));
+  t.mock.timers.tick(500);
+  assert.ok(m.seen.hover && m.seen.steps > 5);
+  m.svg.dispatchEvent(new Event('pointerleave'));
+  m.seen.settled = true;
+  t.mock.timers.tick(100);
+  const stopped = m.seen.steps;
+  t.mock.timers.tick(1000);
+  assert.equal(m.seen.steps, stopped);
+  assert.equal(listening(), 0);
+  m.dispose();
 });

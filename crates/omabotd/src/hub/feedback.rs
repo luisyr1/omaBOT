@@ -765,7 +765,9 @@ impl Hub {
                 sha = short(&pr.head_sha),
                 data = fence(&checks_data(failed)),
             );
-            if let Err(e) = self.notify_bot(&front, text) {
+            let scope = self.notice_scope(front.id, task.id);
+            let origin = omabot_proto::TurnOrigin::System;
+            if let Err(e) = self.post_task_notice(&front, text, false, origin, None, scope) {
                 tracing::warn!(bot = %front.id, "no se pudo avisar al Coordinador: {e}");
             }
         }
@@ -774,7 +776,9 @@ impl Hub {
              rondas. No sigas con ella: el Coordinador decide.",
             task.title, task.id, pr.number
         );
-        if let Err(e) = self.notify_bot_with(dev, text, false) {
+        let scope = self.notice_scope(dev.id, task.id);
+        let origin = omabot_proto::TurnOrigin::System;
+        if let Err(e) = self.post_task_notice(dev, text, false, origin, None, scope) {
             tracing::warn!(bot = %dev.id, "no se pudo avisar al bot: {e}");
         }
     }

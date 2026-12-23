@@ -37,7 +37,7 @@ struct Login {
     password: SecretString,
 }
 
-fn site_key(site: &str) -> Result<String, Failure> {
+pub(crate) fn site_key(site: &str) -> Result<String, Failure> {
     let site = site.trim().to_ascii_lowercase();
     if site.len() > 253
         || !site.contains('.')

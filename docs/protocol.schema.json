@@ -664,6 +664,42 @@
       },
       "type": "object"
     },
+    "BackupStatus": {
+      "description": "Cómo va la copia diaria de la base (#1650).",
+      "properties": {
+        "count": {
+          "description": "Copias diarias y semanales guardadas, y lo que ocupan.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "error": {
+          "description": "Por qué falló el último intento.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_at_ms": {
+          "description": "Cuándo se hizo la última copia comprobada.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "total_bytes": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "count",
+        "total_bytes"
+      ],
+      "type": "object"
+    },
     "Bot": {
       "description": "Identidad persistente de un bot.",
       "properties": {
@@ -773,6 +809,164 @@
         "id",
         "mascot_seed",
         "name"
+      ],
+      "type": "object"
+    },
+    "BotDraft": {
+      "description": "Lo que se propone. El daemon ha validado cada id contra lo que hay en este equipo.",
+      "properties": {
+        "engine": {
+          "description": "`default` o un motor disponible.",
+          "type": "string"
+        },
+        "instructions": {
+          "type": "string"
+        },
+        "mascot": {
+          "$ref": "#/definitions/MascotLook"
+        },
+        "name": {
+          "type": "string"
+        },
+        "permissions": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/BotDraftPermission"
+          },
+          "type": "array"
+        },
+        "skills": {
+          "default": [],
+          "description": "Skills de la biblioteca.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "soul": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "engine",
+        "instructions",
+        "mascot",
+        "name",
+        "soul"
+      ],
+      "type": "object"
+    },
+    "BotDraftFailure": {
+      "description": "Por qué no hay propuesta.",
+      "oneOf": [
+        {
+          "enum": [
+            "quota",
+            "timeout",
+            "cancelled",
+            "failed"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "La persona no ha elegido modelo auxiliar.",
+          "enum": [
+            "no_engine"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "El elegido ya no es el que vio la persona antes de pedirlo.",
+          "enum": [
+            "engine_changed"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "No está listo o no garantiza un turno sin herramientas.",
+          "enum": [
+            "engine_unavailable"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Contestó algo que no sigue el formato pedido.",
+          "enum": [
+            "malformed"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "BotDraftOutcome": {
+      "oneOf": [
+        {
+          "properties": {
+            "discarded": {
+              "default": 0,
+              "description": "Motores, skills y permisos que el modelo se inventó y se han descartado.",
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "draft": {
+              "$ref": "#/definitions/BotDraft"
+            },
+            "kind": {
+              "enum": [
+                "ready"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "draft",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "detail": {
+              "description": "Explicación en texto plano, ya redactada.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "enum": [
+                "failed"
+              ],
+              "type": "string"
+            },
+            "reason": {
+              "$ref": "#/definitions/BotDraftFailure"
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "BotDraftPermission": {
+      "description": "Permiso que haría falta. Nunca viene concedido: la app lo enseña sin marcar.",
+      "properties": {
+        "capability": {
+          "description": "Capacidad de `TOOL_CAPABILITIES` o `plugin:<id>` de un complemento que existe.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Para qué, en una frase de texto plano.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "capability",
+        "reason"
       ],
       "type": "object"
     },
@@ -2166,6 +2360,175 @@
       ],
       "type": "object"
     },
+    "ContactClass": {
+      "enum": [
+        "unique",
+        "exact_duplicate",
+        "uncertain_match"
+      ],
+      "type": "string"
+    },
+    "ContactsCsvMissingColumn": {
+      "properties": {
+        "column": {
+          "type": "string"
+        },
+        "effect": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "column",
+        "effect"
+      ],
+      "type": "object"
+    },
+    "ContactsCsvPossibleMatch": {
+      "properties": {
+        "first_row": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "second_row": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "first_row",
+        "second_row"
+      ],
+      "type": "object"
+    },
+    "ContactsCsvReview": {
+      "description": "Revisión de un CSV para la app (#916): lo de [`report_from_csv`] con los textos ya puestos y el CSV de [`export_eligible_csv`]. Solo números de fila y textos fijos, salvo `eligible_csv`, que vuelve a quien envió el archivo.",
+      "properties": {
+        "eligible_contacts": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "eligible_csv": {
+          "description": "Los aptos en CSV, como [`export_eligible_csv`].",
+          "type": "string"
+        },
+        "exact_duplicates": {
+          "description": "Filas que repiten otra anterior.",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "excluded_rows": {
+          "description": "Filas que no son aptas.",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "missing_columns": {
+          "items": {
+            "$ref": "#/definitions/ContactsCsvMissingColumn"
+          },
+          "type": "array"
+        },
+        "possible_matches": {
+          "description": "Parejas de filas que podrían ser la misma persona. Solo es un aviso.",
+          "items": {
+            "$ref": "#/definitions/ContactsCsvPossibleMatch"
+          },
+          "type": "array"
+        },
+        "possible_matches_truncated": {
+          "type": "boolean"
+        },
+        "ranking": {
+          "description": "Regla de orden de los aptos ([`RankingRule::explanation`]).",
+          "type": "string"
+        },
+        "rows": {
+          "items": {
+            "$ref": "#/definitions/ContactsCsvReviewRow"
+          },
+          "type": "array"
+        },
+        "uncertain_rows": {
+          "description": "Filas con el mismo correo que otra y datos distintos.",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "unique_contacts": {
+          "description": "Contactos distintos con correo válido.",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "eligible_contacts",
+        "eligible_csv",
+        "exact_duplicates",
+        "excluded_rows",
+        "missing_columns",
+        "possible_matches",
+        "possible_matches_truncated",
+        "ranking",
+        "rows",
+        "uncertain_rows",
+        "unique_contacts"
+      ],
+      "type": "object"
+    },
+    "ContactsCsvReviewRow": {
+      "properties": {
+        "class": {
+          "$ref": "#/definitions/ContactClass"
+        },
+        "class_label": {
+          "type": "string"
+        },
+        "eligible": {
+          "type": "boolean"
+        },
+        "exclusion_cause": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ExclusionCause"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "position": {
+          "description": "Puesto entre los aptos (desde 1).",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "row": {
+          "description": "Fila del CSV; la cabecera es la 1.",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "class",
+        "class_label",
+        "eligible",
+        "reason",
+        "row"
+      ],
+      "type": "object"
+    },
     "DailyApprovalStats": {
       "description": "Aprobaciones registradas durante un día local.",
       "properties": {
@@ -2591,6 +2954,17 @@
     "DiskStatus": {
       "description": "Estado del disco ([`crate::Reply::Disk`]).",
       "properties": {
+        "backup": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/BackupStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Copia diaria de la base. Falta si está apagada o si el daemon es anterior."
+        },
         "breakdown": {
           "description": "De mayor a menor. Vacío si no se ha pedido y no queda poco disco.",
           "items": {
@@ -3221,6 +3595,10 @@
             "string",
             "null"
           ]
+        },
+        "checking": {
+          "description": "Está instalado, pero tarda en contestar: se sigue comprobando en segundo plano y `status` aún puede cambiar. Falta en daemons anteriores.",
+          "type": "boolean"
         },
         "default_base_url": {
           "description": "URL base que se usa si no se configura ninguna.",
@@ -4740,6 +5118,17 @@
         "kind"
       ],
       "type": "object"
+    },
+    "ExclusionCause": {
+      "enum": [
+        "invalid_email",
+        "unsubscribe_conflict",
+        "unsubscribed",
+        "permission_unknown",
+        "permission_denied",
+        "unsubscribe_unknown"
+      ],
+      "type": "string"
     },
     "ExternalAgent": {
       "additionalProperties": false,
@@ -6761,6 +7150,17 @@
             "null"
           ]
         },
+        "replies_to": {
+          "description": "Mensajes que contesta esta respuesta (puede incluir el mensaje de `in_reply_to`).",
+          "items": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "text": {
           "type": "string"
         }
@@ -6773,6 +7173,58 @@
         "text"
       ],
       "type": "object"
+    },
+    "MetricValue": {
+      "description": "Celda numérica de una métrica: la ausencia de dato se conserva aparte del cero.",
+      "oneOf": [
+        {
+          "properties": {
+            "estado": {
+              "enum": [
+                "value"
+              ],
+              "type": "string"
+            },
+            "valor": {
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "estado",
+            "valor"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "estado": {
+              "enum": [
+                "no_base"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "estado"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "estado": {
+              "enum": [
+                "missing"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "estado"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "MinutesEntryInput": {
       "description": "Compromiso revisado de un acta de texto, con cita a líneas de la fuente.",
@@ -7010,6 +7462,30 @@
       ],
       "type": "object"
     },
+    "PackRemovalFailure": {
+      "description": "Recurso elegible que no se pudo retirar durante una confirmación parcial.",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "reference": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "name",
+        "reason",
+        "reference"
+      ],
+      "type": "object"
+    },
     "PackRemovalPreviewItem": {
       "description": "Un recurso registrado que se evaluó para la vista previa de retirada de un paquete.",
       "properties": {
@@ -7073,6 +7549,20 @@
           "type": "string"
         },
         {
+          "description": "Tiene mensajes o entregas que deben conservarse.",
+          "enum": [
+            "has_deliveries"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Es el bot principal; retirarlo requiere designar un sustituto.",
+          "enum": [
+            "protected"
+          ],
+          "type": "string"
+        },
+        {
           "description": "Motivo de un daemon más nuevo: el cliente enseña `retention_reason`.",
           "enum": [
             "other"
@@ -7080,6 +7570,49 @@
           "type": "string"
         }
       ]
+    },
+    "PeriodMetrics": {
+      "properties": {
+        "clicks": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "ctr": {
+          "$ref": "#/definitions/MetricValue"
+        },
+        "duplicate_rows": {
+          "items": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "impressions": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "sources": {
+          "items": {
+            "$ref": "#/definitions/SourceRows"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "ctr",
+        "duplicate_rows",
+        "sources"
+      ],
+      "type": "object"
     },
     "PermissionMode": {
       "description": "Modo #448 de los permisos sin regla. Sin ajuste, se aplica Automático.",
@@ -7561,6 +8094,36 @@
           "type": "string"
         }
       ]
+    },
+    "QueryCompetition": {
+      "properties": {
+        "country": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "device": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pages": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "query": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "pages",
+        "query"
+      ],
+      "type": "object"
     },
     "Question": {
       "properties": {
@@ -8967,6 +9530,9 @@
             "pack": {
               "type": "string"
             },
+            "preview_id": {
+              "type": "string"
+            },
             "type": {
               "enum": [
                 "pack_removal_preview"
@@ -8977,6 +9543,39 @@
           "required": [
             "items",
             "pack",
+            "preview_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Recursos que se retiraron realmente; los conservados no se incluyen.",
+          "properties": {
+            "failed": {
+              "items": {
+                "$ref": "#/definitions/PackRemovalFailure"
+              },
+              "type": "array"
+            },
+            "pack": {
+              "type": "string"
+            },
+            "removed": {
+              "items": {
+                "$ref": "#/definitions/PackRemovalPreviewItem"
+              },
+              "type": "array"
+            },
+            "type": {
+              "enum": [
+                "pack_removed"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "pack",
+            "removed",
             "type"
           ],
           "type": "object"
@@ -9201,6 +9800,33 @@
             "hits",
             "took_ms",
             "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Comparación y evaluación calculadas desde `Request::SearchReportEvaluate`.",
+          "properties": {
+            "report": {
+              "$ref": "#/definitions/SearchReport"
+            },
+            "type": {
+              "enum": [
+                "search_report_evaluated"
+              ],
+              "type": "string"
+            },
+            "unevaluated_segments": {
+              "description": "Dispositivos y países que no se pudieron evaluar.",
+              "items": {
+                "$ref": "#/definitions/SearchSegment"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "report",
+            "type",
+            "unevaluated_segments"
           ],
           "type": "object"
         },
@@ -9581,6 +10207,49 @@
           "required": [
             "elapsed_ms",
             "text",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Borrador de bot, o por qué no lo hay (#1605).",
+          "properties": {
+            "outcome": {
+              "$ref": "#/definitions/BotDraftOutcome"
+            },
+            "request_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "bot_draft"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "outcome",
+            "request_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "request_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "bot_draft_cancelled"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "request_id",
             "type"
           ],
           "type": "object"
@@ -10851,6 +11520,28 @@
           "type": "object"
         },
         {
+          "description": "Dónde está el bot de cada tarea abierta ([`Request::ListTaskBots`]).",
+          "properties": {
+            "tasks": {
+              "items": {
+                "$ref": "#/definitions/TaskBot"
+              },
+              "type": "array"
+            },
+            "type": {
+              "enum": [
+                "task_bots"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "tasks",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "question": {
               "$ref": "#/definitions/Question"
@@ -11587,6 +12278,24 @@
           "required": [
             "code",
             "message",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "review": {
+              "$ref": "#/definitions/ContactsCsvReview"
+            },
+            "type": {
+              "enum": [
+                "contacts_csv_reviewed"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "review",
             "type"
           ],
           "type": "object"
@@ -13124,6 +13833,74 @@
           "type": "object"
         },
         {
+          "description": "Propone un bot a partir de una frase con el motor auxiliar general (#1605). Con `current` y `change`, ajusta ese borrador; con `current` solo, propone otro distinto. No crea nada. Responde [`Reply::BotDraft`].",
+          "properties": {
+            "change": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "current": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/BotDraft"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "expected_engine": {
+              "description": "Motor auxiliar que vio la persona antes de pedirlo: si ha cambiado, no se llama.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "phrase": {
+              "type": "string"
+            },
+            "request_id": {
+              "description": "Lo elige el cliente, para poder cancelarla.",
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "draft_bot"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "phrase",
+            "request_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Cancela una propuesta en marcha. Responde [`Reply::BotDraftCancelled`].",
+          "properties": {
+            "request_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "cancel_bot_draft"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "request_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Activa o desactiva la explicación orientativa (#554).",
           "properties": {
             "enabled": {
@@ -13740,6 +14517,29 @@
           "type": "object"
         },
         {
+          "description": "Confirma una retirada únicamente contra la vista previa que vio la persona.",
+          "properties": {
+            "pack": {
+              "type": "string"
+            },
+            "preview_id": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "remove_pack"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "pack",
+            "preview_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
           "description": "`channel` admite nombre (`general` o `#general`) o UUID. `attachments`: adjuntos ya subidos con [`Request::UploadAttachment`] y aún sin mensaje. Con adjuntos, `text` puede ir vacío.\n\nQuién responde: en un canal directo, su bot. En un canal del equipo, según su [`ReplyMode`]; en `single` (por defecto), el primer miembro mencionado con `@nombre`; sin mención, el principal si es miembro y, si no, el primer miembro. Un canal sin miembros es de todo el equipo.",
           "properties": {
             "attachments": {
@@ -14131,6 +14931,49 @@
           "required": [
             "query",
             "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Compara y evalúa dos exportaciones CSV en memoria, sin guardarlas ni enviarlas al chat.",
+          "properties": {
+            "current_csv": {
+              "type": "string"
+            },
+            "current_name": {
+              "type": "string"
+            },
+            "previous_csv": {
+              "type": "string"
+            },
+            "previous_name": {
+              "type": "string"
+            },
+            "small_sample_threshold": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "search_report_evaluate"
+              ],
+              "type": "string"
+            },
+            "volume": {
+              "format": "uint64",
+              "minimum": 0.0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "current_csv",
+            "current_name",
+            "previous_csv",
+            "previous_name",
+            "small_sample_threshold",
+            "type",
+            "volume"
           ],
           "type": "object"
         },
@@ -14607,6 +15450,21 @@
           },
           "required": [
             "task_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Dónde está ahora el bot de cada tarea abierta y desde cuándo (#1643): trabajando en ella, en otra, en cola, esperando una respuesta o parado. Responde [`Reply::TaskBots`].",
+          "properties": {
+            "type": {
+              "enum": [
+                "list_task_bots"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
             "type"
           ],
           "type": "object"
@@ -17212,6 +18070,26 @@
             "type"
           ],
           "type": "object"
+        },
+        {
+          "description": "Revisa un CSV de contactos (#916) con [`contacts_report::review_csv`]. Solo lectura: no guarda el CSV ni lo registra. → [`Reply::ContactsCsvReviewed`].",
+          "properties": {
+            "csv": {
+              "description": "Su `Debug` solo muestra el tamaño.",
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "review_contacts_csv"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "csv",
+            "type"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -18180,6 +19058,46 @@
         }
       ]
     },
+    "SearchComparison": {
+      "properties": {
+        "clicks_change_relative": {
+          "$ref": "#/definitions/MetricValue"
+        },
+        "clicks_decline": {
+          "type": "boolean"
+        },
+        "ctr_change_points": {
+          "$ref": "#/definitions/MetricValue",
+          "description": "CTR actual menos anterior, expresado en puntos porcentuales."
+        },
+        "current": {
+          "$ref": "#/definitions/PeriodMetrics"
+        },
+        "high_volume_low_ctr": {
+          "type": "boolean"
+        },
+        "key": {
+          "$ref": "#/definitions/SearchKey"
+        },
+        "previous": {
+          "$ref": "#/definitions/PeriodMetrics"
+        },
+        "small_sample": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "clicks_change_relative",
+        "clicks_decline",
+        "ctr_change_points",
+        "current",
+        "high_volume_low_ctr",
+        "key",
+        "previous",
+        "small_sample"
+      ],
+      "type": "object"
+    },
     "SearchHit": {
       "description": "Un resultado. Según `kind` lleva las referencias para saltar a él: un mensaje, su canal y su autor; una entrada de memoria, su bot y su id; una tarea o una rutina, su id (y su bot); una skill, su nombre.",
       "properties": {
@@ -18294,6 +19212,68 @@
         }
       ]
     },
+    "SearchKey": {
+      "properties": {
+        "country": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "device": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "page": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "query": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SearchReport": {
+      "properties": {
+        "comparisons": {
+          "items": {
+            "$ref": "#/definitions/SearchComparison"
+          },
+          "type": "array"
+        },
+        "competition_available": {
+          "default": false,
+          "type": "boolean"
+        },
+        "possible_internal_competition": {
+          "items": {
+            "$ref": "#/definitions/QueryCompetition"
+          },
+          "type": "array"
+        },
+        "total_comparisons": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "comparisons",
+        "possible_internal_competition",
+        "total_comparisons"
+      ],
+      "type": "object"
+    },
     "SearchScope": {
       "description": "Dónde buscar.",
       "oneOf": [
@@ -18340,6 +19320,23 @@
           "type": "string"
         }
       ]
+    },
+    "SearchSegment": {
+      "properties": {
+        "country": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "device": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
     },
     "SecretAsk": {
       "description": "Lo que pide un bot con `secret_request`: va en la pregunta ([`crate::Question::secret`]). Nunca lleva el valor.",
@@ -19108,6 +20105,26 @@
       ],
       "type": "string"
     },
+    "SourceRows": {
+      "properties": {
+        "rows": {
+          "items": {
+            "format": "uint",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "rows",
+        "source"
+      ],
+      "type": "object"
+    },
     "StopSummary": {
       "description": "Lo que se ha parado (#358, [`crate::Reply::Stopped`]).",
       "properties": {
@@ -19462,6 +20479,105 @@
         "updated_at_ms"
       ],
       "type": "object"
+    },
+    "TaskBot": {
+      "description": "El bot de una tarea abierta: en qué carpeta y tarea está, y desde cuándo.",
+      "properties": {
+        "bot_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "folder": {
+          "description": "Carpeta en la que está: la del turno en marcha o, sin él, la de la tarea.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "other_task_id": {
+          "description": "Con `elsewhere`, la tarea en la que está. Falta si no es de ninguna.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "place": {
+          "$ref": "#/definitions/TaskBotPlace"
+        },
+        "since_ms": {
+          "description": "Desde cuándo está así, si se sabe.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "task_id": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "bot_id",
+        "place",
+        "task_id"
+      ],
+      "type": "object"
+    },
+    "TaskBotPlace": {
+      "description": "Qué hace ahora el bot de una tarea, visto desde ella.",
+      "oneOf": [
+        {
+          "description": "Tiene un turno en marcha en esta tarea.",
+          "enum": [
+            "here"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "En marcha en esta tarea, pero espera una respuesta.",
+          "enum": [
+            "asking"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Su próximo turno en esta tarea está en cola.",
+          "enum": [
+            "queued"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Tiene un turno en marcha fuera de esta tarea.",
+          "enum": [
+            "elsewhere"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Le toca a él y no hay nada en marcha: acabó su turno sin entregar ni preguntar.",
+          "enum": [
+            "stopped"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Sin turno en marcha, y lo siguiente no depende de él (o aún no ha empezado).",
+          "enum": [
+            "idle"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Un sitio que este cliente no conoce.",
+          "enum": [
+            "other"
+          ],
+          "type": "string"
+        }
+      ]
     },
     "TaskDiff": {
       "description": "El diff de una tarea (`task_diff`).",

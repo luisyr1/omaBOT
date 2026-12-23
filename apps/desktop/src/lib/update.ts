@@ -4,6 +4,8 @@ import { get, writable } from 'svelte/store';
 export interface UpdateOffer {
   status: 'available';
   can_install: boolean;
+  /** Por qué esta instalación no se puede actualizar así. Una CLI anterior no lo manda. */
+  blocked?: 'no_service' | 'incomplete_service';
   origin: { channel: string; url: string; branch: string };
   installed: { version: string; sha: string };
   candidate: { version: string; sha: string };

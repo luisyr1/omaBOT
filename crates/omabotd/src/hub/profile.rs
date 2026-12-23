@@ -16,7 +16,6 @@ use omabot_proto::{
     Bot, ErrorCode, Event, IdentityFile, MAX_PENDING_PROFILE_PROPOSALS, MAX_PROFILE_PROPOSAL_CHARS,
     MAX_PROFILE_REASON_CHARS, ProfileProposal, ProfileProposalId, ProfileProposalState, now_ms,
 };
-use uuid::Uuid;
 
 use super::{Failure, Hub, bad, identity_failure, lock, not_found};
 use crate::identity;
@@ -53,7 +52,7 @@ impl Hub {
             )));
         }
         let proposal = ProfileProposal {
-            id: Uuid::now_v7(),
+            id: omabot_store::new_id(),
             bot_id: bot.id,
             text,
             reason,
@@ -170,6 +169,7 @@ fn clean(text: &str, max: usize, what: &str) -> Result<String, Failure> {
 mod tests {
     use super::*;
     use omabot_proto::{CAP_MEMORY, MAX_USER_BYTES, Reply, Request};
+    use uuid::Uuid;
 
     #[tokio::test]
     async fn propose_list_accept_edit_and_reject() {

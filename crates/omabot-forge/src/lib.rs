@@ -150,6 +150,13 @@ pub trait Forge: Send + Sync {
 
     /// Consulta la posibilidad de fusión y el estado de CI del commit de cabecera.
     async fn get_pull_request(&self, repo: &RepoRef, number: u64) -> Result<PullRequest>;
+    /// Parche unificado publicado en la forja. El PR puede cambiar durante la lectura.
+    async fn pull_request_diff(&self, _repo: &RepoRef, _number: u64) -> Result<String> {
+        Err(ForgeError::Api {
+            status: 501,
+            message: "esta forja no ofrece el diff del PR".into(),
+        })
+    }
     async fn list_pull_requests(
         &self,
         repo: &RepoRef,

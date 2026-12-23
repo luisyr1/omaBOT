@@ -106,6 +106,7 @@ del crate `sandbox` de Grok Build ni dependencias de terceros.
 | 2026-12 | Grok Bot, CopilotKit OpenBot e IronClaw | Bóveda de logins (#208) | Solo inspiración funcional para referencias, inyección en destino y detección de fugas. No se ha copiado código, texto ni recursos. |
 | 2026-12 | Hermes Agent (MIT), API compatible con OpenAI | `crates/omabotd/src/hub/openai_api.rs` | Solo la idea de exponer los bots a clientes compatibles (#226). No se ha copiado código ni texto. |
 | 2026-12 | Páginas de Rakazo (R91) y artefactos de CopilotKit OpenBot (#213) | `crates/omabotd/src/tools/pages.rs`, `apps/desktop/src/lib/ChannelPages.svelte` | Solo la idea de un documento de bot separado del chat. No se ha copiado código, texto ni recursos. |
+| 2026-12 | Crear un bot con una frase (#1605): OpenBot (openbot.run) | `crates/omabotd/src/hub/bot_draft.rs` y `apps/desktop/src/lib/BotFromPhrase.svelte` | Solo la idea de describir el bot en una frase y revisarlo antes de crearlo. No se ha copiado código, texto, diseño ni recursos. |
 
 ## Cómo adaptar código Apache-2.0 de terceros
 

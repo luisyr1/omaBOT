@@ -7,6 +7,7 @@ import {
   SHORTCUTS,
   fuzzyScore,
   globalKey,
+  matchesLiterally,
   rank,
   wantsFullText,
   type PaletteItem,
@@ -65,6 +66,19 @@ test('rank agrupa por sección, ordena y respeta el máximo por sección', () =>
   // El empujón (no leídos) sube a un bot sin consulta.
   const boosted = [item('x', 'bots', 'Alfa'), item('y', 'bots', 'Beta', { boost: 50 })];
   assert.deepEqual(rank(boosted, '').map((i) => i.id), ['y', 'x']);
+});
+
+test('las letras sueltas de las palabras clave no encuentran una acción', () => {
+  const stop = item('stop', 'actions', 'Parar todo', {
+    keywords: 'cancelar detener stop all todos turnos pausa',
+    hint: 'Para todos los turnos en marcha y pausa lo programado; lo tuyo en cola se queda',
+  });
+  assert.deepEqual(rank([stop], 'piñones'), []);
+  for (const query of ['par', 'parar', 'Parar todo', 'detener', 'pausa', 'partod']) {
+    assert.deepEqual(rank([stop], query), [stop], query);
+  }
+  assert.equal(matchesLiterally('detener', stop), true);
+  assert.equal(matchesLiterally('partod', stop), false);
 });
 
 test('cuándo se busca también en las conversaciones', () => {

@@ -1,10 +1,15 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import RoutineEditor from './RoutineEditor.svelte';
   import { api, onDaemonEvent } from './api';
-  import { describeSchedule, isRoutineVersionConflict, listNotice, routineDate, routineState, routineStatus, selectionNotice } from './routine-editor';
+  import { describeSchedule, isRoutineVersionConflict, listNotice, nextRunText, routineDate, routineState, routineStatus, selectionNotice } from './routine-editor';
   import { createRoutineController, routineControllerState } from './routine-controller';
+  import { lookFor } from './look';
+  import Mascot from './Mascot.svelte';
   import { store } from './store.svelte';
+  import { flipList } from './work-motion';
+  import { untilText } from './usage';
+  import './work-views.css';
   import type { Routine, RoutineRun } from './types';
 
   let { botId, routineId }: { botId?: string; routineId?: string } = $props();
@@ -79,6 +84,18 @@
     return () => { active = false; };
   });
 
+  // Lo que falta para la próxima ejecución se pone al día cada medio minuto, sin mover nada.
+  let now = $state(Date.now());
+  $effect(() => {
+    const timer = setInterval(() => (now = Date.now()), 30_000);
+    return () => clearInterval(timer);
+  });
+  let listEl = $state<HTMLElement | null>(null);
+  const flip = flipList(() => listEl, { item: '.routine', key: (el) => el.dataset.routine });
+  $effect.pre(() => { void visible; untrack(flip.before); });
+  $effect(() => { void visible; untrack(flip.after); });
+  const runTone = (status?: string) => status === 'ok' || status === 'silent' ? 'ok' : status === 'failed' || status === 'interrupted' ? 'bad' : status === 'running' ? 'on' : 'off';
+
   function rememberFocus() { returnTo = document.activeElement as HTMLElement | null; }
   async function restoreFocus() {
     await tick();
@@ -148,11 +165,11 @@
   }
 </script>
 
-<main class="routines">
+<main class="routines wv">
   <header>
     <div><h1 bind:this={title} tabindex="-1">Rutinas</h1><p>Tareas que el equipo hace por su cuenta.</p></div>
     {#if !editor && !confirmation}
-      <button class="btn" type="button" disabled={!store.connected || !store.bots.length || pending} onclick={() => edit()}>Nueva rutina</button>
+      <button class="btn primary" type="button" disabled={!store.connected || !store.bots.length || pending} onclick={() => edit()}>Nueva rutina</button>
     {/if}
   </header>
   {#if !store.connected}<p role="status">Sin conexión con el servicio de omaBOT.</p>{/if}
@@ -168,12 +185,12 @@
     <RoutineEditor bots={store.bots} bind:draft={editor.draft} routine={editor.routine}
       currentRoutine={conflictRoutine} {versionConflict} connected={store.connected} current={routineState(editor, list)} {save} cancel={closeEditor} />
   {:else if confirmation}
-    <section class="card" aria-labelledby="routine-confirm-title">
+    <section class="card confirm appear" aria-labelledby="routine-confirm-title">
       <h2 tabindex="-1" use:focus id="routine-confirm-title">{confirmation.action === 'delete' ? 'Borrar rutina' : 'Ejecutar ahora'}</h2>
       {#if confirmationBlocked}<p role={confirmationBlocked.role}>{confirmationBlocked.text}</p>
       {:else}
         <p>{confirmation.routine.name} · {confirmation.action === 'delete' ? 'Se borrará también su historial de ejecuciones.' : 'Se lanzará sin precomprobación, sin cambiar el horario.'}</p>
-        <button class="btn" type="button" disabled={pending || !store.connected} onclick={perform}>{confirmation.action === 'delete' ? 'Confirmar borrado' : 'Confirmar ejecución'}</button>
+        <button class="btn {confirmation.action === 'delete' ? 'danger' : 'primary'}" type="button" disabled={pending || !store.connected} onclick={perform}>{confirmation.action === 'delete' ? 'Confirmar borrado' : 'Confirmar ejecución'}</button>
       {/if}
       {#if error}<p role="alert">{error}</p>{/if}
       {#if versionConflict && conflictRoutine}
@@ -191,43 +208,65 @@
       {#each store.bots as bot (bot.id)}<option value={bot.id}>{bot.name}</option>{/each}
     </select></label>
     {#if store.connected && !canToggle}<p>Este servicio de omaBOT no permite cambiar el estado con el interruptor.</p>{/if}
-    {#if visible && !visible.length}<p>No hay rutinas para mostrar.</p>{/if}
+    {#if store.connected && rows === null && !list.error}
+      <div class="skeleton" aria-hidden="true"><span></span><span></span><span></span></div>
+    {/if}
+    {#if visible && !visible.length}
+      <div class="calm">
+        <Mascot {...lookFor(store.botById(filter) ?? store.front)} state="idle" size={96} pad={10} />
+        <strong>No hay rutinas para mostrar.</strong>
+        <p>Una rutina es un encargo que se repite solo: un resumen cada mañana, una revisión cada lunes…</p>
+      </div>
+    {/if}
     {#if visible?.length}
-      <ul class="routine-list">
+      <ul class="routine-list" bind:this={listEl}>
         {#each visible as routine (routine.id)}
-          <li class="card">
-            <h2>{routine.name}</h2>
-            <p>{store.botById(routine.bot_id)?.name ?? 'Bot no disponible'} · {describeSchedule(routine)}</p>
+          {@const bot = store.botById(routine.bot_id)}
+          {@const busy = pending || reconcilingIds.includes(routine.id)}
+          <li class="card routine" class:off={!routine.enabled} class:open={historyId === routine.id} data-routine={routine.id}>
+            <div class="what">
+              <span class="face" aria-hidden="true">{#if bot}<Mascot {...lookFor(bot)} state={routine.enabled ? 'idle' : 'sleeping'} size={36} pad={1} still />{/if}</span>
+              <div>
+                <h2>{routine.name}</h2>
+                <p class="when">{describeSchedule(routine)} · {bot?.name ?? 'Bot no disponible'}</p>
+              </div>
+              {#if canToggle}
+                <button class="switch" type="button" role="switch" aria-label={`Activación de ${routine.name}`}
+                  aria-checked={routine.enabled} disabled={busy} onclick={() => toggle(routine)}>
+                  <span class="state">{routine.enabled ? 'Activa' : 'Inactiva'}</span>
+                </button>
+              {:else}<span class="state">{routine.enabled ? 'Activa' : 'Inactiva'}</span>{/if}
+            </div>
             <dl>
-              <div><dt>Estado</dt><dd>{routine.enabled ? 'Activa' : 'Inactiva'}</dd></div>
-              <div><dt>Próxima ejecución</dt><dd>{routine.next_run_ms != null ? routineDate(routine.next_run_ms) : 'Sin fecha programada'}</dd></div>
-              <div><dt>Último resultado</dt><dd>{routineStatus(routine.last_status)}{routine.last_run_ms != null ? ` · ${routineDate(routine.last_run_ms)}` : ''}</dd></div>
+              <div class="next"><dt>Próxima ejecución</dt>
+                <dd>{#if routine.next_run_ms != null}<time title={routineDate(routine.next_run_ms)}>{nextRunText(routine.next_run_ms, now)}</time>
+                  {#if routine.next_run_ms > now}<small>{untilText(routine.next_run_ms, now)}</small>{/if}
+                {:else}Sin fecha programada{/if}</dd></div>
+              <div><dt>Último resultado</dt><dd><span class="dot {runTone(routine.last_status)}" aria-hidden="true"></span>{routineStatus(routine.last_status)}{#if routine.last_run_ms != null}<small>{routineDate(routine.last_run_ms)}</small>{/if}</dd></div>
             </dl>
             <div class="actions">
-              <button class="btn" type="button" aria-label={`Editar ${routine.name}`} onclick={() => edit(routine)} disabled={pending || reconcilingIds.includes(routine.id)}>Editar</button>
-              {#if canToggle}<button class="btn" type="button" role="switch" aria-label={`Activación de ${routine.name}`}
-                aria-checked={routine.enabled} disabled={pending || reconcilingIds.includes(routine.id)} onclick={() => toggle(routine)}>{routine.enabled ? 'Desactivar' : 'Activar'}</button>{/if}
-              <button class="btn" type="button" aria-label={`Ejecutar ahora ${routine.name}`} disabled={pending || reconcilingIds.includes(routine.id)} onclick={() => ask(routine, 'run')}>Ejecutar ahora</button>
-              <button class="btn" type="button" aria-label={`Borrar ${routine.name}`} disabled={pending || reconcilingIds.includes(routine.id)} onclick={() => ask(routine, 'delete')}>Borrar</button>
-              <button class="btn" type="button" aria-label={`Historial de ${routine.name}`} onclick={() => showHistory(routine.id)}>Historial</button>
+              <button class="btn quiet" type="button" aria-label={`Ejecutar ahora ${routine.name}`} disabled={busy} onclick={() => ask(routine, 'run')}>Ejecutar ahora</button>
+              <button class="btn quiet" type="button" aria-label={`Historial de ${routine.name}`} onclick={() => showHistory(routine.id)}>Historial</button>
+              <button class="btn quiet" type="button" aria-label={`Editar ${routine.name}`} onclick={() => edit(routine)} disabled={busy}>Editar</button>
+              <button class="btn quiet" type="button" aria-label={`Borrar ${routine.name}`} disabled={busy} onclick={() => ask(routine, 'delete')}>Borrar</button>
             </div>
           </li>
         {/each}
       </ul>
     {/if}
     {#if history}
-      <section class="card" aria-labelledby="routine-history-title">
+      <section class="card history appear" aria-labelledby="routine-history-title">
         <h2 bind:this={historyTitle} id="routine-history-title" tabindex="-1">Historial de {history.name}</h2>
-        <button class="btn" type="button" onclick={() => store.openTasks({ botId: history.bot_id })}>Abrir línea de tiempo del bot</button>
+        <button class="btn quiet" type="button" onclick={() => store.openTasks({ botId: history.bot_id })}>Abrir línea de tiempo del bot</button>
         {#if historyError}<p role="alert">{historyError}</p>
           <button class="btn" type="button" onclick={retryHistory}>Reintentar</button>
         {:else if !store.connected}<p role="status">Sin conexión; el historial no está disponible.</p>
         {:else if historyLoading || runs === null}<p role="status">Cargando ejecuciones…</p>
         {:else if !runs.length}<p>Todavía no hay ejecuciones.</p>
         {:else}
-          <ol>
+          <ol class="runs">
             {#each runs as run (run.id)}
-              <li><strong>{routineStatus(run.status)}</strong> · {routineDate(run.started_at_ms)}
+              <li><span class="dot {runTone(run.status)}" aria-hidden="true"></span><strong>{routineStatus(run.status)}</strong> <span class="at">{routineDate(run.started_at_ms)}</span>
                 {#if run.note}<p>{run.note}</p>{/if}
                 {#if run.report}<p class="report">{run.report}</p>{/if}
               </li>
@@ -244,21 +283,56 @@
 </script>
 
 <style>
-  .routines { min-width: 0; overflow: auto; padding: clamp(.75rem, 3vw, 2rem); }
-  .routines > * { max-width: 60rem; margin-inline: auto; }
-  header, .actions, dl { display: flex; flex-wrap: wrap; align-items: start; gap: .75rem; }
-  header { justify-content: space-between; margin-bottom: 1.25rem; }
-  h1, h2, p { margin: 0 0 .4rem; overflow-wrap: anywhere; }
-  h2 { font-size: 1.15rem; }
-  p, dt { color: var(--muted); }
-  .filter { display: flex; align-items: baseline; flex-wrap: wrap; gap: .5rem; }
-  select { font: inherit; max-width: 100%; color: var(--text-strong); background: var(--bg-dark); border: 1px solid var(--line); padding: .5rem; border-radius: 6px; }
-  .routine-list { display: grid; gap: .8rem; list-style: none; padding: 0; }
-  .card { padding: 1rem; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
-  dd { margin: 0; color: var(--text-strong); }
-  ol { padding-inline-start: 1.25rem; overflow-wrap: anywhere; }
-  ol li { margin-block: .75rem; }
-  .report { white-space: pre-wrap; }
-  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-  :is(button, select):focus-visible { outline: 2px solid var(--text-strong); outline-offset: 2px; }
+  .routines { min-width: 0; overflow: auto; padding: 34px clamp(.75rem, 3vw, 2rem) 48px; font-weight: 500; }
+  .routines > :global(*) { max-width: 780px; margin-inline: auto; }
+  header, .actions, dl { display: flex; flex-wrap: wrap; align-items: flex-start; }
+  header { justify-content: space-between; gap: 12px; margin-bottom: 24px; }
+  h1, h2, p { margin: 0; overflow-wrap: anywhere; }
+  h1 { font-size: 28px; font-weight: 800; letter-spacing: -.01em; color: var(--text-strong); }
+  h2 { font-size: 16.5px; font-weight: 700; color: var(--text-strong); }
+  p, dt, small, .at { color: var(--muted); }
+  header p { margin-top: 4px; font-size: 14px; }
+  .routines > p { margin-bottom: 14px; }
+  .routines > p[role='alert'], .confirm p[role='alert'] { padding: 10px 14px; border-radius: var(--r-2); background: var(--error-wash); color: var(--text-strong); }
+  .filter { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; font-size: 13.5px; color: var(--muted); }
+  select { max-width: 100%; }
+  .routine-list { display: grid; gap: 10px; list-style: none; padding: 0; }
+  .card { min-width: 0; padding: 16px 18px; border: 0; border-radius: var(--r-3); background: var(--surface); box-shadow: var(--edge), var(--lift-1); transition: box-shadow var(--t-2), background-color var(--t-3); }
+  .routine:hover, .routine.open { box-shadow: var(--edge), var(--lift-2); }
+  .routine.off { background: var(--neutral-wash); box-shadow: none; }
+  .what { display: grid; grid-template-columns: 40px minmax(0, 1fr) auto; align-items: center; gap: 14px; }
+  .face { width: 40px; height: 38px; display: grid; place-items: center; transition: opacity var(--t-3); }
+  .off .face { opacity: .55; }
+  .when { margin-top: 2px; font-size: 14.5px; color: var(--soft); }
+  .state { min-width: 3.6em; text-align: end; font-size: 13px; font-weight: 600; color: var(--muted); }
+  dl { gap: 8px 36px; margin: 14px 0 10px 54px; }
+  dt { font-size: 12.5px; }
+  dd { margin: 1px 0 0; font-size: 14px; font-weight: 600; color: var(--text-strong); }
+  .next { min-width: 13rem; }
+  small { margin-inline-start: 7px; font-size: 12.5px; font-weight: 500; }
+  .dot { display: inline-block; width: 7px; height: 7px; margin-inline-end: 7px; border-radius: 50%; background: var(--muted); vertical-align: 1px; }
+  .dot.ok { background: var(--green); }
+  .dot.bad { background: var(--red); }
+  .dot.on { background: var(--blue); }
+  .routine .actions { gap: 2px; margin-left: 40px; }
+  .history { margin-top: 18px; }
+  .history h2 { margin-bottom: 4px; }
+  .history > .btn { margin-inline-start: -14px; }
+  .confirm { display: grid; gap: 12px; justify-items: start; }
+  .confirm section { justify-self: stretch; padding: 12px 14px; border-radius: var(--r-2); background: var(--bg-dark); }
+  .runs { list-style: none; margin: 8px 0 0; padding: 0; overflow-wrap: anywhere; }
+  .runs li { position: relative; padding: 0 0 16px 20px; }
+  .runs li::before { content: ''; position: absolute; left: 3px; top: 18px; bottom: 0; width: 1px; background: var(--line); }
+  .runs li:last-child::before { display: none; }
+  .runs .dot { position: absolute; left: 0; top: 8px; margin: 0; }
+  .runs strong { color: var(--text-strong); font-weight: 600; }
+  .runs .at { font-size: 13px; }
+  .runs p { margin-top: 3px; font-size: 14px; }
+  .report { white-space: pre-wrap; color: var(--soft); }
+  @media (max-width: 600px) {
+    dl { margin-left: 0; }
+    .routine .actions { margin-left: -14px; }
+    .what { gap: 10px; }
+    .switch .state { position: absolute; width: 1px; height: 1px; min-width: 0; overflow: hidden; clip: rect(0, 0, 0, 0); }
+  }
 </style>

@@ -166,6 +166,7 @@ mod tests {
             client_id: None,
             recipient_bot_id: None,
             in_reply_to: None,
+            replies_to: None,
             created_at_ms: 1,
             attachments: vec![],
         };
@@ -177,6 +178,7 @@ mod tests {
             client_id: None,
             recipient_bot_id: None,
             in_reply_to: Some(prompt.id),
+            replies_to: Some(vec![prompt.id]),
             created_at_ms: 2,
             ..prompt.clone()
         };
@@ -187,5 +189,6 @@ mod tests {
         let back = store.get_message(notice.id).unwrap().unwrap();
         assert_eq!(back.author, Author::System);
         assert_eq!(back.in_reply_to, Some(prompt.id));
+        assert_eq!(back.replies_to, Some(vec![prompt.id]));
     }
 }

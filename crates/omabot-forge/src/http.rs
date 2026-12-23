@@ -253,6 +253,29 @@ impl Http {
                 .is_some_and(|rest| rest.split('/').all(plain))
     }
 
+    /// Descarga acotada, sin seguir redirecciones ni aceptar HTML o metadatos como parche.
+    pub async fn diff(&self, request: RequestBuilder) -> Result<String> {
+        const MAX_BYTES: usize = 512 * 1024;
+        let mut response = self.send(request).await?;
+        let mut buf = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(transport)? {
+            if chunk.len() > MAX_BYTES - buf.len() {
+                return Err(ForgeError::Api {
+                    status: 413,
+                    message: "el diff supera 512 KiB, revísalo en la forja".into(),
+                });
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        if !buf.starts_with(b"diff --git ") {
+            return Err(ForgeError::Api {
+                status: 422,
+                message: "la forja no devolvió un parche de Git".into(),
+            });
+        }
+        Ok(String::from_utf8_lossy(&buf).into_owned())
+    }
+
     /// Lee un texto (un log) del que solo interesa el final: como mucho los últimos
     /// `max_bytes`, cortando por el principio en un salto de línea. Sigue una redirección
     /// (GitHub manda los logs a una URL firmada de otro servidor), solo a HTTPS o al mismo

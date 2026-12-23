@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { EYES, GAZES, KINDS, MATERIALS, normalizeShape } from '../src/lib/mascot.ts';
-import { describeLook, mascotToSave, surprise, type EditedLook } from '../src/lib/mascotEdit.ts';
+import { describeLook, mascotToSave, remark, surprise, type EditedLook } from '../src/lib/mascotEdit.ts';
 import { MASCOT_COLORS } from '../src/lib/mascotPalette.ts';
 
 const base: EditedLook = { kind: 'gota', material: 'mixto', eyes: 'pastillas', gaze: 'frente', color: '#f5a9c8' };
@@ -62,4 +62,20 @@ test('al cambiar un rasgo se conservan los demás, el color y el accesorio', () 
   });
   // Al crear no hay nada anterior: se guarda lo elegido, aunque no se haya tocado.
   assert.deepEqual(mascotToSave(undefined, undefined, base), { mascot: base });
+  // Se puede cambiar lo que lleva puesto o quitárselo.
+  assert.equal(mascotToSave(saved, opened, { ...opened, accessory: 'glasses' }).mascot?.accessory, 'glasses');
+  const { accessory: _worn, ...bare } = opened;
+  assert.equal(mascotToSave(saved, opened, bare).mascot?.accessory, 'none');
+});
+
+test('«Sorpréndeme» reparte rasgos y no repite comentario', () => {
+  const worn = new Set<string | undefined>();
+  for (let i = 0; i < 200; i++) worn.add(surprise(base).accessory);
+  assert.ok(worn.has(undefined) && worn.size === 5, 'salen todos, y también el de serie');
+  let last = '';
+  for (let i = 0; i < 40; i++) {
+    const next = remark(last, () => (i * 0.37) % 1);
+    assert.notEqual(next, last);
+    last = next;
+  }
 });

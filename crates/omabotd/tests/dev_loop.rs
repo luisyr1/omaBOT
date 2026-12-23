@@ -604,6 +604,100 @@ async fn coordinator_and_dev_bot_take_an_issue_to_a_pull_request() {
     assert!(text.contains("ya tiene el PR #101"), "{text}");
     assert_eq!(forges.0.lock().unwrap().merges, 0);
 
+    check_stopped_issue_limit(&mut c, &forges).await;
+
     let _ = stop.send(());
     server.await.unwrap().unwrap();
+}
+
+/// #1268: dos programadores y una plaza, incluso si se retoma una tarea mientras
+/// la otra asignación espera a la forja. El PR abierto de Pixel ya no ocupa plaza.
+async fn check_stopped_issue_limit(c: &mut Client, forges: &FakeForges) {
+    use omabot_proto::{CAP_WORKER, ErrorCode};
+
+    for n in [6, 7] {
+        let next = issue(n, &["bot-ready"], "", ResourceState::Open);
+        forges.0.lock().unwrap().issues.insert(n, next);
+    }
+    let change = |id, state: &str| {
+        format!(
+            "/tool task_update {}",
+            json!({"task_id": id, "state": state})
+        )
+    };
+    let text = c
+        .say(r#"/tool issue_assign {"issue":5,"bot":"Byte"}"#)
+        .await;
+    let task_id = uuid_after(&text, "tarea ");
+    let text = c.say(&change(task_id, "stopped")).await;
+    assert!(text.contains("(stopped)"), "{text}");
+    let text = c
+        .say(r#"/tool issue_assign {"issue":6,"bot":"Pixel"}"#)
+        .await;
+    let second = uuid_after(&text, "tarea ");
+
+    let reply = c.request(Request::ResumeTask { task_id }).await;
+    assert!(
+        matches!(&reply, Reply::Error { code: ErrorCode::Conflict, message, .. }
+        if message.contains("límite 1")),
+        "{reply:?}"
+    );
+    let args = json!({"bot": "Byte", "task_id": task_id, "prompt": "Retoma la tarea"});
+    let text = c.say(&format!("/tool bot_send {args}")).await;
+    assert!(
+        text.contains("ERROR") && text.contains("límite 1"),
+        "{text}"
+    );
+    assert!(matches!(
+        c.request(Request::GetTask { id: task_id }).await,
+        Reply::Task { task } if task.state == TaskState::Stopped
+    ));
+
+    // Un encargo de oficina se retoma con el cupo lleno y no ocupa una plaza.
+    c.create_bot("Mesa", &[CAP_WORKER]).await;
+    let text = c
+        .say(r#"/tool task_create {"title":"Inventario","assigned_bot":"Mesa"}"#)
+        .await;
+    let office = uuid_after(&text, "Creada. Tarea ");
+    // Fuera de programación un bot puede llevar varias tareas: la otra no lo impide.
+    let text = c
+        .say(r#"/tool task_create {"title":"Pedidos","assigned_bot":"Mesa"}"#)
+        .await;
+    let orders = uuid_after(&text, "Creada. Tarea ");
+    c.say(&change(orders, "in_progress")).await;
+    for state in ["stopped", "in_progress"] {
+        let text = c.say(&change(office, state)).await;
+        assert!(text.contains(&format!("({state})")), "{text}");
+    }
+    let text = c.say(&change(second, "stopped")).await;
+    assert!(text.contains("(stopped)"), "{text}");
+    let text = c.say("/tool issue_next {}").await;
+    assert!(text.contains("ocupados 0/1"), "{text}");
+
+    let pause = Arc::new(tokio::sync::Barrier::new(2));
+    forges
+        .0
+        .lock()
+        .unwrap()
+        .pause_issue
+        .insert(7, pause.clone());
+    let turn = c
+        .send(r#"/tool issue_assign {"issue":7,"bot":"Pixel"}"#)
+        .await;
+    tokio::time::timeout(support::TIMEOUT, pause.wait())
+        .await
+        .unwrap();
+    let reply = c.request(Request::ResumeTask { task_id }).await;
+    tokio::time::timeout(support::TIMEOUT, pause.wait())
+        .await
+        .unwrap();
+    assert!(matches!(reply, Reply::Task { task } if task.state == TaskState::InProgress));
+    let text = c.wait_done(turn).await;
+    assert!(
+        text.contains("ERROR") && text.contains("límite 1"),
+        "{text}"
+    );
+    let state = forges.0.lock().unwrap();
+    assert!(!state.issues[&7].has_label("en-curso"));
+    assert!(!state.comments.iter().any(|(n, _)| *n == 7));
 }

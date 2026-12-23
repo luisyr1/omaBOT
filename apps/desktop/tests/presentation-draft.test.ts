@@ -137,6 +137,8 @@ test('el ZIP PPTX tiene CRC/directorio coherentes y relaciones OOXML a partes XM
   assert.match(chart, /Tasa \(%\)/);
   assert.match(chart, /'Datos'!\$A\$2:\$A\$3/);
   assert.match(chart, /'Datos'!\$B\$2:\$B\$3/);
+  // Sin un color propio, LibreOffice deja las barras sin pintar.
+  assert.match(chart, /<\/c:tx><c:spPr><a:solidFill><a:srgbClr val="[0-9A-F]{6}"\/><\/a:solidFill><\/c:spPr>/);
   assert.match(chart, /<c:v>CTR \(clics \/ impresiones\)<\/c:v>[\s\S]*<c:v>4<\/c:v>[\s\S]*<c:v>10<\/c:v>/);
   assert.match(files.get('ppt/slides/slide2.xml')!, /<p:graphicFrame>/);
   assert.match(files.get('ppt/slides/_rels/slide2.xml.rels')!, /Target="\.\.\/charts\/chart1.xml"/);

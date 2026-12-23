@@ -142,14 +142,13 @@
 <style>
   .brief {
     align-self: stretch;
-    border: 2px solid var(--line);
-    background: var(--surface);
-    border-radius: 18px;
-    padding: 14px 18px;
+    border: 1px solid var(--line);
+    background: var(--bg-dark);
+    border-radius: var(--r-4);
+    padding: 18px 20px;
     display: flex;
     flex-direction: column;
-    gap: 12px;
-    max-width: 88%;
+    gap: 16px;
   }
   header {
     display: flex;
@@ -168,17 +167,16 @@
     color: var(--muted);
   }
   section {
-    border-left: 3px solid var(--line);
-    padding-left: 10px;
+    --tone: var(--soft);
   }
   section.warn {
-    border-left-color: var(--yellow);
+    --tone: var(--yellow);
   }
   section.ok {
-    border-left-color: var(--green);
+    --tone: var(--green);
   }
   section.bad {
-    border-left-color: var(--red);
+    --tone: var(--red);
   }
   h3 {
     margin: 0 0 4px;
@@ -195,8 +193,8 @@
     min-width: 20px;
     padding: 0 6px;
     border-radius: 10px;
-    background: var(--line);
-    color: var(--text-strong);
+    background: var(--surface);
+    color: var(--tone);
     text-align: center;
   }
   ul {
@@ -213,17 +211,20 @@
   }
   .link {
     border: 0;
-    padding: 0;
+    margin: 0 -8px;
+    padding: 5px 8px;
+    border-radius: var(--r-1);
     background: transparent;
     color: var(--text);
     font: inherit;
     text-align: left;
     cursor: pointer;
+    transition: background var(--t-1), color var(--t-1);
   }
   .link:hover,
   .link:focus-visible {
-    color: var(--cyan);
-    text-decoration: underline;
+    background: var(--surface);
+    color: var(--text-strong);
   }
   .more,
   .runs,

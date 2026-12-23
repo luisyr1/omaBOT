@@ -1,6 +1,6 @@
 # App de escritorio (`apps/desktop`)
 
-Primera UI de omaBOT: hablas con Coordi (el interlocutor principal), creas y editas agentes, hablas con cada
+Primera UI de omaBOT: hablas con tu bot principal (Coordi, si no le pones otro nombre), creas y editas agentes, hablas con cada
 uno en su chat directo, configuras motores y complementos, y las mascotas reaccionan en directo a
 lo que hace cada bot. Es **Tauri 2 + Svelte 5 + Vite + TypeScript**,
 sin kit de UI ni dependencias pesadas (el JS de producción pesa ~30 KB comprimido).
@@ -92,6 +92,38 @@ Comprueba manualmente el recorrido descrito arriba en escritorio o web. La prueb
 necesita Chromium, ChromeDriver y permiso para abrir un puerto local. Si el entorno bloquea el
 puerto, esa prueba se marca omitida.
 
+## Revisar y corregir contactos CSV
+
+En **Páginas del canal → Herramientas → Revisar contactos CSV**, elige un archivo o pega su contenido y
+pulsa **Revisar contactos**. El daemon lo analiza sin guardarlo; lo que corrijas encima se calcula en la
+app (`contacts-corrections.ts`) y no vuelve a salir de ella.
+
+- **¿Son la misma persona?** enseña las dudas de una en una, con las dos filas juntas y lo distinto
+  marcado: **Es la misma persona** o **Son distintas**. Con el mismo correo cuentan como un contacto hasta
+  que decidas; con correos distintos, como dos.
+- **Corregir**, en cada fila, abre ahí mismo el nombre, el interés, la etapa, la fecha y la próxima acción.
+  Vale al salir del campo y se ve cómo estaba. Si el archivo no tenía esa columna, la exportación la añade.
+- **Bajas y permisos.** Una baja o un permiso que no se conoce excluye hasta que lo aclares en ese contacto
+  y escribas cómo lo sabes. No se puede hacer en bloque. Unir dos filas nunca lo levanta: si una es baja, la
+  unión también. Dos personas con el mismo correo comparten la baja. Si separas filas que habías aclarado
+  juntas, lo que las hacía aptas queda en pausa; lo que excluye («es baja», «no lo ha dado») sigue valiendo en
+  todas hasta que lo deshagas. **Marcar como baja** no pide motivo.
+- **Orden.** Ordena la lista por puesto y usa las flechas, o escribe el puesto al corregir.
+- **Deshacer.** **Deshacer lo último**, o cada cambio por separado en **Tus correcciones**. Se conservan al
+  buscar, filtrar, ordenar y volver a revisar el mismo archivo; con otro se pregunta antes de perderlas.
+
+**Exportar solo los aptos** da una fila por contacto, con `id_contacto`, `filas_origen` y
+`corregido_a_mano`. **Exportar la revisión completa** da todas las filas, también las excluidas, con la causa
+y la fila donde consta. El identificador sale del correo: es el mismo en cada exportación, pero no es
+anónimo ni coincide con el de `omabot revisar-contactos --exportar-revision`, que usa una clave del equipo.
+`corregido_a_mano` dice también qué ponía el archivo sobre la baja o el permiso. Lo que parece una fórmula
+lleva un apóstrofo delante, también en medio de una celda tras `;`, un tabulador o un salto de línea.
+
+Son datos personales: solo están en memoria, cada revisión con su canal. Si cambias de canal con
+correcciones, siguen ahí al volver; si el chat se quita, un aviso deja exportarlas o descartarlas. Al cerrar la revisión o la aplicación sin haber exportado la revisión
+completa, se avisa. **Descartar la importación** borra todo lo de esa revisión, con confirmación; tu archivo
+no se toca.
+
 ## Arrancarla
 
 Requisitos (Arch/Omarchy): `webkit2gtk-4.1`, `gtk3`, `librsvg`, Node con npm y Rust. La CLI de
@@ -149,7 +181,10 @@ apps/desktop/
 │   ├── lib/QuickChat.svelte  chat rápido (#94): ventana aparte con la mascota, la respuesta en directo y «Abrir en la app»
 │   ├── lib/quick.ts          chat rápido y enlaces: con quién se habla, su canal y buscar bots y tareas por id o nombre
 │   ├── lib/RightPanel.svelte panel plegable del bot activo, «Te necesita» y actividad reciente
-│   ├── lib/AgentEditor.svelte «Nuevo agente desde plantilla» (galería o en blanco) / «Editar»: todo editable
+│   ├── lib/AgentEditor.svelte «Nuevo agente» (una frase, plantilla o en blanco) / «Editar»: todo editable
+│   ├── lib/BotFromPhrase.svelte «¿Qué quieres que haga?» (#1605): pedir, leer, retocar y crear la propuesta
+│   ├── lib/bot-draft.ts      su parte sin interfaz: gasto, fallos, permisos en llano, plantillas parecidas y cambios
+│   ├── lib/bot-draft-session.svelte.ts lo que se está pidiendo; sobrevive a salir de la vista, solo en memoria
 │   ├── lib/MemoryTab.svelte  pestaña «Memoria» del editor: entradas de MEMORY.md, buscar, editar, borrar y apuntar
 │   ├── lib/SkillsTab.svelte  pestaña «Skills» del editor: biblioteca de skills, activas del agente, crear, importar, borrar y propuestas
 │   ├── lib/SkillView.svelte  una skill de la biblioteca (#412), a la que se llega desde la búsqueda: descripción, origen y SKILL.md
@@ -302,7 +337,8 @@ límite de omabotd).
 - Cada fichero se sube en cuanto se añade y aparece como **chip** bajo el campo de texto:
   miniatura (imágenes) o tipo, nombre, tamaño o «subiendo…», y una × para quitarlo. Enviar
   espera a que terminen las subidas; se puede enviar solo con adjuntos.
-- En el **historial**, las imágenes son miniaturas que se amplían al pulsarlas (Esc o clic
+- En el **historial**, la ficha de un archivo, tuyo o de un bot, abre una copia en el sistema (no se
+  abren programas, scripts, lanzadores, páginas web ni más de 50 MiB, y lo dice); las imágenes son miniaturas que se amplían al pulsarlas (Esc o clic
   para cerrar) y los demás ficheros, fichas con nombre y tamaño. Las respuestas de los bots
   que adjuntan ficheros (`attach_file`) se ven igual.
 - **omabotd es la única fuente**: la app no lee el directorio de datos del daemon. Los
@@ -353,13 +389,15 @@ si el agente acaba de generar algo. La ventana indica si el catálogo alcanzó s
   listas y tablas, pero no carga recursos, no ejecuta scripts y no permite navegar ni enviar
   formularios. **Ver fuente** muestra el original como texto.
 - **Abrir en el sistema** entrega una copia temporal no ejecutable a la aplicación asociada.
-  Los PDF se abren de esta forma. La vista previa sin red solo se aplica dentro de omaBOT.
+  Los PDF se abren de esta forma. No se abren programas, scripts (`.sh`, `.jar`…), lanzadores ni
+  páginas web, ni SVG o XML: el navegador ejecutaría el código que lleven dentro. Para verlas, usa la vista previa. La vista previa sin red solo se aplica dentro de omaBOT.
   Los cambios en la copia no se guardan en el original.
 - En un mensaje del agente, pulsa una ruta para abrir el fichero. Las rutas con espacios
   pueden escribirse entre acentos graves. Una ruta relativa se busca en el directorio
   de trabajo configurado y luego en el de datos del agente. Si el mismo mensaje tiene un
   adjunto con ese nombre, se usa su copia. Para conservar un fichero de un worktree
-  temporal o de una carpeta de canal, adjúntalo al mensaje.
+  temporal o de una carpeta de canal, adjúntalo al mensaje. Si no está y hay un solo adjunto
+  con ese nombre entre los mensajes cargados de la conversación, abre ese.
 - No se incluyen rutas ocultas, ficheros de identidad del workspace, enlaces del sistema
   de ficheros ni rutas fuera de las carpetas autorizadas. La vista previa admite hasta
   20 MiB para imágenes y 512 KiB para texto. La apertura externa admite hasta 50 MiB.
@@ -384,8 +422,23 @@ si el agente acaba de generar algo. La ventana indica si el catálogo alcanzó s
   opción. Nada se guarda hasta «Guardar cambios». Si no se toca la mascota, la guardada se
   queda como estaba, también una de #117; al cambiarla se conserva su accesorio, que aún
   pintan los clientes antiguos.
+- **Nuevo agente con una frase** (#1605): en Ajustes → Bots y permisos → «Nuevo agente», lo primero es
+  «¿Qué quieres que haga?», con ejemplos que se pueden pulsar (solo rellenan el campo). Antes de pedirlo
+  dice qué IA lo propone, qué se le envía y qué gasta: usa el **motor general** de Modelos auxiliares, una
+  llamada por propuesta, y se puede cancelar. La propuesta (nombre, aspecto, cómo es, qué hará, IA y
+  habilidades ya instaladas) se retoca allí mismo, se ajusta con otra frase viendo qué cambia, se vuelve a
+  la anterior o se pide otra. «Ajustar en detalle» la pasa al formulario completo.
+  Los permisos salen aparte («Para esto necesitará…»), con el motivo que da la IA y lo que permiten de
+  verdad según la app. **Nunca vienen marcados**: al crear se concede solo lo que está marcado y a la vista, y
+  las habilidades se activan solo si marca «Usar habilidades». Al ajustar, lo que ya marcó sigue marcado si se
+  sigue pidiendo; lo nuevo llega sin marcar, y si aparece otra habilidad hay que volver a marcar «Usar
+  habilidades». «Proponme otro», «Empezar de nuevo» y elegir una plantilla no heredan nada.
+  Sin IA elegida, con la cuota agotada, sin respuesta a tiempo, con una respuesta que no se entiende, con un
+  corte o al cancelar, lo dice, conserva la frase y ofrece las plantillas más parecidas. La frase y la
+  propuesta sobreviven a cambiar de vista, no a cerrar la app. Con un omabotd que no anuncia `bot_draft`
+  solo hay plantillas.
 - **Nuevo agente desde plantilla**: en Ajustes → Bots y permisos, abre «Nuevo agente».
-  Primero se elige en una galería una plantilla, con su
+  Debajo de la frase se elige en una galería una plantilla, con su
   mascota y una línea de descripción, o «En blanco» (siempre disponible). El catálogo lo sirve
   omabotd (`list_templates`, ver «Plantillas» en `docs/nucleo.md`): oficina (Asistente personal,
   Asistente de agenda y correo, Redactor, Investigador, Analista de datos), personal (Compañero
@@ -450,7 +503,7 @@ si el agente acaba de generar algo. La ventana indica si el catálogo alcanzó s
   Nada se guarda en la biblioteca, se activa ni aparece en la búsqueda hasta que lo apruebes.
 - **Canales**: en Ajustes → General, elige «Nuevo canal» o el nombre de un canal para
   configurar nombre, descripción, miembros (mascotas que se marcan),
-  **quién responde** (modo de respuesta: «Uno responde», «Coordi decide», «Solo menciones»,
+  **quién responde** (modo de respuesta: «Uno responde», «El principal decide», «Solo menciones»,
   «Todos» y «Automático», con el nombre del coordinador del canal en los textos) y, en los
   modos de grupo, cuántas **respuestas encadenadas** entre agentes se permiten por mensaje
   (de 0 a 20; 4 por defecto), carpeta de trabajo e instrucciones (`CHANNEL.md`, con su ruta
@@ -494,7 +547,8 @@ si el agente acaba de generar algo. La ventana indica si el catálogo alcanzó s
   día con `usage_recorded`. El parte diario enseña la línea «Uso de ayer», que abre esta vista.
 - **Sistema** (#388, #389): el disco del directorio de datos y de los worktrees, con una barra
   por sistema de archivos, lo que ocupa omaBOT (worktrees, `target/`, parches archivados, logs,
-  resto) y el umbral del aviso (GiB y %). «Ver qué se borraría» pide el simulacro de
+  resto), cuándo se hizo la última [copia diaria](nucleo.md#copia-diaria-de-la-base) y el umbral
+  del aviso (GiB y %). «Ver qué se borraría» pide el simulacro de
   `free_space` (con «Incluir target/», también las compilaciones que nadie usa) y enseña la
   lista y lo que se conserva; solo «Borrar N rutas» borra, y solo esas. Debajo, los procesos
   que lanzaron los bots y siguen vivos, por bot, «en marcha» o «suelto», con «Parar» por
@@ -576,6 +630,9 @@ dice y no deja seguir con la versión antigua. Si no puede volver a leer las rut
   (argumentos y resultado, ya redactados por omabotd, con su duración), cambios de estado,
   cancelaciones, errores y cambios de la tarea, con una raya entre turnos. «Ver anteriores»
   pagina con `before`.
+  Bajo el título de la tarea se dice dónde está su bot y desde cuándo (`list_task_bots`): en ella,
+  en otra, en cola, esperando una respuesta o parado, con la carpeta en la que está. Un bot que
+  se para sin preguntar sale además en «Te necesita» a los 5 minutos, como «Parado».
 - **En vivo**: `task_created`/`task_updated` actualizan el tablero y `timeline_entry` el panel
   (una entrada con el mismo `id` sustituye a la anterior: así llega el resultado de una
   herramienta). Las tareas se cargan con `list_tasks` al conectar y al reconectar, sin
@@ -732,7 +789,7 @@ ni modifica la configuración existente. Si quieres cambiar algo, utiliza los
 enlaces a los ajustes de modelos o del bot.
 
 En una instalación nueva, la guía explica que omaBOT es un equipo de asistentes
-y empieza por el motor de Coordi. El catálogo muestra cada motor y su estado tal
+y empieza por el motor de tu bot principal. El catálogo muestra cada motor y su estado tal
 como lo informa el daemon. Si detecta el instalador de Omarchy, ofrece
 `omarchy-install-ai-cli claude`, `omarchy-install-ai-cli codex` o
 `omarchy-install-ai-cli grok`, según el motor. Si no, sugiere npm para Claude Code y
@@ -759,10 +816,19 @@ clave** descarta el intento y permite editar el campo y guardar de nuevo.
 También puedes salir en esta ventana sin confirmar el guardado. Ni la clave ni
 el intento forman parte del progreso de la guía.
 
+En el último paso le pones nombre a tu bot principal y eliges su forma. El campo empieza
+vacío, con cuatro ideas que puedes renovar y «Sorpréndeme»; hasta entonces la guía habla de
+«tu asistente». Vale una línea de hasta 40 caracteres, con tildes, espacios o emoji, que no
+sea la de otro bot ni `@todos`. Se guarda junto con el motor al pulsar «Abrir el chat», sin
+tocar nada más de su ficha. Si saltas la guía, conserva el nombre con el que se siembra,
+Coordi, y quien ya tenía su bot no nota nada.
+Si cierras la guía en el paso del equipo y vuelves atrás, «Abrir el chat» guarda solo lo que
+cambies entonces; si no se puede, lo dice junto al campo y no sigue.
+
 Después de guardar el motor y elegir la mascota, puedes añadir una propuesta de
 Asistente personal, Redactor o Investigador con un clic. Programador queda como
 alternativa explícita para quien quiera trabajar en código. La propuesta usa la
-plantilla del daemon, el motor elegido para Coordi y sus capacidades; puedes
+plantilla del daemon, el motor elegido para el principal y sus capacidades; puedes
 cambiar nombre, motor y permisos en el editor después. Antes de crear se vuelve
 a consultar el equipo y se muestran las plantillas o nombres que ya existan. La
 app no puede hacer atómica la comprobación por plantilla entre varias ventanas;
@@ -774,7 +840,7 @@ omitirlo con **Continuar al chat**. El formulario es el mismo de Complementos:
 guarda el token en el llavero y lo retira del campo al enviarlo. Conectar una
 forja no concede permisos a ningún bot.
 
-En el chat de Coordi hay tres encargos de ejemplo que no requieren repositorio:
+En el chat de tu bot principal hay tres encargos de ejemplo que no requieren repositorio:
 pedir una explicación con ejemplo, investigar una forma de organizar la semana
 y redactar un mensaje para el equipo. Al elegir uno se envía como mensaje;
 mientras trabaja se muestra el estado del turno y la respuesta aparece en esa
@@ -920,7 +986,8 @@ indicación, muestra el error y conserva el borrador sin encolar nada.
   pestaña «Memoria» del bot; una tarea, el tablero en ella; una **skill** de la biblioteca
   (#412; busca en su nombre, su descripción y su SKILL.md), su ficha con el procedimiento
   (`get_skill`). ↑/↓ o Ctrl+P/Ctrl+N para moverse,
-  Intro para abrir, Esc para cerrar. `"frase exacta"` y `-palabra` también valen.
+  Intro para abrir, Esc para cerrar. Las letras sueltas solo valen en el nombre, y no salen si hay
+  resultados que contienen lo buscado. «Parar todo» y «Parar a…» preguntan antes (#1668). `"frase exacta"` y `-palabra` también valen.
 - **Atajos globales**: Ctrl+K paleta; Ctrl+1 … Ctrl+9 el bot N en el orden de la barra (el
   principal y luego el equipo; el número sale en el aviso de cada bot); Ctrl+/ (o `?` fuera
   de un campo de texto) la hoja de atajos; Alt+N «Te necesita». Ninguno usa Super, que es de

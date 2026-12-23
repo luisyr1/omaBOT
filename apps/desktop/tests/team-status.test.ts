@@ -215,7 +215,7 @@ test('Ajustes lleva a crear el equipo y muestra el estado y el siguiente paso de
       await open('bots', 'solo');
       await waitText(section, /Por ahora solo está Coordi\. Abre «Preparar el equipo»/);
       assert.match(await text(`${section} li:first-child`), /^Preparar el equipo/);
-      assert.match(await text(section), /Coordi\s+Principal · claude\s+Disponible · Escríbele en su chat/);
+      assert.match(await text(section), /Coordi\s+Principal · Claude Code\s+Disponible · Escríbele en su chat/);
       assert.equal(await fits(), true, `Bots y permisos cabe a ${width} px`);
 
       await click("//button[contains(@class,'row')][.//strong[normalize-space()='Preparar el equipo']]");
@@ -268,17 +268,17 @@ test('Ajustes lleva a crear el equipo y muestra el estado y el siguiente paso de
       assert.notEqual(await execute('return getComputedStyle(document.activeElement).outlineStyle'), 'none');
       await key('');
       assert.equal(await execute('return document.activeElement?.dataset.target'), 'sharing', 'Tab sigue por la fila siguiente');
-      await waitText(section, /Redactor\s+Redactor · claude\s+Trabajando · Sigue su avance/);
+      await waitText(section, /Redactor\s+Redactor · Claude Code\s+Trabajando · Sigue su avance/);
       await execute("window.__gallery.setState('bot-writer', 'waiting_approval')");
-      await waitText(section, /Redactor\s+Redactor · claude\s+Espera tu decisión · Respóndele en «Te necesita»/);
+      await waitText(section, /Redactor\s+Redactor · Claude Code\s+Espera tu decisión · Respóndele en «Te necesita»/);
       assert.equal(await fits(), true, `Bots y permisos con equipo cabe a ${width} px`);
     }
 
     // Buscar desde Ajustes también lleva a la guía.
     await command('POST', '/window/rect', { width: 1280, height: 800 });
     await open('bots', 'equipo');
-    await waitText(section, /Investigador\s+Investigador · claude\s+Trabajando/);
-    await waitText(section, /Programador\s+Programador · claude\s+Espera tu decisión/);
+    await waitText(section, /Investigador\s+Investigador · Claude Code\s+Trabajando/);
+    await waitText(section, /Programador\s+Programador · Claude Code\s+Espera tu decisión/);
     await execute("const input=document.querySelector('input[type=search]'); input.value='primer equipo'; input.dispatchEvent(new Event('input',{bubbles:true}))");
     await waitText('.settings .content', /Resultados de búsqueda[\s\S]*Preparar el equipo/);
     await click("//button[contains(@class,'row')][.//strong[normalize-space()='Preparar el equipo']]");

@@ -28,7 +28,8 @@ use super::Res;
 const TEMPLATE: &str = include_str!("../../../packaging/systemd/omabotd.service");
 const UNIT: &str = "omabotd.service";
 const MARK: &str = "# omabot-service: v1 ";
-const HELP: &str = "uso: omabot service install|enable|status|uninstall (omabot service --help)";
+const HELP: &str =
+    "uso: omabot service install|renovar|enable|status|uninstall (omabot service --help)";
 
 /// Ejecuta `systemctl --user` con esos argumentos y devuelve su salida.
 type Systemctl<'a> = &'a mut dyn FnMut(&[&str]) -> Res<String>;
@@ -711,20 +712,26 @@ fn run(args: &[String], env: &Env, systemctl: Systemctl) -> Res<String> {
     let mut opts = rest.iter().map(String::as_str);
     let (mut force, mut now, mut stop, mut bin) = (false, false, false, None);
     let mut installation = None;
+    let mut simulate = false;
+    let mut output = None;
     while let Some(opt) = opts.next() {
         match (verb.as_str(), opt) {
             ("install" | "uninstall", "--forzar") => force = true,
             ("enable", "--ahora") => now = true,
+            ("renovar", "--simular") => simulate = true,
+            // Del instalador, que necesita acreditar la nueva antes de ponerla en su sitio.
+            ("renovar", "--salida") => {
+                output = Some(PathBuf::from(
+                    opts.next().ok_or("--salida necesita una ruta")?,
+                ));
+            }
             ("uninstall", "--parar") => stop = true,
             ("install", "--bin") => {
                 bin = Some(PathBuf::from(opts.next().ok_or("--bin necesita una ruta")?));
             }
             ("install", "--perfil-nuevo") => {
                 let id = opts.next().ok_or("--perfil-nuevo necesita una identidad")?;
-                if id.len() != 32
-                    || !id.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    || id.bytes().all(|byte| byte == b'0')
-                {
+                if !valid_installation(id) {
                     return Err("identidad de instalación no válida".into());
                 }
                 installation = Some(id);
@@ -734,6 +741,7 @@ fn run(args: &[String], env: &Env, systemctl: Systemctl) -> Res<String> {
     }
     match verb.as_str() {
         "install" => install(env, bin, force, installation),
+        "renovar" => renew(env, simulate, output.as_deref()),
         "enable" => enable(env, now, systemctl),
         "status" => status(env, systemctl),
         "uninstall" => uninstall(
@@ -1045,6 +1053,119 @@ fn find_daemon(env: &Env, bin: Option<PathBuf>) -> Res<PathBuf> {
         })
 }
 
+/// Identidad que admiten el instalador y `--perfil-nuevo`.
+fn valid_installation(id: &str) -> bool {
+    id.len() == 32
+        && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && !id.bytes().all(|byte| byte == b'0')
+}
+
+/// El programa y la identidad de instalación que ya lleva una unidad.
+fn unit_binding(text: &str) -> (Option<&str>, Option<&str>) {
+    let value = |prefix: &str| text.lines().find_map(|line| line.strip_prefix(prefix));
+    (
+        value("ExecStart="),
+        value("Environment=OMABOT_INSTALLATION_ID=").filter(|id| valid_installation(id)),
+    )
+}
+
+/// Las directivas de `wanted` que no están en `text`.
+fn missing_lines<'a>(text: &str, wanted: &'a str) -> Vec<&'a str> {
+    wanted
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with(['#', '[']))
+        .filter(|line| !text.lines().any(|own| own.trim() == *line))
+        .collect()
+}
+
+/// Aparta la unidad editada y pone la de omaBOT con la misma identidad. Usa la CLI instalada, porque
+/// la de un paquete puede haber desaparecido al pegar la orden, y no `--forzar`: en versiones
+/// anteriores perdía la identidad.
+fn restore_command(unit: &Path, id: &str) -> String {
+    let unit = unit.display().to_string().replace('\'', "'\\''");
+    format!(
+        "mv -n -- '{unit}' '{unit}.mia' && \"$HOME/.local/bin/omabot\" service install --bin \
+         \"$HOME/.local/bin/omabotd\" --perfil-nuevo {id} && systemctl --user daemon-reload"
+    )
+}
+
+/// `omabot service renovar`: al actualizar, pone al día la unidad que generó omaBOT, con el mismo
+/// programa y la misma identidad. La que ha cambiado la persona se conserva y se dice qué le falta.
+/// Con `simulate` no toca nada; con `output` escribe la nueva en ese fichero, que no puede existir, en
+/// vez de ponerla. No recarga systemd.
+fn renew(env: &Env, simulate: bool, output: Option<&Path>) -> Res<String> {
+    let unit = env.unit();
+    let (dir, current) = installed(env)?;
+    let (Some(dir), false) = (dir, matches!(current, Installed::Missing)) else {
+        return Err("la unidad no está instalada: no hay nada que renovar".into());
+    };
+    let old = match &current {
+        Installed::Untouched(old, _) => old,
+        Installed::Modified(_) => {
+            let text = fs::read_to_string(&unit)
+                .map_err(|e| format!("leyendo {}: {e}", unit.display()))?;
+            let (bin, installation) = unit_binding(&text);
+            // Con un ExecStart propio, el de la plantilla sale como una línea que falta.
+            let wanted = bin
+                .and_then(|bin| render(Path::new(bin), installation).ok())
+                .unwrap_or_else(|| TEMPLATE.to_owned());
+            let missing = missing_lines(&text, &wanted);
+            let mut out = format!(
+                "{} tiene cambios tuyos: se conserva tal cual.",
+                unit.display()
+            );
+            if missing.is_empty() {
+                out.push_str("\nNo le falta ninguna directiva de la de omaBOT.");
+            } else {
+                out.push_str("\nLe faltan estas líneas de la de omaBOT:");
+                for line in missing {
+                    let _ = write!(out, "\n  {line}");
+                }
+            }
+            out.push_str(&match installation {
+                Some(id) => format!(
+                    "\nPara volver a la de omaBOT y poder actualizar, guardando la tuya en una \
+                     copia, ejecuta esta línea y repite la actualización:\n{}",
+                    restore_command(&unit, id)
+                ),
+                None => {
+                    "\nNo lleva la identidad que pone el instalador completo. Para recuperarla: \
+                         docs/instalar.md, «Si tu instalación no se puede actualizar»."
+                        .to_owned()
+                }
+            });
+            return Err(out);
+        }
+        Installed::NotAFile | Installed::Missing => {
+            return Err(format!(
+                "{} es un enlace o está enmascarada: se conserva tal cual",
+                unit.display()
+            ));
+        }
+    };
+    let (bin, installation) = unit_binding(old);
+    let bin = bin.ok_or("la unidad no dice qué ejecuta")?;
+    let text = render(Path::new(bin), installation)?;
+    if *old == text {
+        return Ok(format!("Ya está al día: {}", unit.display()));
+    }
+    if simulate {
+        return Ok(format!("Se renovaría: {}", unit.display()));
+    }
+    if let Some(output) = output {
+        fs::File::create_new(output)
+            .and_then(|mut file| {
+                file.write_all(text.as_bytes())?;
+                file.sync_all()
+            })
+            .map_err(|e| format!("escribiendo {}: {e}", output.display()))?;
+        return Ok(format!("Unidad nueva en {}", output.display()));
+    }
+    dir.publish(&current, &text)?;
+    Ok(format!("Unidad renovada: {}", unit.display()))
+}
+
 /// Solo escribe el fichero: ni recarga systemd ni activa ni arranca nada.
 fn install(
     env: &Env,
@@ -1054,8 +1175,20 @@ fn install(
 ) -> Res<String> {
     let unit = env.unit();
     let bin = find_daemon(env, bin)?;
-    let text = render(&bin, installation)?;
     let (_, current) = installed(env)?;
+    // La identidad que puso el instalador completo se conserva: sin ella, `omabot actualizar`
+    // ya no podría sustituir esta instalación (#1631).
+    let modified;
+    let kept = match (&current, installation) {
+        (Installed::Untouched(old, _), None) => unit_binding(old).1,
+        // Solo cuenta con `--forzar`: sin él, más abajo no se toca.
+        (Installed::Modified(_), None) => {
+            modified = fs::read_to_string(&unit).unwrap_or_default();
+            unit_binding(&modified).1
+        }
+        _ => None,
+    };
+    let text = render(&bin, installation.or(kept))?;
     let refused = match &current {
         Installed::Untouched(old, _) if *old == text => {
             return Ok(format!("Ya estaba instalada y al día: {}", unit.display()));
@@ -1095,6 +1228,13 @@ fn install(
     );
     if let Some(backup) = backup {
         out.push_str(&format!("\nLa anterior está en {}", dir.shown(&backup)));
+    }
+    if installation.or(kept).is_none() {
+        out.push_str(
+            "\nAviso: con este servicio, omaBOT no se puede actualizar desde la aplicación ni con \
+             «omabot actualizar». Para eso hace falta el instalador completo: docs/instalar.md, \
+             «Si tu instalación no se puede actualizar».",
+        );
     }
     out.push_str(&format!(
         "\nNo se ha activado ni arrancado nada. Sigue con:\n  \
@@ -1382,6 +1522,13 @@ fn status(env: &Env, systemctl: Systemctl) -> Res<String> {
             "\nPara volver a intentarlo: systemctl --user reset-failed omabotd y \
              {omabot} service enable --ahora",
         ));
+    }
+    if renew(env, true, None).is_ok_and(|plan| plan.starts_with("Se renovaría")) {
+        let _ = write!(
+            out,
+            "\nHay una unidad más nueva. Para ponerla: {omabot} service install y después \
+             systemctl --user daemon-reload; vale desde el próximo reinicio de omabotd"
+        );
     }
     if p.get("NeedDaemonReload") == "yes" {
         out.push_str("\nLa unidad ha cambiado en disco: systemctl --user daemon-reload");
@@ -1922,6 +2069,31 @@ mod tests {
     }
 
     #[test]
+    fn reinstalling_the_unit_keeps_the_identity_that_allows_updates() {
+        let id = "abababababababababababababababab";
+        let warning = "no se puede actualizar desde la aplicación";
+        let mut f = Fixture::new();
+        assert!(f.run("install").unwrap().contains(warning));
+        fs::remove_file(f.env.unit()).unwrap();
+        let out = f.run(&format!("install --perfil-nuevo {id}")).unwrap();
+        assert!(!out.contains(warning), "{out}");
+        let text = f.unit_text();
+        assert!(f.run("install").unwrap().contains("Ya estaba instalada"));
+        assert_eq!(f.unit_text(), text);
+        // Una unidad de una versión anterior se renueva sin perderla.
+        let body = format!(
+            "[Service]\nExecStart=/opt/viejo/omabotd\nEnvironment=OMABOT_INSTALLATION_ID={id}\n"
+        );
+        fs::write(f.env.unit(), format!("{MARK}{}\n{body}", checksum(&body))).unwrap();
+        let out = f.run("install").unwrap();
+        assert!(
+            out.contains("actualizada") && !out.contains(warning),
+            "{out}"
+        );
+        assert_eq!(f.unit_text(), text);
+    }
+
+    #[test]
     fn first_installation_preserves_a_different_managed_unit() {
         let mut f = Fixture::new();
         f.run("install --perfil-nuevo abababababababababababababababab")
@@ -1951,6 +2123,58 @@ mod tests {
         assert!(f.run("install").unwrap().contains("actualizada"));
         assert!(!f.unit_text().contains("/opt/viejo"));
         assert!(!f.backup(1).exists());
+    }
+
+    #[test]
+    fn renewing_keeps_the_program_and_identity_and_respects_changes() {
+        let id = "abababababababababababababababab";
+        let mut f = Fixture::new();
+        assert!(f.run("renovar").is_err());
+        assert!(!f.env.unit().exists());
+        f.run(&format!("install --perfil-nuevo {id}")).unwrap();
+        let current = f.unit_text();
+        assert!(f.run("renovar").unwrap().contains("al día"));
+        assert!(!f.run("status").unwrap().contains("unidad más nueva"));
+
+        // La de una versión anterior, sin una directiva de ahora.
+        let body: String = current
+            .lines()
+            .skip(1)
+            .filter(|line| *line != "PrivateTmp=yes")
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let old = format!("{MARK}{}\n{body}", checksum(&body));
+        for command in ["renovar", "install"] {
+            fs::write(f.env.unit(), &old).unwrap();
+            assert!(f.run("renovar --simular").unwrap().contains("Se renovaría"));
+            let apart = f.dir.path().join("nueva");
+            let to_file = format!("renovar --salida {}", apart.display());
+            f.run(&to_file).unwrap();
+            assert_eq!(fs::read_to_string(&apart).unwrap(), current);
+            assert!(f.run(&to_file).is_err(), "no pisa un fichero");
+            fs::remove_file(&apart).unwrap();
+            assert!(f.run("status").unwrap().contains("unidad más nueva"));
+            assert_eq!(f.unit_text(), old);
+            f.run(command).unwrap();
+            assert_eq!(f.unit_text(), current, "{command}");
+        }
+
+        let mine = old + "Nice=5\n";
+        fs::write(f.env.unit(), &mine).unwrap();
+        let why = f.run("renovar").unwrap_err();
+        assert!(why.contains("\n  PrivateTmp=yes\n"), "{why}");
+        assert!(!why.contains("ExecStart="), "{why}");
+        assert!(why.contains(&format!("--perfil-nuevo {id} && ")), "{why}");
+        assert_eq!(f.unit_text(), mine);
+        // Forzar también conserva la identidad, si es de las que pone el instalador.
+        f.run("install --forzar").unwrap();
+        assert_eq!(f.unit_text(), current);
+        assert_eq!(fs::read_to_string(f.backup(1)).unwrap(), mine);
+        fs::write(f.env.unit(), mine.replace(id, "otra cosa")).unwrap();
+        assert!(!f.run("renovar").unwrap_err().contains("--perfil-nuevo"));
+        f.run("install --forzar").unwrap();
+        assert!(!f.unit_text().contains("OMABOT_INSTALLATION_ID"));
+        assert!(f.calls.iter().all(|call| call.starts_with("show")));
     }
 
     #[test]

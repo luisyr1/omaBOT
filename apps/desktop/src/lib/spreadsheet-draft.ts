@@ -1,5 +1,6 @@
 /** Editor local para hojas CSV/TSV incluidas en una página Markdown. */
 import { serializeStoredZip } from './zip-store.ts';
+import type { DraftShape } from './draft-storage.ts';
 import { countInvalidXml10Characters, escapeXml10 } from './xml-text.ts';
 export interface SheetComment {
   id: number;
@@ -16,24 +17,8 @@ export interface SpreadsheetDraft {
   nextId: number;
   revisions: { id: number; rows: string[][]; label: string }[];
   nextRevisionId: number;
-}
-
-export interface SheetProposalChange {
-  id: number;
-  row: number;
-  column: number;
-  before: string;
-  after: string;
-  status: 'pending' | 'accepted' | 'rejected' | 'conflict';
-}
-
-export function sheetProposalStatusLabel(status: SheetProposalChange['status']): string {
-  return {
-    pending: 'pendiente',
-    accepted: 'aceptado',
-    rejected: 'rechazado',
-    conflict: 'la celda ha cambiado desde la propuesta: revísala a mano',
-  }[status];
+  /** Versión de la página de la que salió; falta en borradores anteriores. */
+  pageVersion?: number;
 }
 
 export const SPREADSHEET_HISTORY_LIMIT = 20;
@@ -48,11 +33,54 @@ export function sanitizeSpreadsheetRevisions(value: unknown, nextRevisionId: unk
   return { revisions, nextRevisionId: Math.max(candidate, maxId + 1) };
 }
 
-export function persistSpreadsheetDraft(getStorage: () => { setItem(key: string, value: string): void } | undefined, key: string, draft: SpreadsheetDraft): void {
-  try { getStorage()?.setItem(key, JSON.stringify(draft)); }
-  catch {
-    try { getStorage()?.setItem(key, JSON.stringify({ ...draft, revisions: [] })); } catch { /* El borrador sigue disponible en memoria. */ }
-  }
+/** El historial de una hoja guarda la tabla entera en cada paso: va aparte y se suelta si no cabe. */
+export const spreadsheetDraftShape: DraftShape<SpreadsheetDraft> = {
+  core: (draft) => ({ ...draft, revisions: [] }),
+  join: (full, core) => ({ ...core, revisions: full.revisions, nextRevisionId: Math.max(full.nextRevisionId, core.nextRevisionId) }),
+  heavy: (draft) => `${draft.nextRevisionId}:${draft.revisions.length}`,
+  trim: (draft) => draft.revisions.length ? { ...draft, revisions: draft.revisions.slice(Math.ceil(draft.revisions.length / 2)) } : null,
+  valid: (value) => isSpreadsheetDraft(value as Partial<SpreadsheetDraft>),
+  base: (draft) => `${draft.delimiter}${draft.source}`,
+  version: (draft) => draft.pageVersion ?? 0,
+  same: (a, b) => JSON.stringify([a.rows, a.comments]) === JSON.stringify([b.rows, b.comments]),
+  blank: (draft) => !hasOwnSheetWork(draft),
+};
+
+function isSpreadsheetDraft(value: Partial<SpreadsheetDraft> | null): value is SpreadsheetDraft {
+  return !!value && typeof value.source === 'string' && (value.delimiter === ',' || value.delimiter === '\t')
+    && Array.isArray(value.rows) && value.rows.every((row) => Array.isArray(row) && row.every((cell) => typeof cell === 'string'))
+    && Array.isArray(value.comments) && value.comments.every((item) => typeof item?.range === 'string' && typeof item?.note === 'string');
+}
+
+/** Borrador guardado sobre cualquier versión de la hoja, o `null` si no es legible. */
+export function restoreSpreadsheetDraft(raw: string | null): SpreadsheetDraft | null {
+  try {
+    const value = JSON.parse(raw ?? 'null') as Partial<SpreadsheetDraft> | null;
+    if (!isSpreadsheetDraft(value)) return null;
+    const initial = createSpreadsheetDraft(value.source, value.delimiter === '\t' ? 'tsv' : 'csv');
+    return { ...initial, ...value, ...sanitizeSpreadsheetRevisions(value.revisions, value.nextRevisionId) } as SpreadsheetDraft;
+  } catch { return null; }
+}
+
+/** Guarda en el historial de `keep` la tabla de `other`, sus revisiones y sus comentarios, para no perder ninguna. */
+export function keepBothSheets(keep: SpreadsheetDraft, other: SpreadsheetDraft, label: string): SpreadsheetDraft {
+  const comments = [...keep.comments];
+  let nextId = keep.nextId;
+  for (const item of other.comments) if (!comments.some(({ range, note }) => range === item.range && note === item.note)) comments.push({ ...item, id: nextId++ });
+  const table = (item: { rows: string[][] }) => JSON.stringify(item.rows);
+  const mine = new Set([keep, ...keep.revisions].map(table));
+  let nextRevisionId = keep.nextRevisionId;
+  const add = (item: { rows: string[][] }, name: string) => ({ id: nextRevisionId++, rows: item.rows.map((row) => [...row]), label: name });
+  const extra = other.revisions.filter((item) => !mine.has(table(item))).map((item) => add(item, item.label));
+  const last = table(keep) === table(other) ? [] : [add(other, label)];
+  const revisions = [...extra, ...keep.revisions, ...last].slice(-SPREADSHEET_HISTORY_LIMIT);
+  return { ...keep, comments, nextId, revisions, nextRevisionId };
+}
+
+/** ¿Tiene algo que la persona echaría de menos? Abrir la hoja sin tocar nada no cuenta. */
+export function hasOwnSheetWork(draft: SpreadsheetDraft): boolean {
+  return draft.comments.length > 0 || draft.revisions.length > 0
+    || JSON.stringify(draft.rows) !== JSON.stringify(parseDelimited(draft.source, draft.delimiter));
 }
 
 const SHEET_BLOCK = /```(csv|tsv)\s*\r?\n([\s\S]*?)\r?\n```/i;
@@ -182,19 +210,6 @@ export function editCell(draft: SpreadsheetDraft, row: number, column: number, v
   };
 }
 
-/** Compara la tabla completa devuelta por el bot, con una decisión independiente por celda. */
-export function spreadsheetProposal(rows: string[][], proposed: string[][]): SheetProposalChange[] {
-  const changes: SheetProposalChange[] = [];
-  for (let row = 0; row < Math.max(rows.length, proposed.length); row += 1) {
-    for (let column = 0; column < Math.max(rows[row]?.length ?? 0, proposed[row]?.length ?? 0); column += 1) {
-      const before = rows[row]?.[column] ?? '';
-      const after = proposed[row]?.[column] ?? '';
-      if (before !== after) changes.push({ id: changes.length + 1, row, column, before, after, status: 'pending' });
-    }
-  }
-  return changes;
-}
-
 /** Lee el bloque solicitado o, para el pegado manual, la tabla completa sin bloque. */
 export function readSpreadsheetProposal(text: string, delimiter: ',' | '\t', requireCodeBlock: boolean, expectedColumns: number, expectedRows: number): string[][] | null {
   const language = delimiter === '\t' ? 'tsv' : 'csv';
@@ -205,22 +220,6 @@ export function readSpreadsheetProposal(text: string, delimiter: ',' | '\t', req
   const rows = parseDelimited(contents, delimiter);
   if (!block && (expectedColumns < 2 || (expectedRows >= 2 && rows.length < 2) || !contents.includes(delimiter) || rows[0]?.length !== expectedColumns)) return null;
   return rows.length && rows.some((row) => row.some((cell) => cell.trim())) ? rows : null;
-}
-
-/** Rechazar solo marca la propuesta; aceptar guarda el estado previo para poder restaurarlo. */
-export function decideSheetProposal(draft: SpreadsheetDraft, changes: SheetProposalChange[], id: number, accept: boolean): { draft: SpreadsheetDraft; changes: SheetProposalChange[] } {
-  const change = changes.find((item) => item.id === id);
-  if (!change || change.status !== 'pending') return { draft, changes };
-  if (!accept) return { draft, changes: changes.map((item) => item.id === id ? { ...item, status: 'rejected' } : item) };
-  const current = draft.rows[change.row]?.[change.column] ?? '';
-  if (current !== change.before) return { draft, changes: changes.map((item) => item.id === id ? { ...item, status: 'conflict' } : item) };
-  const rows = draft.rows.map((row) => [...row]);
-  while (rows.length <= change.row) rows.push([]);
-  while (rows[change.row].length <= change.column) rows[change.row].push('');
-  rows[change.row][change.column] = change.after;
-  const label = `Antes de aceptar propuesta en ${spreadsheetCellName(change.row, change.column)}`;
-  const next = { ...draft, rows, revisions: [...draft.revisions, { id: draft.nextRevisionId, rows: draft.rows.map((row) => [...row]), label }].slice(-SPREADSHEET_HISTORY_LIMIT), nextRevisionId: draft.nextRevisionId + 1 };
-  return { draft: next, changes: changes.map((item) => item.id === id ? { ...item, status: 'accepted' } : item) };
 }
 
 export function spreadsheetCellName(row: number, column: number): string {

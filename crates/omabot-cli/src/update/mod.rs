@@ -13,6 +13,8 @@
 //! --resultado [UUID] --json recupera el último resultado del perfil con
 //! el mismo código de salida. --cancelar UUID solicita cancelar en espera.
 //! restarting indica que se está comprobando el reinicio.
+//! Con available, `blocked` (no_service o incomplete_service) dice que esta
+//! instalación no se puede actualizar así: can_install es false y message lo explica.
 //! Errores de perfil, compilación y daemon antiguo usan install_error
 //! con reason para conservar los estados terminales del escritorio.
 
@@ -82,7 +84,7 @@ const PROFILE: Failure = (
 const BUILD: Failure = ("build_error", "No se pudo preparar la actualización.");
 const LEGACY: Failure = (
     "unsupported_daemon",
-    "El daemon no admite la espera segura. Deja terminar los encargos y actualiza manualmente una vez.",
+    "El daemon no admite la espera segura. Deja terminar los encargos y actualiza manualmente una vez. Si ya usas una versión reciente, ejecuta `omabot doctor`.",
 );
 const CONSENT: Failure = (
     "consent_required",
@@ -127,6 +129,7 @@ fn parse(args: &[String]) -> Result<Mode, Failure> {
                     channel: "development",
                     url: url.to_string(),
                     branch: branch.to_string(),
+                    ..UpdateSettings::default()
                 },
                 sha: sha.to_string(),
             }))
@@ -161,6 +164,81 @@ fn check<R>(installed: BuildIdentity<'_>, candidate: Candidate<R>) -> Value {
         "origin": {"channel": origin.channel, "url": origin.url, "branch": origin.branch},
         "can_install": status == "available" && !omabot_proto::paths::has_profile(),
     })
+}
+
+/// Por qué el instalador rechazaría esta instalación, sabido sin descargar ni compilar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Blocked {
+    /// Sin la unidad de usuario: solo se actualiza un servicio en marcha.
+    NoService,
+    /// La unidad no lleva la identidad que solo pone el instalador completo (#1631).
+    IncompleteService,
+}
+
+impl Blocked {
+    /// `config` es la carpeta de configuración de la persona. Si no se puede leer la unidad, no
+    /// se afirma nada: el instalador hará su propia comprobación.
+    fn find(config: &Path) -> Option<Self> {
+        let unit = config.join("systemd/user/omabotd.service");
+        match fs::read_to_string(unit) {
+            Ok(text) => {
+                let identified = text
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("Environment=OMABOT_INSTALLATION_ID="))
+                    .any(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+                (!identified).then_some(Self::IncompleteService)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(Self::NoService),
+            Err(_) => None,
+        }
+    }
+
+    /// La de esta cuenta. Los perfiles con nombre ya no admiten la instalación.
+    fn current() -> Option<Self> {
+        if omabot_proto::paths::has_profile() {
+            return None;
+        }
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| omabot_proto::paths::home_dir().map(|home| home.join(".config")))?;
+        Self::find(&config)
+    }
+
+    fn explain(self, mut offer: Value) -> Value {
+        if offer["status"] != "available" {
+            return offer;
+        }
+        let (code, why) = match self {
+            Self::NoService => (
+                "no_service",
+                "Esta copia no se puede actualizar sola: no tiene instalado el servicio de \
+                 omaBOT. Usa el instalador completo de la versión nueva, que conserva tus bots y \
+                 conversaciones. Pasos en docs/instalar.md, «Si tu instalación no se puede \
+                 actualizar».",
+            ),
+            Self::IncompleteService => (
+                "incomplete_service",
+                "Esta copia no se puede actualizar sola: su servicio se añadió a mano, sin el \
+                 instalador completo. Hay que pasar una vez por el instalador completo, que \
+                 conserva tus bots y conversaciones. Pasos en docs/instalar.md, «Si tu \
+                 instalación no se puede actualizar».",
+            ),
+        };
+        let message = format!("{} {why}", offer["message"].as_str().unwrap_or_default());
+        offer["message"] = json!(message);
+        offer["can_install"] = json!(false);
+        offer["blocked"] = json!(code);
+        offer
+    }
+}
+
+fn check_here(candidate: Candidate<source::Revision>) -> Value {
+    let offer = check(BuildIdentity::current(), candidate);
+    match Blocked::current() {
+        Some(blocked) => blocked.explain(offer),
+        None => offer,
+    }
 }
 
 fn result_line(outcome: Result<Value, Failure>) -> (ExitCode, Value) {
@@ -499,7 +577,8 @@ fn reinstall(
     use std::env;
     use std::path::PathBuf;
 
-    if paths::has_profile() {
+    // Antes de descargar y compilar: el instalador la rechazaría al final.
+    if paths::has_profile() || Blocked::current().is_some() {
         return Err(PROFILE);
     }
     let home = paths::home_dir().ok_or(PROFILE)?;
@@ -593,7 +672,7 @@ fn dispatch(mode: Mode, json: bool, output: &mut File) -> Result<(ExitCode, Valu
         )
     };
     let target = match mode {
-        Mode::Check => return Ok((ExitCode::SUCCESS, check(installed, query()?))),
+        Mode::Check => return Ok((ExitCode::SUCCESS, check_here(query()?))),
         Mode::Recover(id) => {
             let dir = state()?;
             let _lock = lock(&dir)?;
@@ -606,7 +685,10 @@ fn dispatch(mode: Mode, json: bool, output: &mut File) -> Result<(ExitCode, Valu
             }
             let candidate = query()?;
             if installed.sha == Some(&candidate.target.sha) {
-                return Ok((ExitCode::SUCCESS, check(installed, candidate)));
+                return Ok((ExitCode::SUCCESS, check_here(candidate)));
+            }
+            if Blocked::current().is_some() {
+                return Ok((ExitCode::FAILURE, check_here(candidate)));
             }
             eprintln!("Instalada: {installed}. Candidata: {}.", candidate.version);
             ask(&candidate.target, io::stdin().lock(), io::stderr())?;
@@ -741,6 +823,41 @@ mod tests {
                     .contains(&installed.to_string())
             );
         }
+    }
+
+    #[test]
+    fn an_installation_that_cannot_be_updated_is_explained() {
+        let config = tempfile::tempdir().unwrap();
+        let unit = config.path().join("systemd/user/omabotd.service");
+        let offer = || check(INSTALLED, candidate());
+        assert_eq!(Blocked::find(config.path()), Some(Blocked::NoService));
+        fs::create_dir_all(unit.parent().unwrap()).unwrap();
+        // Lo que deja `omabot service install` tras `install.sh DIRECTORIO`.
+        fs::write(&unit, "[Service]\nExecStart=/opt/omabotd\n").unwrap();
+        let blocked = Blocked::find(config.path()).unwrap();
+        assert_eq!(blocked, Blocked::IncompleteService);
+        let line = blocked.explain(offer());
+        assert_eq!(line["status"], "available");
+        assert_eq!(line["can_install"], false);
+        assert_eq!(line["blocked"], "incomplete_service");
+        let message = line["message"].as_str().unwrap();
+        assert!(message.starts_with("Hay una actualización"), "{message}");
+        assert!(message.contains("no se puede actualizar sola"), "{message}");
+        // Estando al día no hay nada que explicar.
+        let same = BuildIdentity {
+            sha: Some(NEW),
+            ..INSTALLED
+        };
+        let current = check(same, candidate());
+        assert_eq!(blocked.explain(current.clone()), current);
+        // La unidad del instalador completo.
+        let id = "ab".repeat(16);
+        fs::write(
+            &unit,
+            format!("[Service]\nEnvironment=OMABOT_INSTALLATION_ID={id}\n"),
+        )
+        .unwrap();
+        assert_eq!(Blocked::find(config.path()), None);
     }
 
     #[test]

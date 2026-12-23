@@ -37,7 +37,6 @@ use omabot_proto::{
     Author, Bot, BotId, Channel, ErrorCode, Event, Message, QuestionState, StopSummary, Task,
     TaskId, TaskState, now_ms,
 };
-use uuid::Uuid;
 
 use super::{CANCEL_WAIT, Failure, Hub, TurnId, TurnStatus, bad, lock, not_found};
 use crate::tools::engine_approval::ACTION_PREFIX as ENGINE_ACTION;
@@ -365,13 +364,14 @@ impl Hub {
             ),
         };
         let notice = Message {
-            id: Uuid::now_v7(),
+            id: omabot_store::new_id(),
             channel_id: channel.id,
             author: Author::System,
             text,
             client_id: None,
             recipient_bot_id: None,
             in_reply_to: None,
+            replies_to: None,
             created_at_ms: now_ms(),
             attachments: vec![],
         };
@@ -538,8 +538,15 @@ impl Hub {
             ));
         }
         text.push_str(". Repasa el estado antes de seguir.)");
-        self.post_notice(&bot, text, true)
-            .map_err(|e| (ErrorCode::Internal, e))?;
+        self.post_task_notice_after(
+            &bot,
+            text,
+            true,
+            omabot_proto::TurnOrigin::System,
+            None,
+            Some(Some(task.id)),
+        )
+        .map_err(|e| (ErrorCode::Internal, e))?;
         tracing::info!(task = %id, bot = %bot.id, "tarea retomada");
         Ok(task)
     }
@@ -583,6 +590,7 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+    use uuid::Uuid;
 
     use omabot_proto::{CAP_WORKER, Delivery, Reply, Request, SendMode};
     use serde_json::json;
@@ -939,10 +947,143 @@ mod tests {
                 .any(|t| t.contains("ha retomado la tarea «Arreglar el login»"))
         })
         .await;
+        // El turno del aviso va ligado a la tarea, aunque ya haya terminado (#1565).
+        assert!(lock(&hub.turns).iter().any(|(id, turn)| {
+            *id != worker_turn && turn.bot_id == pixel.id && turn.task_scope == Some(Some(task.id))
+        }));
         // Solo se retoma lo que está parado.
         let (reply, _) = hub.handle(Request::ResumeTask { task_id: task.id }).await;
         assert!(matches!(reply, Reply::Error { .. }), "{reply:?}");
         let _ = hub.stop(&StopTarget::All);
+    }
+
+    /// Tarea asignada a `bot`, con su issue si se indica.
+    fn assigned(hub: &Hub, bot: &Bot, title: &str, issue: Option<u64>) -> Task {
+        hub.create_task(Task {
+            id: TaskId::nil(),
+            title: title.into(),
+            description: None,
+            state: TaskState::Pending,
+            repo: Some("equipo/proyecto".into()),
+            issue_number: issue,
+            assigned_bot_id: Some(bot.id),
+            worktree_path: None,
+            branch: None,
+            pr_number: None,
+            head_sha: None,
+            created_by_bot_id: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            waiting_for_check: None,
+            note: None,
+        })
+        .unwrap()
+    }
+
+    fn set_state(hub: &Hub, id: TaskId, state: TaskState) -> Result<Task, Failure> {
+        hub.update_task(id, |t| t.state = state)
+    }
+
+    /// #1268: un programador retoma una tarea si no tiene otra en marcha, tampoco pasando por
+    /// `failed`. Los cambios pedidos en un PR anterior ya convivían con ella y no lo impiden.
+    #[tokio::test]
+    async fn a_developer_resumes_only_without_another_task_under_way() {
+        let hub = Hub::for_tests();
+        let pixel = hub.test_bot("Pixel", &[omabot_proto::CAP_DEV]);
+        let first = assigned(&hub, &pixel, "Primera", None);
+        let second = assigned(&hub, &pixel, "Segunda", None);
+        set_state(&hub, second.id, TaskState::Stopped).unwrap();
+        let refused = |state| {
+            let (code, why) = set_state(&hub, second.id, state).unwrap_err();
+            assert_eq!(code, ErrorCode::Conflict);
+            assert!(why.starts_with("el bot tiene otra tarea"), "{why}");
+            assert!(
+                why.contains("«Primera»") && why.contains("Coordinador"),
+                "{why}"
+            );
+        };
+        // «Primera» aún no ha empezado, pero ya es suya.
+        refused(TaskState::InProgress);
+        set_state(&hub, first.id, TaskState::InProgress).unwrap();
+        refused(TaskState::InProgress);
+        set_state(&hub, second.id, TaskState::Failed).unwrap();
+        refused(TaskState::Pending);
+        for state in [
+            TaskState::PrOpen,
+            TaskState::InReview,
+            TaskState::ChangesRequested,
+        ] {
+            set_state(&hub, first.id, state).unwrap();
+        }
+        set_state(&hub, second.id, TaskState::Pending).unwrap();
+        set_state(&hub, second.id, TaskState::InProgress).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_developer_already_counted_resumes_with_the_team_limit_reached() {
+        let hub = Hub::for_tests();
+        let pixel = hub.test_bot("Pixel", &[omabot_proto::CAP_DEV]);
+        let first = assigned(&hub, &pixel, "Primera", Some(1));
+        for state in [
+            TaskState::InProgress,
+            TaskState::PrOpen,
+            TaskState::InReview,
+            TaskState::ChangesRequested,
+        ] {
+            set_state(&hub, first.id, state).unwrap();
+        }
+        let second = assigned(&hub, &pixel, "Segunda", Some(2));
+        set_state(&hub, second.id, TaskState::Stopped).unwrap();
+        let lumi = hub.test_bot("Lumi", &[omabot_proto::CAP_DEV]);
+        let waiting = assigned(&hub, &lumi, "Sin plaza", Some(3));
+        set_state(&hub, waiting.id, TaskState::Stopped).unwrap();
+        // Pixel y estos cubren todas las plazas.
+        for n in 1..crate::config::max_dev_bots() {
+            let dev = hub.test_bot(&format!("Dev{n}"), &[omabot_proto::CAP_DEV]);
+            assigned(&hub, &dev, "Ocupa plaza", None);
+        }
+        let refused = |state| {
+            let (code, why) = set_state(&hub, waiting.id, state).unwrap_err();
+            assert_eq!(code, ErrorCode::Conflict);
+            assert!(why.starts_with("ya hay"), "{why}");
+        };
+        refused(TaskState::InProgress);
+        set_state(&hub, waiting.id, TaskState::Failed).unwrap();
+        refused(TaskState::Pending);
+        set_state(&hub, second.id, TaskState::InProgress).unwrap();
+    }
+
+    /// El cambio se prepara con una copia de la tarea: si otra operación la cierra o la
+    /// reasigna antes de guardarlo, no se reactiva.
+    #[tokio::test]
+    async fn a_stale_update_never_revives_a_task_changed_meanwhile() {
+        let hub = Hub::for_tests();
+        let pixel = hub.test_bot("Pixel", &[omabot_proto::CAP_DEV]);
+        let lumi = hub.test_bot("Lumi", &[omabot_proto::CAP_DEV]);
+        let closed = assigned(&hub, &pixel, "Cerrada", None);
+        let moved = assigned(&hub, &pixel, "Reasignada", None);
+        let stale = |id, meanwhile: &dyn Fn()| {
+            // `change` se ejecuta entre la lectura y el guardado, sin el cerrojo.
+            let (code, why) = hub
+                .update_task(id, |t| {
+                    meanwhile();
+                    t.state = TaskState::InProgress;
+                })
+                .unwrap_err();
+            assert_eq!(code, ErrorCode::Conflict);
+            assert!(why.starts_with("la tarea ha cambiado"), "{why}");
+            hub.dbx(|s| s.get_task(id)).unwrap().unwrap()
+        };
+        let after = stale(closed.id, &|| {
+            set_state(&hub, closed.id, TaskState::Cancelled).unwrap();
+        });
+        assert_eq!(after.state, TaskState::Cancelled);
+        let after = stale(moved.id, &|| {
+            hub.update_task(moved.id, |t| t.assigned_bot_id = Some(lumi.id))
+                .unwrap();
+        });
+        assert_eq!(after.state, TaskState::Assigned);
+        assert_eq!(after.assigned_bot_id, Some(lumi.id));
     }
 
     #[tokio::test]

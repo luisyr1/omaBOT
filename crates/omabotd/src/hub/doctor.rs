@@ -123,11 +123,15 @@ impl Hub {
             .filter(|w| !w.trim().is_empty())
             .map(expand_tilde)
             .collect();
+        let mut scripts = Vec::new();
         for dir in workdirs {
             let shown = self.shareable(&dir.display().to_string());
-            if !dir.is_dir() {
+            if let Some(why) = crate::service_view::folder_problem(&dir) {
+                checks.push(doctor::unusable_workdir_check(&self.shareable(&why)));
+            } else if !dir.is_dir() {
                 checks.push(doctor::missing_workdir_check(&shown));
             } else if dir.join(".git").exists() {
+                scripts.push(dir.join(crate::tools::dev::CHECK_SCRIPT));
                 checks.push(doctor::repo_check(
                     &shown,
                     crate::tools::dev::has_checks(&dir),
@@ -135,6 +139,24 @@ impl Hub {
             }
         }
 
+        checks.extend(
+            doctor::service_checks(scripts)
+                .await
+                .into_iter()
+                .map(|mut check| {
+                    check.detail = self.shareable(&check.detail);
+                    // Es una orden para pegar: la terminal no expande `~` entre comillas.
+                    check.suggestion = check.suggestion.map(|text| {
+                        let home = dirs::home_dir().unwrap_or_default();
+                        self.redact(&text)
+                            .replace(&format!("'{}/", home.display()), "\"$HOME\"/'")
+                    });
+                    check
+                }),
+        );
+        checks.push(doctor::client_identity_check(
+            crate::peer_process::self_test().await,
+        ));
         checks.push(doctor::log_check(logging::sink_status().as_ref()));
         checks.extend(doctor::host_checks(&self.config).await);
         // Umbral de poco disco con desglose (#388), restos de procesos (#389) y peticiones
@@ -462,6 +484,7 @@ mod tests {
             "forge",
             "log",
             "git",
+            "service.tools",
             "rounds",
         ] {
             assert!(ids.contains(&id), "falta {id} en {ids:?}");

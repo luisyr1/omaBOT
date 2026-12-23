@@ -280,6 +280,15 @@ impl Hub {
         let latest = self.dbx(|s| s.list_briefs(1))?.into_iter().next();
         let have_today = latest.as_ref().is_some_and(|b| b.day == today);
         if !have_today && (force || past_brief_time(&config, now)) {
+            // El primero espera a que la guía acabe, y no sale el mismo día de instalar.
+            if !force && latest.is_none() {
+                let installed = self.dbx(|s| s.installation_at_ms())?;
+                if self.dbx(|s| s.onboarding_bot())?.is_some()
+                    || local_day(&config, installed).map_err(bad)? == today
+                {
+                    return Ok(None);
+                }
+            }
             return self
                 .publish_brief(&config, &today, latest.as_ref(), now)
                 .map(Some);
@@ -318,20 +327,22 @@ impl Hub {
         let since = previous
             .map(|b| b.created_at_ms)
             .filter(|at| *at < now)
-            .unwrap_or(now - FIRST_WINDOW_MS);
+            .unwrap_or(now - FIRST_WINDOW_MS)
+            .max(self.dbx(|s| s.installation_at_ms())?);
         let held = self.awake_held_ms();
         if let Some(ms) = held {
             lock(&self.briefs.awake_base).insert(today.to_owned(), ms);
         }
         let content = self.brief_content(today, since, now);
         let message = Message {
-            id: Uuid::now_v7(),
+            id: omabot_store::new_id(),
             channel_id,
             author: Author::System,
             text: render(config, &content, now, since, now),
             client_id: None,
             recipient_bot_id: None,
             in_reply_to: None,
+            replies_to: None,
             created_at_ms: now,
             attachments: vec![],
         };
@@ -451,7 +462,10 @@ impl Hub {
         }
 
         // Tareas: cerradas y fallidas desde el parte anterior; en marcha, ahora.
-        let mut tasks: Vec<Task> = self.db(|s| s.list_tasks(None, None)).unwrap_or_default();
+        let closed = |state| matches!(state, TaskState::Merged | TaskState::Failed);
+        let mut tasks: Vec<Task> = self
+            .db(|s| s.tasks_in_or_since(None, in_progress_state, closed, since))
+            .unwrap_or_default();
         tasks.sort_by_key(|t| std::cmp::Reverse(t.updated_at_ms));
         let task_item = |t: &Task| {
             let mut title = format!("«{}»", clip(&t.title));
@@ -483,17 +497,7 @@ impl Hub {
             .collect();
         let in_progress: Vec<BriefItem> = tasks
             .iter()
-            .filter(|t| {
-                matches!(
-                    t.state,
-                    TaskState::Assigned
-                        | TaskState::InProgress
-                        | TaskState::PrOpen
-                        | TaskState::InReview
-                        | TaskState::ChangesRequested
-                        | TaskState::Stopped
-                )
-            })
+            .filter(|t| in_progress_state(t.state))
             .map(|t| {
                 let mut item = task_item(t);
                 item.title.push_str(&format!(" ({})", t.state.label()));
@@ -666,7 +670,10 @@ impl Hub {
     /// Repasa las tareas fusionadas en la última semana por si alguna no llegó al diario.
     fn sweep_journal(&self, now: i64) {
         let merged = self
-            .db(|s| s.list_tasks(Some(TaskState::Merged), None))
+            .db(|s| {
+                let merged = |state| state == TaskState::Merged;
+                s.tasks_in_or_since(None, |_| false, merged, now - JOURNAL_SWEEP_MS)
+            })
             .unwrap_or_default();
         for t in merged
             .iter()
@@ -675,6 +682,19 @@ impl Hub {
             self.journal_task(t);
         }
     }
+}
+
+/// Tareas que el parte da por «en marcha».
+fn in_progress_state(state: TaskState) -> bool {
+    matches!(
+        state,
+        TaskState::Assigned
+            | TaskState::InProgress
+            | TaskState::PrOpen
+            | TaskState::InReview
+            | TaskState::ChangesRequested
+            | TaskState::Stopped
+    )
 }
 
 #[cfg(test)]
@@ -694,6 +714,10 @@ mod tests {
     /// Hub con el parte a las 08:30 UTC.
     fn hub() -> Arc<Hub> {
         let hub = Hub::for_tests();
+        // Una instalación antigua con la guía ya hecha.
+        hub.dbx(|s| s.put_setting("installation_at_ms", "0"))
+            .unwrap();
+        hub.dbx(|s| s.put_setting("onboarding_bot", "")).unwrap();
         hub.set_brief_config(BriefConfig {
             tz: Some("UTC".into()),
             ..Default::default()
@@ -865,6 +889,52 @@ mod tests {
         assert_ne!(next.message_id, brief.message_id);
         assert_eq!(channel_messages(&hub).len(), 2);
         assert_eq!(hub.list_briefs(None).unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn first_brief_waits_for_the_guide_and_the_day_after_installing() {
+        let hub = hub();
+        let front = hub.test_front();
+        let installed = utc_ms("2026-12-04T18:25");
+        hub.dbx(|s| s.put_setting("installation_at_ms", &installed.to_string()))
+            .unwrap();
+        hub.dbx(|s| s.put_setting("onboarding_bot", &front.id.to_string()))
+            .unwrap();
+        let (today, tomorrow) = (utc_ms("2026-12-04T18:31"), utc_ms("2026-12-05T08:31"));
+
+        assert!(hub.brief_tick(tomorrow, false).unwrap().is_none());
+        hub.dbx(|s| s.dismiss_onboarding(front.id)).unwrap();
+        assert!(hub.brief_tick(today, false).unwrap().is_none());
+        assert!(channel_messages(&hub).is_empty());
+
+        // Al día siguiente sale, aunque esté todo tranquilo, y no cuenta antes de instalar.
+        let brief = hub.brief_tick(tomorrow, false).unwrap().expect("parte");
+        assert_eq!(brief.since_ms, installed);
+        assert_eq!(channel_messages(&hub).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn brief_starts_at_installation_and_manual_request_is_preserved() {
+        let hub = hub();
+        let installed = utc_ms("2026-12-04T08:25");
+        let now = utc_ms("2026-12-04T08:31");
+        hub.dbx(|s| s.put_setting("installation_at_ms", &installed.to_string()))
+            .unwrap();
+        task(
+            &hub,
+            "Anterior a instalar",
+            TaskState::Merged,
+            installed - 60_000,
+            Some(11),
+        );
+
+        assert!(hub.brief_tick(now, false).unwrap().is_none());
+        assert!(channel_messages(&hub).is_empty());
+
+        let brief = hub.brief_tick(now, true).unwrap().expect("petición manual");
+        assert_eq!(brief.since_ms, installed);
+        assert_eq!(brief.content.done.total, 0);
+        assert_eq!(channel_messages(&hub).len(), 1);
     }
 
     #[tokio::test]

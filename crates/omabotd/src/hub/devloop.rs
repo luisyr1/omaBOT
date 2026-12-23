@@ -172,11 +172,100 @@ impl Hub {
     }
 
     /// Pasa a listo para revisión el PR de la tarea (si es borrador; si no, no cambia nada).
-    pub(crate) async fn mark_task_pr_ready(&self, task: &Task) -> Result<PullRequest, String> {
+    pub(crate) async fn mark_task_pr_ready(
+        self: &Arc<Self>,
+        task: &Task,
+    ) -> Result<PullRequest, String> {
         if self.checks_in_ci_for(task) {
             return Err("solo la CI de la cabecera puede pasar el PR a listo".into());
         }
         let (forge, repo, number) = self.dev_task_pr(task).await?;
+        let still_open = || {
+            self.db(|s| s.get_task(task.id))
+                .map_err(|e| e.to_string())
+                .map(|task_now| {
+                    task_now.is_some_and(|t| {
+                        t.pr_number == Some(number)
+                            && t.head_sha == task.head_sha
+                            && t.assigned_bot_id == task.assigned_bot_id
+                            && super::feedback::feedback_state(t.state)
+                    })
+                })
+        };
+        if !still_open()? {
+            return Err("la tarea ya no admite cambios".into());
+        }
+        let current = forge_call("leer el PR", forge.get_pull_request(&repo, number)).await?;
+        if current.merged || current.state != ResourceState::Open {
+            return Err("el PR se cerró".into());
+        }
+        // Un PR ya listo solo necesita el aviso de revisión de la cabecera observada.
+        // Puede haberse vinculado sin SHA ni rama remota local.
+        let pending = self.needs_full_check(task);
+        if !current.draft && !pending {
+            return Ok(current);
+        }
+        let path = self
+            .valid_task_worktree(task)
+            .ok_or("sin directorio de tarea")?;
+        let branch = task.branch.clone().ok_or("sin rama de tarea")?;
+        let (head, fingerprint) = tokio::task::spawn_blocking(move || {
+            (
+                devgit::pushed_head(&path, &branch),
+                devgit::content_fingerprint(&path),
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        let green = self.checks_green(task.id, &fingerprint?);
+        if green
+            && head.is_err()
+            && still_open()?
+            && let Some(id) = task.assigned_bot_id
+            && let Ok(Some(bot)) = self.db(|s| s.get_bot(id))
+        {
+            let key = format!("verde-sin-publicar:{}", current.head_sha);
+            if matches!(
+                self.db(|s| s.note_pr_feedback(task.id, &key, "sin_publicar")),
+                Ok(true)
+            ) {
+                let _ = self.post_notice(&bot, format!(
+                    "PR #{number}: los controles locales pasaron, pero no se pudo confirmar la publicación. Revisa si hay cambios sin confirmar o commits sin empujar antes de usar task_commit_push."
+                ), false);
+            }
+        }
+        if !green || task.head_sha.as_ref() != Some(&head?) {
+            return Err("faltan controles completos sobre la cabecera publicada".into());
+        }
+        let current = forge_call("leer el PR", forge.get_pull_request(&repo, number)).await?;
+        if current.merged
+            || current.state != ResourceState::Open
+            || task.head_sha.as_ref() != Some(&current.head_sha)
+        {
+            return Err("el PR se cerró o cambió de cabecera".into());
+        }
+        if !still_open()? {
+            return Err("la tarea ya no admite cambios".into());
+        }
+        let complete = || {
+            if pending {
+                self.record_pr_check_where(task, number, Some(false))
+                    .map_err(|(_, e)| e)?;
+            }
+            Ok::<_, String>(())
+        };
+        if !current.draft {
+            complete()?;
+            return Ok(current);
+        }
+        if self
+            .db(|s| s.get_setting(&format!("manual-draft:{}:{number}", task.id)))
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            complete()?;
+            return Err("borrador manual".into());
+        }
         let pr = self
             .receipt_action(
                 super::receipts::ReceiptDraft::new("pr", "iniciada")
@@ -189,6 +278,10 @@ impl Hub {
                 ),
             )
             .await?;
+        if pr.draft {
+            return Err("el PR sigue en borrador".into());
+        }
+        complete()?;
         if let Some(mut r) = self.dev_loop.record(task.id)
             && r.ok
         {
@@ -244,7 +337,7 @@ impl Hub {
         self.check_after_turn_from(bot_id, None, Some(task)).await
     }
 
-    async fn check_after_turn_from(
+    pub(super) async fn check_after_turn_from(
         self: &Arc<Self>,
         bot_id: BotId,
         parent: Option<TurnId>,
@@ -259,10 +352,13 @@ impl Hub {
             return None;
         }
         let task = self.assigned_open_task(bot_id, task_id?)?;
-        if !matches!(
-            task.state,
-            TaskState::InProgress | TaskState::PrOpen | TaskState::ChangesRequested
-        ) {
+        let eligible = |t: &Task| {
+            matches!(
+                t.state,
+                TaskState::InProgress | TaskState::PrOpen | TaskState::ChangesRequested
+            ) || (super::feedback::feedback_state(t.state) && self.needs_full_check(t))
+        };
+        if !eligible(&task) {
             return None;
         }
         let path = self.valid_task_worktree(&task)?;
@@ -273,11 +369,7 @@ impl Hub {
         let round = self.dev_loop.round_lock(task.id);
         let _round = round.lock().await;
         let task = self.assigned_open_task(bot_id, task.id).filter(|t| {
-            self.valid_task_worktree(t).as_deref() == Some(path.as_path())
-                && matches!(
-                    t.state,
-                    TaskState::InProgress | TaskState::PrOpen | TaskState::ChangesRequested
-                )
+            self.valid_task_worktree(t).as_deref() == Some(path.as_path()) && eligible(t)
         })?;
 
         let wt = path.clone();
@@ -294,7 +386,10 @@ impl Hub {
                 }
             };
         let mode = devtools::task_check_mode(self, &bot, &task, &path).await;
-        let ci = mode == devtools::PrCiMode::Ci;
+        let ci = mode.light();
+        if mode == devtools::PrCiMode::Unverified && self.checks_green(task.id, &fingerprint) {
+            return Some(AfterTurn::Unchanged);
+        }
         let fingerprint = devtools::check_fingerprint(fingerprint, ci);
         let prev = self.dev_loop.record(task.id);
         // Los rojos se vuelven a ejecutar aunque el contenido no haya cambiado: una
@@ -303,7 +398,12 @@ impl Hub {
             .as_ref()
             .filter(|r| r.fingerprint == fingerprint && r.ok);
         let (ok, output, rust_deferred) = match same {
-            Some(r) if r.ok && (r.ready || task.pr_number.is_none() || ci) => {
+            Some(r)
+                if r.ok
+                    && ((r.ready && !self.needs_full_check(&task))
+                        || task.pr_number.is_none()
+                        || ci) =>
+            {
                 // task_check puede haber dejado el PR listo antes del push. La huella
                 // no cambia al confirmar el mismo contenido, pero la cabecera del PR sí.
                 if task.pr_number.is_some() {
@@ -495,7 +595,9 @@ impl Hub {
                  {action}\n\nFinal de la salida:\n```\n{output}\n```",
                 task.title, task.id, bot.name
             );
-            if let Err(e) = self.notify_bot_after(&front, text, false, parent) {
+            let scope = self.notice_scope(front.id, task.id);
+            let origin = omabot_proto::TurnOrigin::System;
+            if let Err(e) = self.post_task_notice(&front, text, false, origin, parent, scope) {
                 tracing::warn!(bot = %front.id, "no se pudo avisar al Coordinador: {e}");
             }
         }
@@ -504,7 +606,9 @@ impl Hub {
              sigas con ella: el Coordinador decide.",
             task.title, task.id
         );
-        if let Err(e) = self.notify_bot_with(bot, text, false) {
+        let scope = self.notice_scope(bot.id, task.id);
+        let origin = omabot_proto::TurnOrigin::System;
+        if let Err(e) = self.post_task_notice(bot, text, false, origin, None, scope) {
             tracing::warn!(bot = %bot.id, "no se pudo avisar al bot: {e}");
         }
     }
@@ -890,7 +994,7 @@ mod tests {
         let task = hub
             .update_task(task.id, |task| task.pr_number = Some(42))
             .unwrap();
-        hub.record_pr_check_where(&task, 42, true).unwrap();
+        hub.record_pr_check_where(&task, 42, Some(true)).unwrap();
         fs::write(
             path.join(CHECK_SCRIPT),
             "printf '%s\\n' 'fallo de Git' >&2; printf '%s' 'OMABOT_CHECK_UNVERIFIED' > \"$OMABOT_CHECK_RESULT_PATH\"; exit 86",
@@ -920,7 +1024,7 @@ mod tests {
         let task = hub
             .update_task(task.id, |task| task.pr_number = Some(42))
             .unwrap();
-        hub.record_pr_check_where(&task, 42, true).unwrap();
+        hub.record_pr_check_where(&task, 42, Some(true)).unwrap();
         fs::write(
             path.join(CHECK_SCRIPT),
             "printf '%s\\n' 'salida ordinaria'; printf '%s' 'OMABOT_RUST_DEFERRED' > \"$OMABOT_CHECK_RESULT_PATH\"; exit 0",
@@ -1231,6 +1335,50 @@ mod tests {
         );
         // Ya no hay tarea activa: no se vuelve a comprobar.
         assert_eq!(hub.check_after_turn(bot.id).await, None);
+    }
+
+    /// Con otra tarea esperando fusión, las herramientas siguen con la que está en curso; con
+    /// dos en curso no eligen, y el error dice cuáles son (#1565).
+    #[tokio::test]
+    async fn dev_tools_pick_the_active_task_or_name_the_candidates() {
+        let hub = Hub::for_tests();
+        let repo = Repo::new();
+        let (bot, task, _) = dev_task(&hub, &repo);
+        let other = |title: &str, state: TaskState| {
+            let created = hub
+                .create_task(Task {
+                    id: TaskId::nil(),
+                    title: title.into(),
+                    state: TaskState::Pending,
+                    issue_number: None,
+                    worktree_path: None,
+                    branch: None,
+                    ..task.clone()
+                })
+                .unwrap();
+            for next in [TaskState::Assigned, TaskState::InProgress] {
+                hub.update_task(created.id, |t| t.state = next).unwrap();
+            }
+            if state == TaskState::AwaitingMerge {
+                for next in [TaskState::PrOpen, TaskState::AwaitingMerge] {
+                    hub.update_task(created.id, |t| t.state = next).unwrap();
+                }
+            }
+            created.id
+        };
+        other("Fusionar lo de ayer", TaskState::AwaitingMerge);
+        assert_eq!(hub.task_for_dev_tool(bot.id).map(|t| t.id), Some(task.id));
+
+        let second = other("Otra en curso", TaskState::InProgress);
+        assert!(hub.task_for_dev_tool(bot.id).is_none());
+        let error = crate::tools::err_result(
+            hub.tools
+                .call_as(&hub, &bot, "issue_read", serde_json::json!({"number": 50}))
+                .await,
+        );
+        for part in ["Saludo", "Otra en curso", &second.to_string(), "task_id"] {
+            assert!(error.contains(part), "falta {part}: {error}");
+        }
     }
 
     #[tokio::test]

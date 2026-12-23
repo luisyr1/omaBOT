@@ -58,13 +58,13 @@ test('distingue el objetivo incompleto, el día actual y los días pasados', () 
   assert.match(component, /humanTargetMet\(day, today\)/);
 });
 
-test('el desglose incluye estados humanos y respuestas de Coordi', () => {
+test('el desglose incluye estados humanos y respuestas del bot principal, con su nombre', () => {
   assert.equal(humanDetail(day({
     human_allowed: 1, human_denied: 2, human_expired: 3, human_pending: 4,
     human_coordinator_allowed: 5, human_coordinator_denied: 6,
-  })), 'Permitidas 1 · Denegadas 2 · Caducadas 3 · Pendientes 4 · Respondidas por Coordi 11');
-  assert.match(component, /<th scope="col">Día<\/th>/);
-  assert.match(component, /<th scope="row">/);
+  }), 'Bruma'), 'Permitidas 1 · Denegadas 2 · Caducadas 3 · Pendientes 4 · Respondidas por Bruma 11');
+  assert.match(component, /<th scope="col"[^>]*>Día<\/th>/);
+  assert.match(component, /<th scope="row"[^>]*>/);
 });
 
 test('marca la cobertura incompleta y tiene estados de carga, error y daemon antiguo', () => {

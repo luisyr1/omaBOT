@@ -95,6 +95,7 @@
     {/if}
   </div>
   {#if goal}
+    <div class="meter" aria-hidden="true"><span style:transform="scaleX({Math.min(goal.iteration / goal.spec.max_iterations, 1)})"></span></div>
     <p aria-live="polite">
       <strong>{labels[goal.state]}</strong> · {goal.iteration}/{goal.spec.max_iterations} iteraciones
       · {usd(goal.cost_micros)} de {usd(goal.spec.max_cost_micros)}
@@ -116,15 +117,15 @@
   {/if}
   {#if editing && goal?.state !== 'running'}
     <form onsubmit={start}>
-      <label>Objetivo <textarea bind:value={objective} maxlength="4000" rows="2" required></textarea></label>
-      <label>Cómo comprobar que está hecho <textarea bind:value={criteria} maxlength="4000" rows="3" required placeholder="Qué prueba o comprobación debe pasar"></textarea></label>
+      <label>Objetivo <textarea class="textarea" bind:value={objective} maxlength="4000" rows="2" required></textarea></label>
+      <label>Cómo comprobar que está hecho <textarea class="textarea" bind:value={criteria} maxlength="4000" rows="3" required placeholder="Qué prueba o comprobación debe pasar"></textarea></label>
       <div class="limits">
-        <label>Iteraciones <input type="number" bind:value={iterations} min="1" max="20" required /></label>
-        <label>Segundos <input type="number" bind:value={seconds} min="1" max="3600" required /></label>
-        <label>Coste en USD <input type="number" bind:value={dollars} min="0.000001" max="20" step="0.000001" required /></label>
+        <label>Iteraciones <input class="input" type="number" bind:value={iterations} min="1" max="20" required /></label>
+        <label>Segundos <input class="input" type="number" bind:value={seconds} min="1" max="3600" required /></label>
+        <label>Coste en USD <input class="input" type="number" bind:value={dollars} min="0.000001" max="20" step="0.000001" required /></label>
       </div>
       <div class="actions">
-        <button type="submit" class="btn" disabled={!store.connected || !eligible || busy}>Iniciar objetivo</button>
+        <button type="submit" class="btn primary" aria-busy={busy} disabled={!store.connected || !eligible || busy}>Iniciar objetivo</button>
         <button type="button" class="btn" onclick={() => (editing = false)} disabled={busy}>Cancelar</button>
       </div>
     </form>
@@ -133,15 +134,21 @@
 </section>
 
 <style>
-  .goal { padding: .65rem .85rem; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+  .goal { padding: .8rem 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
   .heading, .actions { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
   .heading { justify-content: space-between; }
-  p, details { margin: .35rem 0; font-size: .82rem; }
+  .heading strong { color: var(--text-strong); font-size: 14px; font-weight: 700; }
+  p { color: var(--soft); }
+  p[role='alert'] { color: var(--red); }
+  .meter { height: 5px; margin-block: .55rem .1rem; border-radius: 999px; background: var(--line); overflow: hidden; }
+  .meter span { display: block; height: 100%; border-radius: inherit; background: var(--blue); transform-origin: 0 50%; transition: transform var(--t-3) var(--ease-out); }
+  summary { min-height: 32px; align-content: center; cursor: pointer; color: var(--soft); font-weight: 700; }
+  p, details { margin: .35rem 0; font-size: 13.5px; line-height: 1.45; }
   .reason { white-space: pre-wrap; }
   form, label { display: grid; gap: .3rem; }
   form { margin-top: .5rem; gap: .5rem; }
-  label { font-size: .82rem; }
-  textarea, input { width: 100%; min-width: 0; box-sizing: border-box; }
-  textarea { resize: vertical; }
+  label { font-size: 13px; font-weight: 800; color: var(--soft); }
+  .input, .textarea { min-width: 0; padding: 8px 12px; font-size: 14px; font-weight: 600; }
+  .textarea { min-height: 60px; }
   .limits { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .4rem; }
 </style>

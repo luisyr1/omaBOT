@@ -63,6 +63,126 @@ async fn get_task(c: &mut Client, id: uuid::Uuid) -> Task {
     }
 }
 
+/// #1268: parar una tarea libera al programador, pero conserva la issue y su trabajo.
+#[tokio::test]
+async fn stopping_a_task_frees_the_bot_for_another_issue() {
+    use omabot_proto::{DispatchState, ErrorCode};
+
+    let dir = TempDir::new("parar-asignar");
+    let repo = init_repo(&dir.0);
+    let forges = forges_with_issue();
+    for n in [3, 4] {
+        let next = issue(n, &["bot-ready"], "", ResourceState::Open);
+        forges.0.lock().unwrap().issues.insert(n, next);
+    }
+    let daemon = TestDaemon::start(&dir.0, &forges, |_| {});
+    let mut c = Client::connect(&daemon.cfg).await;
+    let (task_id, pixel, _) = start_task(&mut c, &repo).await;
+    let original = get_task(&mut c, task_id).await;
+    assert_eq!(original.state, TaskState::InProgress);
+    // El borrador puede quedar abierto varios días esperando a la persona.
+    let sha = git(&repo, &["rev-parse", "HEAD"]);
+    {
+        let mut forge = forges.0.lock().unwrap();
+        forge.open_pr(101, original.branch.as_deref().unwrap());
+        forge.set_head(101, &sha, CiStatus::NoChecks);
+        forge.pulls.get_mut(&101).unwrap().draft = true;
+    }
+    let linked = json!({"task_id": task_id, "pr_number": 101, "head_sha": sha});
+    c.say(&format!("/tool task_update {linked}")).await;
+    let active = get_task(&mut c, task_id).await;
+    assert_eq!(active.pr_number, Some(101));
+    assert_eq!(active.state, TaskState::InProgress);
+    let assign = r#"/tool issue_assign {"issue":3,"bot":"Pixel"}"#;
+    let text = c.say(assign).await;
+    assert!(text.contains("ya tiene una tarea"), "{text}");
+
+    let args = json!({"bot": "Pixel", "task_id": task_id, "prompt": "/espera-sordo 60"});
+    let text = c.say(&format!("/tool bot_send {args}")).await;
+    assert!(text.contains("Abierto el intento 1"), "{text}");
+    // Espera al motor, no a la apertura del turno. Antes de producir la primera
+    // respuesta todavía se están verificando la tarea y su directorio.
+    let turn = uuid_after(&text, "Turno: ");
+    c.wait_event(|e| matches!(e, Event::MessageDelta { message_id, .. } if *message_id == turn))
+        .await;
+    let Reply::Stopped { stop } = c
+        .request(Request::Stop {
+            bot_id: Some(pixel.id),
+            all: false,
+        })
+        .await
+    else {
+        panic!("no se pudo parar a Pixel");
+    };
+    assert_eq!(stop.tasks, [task_id]);
+    let event = c
+        .wait_event(|e| {
+            matches!(e, Event::DispatchUpdated { dispatch }
+            if dispatch.task_id == task_id && dispatch.state != DispatchState::Running)
+        })
+        .await;
+    let Event::DispatchUpdated { dispatch } = event else {
+        unreachable!()
+    };
+    assert_eq!(
+        dispatch.state,
+        DispatchState::Cancelled,
+        "{:?}",
+        dispatch.summary
+    );
+
+    // Incluso si la forja pierde la etiqueta, el tablero impide duplicar la issue.
+    {
+        let mut forge = forges.0.lock().unwrap();
+        let first = forge.issues.get_mut(&2).unwrap();
+        assert!(first.has_label("en-curso"));
+        first.labels.retain(|label| label != "en-curso");
+    }
+    let text = c.say("/tool issue_next {}").await;
+    assert!(text.contains("libres: Pixel · ocupados 0/"), "{text}");
+    assert!(text.contains("#2 (ya tiene una tarea abierta"), "{text}");
+    let text = c.say(assign).await;
+    assert!(text.contains("Issue #3 asignada a Pixel"), "{text}");
+    let second = uuid_after(&text, "tarea ");
+
+    // Mientras dure el nuevo encargo, ni una tercera issue ni retomar la primera.
+    let text = c
+        .say(r#"/tool issue_assign {"issue":4,"bot":"Pixel"}"#)
+        .await;
+    assert!(text.contains("ya tiene una tarea"), "{text}");
+    let reply = c.request(Request::ResumeTask { task_id }).await;
+    assert!(
+        matches!(
+            reply,
+            Reply::Error {
+                code: ErrorCode::Conflict,
+                ..
+            }
+        ),
+        "{reply:?}"
+    );
+    let text = c.say(&format!("/tool bot_send {args}")).await;
+    assert!(
+        text.contains("ERROR") && text.contains("otra tarea en curso"),
+        "{text}"
+    );
+    let stopped = get_task(&mut c, task_id).await;
+    assert_eq!(stopped.state, TaskState::Stopped);
+    assert_eq!(stopped.assigned_bot_id, Some(pixel.id));
+    assert_eq!(stopped.worktree_path, original.worktree_path);
+    assert_eq!(stopped.branch, original.branch);
+    assert_eq!(stopped.pr_number, Some(101));
+    assert_eq!(stopped.head_sha.as_deref(), Some(sha.as_str()));
+    assert!(forges.0.lock().unwrap().pulls[&101].draft);
+
+    let cancel = json!({"task_id": second, "state": "cancelled"});
+    let text = c.say(&format!("/tool task_update {cancel}")).await;
+    assert!(text.contains("cancelled"), "{text}");
+    let reply = c.request(Request::ResumeTask { task_id }).await;
+    assert!(matches!(reply, Reply::Task { task } if task.state == TaskState::InProgress));
+    daemon.stop().await;
+}
+
 /// Espera (consultando) a que se cumpla `cond`.
 async fn eventually<F: Fn() -> bool>(what: &str, cond: F) {
     let start = Instant::now();
@@ -76,7 +196,7 @@ async fn eventually<F: Fn() -> bool>(what: &str, cond: F) {
 }
 
 #[tokio::test]
-async fn engine_writes_a_file_and_the_draft_pr_becomes_ready_when_checks_pass() {
+async fn manual_draft_stays_draft_when_checks_pass() {
     let dir = TempDir::new("checks-ok");
     let repo = repo_with_checks(
         &dir.0,
@@ -85,7 +205,7 @@ async fn engine_writes_a_file_and_the_draft_pr_becomes_ready_when_checks_pass() 
     let forges = forges_with_issue();
     let daemon = TestDaemon::start(&dir.0, &forges, |cfg| cfg.dev_check_attempts = 2);
     let mut c = Client::connect(&daemon.cfg).await;
-    let (task_id, _, _) = start_task(&mut c, &repo).await;
+    let (task_id, pixel, _) = start_task(&mut c, &repo).await;
 
     // El motor falso escribe el fichero en su worktree.
     let text = c.delegate("Pixel", "/write saludo.txt hola".into()).await;
@@ -107,8 +227,7 @@ async fn engine_writes_a_file_and_the_draft_pr_becomes_ready_when_checks_pass() 
         .await;
     assert!(text.contains("task_commit_push → Commit"), "{text}");
 
-    // El bot lo abre en borrador; al terminar su turno, con los controles en verde, el daemon
-    // lo pasa a listo.
+    // La decisión explícita de mantener el borrador sobrevive al verde local.
     let text = c
         .delegate(
             "Pixel",
@@ -120,11 +239,17 @@ async fn engine_writes_a_file_and_the_draft_pr_becomes_ready_when_checks_pass() 
         .await;
     assert!(text.contains("PR #101 abierto en borrador"), "{text}");
     assert!(forges.0.lock().unwrap().prs[0].1.draft);
-    eventually("el PR pasa a listo", || {
-        forges.0.lock().unwrap().readied == [101]
-    })
-    .await;
-    assert!(!forges.0.lock().unwrap().pulls[&101].draft);
+    assert!(text.contains("borrador manual"), "{text}");
+    let head = git(Path::new(&worktree), &["rev-parse", "HEAD"]);
+    forges
+        .0
+        .lock()
+        .unwrap()
+        .set_head(101, &head, CiStatus::NoChecks);
+    let mut turn = Client::connect(&daemon.cfg).await;
+    finish_dev_turn(&mut turn, &pixel).await;
+    assert!(forges.0.lock().unwrap().readied.is_empty());
+    assert!(forges.0.lock().unwrap().pulls[&101].draft);
     let task = get_task(&mut c, task_id).await;
     assert_eq!(task.state, TaskState::PrOpen);
     assert_eq!(forges.0.lock().unwrap().merges, 0, "nadie fusiona");

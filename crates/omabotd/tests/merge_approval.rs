@@ -246,6 +246,15 @@ async fn extra_data_informs_without_deciding() {
             "el estado agregado no está en verde",
         );
     }
+    // Sin CI (#1646) la regla es la misma, pero se dice qué pasa y cómo seguir.
+    set_summary(CiStatus::NoChecks);
+    let r = readiness(&mut c, id).await;
+    assert!(!r.ready && r.ci == omabot_proto::MergeCi::NoChecks);
+    let [why] = &r.blockers[..] else {
+        panic!("un solo motivo: {:?}", r.blockers);
+    };
+    assert!(why.contains("no tiene CI") && why.contains("fusiónalo tú en la forja"));
+    conflict_with(&approve(&mut c, id, NEW).await, "no tiene CI");
     set_summary(CiStatus::Success);
     set_evidence(Some(&["Rust"]), &[("Rust", Success), ("Imagen", Skipped)]);
     let set_counts = |checks| {

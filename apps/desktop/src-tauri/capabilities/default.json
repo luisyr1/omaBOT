@@ -1,7 +1,16 @@
 {
-  "$schema": "../gen/schemas/desktop-schema.json",
-  "identifier": "default",
-  "description": "Permisos de la ventana principal y del chat rápido: eventos y ventana básicos",
-  "windows": ["main", "rapido"],
-  "permissions": ["core:default"]
+  "capabilities": [
+    {
+      "identifier": "default",
+      "description": "Permisos de la ventana principal y del chat rápido: eventos y ventana básicos",
+      "windows": ["main", "rapido"],
+      "permissions": ["core:default"]
+    },
+    {
+      "identifier": "main-close",
+      "description": "Solo la ventana principal: cerrarse después de preguntar por un borrador sin guardar",
+      "windows": ["main"],
+      "permissions": ["core:window:allow-destroy"]
+    }
+  ]
 }

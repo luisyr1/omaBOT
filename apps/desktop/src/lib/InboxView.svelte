@@ -17,6 +17,7 @@
   import { SvelteMap } from 'svelte/reactivity';
   import { api } from './api';
   import ApprovalExplain from './ApprovalExplain.svelte';
+  import DecisionFailure from './DecisionFailure.svelte';
   import {
     approvalLead,
     captureApprovalGroup,
@@ -39,6 +40,7 @@
     isInformative,
     isSecretRequest,
     isUnsupportedRequest,
+    mustSeeOrder,
     partialApprovalNotice,
     permissionDecision,
     permissionGuide,
@@ -49,6 +51,7 @@
     UNSUPPORTED_RESTORE,
     withoutAnswered,
   } from './inbox';
+  import { decisionGuard, decisionIgnored, guardDecisions } from './decision-guard';
   import { lookFor, nameOf } from './look';
   import { renderMarkdown } from './markdown';
   import Mascot from './Mascot.svelte';
@@ -60,6 +63,8 @@
   import SkillProposal from './SkillProposal.svelte';
   import TaskGrantAction from './TaskGrantAction.svelte';
   import { store } from './store.svelte';
+  import { flipList } from './work-motion';
+  import './work-views.css';
   import { TURN_ORIGIN_LABELS, type AttentionItem, type Draft, type MergeReadiness, type TaskDiff } from './types';
 
   let { selectedKey = null, compact = false }: { selectedKey?: string | null; compact?: boolean } = $props();
@@ -70,6 +75,8 @@
   let announced = $state('');
   let busy = $state(false);
   let actionError = $state('');
+  /** Petición a la que se refiere el error. `null`: a ninguna, o ya no está. */
+  let errorKey = $state<string | null>(null);
   /** Resultado de la última decisión de permiso (#760): qué se decidió, para quién y hasta cuándo. */
   let outcome = $state('');
   /**
@@ -98,6 +105,14 @@
   const items = $derived(withPostponedLast(groups.map((g) => g.lead), new Set(postponed)));
   const restOf = $derived(new Map(groups.map((g) => [g.lead.key, g.rest])));
   const current = $derived(items[cursor] as AttentionItem | undefined);
+  /** En su tarjeta, salvo que allí taparía «Recargar el detalle», que está justo encima de las acciones. */
+  const errorOnCard = $derived(!!current && errorKey === current.key
+    && !(current.grantable && isAnswerable(current) && !hasSessionDetail(current, question(current))));
+  const closeError = () => (actionError = '');
+  function fail(text: string, key = current?.key ?? null) {
+    actionError = text;
+    errorKey = key;
+  }
   /** N de «Limpiar avisos (N)»: solo los informativos visibles (no PR listos, preguntas ni aprobaciones). */
   const clearable = $derived(clearableCount(items));
 
@@ -254,6 +269,7 @@
     if (requested >= 0) pendingKey = null;
     const last = previous[cursor] as AttentionItem | undefined;
     const kept = items.findIndex(item => item.key === last?.key);
+    if (last && kept < 0) decisionGuard.replaced();
     // Un commit nuevo es otra clave del mismo PR: se sigue con él, esté donde esté, y se dice.
     let follow = kept;
     if (kept < 0 && last?.kind === 'pr_ready' && last.task_id) {
@@ -283,23 +299,74 @@
     if (store.attentionLoad.kind === 'ready' && list && document.activeElement === summary) list.focus();
   });
 
+  // Resolver una la saca con un gesto y las demás ocupan su sitio (FLIP): mismos datos que la lista.
+  let section = $state<HTMLElement | null>(null);
+  const flip = flipList(() => section, {
+    item: '.list > .item', key: (el) => el.dataset.flip, leave: true, steady: true, still: () => compact,
+  });
+  $effect.pre(() => {
+    void items;
+    void cursor;
+    untrack(flip.before);
+  });
+  $effect(() => {
+    void items;
+    void cursor;
+    untrack(flip.after);
+  });
+
+  /** ¿Se ha vaciado aquí mismo? El reposo lo dice distinto que una bandeja que ya estaba vacía. */
+  let hadItems = $state(false);
+  $effect(() => {
+    if (items.length) hadItems = true;
+  });
+  const empty = $derived(!items.length && store.connected && store.attentionLoad.kind === 'ready');
+  const waiting = $derived(!items.length && store.connected && store.attentionLoad.kind === 'loading');
+
+  /** De un vistazo: cuántas esperan una respuesta, cuántas son para revisar y cuántas solo avisan. */
+  type Tone = 'ask' | 'review' | 'warn';
+  const toneOf = (item: AttentionItem): Tone =>
+    isAnswerable(item) || isSecretRequest(item) || isFormQuestion(item) || item.kind === 'blocked' ? 'ask' : isInformative(item) ? 'warn' : 'review';
+  const tally = $derived.by(() => {
+    const count = { ask: 0, review: 0, warn: 0 };
+    for (const item of items) count[toneOf(item)] += 1;
+    return ([
+      ['ask', count.ask, count.ask === 1 ? 'espera tu respuesta' : 'esperan tu respuesta'],
+      ['review', count.review, 'para revisar'],
+      ['warn', count.warn, count.warn === 1 ? 'aviso' : 'avisos'],
+    ] as const).filter(([, n]) => n);
+  });
+  /** Dibujo de cada clase de petición (24×24, trazo). */
+  const GLYPH: Record<Tone, string> = {
+    ask: 'M9 9.2a3 3 0 1 1 4.4 2.7c-.9.5-1.4 1-1.4 2.1M12 17.4v.1',
+    review: 'M6.5 12.5l3.6 3.6 7.4-8',
+    warn: 'M12 7v6M12 16.9v.1',
+  };
+
   const OFFLINE_ERROR = 'Sin conexión con omabotd: no se ha enviado nada. Podrás responder al reconectar.';
   // Al reconectar, el aviso de que no se envió nada sin conexión ya no vale.
   $effect(() => {
     if (store.connected && actionError === OFFLINE_ERROR) actionError = '';
   });
 
+  // Recargado el detalle, el aviso de que faltaba tampoco.
+  $effect(() => {
+    if (actionError === NO_SESSION_DETAIL && current && errorKey === current.key && hasSessionDetail(current, question(current))) actionError = '';
+  });
+
   /**
    * Ejecuta una acción de la bandeja. Sin conexión no sale nada (también por atajo de teclado:
    * los botones apagados no bastan). Si falla, antes de proponer otro intento se vuelve a leer la
-   * bandeja para decir si `keys` siguen pendientes.
+   * bandeja para decir si `keys` siguen pendientes. `on`: la petición junto a la que se dice el error.
    */
-  async function act(fn: () => Promise<unknown>, keys: readonly string[] = [], unsupported = '') {
+  async function act(fn: () => Promise<unknown>, keys: readonly string[] = [], unsupported = '',
+    on = current?.key ?? null) {
     if (busy) return;
     if (!store.connected) {
-      actionError = OFFLINE_ERROR;
-      return;
+      return fail(OFFLINE_ERROR, on);
     }
+    // Apagar el botón pulsado le quita el foco.
+    const pressed = document.activeElement;
     busy = true;
     actionError = '';
     outcome = '';
@@ -317,10 +384,10 @@
       const reason = String(e).replaceAll('Error: ', '').replace(/\.$/, '');
       // Un daemon anterior no sabe quitar avisos: se dice tal cual y el aviso queda donde estaba.
       if (unsupported && isUnsupportedRequest(e)) {
-        actionError = unsupported;
-        return void (await finishAction());
+        fail(unsupported, on);
+        return void (await finishAction(pressed));
       }
-      actionError = `${reason.startsWith('No se pudo') ? reason : `No se pudo: ${reason}`}. ${
+      fail(`${reason.startsWith('No se pudo') ? reason : `No se pudo: ${reason}`}. ${
         // Si el motivo ya dice cómo seguir («mira el PR antes de…»), no se le lleva la contraria.
         !keys.length ? (/volver a intentarlo|vuelve a aprobar/.test(reason) ? '' : 'Vuelve a intentarlo.')
         : !store.attentionReadSince(mark) || store.attentionLoad.kind !== 'ready' || !store.connected
@@ -328,23 +395,26 @@
           : keys.some((key) => live.has(key) && !store.answeredKeys.includes(key))
             ? 'Sigue pendiente; puedes volver a intentarlo.'
             : 'Ya no está pendiente: se respondió o caducó.'
-      }`.trim();
+      }`.trim(), on);
     } finally {
       busy = false;
     }
-    await finishAction();
+    await finishAction(pressed);
   }
 
   /**
-   * Si el elemento que tenía el foco desapareció, el foco pasa al siguiente aviso (el cursor ya cae
-   * en él) o, si no queda ninguno, al título de la bandeja. Si la persona está en otra parte de la
+   * Si el botón pulsado sigue ahí (la acción falló), recupera el foco sin desplazar la lista. Si
+   * desapareció, el foco pasa al siguiente aviso (el cursor ya cae en él) o, si no queda ninguno, al título de la bandeja. Si la persona está en otra parte de la
    * ventana, no se le quita.
    */
-  async function finishAction() {
+  async function finishAction(pressed: Element | null) {
     await tick();
     // La lista ya puede tener el foco por haber desaparecido su tarjeta: también cuenta como perdido.
     const active = document.activeElement;
     if (active && active !== document.body && active !== list) return;
+    if (pressed instanceof HTMLButtonElement && !pressed.disabled && section?.contains(pressed) && !pressed.closest('[data-leaving]')) {
+      return pressed.focus({ preventScroll: true });
+    }
     if (items.length) {
       // El cursor ya cae en el siguiente aviso: el foco va a su botón principal, no solo a la lista.
       const next = list?.querySelector<HTMLElement>(`[data-index="${cursor}"] button.main, [data-index="${cursor}"] [data-card]`);
@@ -367,7 +437,7 @@
       outcome = keys.length
         ? `${keys.length === 1 ? '1 aviso quitado' : `${keys.length} avisos quitados`} de la bandeja. «Deshacer» los devuelve.`
         : 'No había avisos informativos que quitar.';
-    }, [], UNSUPPORTED_CLEAR);
+    }, [], UNSUPPORTED_CLEAR, null);
   }
 
   /** «Deshacer» de la última limpieza: solo vuelven las claves que esa limpieza quitó. */
@@ -378,7 +448,7 @@
       await api.restoreAttention(keys);
       cleared = [];
       outcome = `${keys.length === 1 ? '1 aviso vuelve' : `${keys.length} avisos vuelven`} a la bandeja.`;
-    }, keys, UNSUPPORTED_RESTORE);
+    }, keys, UNSUPPORTED_RESTORE, null);
   }
 
   /**
@@ -430,7 +500,7 @@
 
   function answer(item: AttentionItem, text: string | null, grant = false, snapshot = captureApprovalGroup([item], question)) {
     if (!text?.trim() || !item.ref_id) return;
-    if (grant && !hasSessionDetail(item, question(item))) return void (actionError = NO_SESSION_DETAIL);
+    if (grant && !hasSessionDetail(item, question(item))) return fail(NO_SESSION_DETAIL, item.key);
     if (item.kind === 'approval') return answerSelection(item, true, snapshot, text.trim(), grant);
     const id = item.ref_id;
     const key = item.key;
@@ -447,7 +517,7 @@
     const q = question(item);
     const text = override ?? (approveIt ? approveAnswer(item, q) : denyAnswer(item, q));
     if (!text || !snapshot.ids.length) return;
-    if (grant && !hasSessionDetail(item, q)) return void (actionError = NO_SESSION_DETAIL);
+    if (grant && !hasSessionDetail(item, q)) return fail(NO_SESSION_DETAIL, item.key);
     // Lo que se dirá al terminar se fija ahora, con la tarjeta que se pulsó: para la sesión, la
     // acción y el alcance confirmados de esa pregunta; el resumen (quizá de IA) va como dato.
     const decision = permissionDecision(item, q, text, grant);
@@ -474,38 +544,13 @@
         outcome = permissionOutcome(decision, asker ? nameOf(asker) : 'El bot', what, answered.length, granted, lead?.caption, original);
       }
       if (unapplied.length) {
-        actionError = partialApprovalNotice(asker ? nameOf(asker) : 'El bot', answered.length, unapplied);
+        fail(partialApprovalNotice(asker ? nameOf(asker) : 'El bot', answered.length, unapplied), item.key);
       }
     }, snapshot.ids.map((id) => `question:${id}`));
   }
 
-  // Svelte puede reutilizar el botón y cambiar sus identificadores mientras está pulsado.
-  let pressed: { button: HTMLButtonElement; ids: string | undefined } | undefined;
-  let lastClick: { time: number; x: number; y: number } | undefined;
-
-  function rememberPress(event: PointerEvent) {
-    const button = event.target instanceof Element ? event.target.closest('button') : null;
-    pressed = button ? { button, ids: button.dataset.approvalIds } : undefined;
-  }
-
-  function guardDecision(event: MouseEvent) {
-    const button = event.target instanceof Element ? event.target.closest('button') : null;
-    const start = pressed;
-    pressed = undefined;
-    if (!button || !button.closest('.item.approval')) return;
-    if (start && (start.button !== button || start.ids !== button.dataset.approvalIds)) {
-      event.stopPropagation();
-      actionError = 'Las peticiones han cambiado. Revisa el grupo y vuelve a elegir.';
-      return;
-    }
-    // El teclado y los atajos generan clics sin contador. Al cambiar de tarjeta el
-    // navegador puede reiniciar el contador del ratón aunque siga en el mismo sitio.
-    if (!event.detail) return;
-    const { timeStamp: time, clientX: x, clientY: y } = event;
-    const repeated = event.detail > 1 || (lastClick && time - lastClick.time < 500
-      && Math.hypot(x - lastClick.x, y - lastClick.y) <= 5);
-    lastClick = { time, x, y };
-    if (repeated) event.stopPropagation();
+  function changedWhilePressing() {
+    fail('Las peticiones han cambiado. Revisa el grupo y vuelve a elegir.');
   }
 
   function selectionFromElement(element: HTMLElement | null | undefined, item: AttentionItem) {
@@ -593,7 +638,7 @@
     if (item.kind === 'pr_ready' && item.task_id) return store.openTasks({ taskId: item.task_id, tab: 'merge' });
     if (item.kind === 'gateway_delivery') return void (store.view = { kind: 'gateways' });
     // Poco disco (#388): el desglose y «Liberar espacio», que pide confirmación.
-    if (item.kind === 'disk_low') return void (store.view = { kind: 'system' });
+    if (item.kind === 'disk_low' || item.source === 'backup') return void (store.view = { kind: 'system' });
     if (item.task_id) return store.openTasks({ taskId: item.task_id });
     if (item.kind === 'proposal' && item.source === 'profile') return void (store.view = { kind: 'user' });
     if (item.kind === 'proposal' && item.source === 'bot_config' && item.bot_id)
@@ -621,8 +666,7 @@
     pendingKey = null;
     // Elegir una tarjeta explícitamente interrumpe el doble clic. El avance automático
     // después de una respuesta conserva la protección.
-    lastClick = undefined;
-    pressed = undefined;
+    decisionGuard.reset();
     if (i !== cursor) moved = null;
     cursor = i;
     await tick();
@@ -648,6 +692,15 @@
     // Resuelve la tarjeta desde el DOM ya presentado: el store puede haber recibido otra
     // solicitud mientras Svelte aún no ha actualizado el listado visible.
     const item = presentedItem();
+    // Dos pulsaciones seguidas de la misma tecla decidirían también la petición que ocupa su lugar.
+    const decide = (run: () => unknown) => {
+      // Sin conexión no se decide nada: solo se explica.
+      if (!store.connected) return run();
+      // Cuenta cuándo se pulsó, no cuándo se atiende: con la app atascada llegan juntas.
+      if (decisionGuard.keyTooSoon(e.timeStamp, item?.key)) return decisionIgnored();
+      run();
+      decisionGuard.decidedByKey(e.timeStamp, item?.key);
+    };
     switch (e.key) {
       case 'ArrowDown':
       case 'j':
@@ -663,20 +716,18 @@
         break;
       case 'a':
         if (item && canDecide(item)) {
-          if (item.kind === 'approval') triggerPresentedDecision(item, 'approve');
-          else approve(item, presentedSelection(item));
+          decide(() => (item.kind === 'approval' ? triggerPresentedDecision(item, 'approve') : approve(item, presentedSelection(item))));
         }
         break;
       case 'd':
         if (item && canDecide(item)) {
-          if (item.kind === 'approval') triggerPresentedDecision(item, 'deny');
-          else deny(item, presentedSelection(item));
+          decide(() => (item.kind === 'approval' ? triggerPresentedDecision(item, 'deny') : deny(item, presentedSelection(item))));
         }
         break;
       case 's':
         if (item?.grantable) {
-          if (hasSessionDetail(item, question(item))) approve(item, captureApprovalGroup([item], question), true);
-          else actionError = NO_SESSION_DETAIL;
+          if (hasSessionDetail(item, question(item))) decide(() => approve(item, captureApprovalGroup([item], question), true));
+          else fail(NO_SESSION_DETAIL, item.key);
         }
         break;
       case 'r':
@@ -685,7 +736,7 @@
       default:
         if (item && isAnswerable(item) && /^[1-9]$/.test(e.key)) {
           const o = item.options?.[Number(e.key) - 1];
-          if (o) answer(item, o, false, captureApprovalGroup([item], question));
+          if (o) decide(() => answer(item, o, false, captureApprovalGroup([item], question)));
           else return;
         } else return;
     }
@@ -708,7 +759,17 @@
   }
 </script>
 
-<section class="inbox" class:compact aria-label="Te necesita">
+{#snippet who(item: AttentionItem, bot: ReturnType<typeof store.botById>)}
+  <span class="who" aria-hidden="true">
+    {#if bot}<Mascot {...lookFor(bot)} state={isAnswerable(item) ? 'waiting_approval' : 'idle'} size={34} pad={1} />{/if}
+    <svg class="glyph" class:alone={!bot} viewBox="0 0 24 24"><path d={item.kind === 'pr_ready' ? GLYPH.review : GLYPH[toneOf(item)]} /></svg>
+  </span>
+{/snippet}
+
+<section class="inbox wv" class:compact aria-label="Te necesita" bind:this={section}>
+  <!-- El de una petición va junto a sus botones; aquí, lo que ya no tiene tarjeta donde decirse. Se queda
+       a la vista aunque el panel esté desplazado y no ocupa sitio. -->
+  <div class="loose">{#if !errorOnCard}<DecisionFailure text={actionError} down onclose={closeError} />{/if}</div>
   <header>
     <div>
       <h2 tabindex="-1" bind:this={heading}>Te necesita</h2>
@@ -728,17 +789,23 @@
     </div>
     <div class="head-actions">
       {#if clearable}
-        <button class="btn" disabled={busy || !store.connected} onclick={clearInformative}>Limpiar avisos ({clearable})</button>
+        <button class="btn quiet" disabled={busy || !store.connected} onclick={clearInformative}>Limpiar avisos ({clearable})</button>
       {/if}
       {#if cleared.length}
         <button class="btn" disabled={busy || !store.connected} onclick={undoClear}>Deshacer</button>
       {/if}
-      <button class="btn" onclick={() => (showSettings = !showSettings)} aria-expanded={showSettings}>Avisos</button>
+      <button class="btn quiet" onclick={() => (showSettings = !showSettings)} aria-expanded={showSettings}>Avisos</button>
     </div>
   </header>
 
+  {#if tally.length > 1}
+    <ul class="tally" aria-label="Resumen">
+      {#each tally as [tone, n, text] (tone)}<li class={tone}><b>{n}</b> {text}</li>{/each}
+    </ul>
+  {/if}
+
   {#if showSettings}
-    <div class="settings" role="group" aria-label="Avisos de escritorio">
+    <div class="settings appear" role="group" aria-label="Avisos de escritorio">
       <label class="row">
         <input
           type="checkbox"
@@ -764,16 +831,11 @@
     </div>
   {/if}
 
-  <p class="keys" aria-hidden="true">
-    <kbd>↑</kbd><kbd>↓</kbd> moverse · <kbd>a</kbd> aprobar · <kbd>d</kbd> denegar · <kbd>s</kbd> para la sesión ·
-    <kbd>1</kbd>–<kbd>9</kbd> opción · <kbd>r</kbd> responder · <kbd>Intro</kbd> abrir
-  </p>
   <span class="sr" id={keyboardHelpId} hidden>
     Flecha arriba y abajo para moverse; a para aprobar; d para denegar; s para permitir durante la sesión;
     del 1 al 9 para elegir una opción; r para responder otra cosa; Intro para abrir.
   </span>
 
-  {#if actionError}<p role="alert">{actionError}</p>{/if}
   {#if outcome}<p class="outcome" role="status">{outcome}</p>{/if}
   <!-- Con el PR aún en la bandeja lo dice su tarjeta. Lo anuncia la región viva de abajo. -->
   {#if movedNotice && !movedItem}<p class="outcome">{movedNotice}</p>{/if}
@@ -784,7 +846,7 @@
   <!-- Sin pendientes no hay lista: el vacío lo dice una sola vez la cabecera («Nada pendiente.»). -->
   {#if items.length}
   <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
-  <ul class="list" bind:this={list} tabindex="0" onkeydown={onKey} aria-label="Pendientes" aria-describedby={keyboardHelpId}>
+  <ul class="list" bind:this={list} tabindex="0" onkeydown={onKey} use:guardDecisions={changedWhilePressing} aria-label="Pendientes" aria-describedby={keyboardHelpId}>
     {#each items as item, i (item.key)}
       {@const bot = store.botById(item.bot_id)}
       {@const rest = restOf.get(item.key) ?? []}
@@ -797,12 +859,15 @@
       <li
         data-index={i}
         data-attention-key={item.key}
+        data-decision={item.key}
         data-approval-ids={JSON.stringify(groupSnapshot.ids)}
         data-approval-labels={JSON.stringify(groupSnapshot.labels)}
         data-approval-groupable={groupSnapshot.groupable}
         class="item {item.kind}"
         class:selected={i === cursor}
         class:high={item.urgency === 'high'}
+        data-tone={toneOf(item)}
+        data-flip={item.kind === 'pr_ready' && item.task_id ? `pr:${item.task_id}` : item.key}
         aria-current={i === cursor ? 'true' : undefined}
       >
         {#if item.kind === 'pr_ready' && i === cursor}
@@ -815,12 +880,14 @@
             {act}
             onPostpone={() => postpone(item)}
             moved={movedItem === item ? movedNotice : ''}
+            failure={errorOnCard ? actionError : ''}
+            onFailureClose={closeError}
           />
         {:else if item.kind === 'pr_ready'}
           {@const r = item.task_id ? readiness[item.task_id] : undefined}
           <div class="pr-row">
             <button class="main pr" onclick={() => select(i)} ondblclick={() => open(item)}>
-              <Mascot {...lookFor(bot)} state="idle" size={36} pad={1} />
+              {@render who(item, bot)}
               <span class="pr-text">
                 <span class="kind"
                   ><span class="ready">PR listo</span> · {nameOf(bot)} · {ago(item.created_at_ms)}{postponed.includes(item.key)
@@ -841,7 +908,8 @@
           </div>
         {:else}
         <button class="main" onclick={() => select(i)} ondblclick={() => open(item)}>
-          <span class="kind">{KIND_LABEL[item.kind] ?? KIND_LABEL.other}{item.source === 'engine' ? ' · motor' : item.source === 'worktree_setup' ? ' · setup' : item.source === 'stuck_turn' ? ' · sin respuesta' : item.source === 'secret_request' ? ' · secreto' : ''}</span>
+          {@render who(item, bot)}
+          <span class="kind">{item.source === 'task_stopped' ? 'Parado' : KIND_LABEL[item.kind] ?? KIND_LABEL.other}{item.source === 'engine' ? ' · motor' : item.source === 'worktree_setup' ? ' · setup' : item.source === 'stuck_turn' ? ' · sin respuesta' : item.source === 'secret_request' ? ' · secreto' : ''}{#if item.urgency === 'high'}{' · '}<span class="urgent">Urgente</span>{/if}</span>
           <span class="title" class:explained={!!q?.explain}
             >{bot ? `${nameOf(bot)}: ` : ''}{lead?.text ?? (item.kind === 'task_failed' ? failedTaskTitle(item.title) : item.title)}{#if lead?.caption}<small class="ai-caption">{lead.caption}</small>{/if}{#if rest.length}<span class="count" title="Peticiones iguales pendientes (mismo permiso y alcance)"> ×{rest.length + 1}</span>{/if}</span
           >
@@ -945,8 +1013,9 @@
                 {#if detail && !detail.loading}<p class="error">{detail.error}</p>{/if}
               </div>
             {/if}
-            <div class="actions" role="group" aria-label="Acciones de la tarjeta"
-              onpointerdown={rememberPress} onpointercancel={() => pressed = undefined} onclickcapture={guardDecision}>
+            <div class="deciding">
+            {#if errorOnCard && i === cursor}<DecisionFailure text={actionError} under={mustSeeOrder(q?.explain, item.kind === 'approval')} onclose={closeError} />{/if}
+            <div class="actions" role="group" aria-label="Acciones de la tarjeta">
               {#if isAnswerable(item)}
                 {#each item.options ?? [] as o, n (o)}
                   <button
@@ -1053,12 +1122,15 @@
                   ? 'Revisar PR'
                   : item.kind === 'disk_low'
                     ? 'Liberar espacio…'
+                    : item.source === 'backup'
+                      ? 'Ver el disco'
                     : item.kind === 'gateway_delivery'
                       ? 'Ver pasarelas'
                       : item.task_id
                         ? 'Ver tarea'
                         : 'Abrir chat'}</button
               >
+            </div>
             </div>
             {#if isAnswerable(item) && !isBrowserHandoff(item)}
               <!-- El texto va con la clave de esta petición, nunca con la elegida en otro momento. -->
@@ -1090,6 +1162,24 @@
     {/each}
   </ul>
   {/if}
+  {#if waiting}
+    <div class="skeleton" aria-hidden="true"><span></span><span></span><span></span></div>
+  {:else if empty}
+    <div class="calm">
+      <Mascot {...lookFor(store.front)} state="idle" size={compact ? 64 : 104} pad={compact ? 6 : 12} />
+      <!-- En el panel basta la mascota: el vacío ya lo dice la cabecera. -->
+      {#if !compact}
+        <strong>{hadItems ? 'Todo resuelto' : 'Todo en calma'}</strong>
+        <p>El equipo sigue a lo suyo. Si alguien te necesita, lo verás aquí.</p>
+      {/if}
+    </div>
+  {/if}
+  {#if items.length}
+    <p class="keys" aria-hidden="true">
+      <kbd>↑</kbd><kbd>↓</kbd> moverse · <kbd>a</kbd> aprobar · <kbd>d</kbd> denegar · <kbd>s</kbd> para la sesión ·
+      <kbd>1</kbd>–<kbd>9</kbd> opción · <kbd>r</kbd> responder · <kbd>Intro</kbd> abrir
+    </p>
+  {/if}
 </section>
 
 <style>
@@ -1117,15 +1207,33 @@
     resize: vertical;
   }
   .inbox {
+    /* La lista ocupa todo el ancho (su barra queda en el borde) y el contenido, una columna centrada. */
+    --side: max(24px, calc((100% - 780px) / 2));
+    position: relative;
     display: flex;
     flex-direction: column;
-    gap: 12px;
-    padding: 26px 24px 20px;
+    gap: 14px;
+    padding: 34px 0 16px;
     min-width: 0;
     min-height: 0;
     overflow: hidden;
   }
+  .inbox > :global(*) {
+    margin-inline: var(--side);
+  }
+  .inbox > .list {
+    margin-inline: 0;
+    padding: 4px var(--side) 20px;
+  }
+  .loose {
+    position: sticky;
+    z-index: 7;
+    top: 0;
+    height: 0;
+    margin-bottom: -14px;
+  }
   .inbox.compact {
+    --side: 0px;
     padding: 0;
     overflow: visible;
   }
@@ -1137,13 +1245,8 @@
     display: none;
   }
   /* En el panel no cabe en una línea: tipo y hora arriba y la petición entera debajo. */
-  .compact .main:not(.pr) {
-    grid-template-columns: minmax(0, 1fr) auto;
-    gap: 4px 10px;
-  }
-  .compact .main:not(.pr) .title {
-    grid-column: 1 / -1;
-    grid-row: 2;
+  .compact .main:not(.pr) .title,
+  .compact .main:not(.pr) .when {
     white-space: normal;
     overflow-wrap: anywhere;
   }
@@ -1173,26 +1276,85 @@
   }
   h2 {
     margin: 0;
-    font-size: 24px;
-    font-weight: 900;
+    font-size: 28px;
+    font-weight: 800;
+    letter-spacing: -0.01em;
     color: var(--text-strong);
+  }
+  .compact h2 {
+    font-size: 20px;
+  }
+  .compact header {
+    flex-wrap: wrap;
+    gap: 4px 12px;
+  }
+  .compact .head-actions {
+    margin-inline-start: -14px;
   }
   .sub,
   .hint,
   .keys {
-    margin: 2px 0 0;
+    margin: 4px 0 0;
     color: var(--muted);
-    font-size: 13px;
+    font-size: 13.5px;
+    font-weight: 500;
+  }
+  .keys {
+    margin-block: 0;
+    padding-top: 10px;
+    border-top: 1px solid var(--line);
+    font-size: 12px;
+    text-align: center;
+  }
+  .tally {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 18px;
+    margin-block: 0;
+    padding: 0;
+    list-style: none;
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--muted);
+  }
+  .tally li {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .tally li::before {
+    content: '';
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--tone);
+  }
+  .tally b {
+    color: var(--text-strong);
+    font-weight: 700;
+  }
+  .tally .ask,
+  .item {
+    --tone: var(--yellow);
+  }
+  .tally .review,
+  .item[data-tone='review'] {
+    --tone: var(--green);
+  }
+  .tally .warn,
+  .item[data-tone='warn'] {
+    --tone: var(--red);
   }
   .settings {
     background: var(--surface-2);
-    border: 1px solid var(--line);
-    border-radius: 14px;
-    padding: 12px 14px;
+    border-radius: var(--r-3);
+    box-shadow: var(--edge), var(--lift-1);
+    padding: 14px 18px;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 10px;
     font-size: 14px;
+    font-weight: 500;
   }
   .settings label {
     display: flex;
@@ -1215,14 +1377,16 @@
   }
   .list {
     list-style: none;
-    margin: 0;
-    padding: 0;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    flex: 0 1 auto;
+    gap: 4px;
     overflow-y: auto;
     min-height: 0;
     outline: none;
+  }
+  .compact .list {
+    padding: 0;
   }
   .sr {
     position: absolute;
@@ -1233,87 +1397,137 @@
     clip: rect(0 0 0 0);
     white-space: nowrap;
   }
+  .inbox .list:focus-visible {
+    outline: none;
+  }
   .list:focus-visible .item.selected {
-    outline: 2px solid var(--blue);
+    outline: 2px solid var(--cyan);
+    outline-offset: -2px;
   }
   .item {
-    border: 2px solid var(--line);
-    background: var(--surface-2);
-    border-radius: 14px;
+    flex: none;
+    border-radius: var(--r-3);
+    transition: background-color var(--t-2), box-shadow var(--t-2);
   }
+  .item:hover {
+    background: var(--neutral-wash);
+  }
+  /* Encima de las vecinas: al abrirse, lo que se aparta pasa por debajo y sus botones ya responden. */
   .item.selected {
-    border-color: var(--blue);
-  }
-  .item.approval,
-  .item.question {
-    border-left: 6px solid var(--yellow);
-  }
-  .item.high {
-    border-left-color: var(--red);
-  }
-  .item.bot_error,
-  .item.task_failed {
-    border-left: 6px solid var(--red);
-  }
-  .item.pr_ready {
-    border-left: 6px solid var(--green);
+    position: relative;
+    z-index: 1;
+    background: var(--surface-2);
+    box-shadow: var(--edge), var(--lift-2);
   }
   .main {
     display: grid;
-    grid-template-columns: 130px minmax(0, 1fr) auto;
+    grid-template-columns: 40px minmax(0, 1fr) auto;
     align-items: center;
-    gap: 10px;
+    gap: 2px 14px;
     width: 100%;
-    padding: 10px 14px;
+    padding: 12px 16px;
     border: 0;
+    border-radius: inherit;
     background: transparent;
     text-align: left;
     cursor: pointer;
   }
+  .main .who {
+    grid-row: 1 / 3;
+  }
+  .main:not(.pr) .title {
+    grid-column: 2 / 4;
+    grid-row: 2;
+  }
+  .who {
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: 40px;
+    height: 40px;
+    flex: none;
+  }
+  .glyph {
+    position: absolute;
+    right: -3px;
+    bottom: -3px;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: var(--tone);
+    fill: none;
+    stroke: var(--on-accent);
+    stroke-width: 2.8;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    box-shadow: 0 0 0 2px var(--bg);
+    transition: box-shadow var(--t-2);
+  }
+  .selected .glyph {
+    box-shadow: 0 0 0 2px var(--surface-2);
+  }
+  .glyph.alone {
+    position: static;
+    width: 32px;
+    height: 32px;
+    stroke-width: 2;
+    background: color-mix(in srgb, var(--tone) 18%, transparent);
+    stroke: var(--tone);
+    box-shadow: none;
+  }
   .kind {
-    font-size: 12px;
-    font-weight: 800;
+    font-size: 12.5px;
+    font-weight: 600;
     color: var(--muted);
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
+  }
+  .urgent {
+    color: var(--red);
+    font-weight: 700;
   }
   .title {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     color: var(--text-strong);
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1.4;
+  }
+  .selected .main:not(.pr) .title {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    font-size: 17px;
   }
   .ai-caption {
     display: block;
     color: var(--muted);
     font-size: 11px;
   }
-  .selected .title.explained {
-    white-space: normal;
-    overflow-wrap: anywhere;
-    font-size: 1.15rem;
-    font-weight: 700;
-  }
   .when {
-    font-size: 12px;
+    font-size: 12.5px;
+    font-weight: 500;
     color: var(--muted);
   }
   .detail[hidden] {
     display: none;
   }
   .detail {
-    padding: 0 14px 12px;
+    padding: 2px 18px 18px 70px;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 12px;
+    font-weight: 500;
+  }
+  .compact .detail {
+    padding-inline: 14px;
   }
   .prose {
     max-height: 320px;
     overflow-y: auto;
     font-size: 14px;
     overflow-wrap: anywhere;
-    padding: 8px 12px;
-    border-radius: 8px;
+    padding: 12px 14px;
+    border-radius: var(--r-2);
     background: var(--bg-dark);
   }
   .prose :global(:first-child) {
@@ -1326,28 +1540,30 @@
     margin: 0;
     white-space: pre-wrap;
     word-break: break-word;
-    font-family: var(--mono);
-    font-size: 13px;
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.5;
     max-height: 220px;
     overflow-y: auto;
     background: var(--bg-dark);
-    border-radius: 10px;
-    padding: 8px 10px;
+    border-radius: var(--r-2);
+    padding: 12px 14px;
   }
   .meta {
     margin: 0;
     font-size: 13px;
     color: var(--soft);
-    font-family: var(--mono);
   }
   .outcome {
-    margin: 0;
-    padding: 8px 12px;
-    border-left: 4px solid var(--green);
-    border-radius: 8px;
-    background: var(--surface-2);
+    margin-block: 0;
+    padding: 10px 14px;
+    border-radius: var(--r-2);
+    background: var(--success-wash);
+    color: var(--text-strong);
     font-size: 14px;
+    font-weight: 500;
     overflow-wrap: anywhere;
+    animation: wv-rise var(--t-3) var(--ease-out);
   }
   .missing-detail {
     overflow-wrap: anywhere;
@@ -1379,22 +1595,41 @@
     font-weight: 700;
     color: var(--text-strong);
   }
+  .deciding {
+    position: relative;
+  }
   .actions {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px;
+    gap: 8px;
+  }
+  .actions kbd {
+    border: 0;
+    background: var(--neutral-tint);
   }
   form {
     display: flex;
-    gap: 6px;
+    gap: 8px;
   }
   form input {
     flex: 1;
-    min-width: 0;
-    background: var(--bg-dark);
-    border: 2px solid var(--line);
-    border-radius: 10px;
-    padding: 6px 10px;
+  }
+  @media (max-width: 600px) {
+    .inbox:not(.compact) {
+      --side: 10px;
+      padding-top: 18px;
+    }
+    .detail {
+      padding-inline: 16px;
+    }
+    .keys {
+      display: none;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .outcome {
+      animation: none;
+    }
   }
   form .btn[aria-disabled='true'] {
     opacity: 0.5;
@@ -1411,7 +1646,6 @@
     display: flex;
     flex: 1;
     min-width: 0;
-    padding: 6px 10px;
   }
   .pr-text {
     display: flex;

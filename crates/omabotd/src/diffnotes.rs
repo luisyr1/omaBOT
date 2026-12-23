@@ -68,10 +68,36 @@ fn run_text(c: Command) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&run_raw(c)?).trim().to_owned())
 }
 
-/// `git` sin configuración del usuario que cambie la salida del diff.
-fn git_diff_cmd(dir: &Path, objects: &Path) -> Command {
-    let mut c = git(dir);
-    c.env("GIT_OBJECT_DIRECTORY", objects).args([
+/// Repositorio vacío y sin árbol de trabajo desde el que comparar dos objetos. Git lee
+/// siempre los atributos del worktree (aunque compare commits) y los de `info/attributes`: un
+/// `*.rs -diff` sin confirmar presentaría el código como binario. Aquí no hay ni atributos ni
+/// configuración del repositorio, con cualquier versión de git (`--attr-source` pide la 2.41).
+fn plain_repo(oid: &str) -> Result<tempfile::TempDir, String> {
+    let fail = |e: std::io::Error| format!("no se pudo preparar el diff: {e}");
+    let temp = tempfile::tempdir().map_err(fail)?;
+    for name in ["objects", "refs"] {
+        std::fs::create_dir(temp.path().join(name)).map_err(fail)?;
+    }
+    let config = if oid.len() == 64 {
+        "[core]\n\trepositoryformatversion = 1\n\tbare = true\n[extensions]\n\tobjectFormat = sha256\n"
+    } else {
+        "[core]\n\trepositoryformatversion = 0\n\tbare = true\n"
+    };
+    std::fs::write(temp.path().join("config"), config).map_err(fail)?;
+    std::fs::write(temp.path().join("HEAD"), "ref: refs/heads/main\n").map_err(fail)?;
+    Ok(temp)
+}
+
+/// `git` sobre [`plain_repo`], con los objetos de `objects` y sin configuración ni atributos
+/// del usuario que cambien la salida del diff.
+fn git_diff_cmd(repo: &Path, objects: &Path) -> Command {
+    let mut c = crate::safegit::git_dir(repo);
+    c.env("GIT_OBJECT_DIRECTORY", objects)
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env_remove("GIT_ATTR_SOURCE");
+    c.args([
+        "-c",
+        "core.attributesFile=/dev/null",
         "-c",
         "core.quotePath=false",
         "-c",
@@ -244,6 +270,60 @@ fn parse_numstat(raw: &[u8]) -> Vec<NumStat> {
     out
 }
 
+/// Lo que `--numstat` no cuenta de un fichero: sus modos y si cambia de tipo.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct RawChange {
+    old_mode: String,
+    new_mode: String,
+    /// Un fichero que pasa a enlace (o al revés): su parche lleva dos secciones.
+    type_changed: bool,
+}
+
+/// `git diff --raw -z`: `:modo modo sha sha estado\0ruta\0`, con dos rutas si se renombra.
+fn parse_raw(raw: &[u8]) -> Vec<RawChange> {
+    let mut out = Vec::new();
+    let mut fields = raw.split(|b| *b == 0).map(|f| String::from_utf8_lossy(f));
+    while let Some(head) = fields.next() {
+        let Some(head) = head.strip_prefix(':') else {
+            continue;
+        };
+        let parts: Vec<&str> = head.split(' ').collect();
+        let [old_mode, new_mode, _, _, status] = parts[..] else {
+            continue;
+        };
+        out.push(RawChange {
+            old_mode: old_mode.to_owned(),
+            new_mode: new_mode.to_owned(),
+            type_changed: status.starts_with('T'),
+        });
+        // Las rutas no se vuelven a mirar: una podría empezar por «:».
+        fields.next();
+        if status.starts_with(['R', 'C']) {
+            fields.next();
+        }
+    }
+    out
+}
+
+/// Qué decirle al revisor de los modos de un fichero, si no es lo de siempre.
+fn mode_note(change: &RawChange) -> Option<String> {
+    let kind = |mode: &str| match mode {
+        "120000" => "enlace simbólico",
+        "160000" => "submódulo",
+        _ => "fichero",
+    };
+    let bits = |mode: &str| mode.strip_prefix("100").unwrap_or(mode).to_owned();
+    let (old, new) = (change.old_mode.as_str(), change.new_mode.as_str());
+    match (old, new) {
+        _ if old == new => None,
+        (_, "000000") | ("000000", "100644") => None,
+        ("000000", "100755") => Some("ejecutable: 755".into()),
+        ("000000", _) => Some(kind(new).into()),
+        _ if kind(old) != kind(new) => Some(format!("pasa de {} a {}", kind(old), kind(new))),
+        _ => Some(format!("permisos {} → {}", bits(old), bits(new))),
+    }
+}
+
 /// Agrupa rutas en lotes acotados por cantidad y bytes de argumentos.
 fn pathspec_argument_bytes(file: &NumStat) -> usize {
     file.path.len() + 1 + file.old_path.as_ref().map_or(0, |p| p.len() + 1)
@@ -281,11 +361,12 @@ struct Section {
     deleted: bool,
     renamed: bool,
     binary: bool,
+    clipped: bool,
     hunks: Vec<DiffHunk>,
 }
 
 /// `@@ -a[,b] +c[,d] @@` → `(a, c)`.
-fn hunk_starts(header: &str) -> Option<(u32, u32)> {
+pub(crate) fn hunk_starts(header: &str) -> Option<(u32, u32)> {
     let rest = header.strip_prefix("@@ -")?;
     let (old, rest) = rest.split_once(' ')?;
     let new = rest.strip_prefix('+')?.split(' ').next()?;
@@ -293,8 +374,8 @@ fn hunk_starts(header: &str) -> Option<(u32, u32)> {
     Some((start(old)?, start(new)?))
 }
 
-fn clip_line(text: &str) -> String {
-    crate::redact::clip(text, MAX_DIFF_LINE_CHARS).0
+fn clip_line(text: &str) -> (String, bool) {
+    crate::redact::clip(text, MAX_DIFF_LINE_CHARS)
 }
 
 /// Parte un parche en secciones (una por `diff --git`).
@@ -316,8 +397,10 @@ fn parse_patch(patch: &str) -> Vec<Section> {
             if let Some((o, n)) = hunk_starts(line) {
                 (old, new) = (o, n);
                 in_hunk = true;
+                let (header, clipped) = clip_line(line);
+                sec.clipped |= clipped;
                 sec.hunks.push(DiffHunk {
-                    header: clip_line(line),
+                    header,
                     lines: Vec::new(),
                 });
             }
@@ -365,11 +448,13 @@ fn parse_patch(patch: &str) -> Vec<Section> {
         if n.is_some() {
             new += 1;
         }
+        let (text, clipped) = clip_line(text);
+        sec.clipped |= clipped;
         hunk.lines.push(HunkLine {
             kind,
             old: o,
             new: n,
-            text: clip_line(text),
+            text,
         });
     }
     out
@@ -389,6 +474,23 @@ fn require_git_root(dir: &Path) -> Result<(), String> {
         Err("la carpeta de la tarea ya no es la raíz de un worktree de git".into())
     }
 }
+
+/// Lo que el revisor necesita saber y no lleva [`TaskDiff`]. Las notas y el panel conservan
+/// su tratamiento de las líneas recortadas.
+#[derive(Debug, Default)]
+pub(crate) struct DiffDetail {
+    /// Alguna línea pasa de [`MAX_DIFF_LINE_CHARS`] y va recortada.
+    pub clipped: bool,
+    /// Git dio las estadísticas, pero no el parche.
+    pub patch_error: Option<String>,
+    /// Cambio de permisos o de tipo de cada fichero, en el orden de `files`.
+    pub modes: Vec<Option<String>>,
+}
+
+/// Cabeceras cuyo parche falla a propósito: sin atributos ni configuración del repositorio no
+/// queda una forma de que Git falle solo ahí.
+#[cfg(test)]
+pub(crate) static BROKEN_PATCHES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// El diff del worktree `dir` de la tarea `task_id` contra su base (ver el módulo).
 pub fn task_diff(dir: &Path, task_id: TaskId) -> Result<TaskDiff, String> {
@@ -420,8 +522,7 @@ pub fn task_diff(dir: &Path, task_id: TaskId) -> Result<TaskDiff, String> {
     c.args(["status", "--porcelain"]);
     let uncommitted = run_text(c)?.lines().count() as u32;
 
-    diff_commits(
-        dir,
+    let (diff, detail) = diff_commits(
         task_id,
         base_ref,
         base_sha,
@@ -429,13 +530,12 @@ pub fn task_diff(dir: &Path, task_id: TaskId) -> Result<TaskDiff, String> {
         head_sha,
         uncommitted,
         &objects,
-    )
+    )?;
+    detail.patch_error.map_or(Ok(diff), Err)
 }
 
 /// Calcula y materializa el diff entre la base resuelta y el árbol/commit exacto indicado.
-#[allow(clippy::too_many_arguments)]
 fn diff_commits(
-    dir: &Path,
     task_id: TaskId,
     base_ref: String,
     base_sha: String,
@@ -443,23 +543,24 @@ fn diff_commits(
     head_sha: String,
     uncommitted: u32,
     objects: &Path,
-) -> Result<TaskDiff, String> {
-    let diff_args = |c: &mut Command| {
-        c.args([
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "-M",
-            "-U3",
-        ])
-        .arg(&base_sha)
-        .arg(&target);
+) -> Result<(TaskDiff, DiffDetail), String> {
+    let repo = plain_repo(&base_sha)?;
+    // -U3 activa el parche incluso con --numstat. Con dos tabuladores, parte de ese
+    // parche se interpretaría como una ruta y podría acabar en los argumentos de Git.
+    let diff_cmd = |format: &[&str]| {
+        let mut c = git_diff_cmd(repo.path(), objects);
+        c.args(["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M"])
+            .args(format)
+            .arg(&base_sha)
+            .arg(&target);
+        c
     };
-    let mut c = git_diff_cmd(dir, objects);
-    diff_args(&mut c);
-    c.args(["--numstat", "-z"]);
-    let stats = parse_numstat(&run_diff(c)?);
+    let stats = parse_numstat(&run_diff(diff_cmd(&["--numstat", "-z"]))?);
+    // Mismas entradas y en el mismo orden que `--numstat`.
+    let mut changes = parse_raw(&run_diff(diff_cmd(&["--raw", "-z"]))?);
+    if changes.len() != stats.len() {
+        changes = vec![RawChange::default(); stats.len()];
+    }
 
     // Qué ficheros caben (aproximado: añadidas y quitadas, sin contar el contexto).
     let mut budget = MAX_DIFF_LINES;
@@ -496,31 +597,30 @@ fn diff_commits(
             .collect()
     };
 
-    let mut sections = Vec::new();
-    if !wanted.is_empty() {
-        if all_fit {
-            let mut c = git_diff_cmd(dir, objects);
-            diff_args(&mut c);
-            sections = parse_patch(&String::from_utf8_lossy(&run_diff(c)?));
-        } else {
-            let pathspecs: Vec<_> = wanted.iter().map(|(_, s)| *s).collect();
-            for batch in pathspec_batches(&pathspecs) {
-                let mut c = git_diff_cmd(dir, objects);
-                diff_args(&mut c);
-                c.env("GIT_LITERAL_PATHSPECS", "1").arg("--");
-                for s in batch {
-                    c.arg(&s.path);
-                    if let Some(old) = &s.old_path {
-                        c.arg(old);
-                    }
-                }
-                sections.extend(parse_patch(&String::from_utf8_lossy(&run_diff(c)?)));
-            }
-        }
-    }
-    // Las secciones salen en el mismo orden que `--numstat`; si no cuadran, mejor sin trozos
-    // que con los de otro fichero.
-    let aligned = sections.len() == wanted.len();
+    // Si falla un lote, ningún trozo parcial se usa para autorizar comentarios.
+    let sections = read_sections(&wanted, all_fit, || diff_cmd(&["-U3"]));
+    #[cfg(test)]
+    let sections = if BROKEN_PATCHES.lock().unwrap().contains(&head_sha) {
+        Err("git falló: parche de prueba".to_owned())
+    } else {
+        sections
+    };
+    let (sections, patch_error) = match sections {
+        Ok(sections) => (sections, None),
+        Err(error) => (Vec::new(), Some(error)),
+    };
+    let detail = DiffDetail {
+        clipped: sections.iter().any(|s| s.clipped),
+        patch_error,
+        modes: changes.iter().map(mode_note).collect(),
+    };
+    // Las secciones salen en el mismo orden que `--numstat`, dos por cada cambio de tipo; si no
+    // cuadran, mejor sin trozos que con los de otro fichero.
+    let expected: usize = wanted
+        .iter()
+        .map(|(i, _)| if changes[*i].type_changed { 2 } else { 1 })
+        .sum();
+    let aligned = sections.len() == expected;
     let mut sections = sections.into_iter();
     let mut truncated = false;
     let mut wanted_mask = vec![false; stats.len()];
@@ -530,11 +630,20 @@ fn diff_commits(
     let mut files = Vec::with_capacity(stats.len());
     for (i, s) in stats.into_iter().enumerate() {
         let in_patch = wanted_mask[i];
-        let sec = if in_patch && aligned {
+        let mut sec = if in_patch && aligned {
             sections.next()
         } else {
             None
         };
+        if changes[i].type_changed
+            && let Some(sec) = &mut sec
+            && let Some(new) = sections.next()
+        {
+            // Se quita el de antes y se añade el nuevo, pero es el mismo fichero.
+            (sec.added, sec.deleted) = (false, false);
+            sec.binary |= new.binary;
+            sec.hunks.extend(new.hunks);
+        }
         let binary = s.binary || sec.as_ref().is_some_and(|x| x.binary);
         let file_truncated = !binary && sec.is_none();
         truncated |= file_truncated;
@@ -560,7 +669,7 @@ fn diff_commits(
             },
         });
     }
-    Ok(TaskDiff {
+    let diff = TaskDiff {
         task_id,
         base_ref,
         base_sha,
@@ -569,17 +678,47 @@ fn diff_commits(
         uncommitted,
         files,
         truncated,
-    })
+    };
+    Ok((diff, detail))
+}
+
+fn read_sections(
+    wanted: &[(usize, &NumStat)],
+    all_fit: bool,
+    command: impl Fn() -> Command,
+) -> Result<Vec<Section>, String> {
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    if all_fit {
+        let patch = run_diff(command())?;
+        return Ok(parse_patch(&String::from_utf8_lossy(&patch)));
+    }
+    let mut sections = Vec::new();
+    let pathspecs: Vec<_> = wanted.iter().map(|(_, s)| *s).collect();
+    for batch in pathspec_batches(&pathspecs) {
+        let mut c = command();
+        c.env("GIT_LITERAL_PATHSPECS", "1").arg("--");
+        for s in batch {
+            c.arg(&s.path);
+            if let Some(old) = &s.old_path {
+                c.arg(old);
+            }
+        }
+        sections.extend(parse_patch(&String::from_utf8_lossy(&run_diff(c)?)));
+    }
+    Ok(sections)
 }
 
 /// Diff del contenido publicado de un PR. Los dos extremos son commits explícitos: no se
 /// inspecciona el índice ni el árbol de trabajo (las notas locales siguen usando `task_diff`).
-pub fn published_diff(
+/// Si Git solo puede dar las estadísticas, el diff va sin trozos y se dice por qué.
+pub(crate) fn published_diff(
     dir: &Path,
     task_id: TaskId,
     base_ref: &str,
     head_sha: &str,
-) -> Result<TaskDiff, String> {
+) -> Result<(TaskDiff, DiffDetail), String> {
     require_git_root(dir)?;
     let mut c = git(dir);
     c.args(["cat-file", "-e"])
@@ -603,7 +742,6 @@ pub fn published_diff(
     ]);
     let objects = PathBuf::from(run_text(c)?);
     diff_commits(
-        dir,
         task_id,
         base_ref.to_owned(),
         base_sha,
@@ -1032,7 +1170,7 @@ pub fn context(lines: &[String], line: u32, radius: u32) -> Vec<(u32, String)> {
     let from = line.saturating_sub(radius).max(1);
     let to = line.saturating_add(radius);
     (from..=to)
-        .filter_map(|n| line_of(lines, n).map(|t| (n, clip_line(t))))
+        .filter_map(|n| line_of(lines, n).map(|t| (n, clip_line(t).0)))
         .collect()
 }
 
@@ -1390,7 +1528,8 @@ mod tests {
         std::fs::write(wt.join("archivo.txt"), "worktree sin confirmar\n").unwrap();
         std::fs::write(wt.join("local.txt"), "solo local\n").unwrap();
 
-        let d = published_diff(&wt, uuid::Uuid::nil(), "main", &head).unwrap();
+        let (d, detail) = published_diff(&wt, uuid::Uuid::nil(), "main", &head).unwrap();
+        assert!(!detail.clipped && detail.patch_error.is_none());
         assert_eq!(d.head_sha, head);
         assert_eq!(d.uncommitted, 0);
         assert_eq!(
@@ -1414,6 +1553,118 @@ mod tests {
 
         let error = published_diff(&wt, uuid::Uuid::nil(), "main", &"f".repeat(40)).unwrap_err();
         assert!(error.contains("no está disponible localmente"), "{error}");
+    }
+
+    #[test]
+    fn local_attributes_never_hide_published_code() {
+        let repo = Repo::new();
+        let (_root, wt) = worktree(&repo);
+        std::fs::write(wt.join("app/main.rs"), "fn main() {\n    nuevo();\n}\n").unwrap();
+        git_in(&wt, &["commit", "-qam", "publicado"]);
+        let head = git_in(&wt, &["rev-parse", "HEAD"]);
+        // Ni en el worktree sin confirmar ni en los atributos locales del clon.
+        std::fs::write(wt.join(".gitattributes"), "*.rs -diff\n").unwrap();
+        let info = repo.path().join(".git/info");
+        std::fs::create_dir_all(&info).unwrap();
+        std::fs::write(info.join("attributes"), "*.rs binary\n").unwrap();
+        // El propio git sí los obedece: sin aislarlo, el fichero saldría como binario.
+        let plain = git_in(&wt, &["diff", "--numstat", "main", &head]);
+        assert!(plain.starts_with('-'), "{plain}");
+
+        let (d, _) = published_diff(&wt, uuid::Uuid::nil(), "main", &head).unwrap();
+        for d in [d, task_diff(&wt, uuid::Uuid::nil()).unwrap()] {
+            let code = file(&d, "app/main.rs");
+            assert!(!code.binary && !code.truncated, "{code:?}");
+            assert!(
+                code.hunks
+                    .iter()
+                    .flat_map(|h| &h.lines)
+                    .any(|l| l.text.contains("nuevo();"))
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn type_and_mode_changes_keep_every_patch_in_its_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = Repo::new();
+        for (name, text) in [
+            ("a.txt", "uno\n"),
+            ("guion.sh", "echo\n"),
+            ("tipo", "viejo\n"),
+            ("z.txt", "uno\n"),
+        ] {
+            std::fs::write(repo.path().join(name), text).unwrap();
+        }
+        git_in(repo.path(), &["add", "."]);
+        git_in(repo.path(), &["commit", "-qm", "base"]);
+        let (_root, wt) = worktree(&repo);
+        std::fs::write(wt.join("a.txt"), "uno\ndos\n").unwrap();
+        std::fs::write(wt.join("z.txt"), "uno\ntres\n").unwrap();
+        std::fs::set_permissions(wt.join("guion.sh"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        std::fs::remove_file(wt.join("tipo")).unwrap();
+        std::os::unix::fs::symlink("a.txt", wt.join("tipo")).unwrap();
+        git_in(&wt, &["add", "."]);
+        git_in(&wt, &["commit", "-qm", "cambios"]);
+        let head = git_in(&wt, &["rev-parse", "HEAD"]);
+
+        let (d, detail) = published_diff(&wt, uuid::Uuid::nil(), "main", &head).unwrap();
+        assert!(!d.truncated, "{d:?}");
+        let texts = |path: &str| -> Vec<(HunkLineKind, String)> {
+            file(&d, path)
+                .hunks
+                .iter()
+                .flat_map(|h| &h.lines)
+                .filter(|l| l.kind != HunkLineKind::Context)
+                .map(|l| (l.kind, l.text.clone()))
+                .collect()
+        };
+        assert_eq!(texts("a.txt"), [(HunkLineKind::Add, "dos".to_owned())]);
+        assert_eq!(texts("z.txt"), [(HunkLineKind::Add, "tres".to_owned())]);
+        assert_eq!(
+            texts("tipo"),
+            [
+                (HunkLineKind::Del, "viejo".to_owned()),
+                (HunkLineKind::Add, "a.txt".to_owned())
+            ]
+        );
+        assert_eq!(file(&d, "tipo").status, DiffFileStatus::Modified);
+        let modes: Vec<_> = d
+            .files
+            .iter()
+            .zip(&detail.modes)
+            .filter_map(|(f, m)| Some((f.path.as_str(), m.as_deref()?)))
+            .collect();
+        assert_eq!(
+            modes,
+            [
+                ("guion.sh", "permisos 644 → 755"),
+                ("tipo", "pasa de fichero a enlace simbólico")
+            ]
+        );
+    }
+
+    #[test]
+    fn raw_changes_skip_the_paths_even_if_they_look_like_entries() {
+        let raw = b":100644 100644 a b R090\0:viejo\0:nuevo\0:000000 100755 0 c A\0x\0\
+            :100644 120000 d e T\0y\0:100755 000000 f 0 D\0z\0";
+        let changes = parse_raw(raw);
+        assert_eq!(changes.len(), 4);
+        assert_eq!(
+            changes.iter().map(|c| c.type_changed).collect::<Vec<_>>(),
+            [false, false, true, false]
+        );
+        assert_eq!(
+            changes.iter().map(mode_note).collect::<Vec<_>>(),
+            [
+                None,
+                Some("ejecutable: 755".to_owned()),
+                Some("pasa de fichero a enlace simbólico".to_owned()),
+                None
+            ]
+        );
     }
 
     #[test]
@@ -1441,7 +1692,7 @@ mod tests {
         git_in(&wt, &["commit", "-qm", "renombra"]);
         let head = git_in(&wt, &["rev-parse", "HEAD"]);
 
-        let diff = published_diff(&wt, uuid::Uuid::nil(), "main", &head).unwrap();
+        let (diff, _) = published_diff(&wt, uuid::Uuid::nil(), "main", &head).unwrap();
         let renamed = file(&diff, "nuevo.txt");
         assert_eq!(renamed.status, DiffFileStatus::Renamed);
         assert_eq!(renamed.old_path.as_deref(), Some("anterior.txt"));
@@ -1568,11 +1819,13 @@ mod tests {
         git_in(repo.path(), &["commit", "-qm", "base"]);
         let (_root, wt) = worktree(&repo);
         git_in(&wt, &["mv", "antes.txt", "despues.txt"]);
-        let huge: String = (0..MAX_DIFF_LINES + 10).map(|i| format!("{i}\n")).collect();
+        // El parche descartado supera 128 KiB y contiene tabuladores, pero no es una ruta.
+        let huge = "uno\tdos\ttres\n".repeat(MAX_DIFF_LINES + 10);
         std::fs::write(wt.join("enorme.txt"), huge).unwrap();
         std::fs::write(wt.join("zeta.txt"), "pequeño\n").unwrap();
         let d = task_diff(&wt, uuid::Uuid::nil()).unwrap();
         assert!(d.truncated);
+        assert_eq!(d.files.len(), 3);
         let big = file(&d, "enorme.txt");
         assert!(big.truncated && big.hunks.is_empty());
         assert_eq!(big.additions as usize, MAX_DIFF_LINES + 10);

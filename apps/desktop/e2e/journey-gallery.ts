@@ -6,6 +6,7 @@
  * El daemon real deja una tarea sin repositorio en «en curso» cuando el bot entrega su informe
  * (`merged` exige PR): la galería reproduce ese comportamiento, no lo inventa.
  */
+import './journey-clock';
 import '@fontsource/nunito/latin-600.css';
 import '@fontsource/nunito/latin-700.css';
 import '@fontsource/nunito/latin-800.css';
@@ -51,7 +52,7 @@ let openaiKey = false;
 const SAVED = 'omabot.journey.daemon';
 const persist = query.get('reabrir') === '1';
 const restored: { engine: string } | null = persist ? JSON.parse(sessionStorage.getItem(SAVED) ?? 'null') : null;
-// Reloj ficticio fijo: hoy a las 01:00 locales, unos minutos antes del fin (ENDED_AT, 01:06).
+// El turno empieza a las 01:00 del día de la galería, no del equipo.
 const now = new Date().setHours(1, 0, 0, 0);
 const mascot = (color: string, kind = 'gota') => ({ kind, material: 'mixto', eyes: 'pastillas', gaze: 'frente', color });
 const coordi = {
@@ -545,7 +546,7 @@ const asItem = (q: typeof QUESTION) => ({
   // Como el daemon: solo la de Redactor nace en el turno de su encargo y queda vinculada a él;
   // la de Coordi no tiene vínculo y no se atribuye a ningún encargo.
   task_id: q === QUESTION ? TASK_ID : undefined,
-  // «hace» se mide con el reloj real, no con el ficticio de la galería.
+  // «hace» se mide con el reloj de la app, no con los saltos de cada evento.
   // Nunca antes del intento (reloj ficticio): una pregunta anterior no es de este intento.
   urgency: 'normal', options: q.options, created_at_ms: Math.max(Date.now() - 60_000, clock),
 });
@@ -982,6 +983,7 @@ async function reply(req: Record<string, unknown>) {
     return { files: ['SOUL.md', 'AGENTS.md'].map((name) => ({ name, content: '', exists: true, max_bytes: 16_384, path: `/inicio-ficticio/${name}` })) };
   }
   if (req.type === 'update_bot' && req.id === coordi.id) {
+    coordi.name = String(req.name);
     coordi.engine = String(req.engine);
     coordi.model = typeof req.model === 'string' ? req.model : undefined;
     if (req.mascot) coordi.mascot = req.mascot as typeof coordi.mascot;
@@ -1123,7 +1125,7 @@ mockIPC(async (command, args) => {
     if (cut) await drop();
     if (cut === 'perdido') throw new Error('Conexión cortada');
     sent.push({ channel: id, text, attachments });
-    // Como el daemon en la misma máquina: el mensaje, la tarea y el intento llevan la hora real,
+    // Como el daemon en la misma máquina: el mensaje, la tarea y el intento llevan la hora de la app,
     // posterior a la del envío pendiente.
     if (cut === 'cerrado') clock = Math.max(clock, Date.now());
     const message = await post(id, { kind: 'human' }, text, undefined, clientId);

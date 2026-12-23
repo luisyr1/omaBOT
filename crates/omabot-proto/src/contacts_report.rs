@@ -2,14 +2,20 @@
 
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ContactClass {
     Unique,
     ExactDuplicate,
     UncertainMatch,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ExclusionCause {
     InvalidEmail,
     UnsubscribeConflict,
@@ -617,11 +623,19 @@ const FORMULA_STARTS: [char; 11] = [
 
 /// Antepone un apóstrofo a la celda que una hoja de cálculo podría ejecutar como fórmula.
 pub fn neutralize_cell(cell: &str) -> String {
-    if cell.starts_with(FORMULA_STARTS) {
-        format!("'{cell}")
-    } else {
-        cell.to_string()
+    let mut out = String::with_capacity(cell.len());
+    let mut segment_start = true;
+    for (index, ch) in cell.char_indices() {
+        if segment_start
+            && FORMULA_STARTS.contains(&ch)
+            && (index == 0 || !cell[..index].ends_with('\''))
+        {
+            out.push('\'');
+        }
+        out.push(ch);
+        segment_start = matches!(ch, ';' | ',' | '\t' | '\n' | '\r');
     }
+    out
 }
 
 /// Entre comillas si lleva separador, comillas o saltos de línea; las comillas se doblan.
@@ -676,6 +690,220 @@ pub fn export_eligible_csv(csv: &str) -> Result<EligibleExport, ContactsReportEr
     Ok(EligibleExport {
         csv: out,
         contacts: first.len(),
+    })
+}
+
+impl ExclusionCause {
+    /// Nombre corto de la causa, para tablas y recuentos.
+    pub fn label(self) -> &'static str {
+        match self {
+            ExclusionCause::InvalidEmail => "Correo vacío o no válido",
+            ExclusionCause::UnsubscribeConflict => "Bajas discrepantes: aclarar antes de contactar",
+            ExclusionCause::Unsubscribed => "Consta una baja",
+            ExclusionCause::PermissionUnknown => "Permiso desconocido",
+            ExclusionCause::PermissionDenied => "Sin permiso",
+            ExclusionCause::UnsubscribeUnknown => "Baja desconocida",
+        }
+    }
+}
+
+/// Nombre de la clase de una fila. Sin un correo válido no hay con qué comparar, así que no
+/// cuenta como única.
+pub fn class_label(class: ContactClass, cause: Option<ExclusionCause>) -> &'static str {
+    if cause == Some(ExclusionCause::InvalidEmail) {
+        return "Sin comparar";
+    }
+    match class {
+        ContactClass::Unique => "Única o primera aparición",
+        ContactClass::ExactDuplicate => "Duplicado exacto",
+        ContactClass::UncertainMatch => "Coincidencia dudosa",
+    }
+}
+
+/// Por qué una fila es apta o no, y qué significa su clase, en una o dos frases.
+pub fn row_reason(class: ContactClass, cause: Option<ExclusionCause>) -> String {
+    let mut text = String::from(match cause {
+        None => "El archivo indica permiso y no consta baja.",
+        Some(ExclusionCause::InvalidEmail) => "El correo está vacío o no es válido.",
+        Some(ExclusionCause::UnsubscribeConflict) => {
+            "Bajas discrepantes: aclarar antes de contactar."
+        }
+        Some(ExclusionCause::Unsubscribed) => {
+            "Consta una baja en esta fila o en otra con el mismo correo."
+        }
+        Some(ExclusionCause::PermissionUnknown) => {
+            "No se sabe si hay permiso, en esta fila o en otra con el mismo correo."
+        }
+        Some(ExclusionCause::PermissionDenied) => {
+            "El archivo indica que no hay permiso, en esta fila o en otra con el mismo correo."
+        }
+        Some(ExclusionCause::UnsubscribeUnknown) => {
+            "No se sabe si hay una baja, en esta fila o en otra con el mismo correo."
+        }
+    });
+    match class {
+        ContactClass::Unique => {}
+        ContactClass::ExactDuplicate => {
+            text.push_str(" Repite una fila anterior: es el mismo contacto.");
+        }
+        ContactClass::UncertainMatch => {
+            text.push_str(" Otra fila tiene el mismo correo y datos distintos: revísalas.");
+        }
+    }
+    text
+}
+
+/// Qué implica que falte una columna de [`ContactsReport::missing_columns`].
+pub fn missing_column_effect(column: &str) -> &'static str {
+    match column {
+        "baja" => "no se puede saber quién pidió la baja, así que ninguna fila es apta.",
+        "permiso" => "no se puede saber quién dio permiso, así que ninguna fila es apta.",
+        "nombre" | "empresa" => {
+            "no se compara; filas que solo se distinguen en ese dato salen como duplicado exacto."
+        }
+        _ => "no se tiene en cuenta en la revisión.",
+    }
+}
+
+/// Tamaño máximo, en bytes, del CSV de [`review_csv`]: deja la petición y la respuesta muy por
+/// debajo del límite de línea del socket.
+pub const MAX_REVIEW_CSV_BYTES: usize = 256 * 1024;
+
+/// Texto CSV con datos de contactos. En el cable es una cadena; su `Debug` solo dice el tamaño,
+/// para que un `{:?}` de una petición o respuesta no saque correos ni nombres a un log.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CsvText(pub String);
+
+impl std::fmt::Debug for CsvText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CsvText({} bytes)", self.0.len())
+    }
+}
+
+impl std::ops::Deref for CsvText {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for CsvText {
+    fn from(text: String) -> Self {
+        CsvText(text)
+    }
+}
+
+impl From<&str> for CsvText {
+    fn from(text: &str) -> Self {
+        CsvText(text.to_string())
+    }
+}
+
+/// Revisión de un CSV para la app (#916): lo de [`report_from_csv`] con los textos ya puestos y
+/// el CSV de [`export_eligible_csv`]. Solo números de fila y textos fijos, salvo `eligible_csv`,
+/// que vuelve a quien envió el archivo.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactsCsvReview {
+    pub rows: Vec<ContactsCsvReviewRow>,
+    pub missing_columns: Vec<ContactsCsvMissingColumn>,
+    /// Contactos distintos con correo válido.
+    pub unique_contacts: usize,
+    /// Filas que repiten otra anterior.
+    pub exact_duplicates: usize,
+    /// Filas con el mismo correo que otra y datos distintos.
+    pub uncertain_rows: usize,
+    /// Filas que no son aptas.
+    pub excluded_rows: usize,
+    pub eligible_contacts: usize,
+    /// Regla de orden de los aptos ([`RankingRule::explanation`]).
+    pub ranking: String,
+    /// Parejas de filas que podrían ser la misma persona. Solo es un aviso.
+    pub possible_matches: Vec<ContactsCsvPossibleMatch>,
+    pub possible_matches_truncated: bool,
+    /// Los aptos en CSV, como [`export_eligible_csv`].
+    pub eligible_csv: CsvText,
+}
+
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactsCsvReviewRow {
+    /// Fila del CSV; la cabecera es la 1.
+    pub row: usize,
+    pub class: ContactClass,
+    pub class_label: String,
+    pub eligible: bool,
+    pub exclusion_cause: Option<ExclusionCause>,
+    pub reason: String,
+    /// Puesto entre los aptos (desde 1).
+    pub position: Option<usize>,
+}
+
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactsCsvMissingColumn {
+    pub column: String,
+    pub effect: String,
+}
+
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactsCsvPossibleMatch {
+    pub first_row: usize,
+    pub second_row: usize,
+}
+
+/// Revisa un CSV de contactos sin guardar nada. Los errores no citan celdas.
+pub fn review_csv(csv: &str) -> Result<ContactsCsvReview, ContactsReportError> {
+    if csv.len() > MAX_REVIEW_CSV_BYTES {
+        return Err(ContactsReportError(format!(
+            "El CSV supera el máximo de {} KiB",
+            MAX_REVIEW_CSV_BYTES / 1024
+        )));
+    }
+    let report = report_from_csv("", csv)?;
+    let export = export_eligible_csv(csv)?;
+    let count = |keep: &dyn Fn(&ContactRow) -> bool| report.rows.iter().filter(|r| keep(r)).count();
+    Ok(ContactsCsvReview {
+        uncertain_rows: count(&|r| r.class == ContactClass::UncertainMatch),
+        excluded_rows: count(&|r| !r.eligible),
+        rows: report
+            .rows
+            .iter()
+            .map(|r| ContactsCsvReviewRow {
+                row: r.source_row,
+                class: r.class,
+                class_label: class_label(r.class, r.exclusion_cause).into(),
+                eligible: r.eligible,
+                exclusion_cause: r.exclusion_cause,
+                reason: row_reason(r.class, r.exclusion_cause),
+                position: r.position,
+            })
+            .collect(),
+        missing_columns: report
+            .missing_columns
+            .iter()
+            .map(|column| ContactsCsvMissingColumn {
+                column: column.clone(),
+                effect: missing_column_effect(column).into(),
+            })
+            .collect(),
+        unique_contacts: report.unique_contacts,
+        exact_duplicates: report.exact_duplicates,
+        eligible_contacts: report.eligible_contacts,
+        ranking: report.ranking.explanation().into(),
+        possible_matches: report
+            .possible_matches
+            .iter()
+            .map(|m| ContactsCsvPossibleMatch {
+                first_row: m.first.row,
+                second_row: m.second.row,
+            })
+            .collect(),
+        possible_matches_truncated: report.possible_matches_truncated,
+        eligible_csv: CsvText(export.csv),
     })
 }
 
@@ -926,6 +1154,102 @@ pub fn combine_csv_lists_with_ids(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_for_the_app_names_each_group_and_exports_only_the_eligible() {
+        let csv = "Correo,Nombre,Empresa,Baja,Permiso\n\
+            ana@example.com,Ana,Sur,no,si\n\
+            ana@example.com,Ana,Sur,no,si\n\
+            leo@example.com,Leo,Norte,no,si\n\
+            leo@example.com,Leonardo,Norte,no,si\n\
+            mar@example.com,Mar,Este,si,si\n\
+            no-es-correo,Eva,Oeste,no,si\n";
+        let review = review_csv(csv).unwrap();
+        assert_eq!(review.unique_contacts, 3);
+        assert_eq!(review.exact_duplicates, 1);
+        assert_eq!(review.uncertain_rows, 2);
+        assert_eq!(review.excluded_rows, 2);
+        assert_eq!(review.eligible_contacts, 2);
+        let row = |n: usize| review.rows.iter().find(|r| r.row == n).unwrap();
+        assert_eq!(row(3).class, ContactClass::ExactDuplicate);
+        assert_eq!(row(3).class_label, "Duplicado exacto");
+        assert_eq!(row(4).class_label, "Coincidencia dudosa");
+        assert!(row(4).reason.contains("revísalas"));
+        assert_eq!(row(6).exclusion_cause, Some(ExclusionCause::Unsubscribed));
+        assert!(!row(6).eligible);
+        assert_eq!(row(7).class_label, "Sin comparar");
+        assert_eq!(
+            review.eligible_csv.0,
+            export_eligible_csv(csv).unwrap().csv,
+            "la exportación es la misma que la de la CLI"
+        );
+        assert!(!review.eligible_csv.contains("mar@example.com"));
+        assert!(!review.eligible_csv.contains("no-es-correo"));
+
+        // En el cable: clases y causas con los mismos nombres que `--json` de la CLI.
+        let wire = serde_json::to_value(&review).unwrap();
+        assert_eq!(wire["rows"][1]["class"], "exact_duplicate");
+        assert_eq!(wire["rows"][4]["exclusion_cause"], "unsubscribed");
+    }
+
+    #[test]
+    fn debug_of_the_review_and_its_request_shows_only_sizes() {
+        const SENTINEL: &str = "centinela-916@example.com";
+        let csv = format!("Correo,Nombre,Baja,Permiso\n{SENTINEL},Centinela,no,si\n");
+        let review = review_csv(&csv).unwrap();
+        assert!(review.eligible_csv.contains(SENTINEL));
+        let request = crate::Request::ReviewContactsCsv {
+            csv: csv.as_str().into(),
+        };
+        let reply = crate::Reply::ContactsCsvReviewed {
+            review: review.clone(),
+        };
+        for debug in [
+            format!("{review:?}"),
+            format!("{request:?}"),
+            format!("{reply:?}"),
+            format!("{review:#?}"),
+        ] {
+            assert!(!debug.contains(SENTINEL), "{debug}");
+            assert!(!debug.contains("Centinela"), "{debug}");
+            assert!(debug.contains("bytes"), "{debug}");
+        }
+        assert!(format!("{request:?}").contains(&format!("CsvText({} bytes)", csv.len())));
+
+        // En el cable sigue siendo una cadena.
+        let wire = serde_json::to_value(&request).unwrap();
+        assert_eq!(wire["csv"], csv.as_str());
+        let back: crate::Request = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, request);
+        assert_eq!(
+            serde_json::to_value(&review).unwrap()["eligible_csv"],
+            review.eligible_csv.0.as_str()
+        );
+    }
+
+    #[test]
+    fn review_reports_missing_columns_and_rejects_without_citing_cells() {
+        let review = review_csv("Correo;Permiso\nana@example.com;si\n").unwrap();
+        let columns: Vec<_> = review
+            .missing_columns
+            .iter()
+            .map(|c| c.column.as_str())
+            .collect();
+        assert_eq!(columns, ["nombre", "empresa", "baja"]);
+        assert!(
+            review.missing_columns[2]
+                .effect
+                .contains("ninguna fila es apta")
+        );
+        assert_eq!(review.eligible_contacts, 0);
+
+        let error = review_csv("Correo,Baja\n\"secreto@example.com,no\n").unwrap_err();
+        assert!(!error.0.contains("secreto"));
+        let error = review_csv("Nombre\nSecreta\n").unwrap_err();
+        assert_eq!(error.0, "Falta la columna correo");
+        let big = format!("Correo\n{}", "a".repeat(MAX_REVIEW_CSV_BYTES));
+        assert!(review_csv(&big).unwrap_err().0.contains("KiB"));
+    }
 
     #[test]
     fn clasifica_ocho_filas_sin_exponer_datos_personales_en_errores() {
@@ -1458,11 +1782,18 @@ mod tests {
             ("@SUMA(A1)", "'@SUMA(A1)"),
             ("\tx", "'\tx"),
             ("\rx", "'\rx"),
-            ("\n=1+1", "'\n=1+1"),
+            ("\n=1+1", "'\n'=1+1"),
             ("＝1+1", "'＝1+1"),
             ("＋34", "'＋34"),
             ("－2", "'－2"),
             ("＠SUMA(A1)", "'＠SUMA(A1)"),
+            ("x;=1+1", "x;'=1+1"),
+            ("x,=1+1", "x,'=1+1"),
+            ("x\t=1+1", "x\t'=1+1"),
+            ("x\n=1+1", "x\n'=1+1"),
+            ("x\r=1+1", "x\r'=1+1"),
+            ("x;','=1+1", "x;','=1+1"),
+            ("x;=1+1,\t@SUMA(A1)\n-2", "x;'=1+1,'\t'@SUMA(A1)\n'-2"),
             ("a=b", "a=b"),
             (" =1", " =1"),
             ("", ""),
@@ -1481,8 +1812,16 @@ mod tests {
              ana@example.com,\"'=HIPERVINCULO(\"\"x\"\")\",no,si,'\tTab\r\n\
              eva@example.com,'@Eva,no,si,\"'\rRetorno\"\r\n\
              leo@example.com,'-Leo,no,si,'+1\r\n\
-             sol@example.com,'＝Sol,no,si,\"'\n=1+1\"\r\n"
+             sol@example.com,'＝Sol,no,si,\"'\n'=1+1\"\r\n"
         );
+        let report = review_csv(csv).unwrap();
+        assert_eq!(report.eligible_csv.0, export.csv);
+
+        let separated =
+            "correo,baja,permiso,nota\nana@example.com,no,si,\"x;=1+1,=2+2\t@SUMA(A1)\n-3\"\n";
+        let export = export_eligible_csv(separated).unwrap();
+        assert!(export.csv.contains("x;'=1+1,'=2+2\t'@SUMA(A1)\n'-3"));
+        assert_eq!(review_csv(separated).unwrap().eligible_csv.0, export.csv);
     }
 
     fn pairs(matches: &[PossibleMatch]) -> Vec<String> {

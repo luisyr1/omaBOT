@@ -167,7 +167,12 @@ test('Tareas: el primer encargo avanza de columna con eventos y sigue a la vista
       return window.__taskGeometry();
       `);
 
+    // La tarjeta viaja a su columna: se mide donde se queda, no a medio camino.
+    const atRest = () => waitUntil(() => execute(`return document.querySelector('.board')
+      .getAnimations({ subtree: true }).every((animation) => animation.playState !== 'running') || null`), driver);
+
     const assertGeometry = async (label: string) => {
+      await atRest();
       const measured = await geometry();
       assert.equal(await execute('return window.__taskGeometryFits()'), true,
         `${label}: título, tarjeta y pie completos deben quedar en tablero, columna y ventana, sin invadir el panel (${JSON.stringify(measured)})`);
@@ -187,6 +192,7 @@ test('Tareas: el primer encargo avanza de columna con eventos y sigue a la vista
     // A 480 px el tablero no se desplaza por dentro: baja la página, y el borde inferior de la
     // tarjeta elegida queda dentro de la zona visible del tablero (`.board-wrap`).
     const narrowCard = async (when: string) => {
+      await atRest();
       const result = await execute(`
         const article = document.getElementById('task-title-tarea-viva')?.closest('article');
         const board = document.querySelector('.board');

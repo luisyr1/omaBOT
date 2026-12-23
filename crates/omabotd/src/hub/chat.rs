@@ -129,6 +129,7 @@ impl Hub {
         in_reply_to: Option<MessageId>,
         client_id: Option<String>,
         effort: Option<String>,
+        task: Option<omabot_proto::TaskId>,
     ) -> Result<(Reply, After), Failure> {
         let effort = effort
             .map(|e| e.trim().to_owned())
@@ -160,6 +161,7 @@ impl Hub {
         }
         let context = super::SendContext {
             in_reply_to,
+            task,
             client_id: key.as_ref().map(|(_, id)| id.clone()),
         };
         let (reply, after) = self

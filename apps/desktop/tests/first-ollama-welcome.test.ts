@@ -59,12 +59,18 @@ const entry = `
       await settle();
       return { guide, completed };
     }
+    function giveName() {
+      const field = document.querySelector('#guide-name');
+      field.value = 'Bruma';
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    }
     async function finish(engineId, model) {
       if (document.querySelector('button')?.textContent.includes('Usar esta IA')) button('Usar esta IA').click();
       await settle();
       if (button('Siguiente')) button('Siguiente').click();
       await settle();
       expect(button('Abrir el chat'), 'No se llegó al paso de preparar a Coordi');
+      giveName();
       button('Abrir el chat').click();
       await settle();
       const update = calls.filter(req => req.type === 'update_bot').at(-1);
@@ -116,6 +122,7 @@ const entry = `
     button('Siguiente').click();
     await settle();
     store.enginesError = 'No se pudo leer el catálogo de motores.';
+    giveName();
     button('Abrir el chat').click();
     await settle();
     const changedUpdate = calls.filter(req => req.type === 'update_bot').at(-1);
@@ -176,6 +183,7 @@ const entry = `
     button('Siguiente').click();
     await settle();
     holdBots = true;
+    giveName();
     button('Abrir el chat').click();
     await until(() => releaseBots, 'No se retuvo list_bots');
     const updatesBeforeRace = calls.filter(req => req.type === 'update_bot').length;

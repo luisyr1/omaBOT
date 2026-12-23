@@ -1,4 +1,4 @@
-import { invoke } from './transport';
+import { invoke } from './transport.ts';
 
 export type ShareSource =
   | { kind: 'bot'; id: string }
@@ -19,7 +19,7 @@ export interface ShareGrant {
   capability: string;
 }
 
-export type PackRetention = 'missing' | 'edited' | 'shared' | 'other';
+export type PackRetention = 'missing' | 'edited' | 'shared' | 'has_deliveries' | 'protected' | 'other';
 
 export interface PackRemovalItem {
   kind: string;
@@ -31,7 +31,21 @@ export interface PackRemovalItem {
 
 export interface PackRemovalPreview {
   pack: string;
+  preview_id: string;
   items: PackRemovalItem[];
+}
+
+export interface PackRemoved {
+  pack: string;
+  removed: PackRemovalItem[];
+  failed?: PackRemovalFailure[];
+}
+
+export interface PackRemovalFailure {
+  kind: string;
+  reference: string;
+  name: string;
+  reason: string;
 }
 
 export interface SharePreview {
@@ -75,6 +89,15 @@ export function splitRemoval(preview: PackRemovalPreview): { removed: PackRemova
   };
 }
 
+/**
+ * ¿Es seguro que una retirada fallida no tocó nada? Solo si omabotd la rechazó antes de empezar o si no
+ * llegó a salir de aquí. Con la conexión cortada, sin respuesta o con un fallo interno no se sabe.
+ */
+export function removalUntouched(error: unknown): boolean {
+  const { kind, code, message } = (typeof error === 'object' && error !== null ? error : {}) as { kind?: string; code?: string; message?: string };
+  return kind === 'daemon' ? !!code && code !== 'internal' : kind === 'transport' && message === 'sin conexión con omabotd';
+}
+
 export const sharing = {
   save: (source: ShareSource) =>
     invoke<{ path: string; warnings: string[] }>('save_template', { source }),
@@ -90,4 +113,6 @@ export const sharing = {
     }),
   previewRemoval: (pack: string) =>
     invoke<PackRemovalPreview>('request', { req: { type: 'preview_pack_removal', pack } }),
+  removePack: (pack: string, preview_id: string) =>
+    invoke<PackRemoved>('request_structured', { req: { type: 'remove_pack', pack, preview_id } }),
 };

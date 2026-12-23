@@ -9,8 +9,10 @@
   import { channelLabel } from './sidebar';
   import { lookFor, nameOf } from './look';
   import { STATE_SHORT } from './mascot';
-  import { SECTION_LABELS, SETTINGS_SHORTCUT, rank, wantsFullText, type PaletteItem } from './palette';
+  import { SECTION_LABELS, SETTINGS_SHORTCUT, matchesLiterally, rank, wantsFullText, type PaletteItem } from './palette';
   import { SETTINGS_PAGES } from './settings';
+  import { glide } from './motion';
+  import { language, t } from './i18n';
   import { store } from './store.svelte';
   import { botLabel } from './templates.svelte';
   import type { RoutineSummary, SearchHit } from './types';
@@ -85,12 +87,13 @@
       hint: !store.attention.length
         ? 'Nada pendiente'
         : `${store.attention.length} ${store.attention.length === 1 ? 'pendiente' : 'pendientes'}`,
-      keywords: 'bandeja aprobar aprobaciones preguntas pendientes responder',
+      keywords: 'avisos notificaciones bandeja aprobar aprobaciones preguntas pendientes responder',
       shortcut: 'Alt+N',
     });
     action('tasks', 'Tareas', () => store.openTasks(), { keywords: 'tablero issues pr' });
+    action('routines', 'Rutinas', () => (store.view = { kind: 'routines' }), { keywords: 'programadas rondas horario' });
     action('new-bot', 'Nuevo agente', () => (store.view = { kind: 'agent', botId: null }), {
-      keywords: 'crear bot añadir',
+      keywords: 'nuevo bot crear bot añadir bot',
     });
     action('new-channel', 'Nuevo canal', () => (store.view = { kind: 'channel', channelId: null }), {
       keywords: 'crear canal grupo',
@@ -99,12 +102,23 @@
       action('cancel', `Parar a ${nameOf(active)}`, () => void store.cancel(active.id), {
         keywords: 'cancelar turno detener stop',
         hint: 'Corta su turno y, en cascada, lo que encargó; lo tuyo en cola se queda',
+        confirm: {
+          title: t('palette.stopOne.title', { bot: nameOf(active) }, $language),
+          detail: t('palette.stopOne.detail', {}, $language),
+          accept: t('palette.stopOne.accept', { bot: nameOf(active) }, $language),
+        },
       });
     }
     // Parar todo (#358): todos los turnos en marcha y las rutinas y rondas hasta reanudar.
     action('stop-all', 'Parar todo', () => void store.cancel(null), {
-      keywords: 'cancelar detener stop all todos turnos rutinas pausa',
-      hint: 'Para todos los turnos en marcha y deja las rutinas y rondas en pausa; lo tuyo en cola se queda',
+      // Sin «rutinas»: quien las busca quiere verlas, no pararlas.
+      keywords: 'cancelar detener stop all todos turnos pausa',
+      hint: 'Para todos los turnos en marcha y pausa lo programado; lo tuyo en cola se queda',
+      confirm: {
+        title: t('palette.stopAll.title', {}, $language),
+        detail: t('palette.stopAll.detail', {}, $language),
+        accept: t('palette.stopAll.accept', {}, $language),
+      },
     });
     if (store.schedulerPausedSince !== null) {
       action('resume-scheduler', 'Reanudar las rutinas', () => void store.resumeScheduler(), {
@@ -161,9 +175,11 @@
   });
 
   /** Sin consulta, pocas por sección; con consulta, algunas más. */
-  const ranked = $derived(store.paletteRoutines
+  const matching = $derived(store.paletteRoutines
     ? rank(items.filter((item) => item.section === 'routines'), query, Math.max(items.length, 1))
     : rank(items, query, query.trim() ? 6 : 4));
+  /** Con resultados que contienen la palabra, lo que solo se parece por letras sueltas sobra. */
+  const ranked = $derived(hits.length ? matching.filter((item) => matchesLiterally(query, item)) : matching);
   // Las rutinas pueden llegar después de la búsqueda y desplazar la fila elegida.
   const options = $derived([...ranked.map(item => item.id), ...hits]);
   const total = $derived(options.length);
@@ -235,8 +251,31 @@
     });
   }
 
+  /** Lo que para cosas, a la espera de un sí. */
+  let asking = $state.raw<PaletteItem>();
+
+  const focusNow = (node: HTMLElement) => node.focus();
+
+  async function backToSearch() {
+    asking = undefined;
+    await tick();
+    input?.focus();
+  }
+
+  function onAskKey(e: KeyboardEvent) {
+    // Intro mantenido: la misma pulsación no puede elegir y confirmar.
+    if (e.key === 'Enter' && e.repeat) e.preventDefault();
+    if (e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopPropagation();
+    void backToSearch();
+  }
+
   function choose(i: number) {
-    if (i < ranked.length) go(ranked[i].run);
+    if (i < ranked.length) {
+      if (ranked[i].confirm) asking = ranked[i];
+      else go(ranked[i].run);
+    }
     else if (hits[i - ranked.length]) openHit(hits[i - ranked.length]);
   }
 
@@ -295,6 +334,23 @@
     });
   }
 
+  const ROUTINE_ICON = 'M3 12a9 9 0 1 1 2.6 6.4 M3 6v6h6 M12 7v5l3 2';
+  const SETTINGS_ICON = 'M4 7h9 M17 7h3 M4 17h3 M11 17h9 M15 7m-2 0a2 2 0 1 0 4 0a2 2 0 1 0-4 0 M9 17m-2 0a2 2 0 1 0 4 0a2 2 0 1 0-4 0';
+  /** Los mismos dibujos que el carril para los mismos sitios. */
+  const ACTION_ICON: Record<string, string> = {
+    'act:inbox': 'M3 13l3-8h12l3 8v6H3z M3 13h5l1.5 3h5l1.5-3h5',
+    'act:tasks': 'M4 4h16v16H4z M8 8h8 M8 12h8 M8 16h5',
+    'act:new-bot': 'M12 5v14 M5 12h14',
+    'act:new-channel': 'M12 5v14 M5 12h14',
+    'act:cancel': 'M7 7h10v10H7z',
+    'act:stop-all': 'M7 7h10v10H7z',
+    'act:resume-scheduler': 'M8 5l11 7-11 7z',
+    'act:terminal': 'M4 5h16v14H4z M8 10l2.5 2L8 14 M13 15h3',
+    'act:help': 'M3 7h18v10H3z M7 11h.01 M11 11h.01 M15 11h.01 M8 14h8',
+  };
+  const iconFor = (it: PaletteItem) =>
+    it.section === 'routines' ? ROUTINE_ICON : it.section === 'settings' ? SETTINGS_ICON : (ACTION_ICON[it.id] ?? 'M9 6l6 6-6 6');
+
   const KIND_ICON: Record<SearchHit['kind'], string> = {
     message: 'M4 5h16v11H8l-4 4z',
     memory: 'M12 3a6 6 0 0 1 6 6c0 2.5-1.5 4-3 5v3H9v-3c-1.5-1-3-2.5-3-5a6 6 0 0 1 6-6zM9 21h6',
@@ -304,9 +360,22 @@
   };
 </script>
 
-<div class="overlay">
+<div class="overlay palette">
   <button class="backdrop" tabindex="-1" aria-label="Cerrar la paleta" onclick={close}></button>
   <div class="panel" role="dialog" aria-modal="true" aria-label={store.paletteRoutines ? 'Rutinas' : 'Paleta de órdenes'}>
+    {#if asking?.confirm}
+      {@const { run, confirm } = asking}
+      <!-- svelte-ignore a11y_interactive_supports_focus -->
+      <div class="ask" role="alertdialog" aria-labelledby="palette-ask-title" aria-describedby="palette-ask-detail" onkeydown={onAskKey}>
+        <h2 id="palette-ask-title">{confirm.title}</h2>
+        <p id="palette-ask-detail">{confirm.detail}</p>
+        <div class="choices">
+          <button class="btn danger" type="button" onclick={() => go(run)}>{confirm.accept}</button>
+          <!-- El foco, en lo que no para nada: dos Intros seguidos no pueden parar todo. -->
+          <button class="btn" type="button" use:focusNow onclick={() => void backToSearch()}>{t('palette.keepGoing', {}, $language)}</button>
+        </div>
+      </div>
+    {:else}
     <div class="search">
       <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" style="stroke-width: 2.2; stroke-linecap: round"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg>
       <input
@@ -326,6 +395,7 @@
     </div>
 
     <div class="list" id="palette-list" role="listbox" bind:this={list} aria-label="Resultados">
+      <span class="glide" role="presentation" use:glide={'[aria-selected="true"]'}></span>
       {#each ranked as it, i (it.id)}
         {@const ch = it.section === 'channels' ? store.channels.find((c) => `ch:${c.id}` === it.id) : undefined}
         {@const members = ch ? store.membersOf(ch) : []}
@@ -346,11 +416,13 @@
         >
           {#if it.section === 'bots'}
             {@const b = store.bots.find((x) => `bot:${x.id}` === it.id)}
-            <span class="ico"><Mascot {...lookFor(b)} state="idle" still size={22} pad={0} /></span>
+            <span class="ico"><Mascot {...lookFor(b)} state="idle" still size={26} pad={0} /></span>
           {:else if ch}
-            <ChannelCluster bots={members} />
+            <ChannelCluster bots={members} size={30} />
           {:else}
-            <span class="ico glyph" aria-hidden="true">{it.section === 'routines' ? '↻' : it.section === 'settings' ? '⚙' : '›'}</span>
+            <span class="ico glyph" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" style="stroke-width: 2; stroke-linecap: round; stroke-linejoin: round"><path d={iconFor(it)}></path></svg>
+            </span>
           {/if}
           <span class="label">{it.label}</span>
           {#if it.hint}<span class="hint">{it.hint}</span>{/if}
@@ -418,10 +490,15 @@
         <span>"frase exacta" · -excluir</span>
       {/if}
     </footer>
+    {/if}
   </div>
 </div>
 
 <style>
+  .ask { padding: 22px 24px; }
+  .ask h2 { margin: 0 0 8px; color: var(--text-strong); font-size: 20px; }
+  .ask p { margin: 0; font-size: 15px; line-height: 1.5; }
+  .ask .choices { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
   .overlay {
     position: fixed;
     inset: 0;
@@ -438,6 +515,7 @@
     padding: 0;
     background: var(--overlay);
     cursor: default;
+    animation: fade-in var(--t-2) backwards;
   }
   .panel {
     --cluster-halo: var(--surface-2);
@@ -448,67 +526,86 @@
     flex-direction: column;
     background: var(--surface-2);
     border: 1px solid var(--line);
-    border-radius: 16px;
-    box-shadow: 0 24px 60px var(--shadow-deep);
+    border-radius: 22px;
+    /* Sin sombra: sobre el fondo oscurecido no se ve, y WebKitGTK pasaba de 20 a 7 fotogramas al abrir. */
     overflow: hidden;
+    transform-origin: 50% 0;
+    animation: dialog-in var(--t-3) var(--ease-spring) backwards;
   }
   .search {
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 14px 16px;
+    gap: 12px;
+    padding: 0 18px;
+    min-height: 60px;
     border-bottom: 1px solid var(--line);
     color: var(--muted);
   }
+  .search svg { flex: none; }
   .search input {
     flex: 1;
+    min-width: 0;
     background: transparent;
     border: 0;
     outline: none;
     font-size: 17px;
     color: var(--text-strong);
+    text-overflow: ellipsis;
   }
+  .search input::placeholder { color: var(--muted); font-weight: 600; opacity: 1; }
   .list {
+    position: relative;
     overflow-y: auto;
-    padding: 6px 8px 10px;
+    overflow-x: hidden;
+    padding: 6px 10px 12px;
+  }
+  .list > .glide {
+    border-radius: 12px;
+    background: color-mix(in srgb, var(--blue) 13%, var(--surface-2));
+    transition-duration: var(--t-1);
   }
   .head {
-    padding: 10px 10px 4px;
-    font-size: 12px;
+    padding: 14px 12px 6px;
+    font-size: 12.5px;
     font-weight: 800;
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
     color: var(--muted);
   }
   .row {
+    position: relative;
     width: 100%;
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 8px 10px;
+    gap: 12px;
+    min-height: 42px;
+    padding: 5px 12px;
     border: 0;
-    border-radius: 10px;
+    border-radius: 12px;
     background: transparent;
     text-align: left;
     cursor: pointer;
   }
   .row.active {
-    --cluster-halo: var(--surface);
-    background: var(--surface);
-    box-shadow: inset 3px 0 0 var(--blue);
+    --cluster-halo: transparent;
+    background: color-mix(in srgb, var(--blue) 13%, var(--surface-2));
   }
+  :global(.gliding) .row.active { background: transparent; }
+  .row:active :is(.ico, .label) { transform: scale(0.97); }
   .ico {
     flex: none;
-    width: 24px;
+    width: 30px;
+    height: 30px;
     display: grid;
     place-items: center;
   }
   .glyph {
-    color: var(--blue);
-    font-weight: 800;
+    border-radius: 9px;
+    background: var(--neutral-wash);
+    color: var(--soft);
   }
+  .active .glyph { color: var(--text-strong); }
   .label {
     color: var(--text-strong);
+    font-weight: 700;
     white-space: nowrap;
   }
   .hint {
@@ -520,11 +617,16 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  .active :is(.hint, .where, .muted) { color: var(--text-strong); }
   .row:not(:has(.hint)) .label {
     flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .row.hit {
     align-items: flex-start;
+    padding-block: 9px;
   }
   .hit-body {
     flex: 1;
@@ -534,7 +636,7 @@
     gap: 2px;
   }
   .where {
-    font-size: 12px;
+    font-size: 12.5px;
     color: var(--soft);
   }
   .snippet {
@@ -548,21 +650,20 @@
     overflow: hidden;
     overflow-wrap: anywhere;
   }
+  .active .snippet { color: var(--text-strong); }
   mark {
-    background: var(--warning-tint);
+    background: var(--warning-wash);
     color: var(--yellow);
-    border-radius: 3px;
-    padding: 0 1px;
+    border-radius: 4px;
+    padding: 0 2px;
   }
   .muted {
     color: var(--muted);
     font-weight: 600;
-    text-transform: none;
-    letter-spacing: 0;
   }
   .empty {
     overflow-wrap: anywhere;
-    margin: 6px 10px;
+    margin: 14px 12px;
     color: var(--muted);
     font-size: 14px;
   }
@@ -579,13 +680,25 @@
   }
   footer {
     display: flex;
-    gap: 16px;
-    padding: 8px 16px;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 18px;
+    padding: 10px 18px;
     border-top: 1px solid var(--line);
-    font-size: 12px;
+    font-size: 12.5px;
     color: var(--muted);
   }
   footer kbd {
     margin-right: 3px;
+  }
+  footer button {
+    min-height: 32px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: 9px;
+    background: var(--blue);
+    color: var(--on-accent);
+    font-weight: 800;
+    cursor: pointer;
   }
 </style>

@@ -48,12 +48,25 @@ carpeta sale con «el perfil está reservado para la instalación acreditada», 
 cerrojos ni abrir o migrar la base. Si el servicio no llega a arrancar, el recibo se
 conserva: no lo borres y sigue «Si se interrumpe la instalación».
 
+La marca del perfil admite que cambie el número de dispositivo de Btrfs al reiniciar.
+El recibo temporal de una base existente comprueba también ese número. Si cambia antes del
+primer arranque, el servicio puede rechazar la base aunque el inodo siga siendo el mismo.
+Conserva el recibo, los datos y el registro de instalación para revisar la interrupción.
+
 Algunas distribuciones ajustan todos los servicios de usuario desde
 `/usr/lib/systemd/user/service.d/`; Fedora lo hace con `10-timeout-abort.conf`. El instalador admite
-los ficheros `.conf` que estén directamente en esa carpeta. Con cualquier otro ajuste, también los
-tuyos en `omabotd.service.d`, no instala ni actualiza y te dice qué fichero lo impide. Al
+los ficheros `.conf` que estén directamente en esa carpeta. De los tuyos en `omabotd.service.d` solo
+admite los que se limitan a añadir carpetas con `ReadWritePaths=-/ruta` (ver
+[Proyectos fuera de tu carpeta personal](#proyectos-fuera-de-tu-carpeta-personal)). Con cualquier otro
+ajuste no instala ni actualiza y te dice qué fichero lo impide. Al
 actualizar, pregunta además a systemd si el bloqueo temporal de arranque sigue vigente; si un ajuste
 general lo anula, se detiene antes de parar omaBOT.
+
+**La configuración de arranque también se actualiza.** Si la unidad es la que generó omaBOT, el
+instalador la sustituye por la de la versión nueva, con el mismo programa y la misma identidad de
+instalación. Guarda la anterior al lado, en `.omabotd.service.*.anterior`, hasta que omaBOT responde;
+si algo falla, vuelve ese mismo fichero junto con los programas. Si la has editado, no actualiza ni la
+toca, y te dice qué líneas le faltan. `omabot service renovar --simular` lo enseña cuando quieras.
 
 `--sin-servicio` sigue preparando una copia separada y la modalidad con un directorio
 de binarios no sustituye una versión instalada. La carpeta de datos nueva nace con
@@ -75,6 +88,18 @@ bloqueo indicado y recarga la configuración de arranque. Si faltó la
 autorización, o si no se puede comprobar qué versión abrió la base, conserva el
 registro, los programas y la base y pide ayuda antes de intentar otro arranque.
 No borres la copia ni uses un paquete más antiguo sobre una base migrada.
+
+Si el registro tiene `unidad_anterior`, ese fichero es la configuración de arranque de antes, y
+`unidad_prevista`, la identidad de la nueva. Al lado puede quedar otro acabado en `.nueva`, que aún no
+se había puesto en su sitio. systemd no carga ninguno de los dos. La unidad tiene que ir con sus
+programas:
+
+- Si terminas con los programas nuevos, deja la unidad como esté: las dos valen.
+- Si repones los anteriores (`old-*`), repón también la suya con
+  `mv -f -- "RUTA.anterior" ~/.config/systemd/user/omabotd.service` y
+  `systemctl --user daemon-reload`, antes de retirar el bloqueo.
+
+Borra `.anterior` y `.nueva` solo cuando omaBOT responda.
 
 **Si no se publicó la unidad ni se abrió el perfil**, comprueba que la unidad no existe
 ni está cargada y que cualquier binario ya publicado coincide con el paquete original.
@@ -141,6 +166,11 @@ llavero se conservan siempre. La retirada de datos se trata en #105.
 
 ## Guardar y recuperar la base de datos
 
+Instalar, actualizar y recuperar exigen que nadie use la carpeta de datos. Otra instancia de tu
+usuario puede seguir en marcha si su entorno lleva a otra carpeta y no tiene abierto nada de esta;
+si no se puede comprobar, se detiene y pide que la pares. Si las dos comparten el mismo programa,
+reinicia la otra después de actualizar.
+
 Para guardar o recuperar una copia manual, primero detén omaBOT. La ruta de datos se obtiene de la línea «base de datos
 lista» del registro; en desarrollo es `<repo>/data/dev/state`. Pásala siempre de forma explícita.
 El guion comprueba los cerrojos y `/proc`, y se detiene si no puede confirmar que el daemon está
@@ -167,8 +197,62 @@ la última comprobación y el reemplazo: no arranques omaBOT hasta que el guion 
 cambia solo la base; arranca la versión anterior de omaBOT, porque la versión nueva volvería a
 migrarla al iniciarse.
 
-Para una copia automática usa `--automatica` con `backups/pre-migracion-N.db`, también bajo
-`backups/reintento-N/` (`N` entre 1 y 3). Esas copias no llevan auxiliares ni manifiesto.
+**Antes de recuperar, copia `omabot.sqlite` y sus auxiliares, `queue.json` y la carpeta
+`attachments/` a otra ubicación.** La recuperación solo sustituye la base SQLite: `queue.json`
+permanece igual y los mensajes que contiene se volverían a encolar y enviar al arrancar. Los
+ficheros de `attachments/` también permanecen, pero un adjunto antiguo marcado como no enviado
+podría borrarse al arrancar. La base restaurada puede tener fichas de adjuntos distintas de los
+ficheros que quedaron en disco.
+
+Si el guion informa que la base activa está dañada, detén omaBOT y mueve `omabot.sqlite` junto
+con `omabot.sqlite-wal`, `omabot.sqlite-shm` y `omabot.sqlite-journal` a otra carpeta de respaldo.
+No los borres. Después, vuelve a ejecutar la recuperación con la copia elegida.
+
+Para una copia automática usa `--automatica` y la ruta completa del fichero dentro del perfil.
+El número de `pre-migracion-N.db` indica la versión del esquema anterior. Si hay varias copias
+del mismo esquema, comprueba también las fechas de las que estén en `backups/reintento-1/`,
+`backups/reintento-2/` o `backups/reintento-3/`. Por ejemplo, para volver al esquema 51
+con la copia de `reintento-2`, revisa la versión y la fecha del plan antes de confirmar.
+
+```sh
+python3 scripts/base-datos.py recuperar --datos "/ruta/a/datos" --automatica \
+  --copia "/ruta/a/datos/backups/reintento-2/pre-migracion-51.db"
+```
+
+### La copia diaria
+
+omaBOT guarda cada día una copia comprobada en `backups/diarias/`, dentro de la carpeta de datos:
+las 7 últimas y una por semana de las 4 anteriores. **Ajustes → Avanzado → Sistema** y `omabot disco` dicen
+cuándo fue la última. Se recupera igual, con omaBOT parado:
+
+```sh
+ls -l "/ruta/a/datos/backups/diarias"
+python3 scripts/base-datos.py recuperar --datos "/ruta/a/datos" --automatica \
+  --copia "/ruta/a/datos/backups/diarias/diaria-000012-2026-12-22-v60.db"
+```
+
+La copia lleva lo que está en la base: bots, chats, tareas, rutinas, recuerdos indexados y ajustes.
+**No lleva:**
+
+- los ficheros adjuntos (`attachments/`): el chat vuelve, pero un adjunto borrado del disco no;
+- la cola de mensajes por enviar (`queue.json`);
+- las carpetas de los bots (sus instrucciones, memoria y apuntes en ficheros), los worktrees, la
+  configuración de `~/.config/omabot` ni las claves del llavero.
+
+Lo que borres en omaBOT sigue en las copias hasta que se renuevan: unas cinco semanas con uso
+diario, y más si lo usas de vez en cuando. También queda en `pre-migracion-*` y en
+`pre-recuperacion-*`; estas últimas solo se van si las borras tú.
+
+Si la carpeta de datos es un enlace, pasa al guion la ruta real (`realpath "/ruta/a/datos"`).
+
+Está en el mismo disco que la base. Para no depender de él, copia de vez en cuando la carpeta de
+datos entera a otro sitio con omaBOT parado.
+
+### Antes de recuperar una copia automática
+
+Las copias automáticas no llevan manifiesto ni auxiliares. Si la copia está vacía, falta la
+base principal junto a sus auxiliares o hay un diario SQLite pendiente (`-journal`), el guion
+se detiene. Conserva todos los ficheros hasta identificar una copia completa.
 
 La unidad es `packaging/systemd/omabotd.service` y va embebida en la CLI.
 Como systemd no carga el perfil de la terminal, la unidad añade `~/.local/bin` y
@@ -250,6 +334,11 @@ la pasa a la papelera. Si algo falla:
 - Antes de llegar a la papelera, la devuelve a su sitio y el servicio sigue igual.
 - Si no la puede devolver porque otro programa ha ocupado el sitio, la deja apartada, fuera de la
   papelera, y dice la ruta y cómo devolverla sin reemplazar nada.
+- Si otro programa sustituye la carpeta justo al trasladarla y ocupa su hueco en la
+  reserva, omaBOT saca la sustituta de la papelera con otro nombre, como `rescatada-1`.
+  Conserva las demás entradas y deja el servicio instalado. Revisa las rutas del aviso
+  antes de restaurar el perfil. Si falla el disco y la sustituta sigue en la papelera,
+  conserva también su apunte y no vacíes la papelera.
 - Si ya está en la papelera pero el disco no lo confirma, o el servicio no se puede quitar, da error
   y dice dónde está. En el primer caso el servicio no se toca.
 - Si un corte la deja a medias, la siguiente ejecución lo detecta y no sigue: dice dónde está la
@@ -260,8 +349,23 @@ la pasa a la papelera. Si algo falla:
 - Si el corte llega mientras se quita el servicio, `omabot uninstall` termina esa retirada: recarga
   systemd y no la da por hecha hasta que confirma que ya no conoce la unidad y que está parada.
 
-**Instantáneas btrfs.** Una instantánea conserva la marca, así que no se distingue de la carpeta
-original. Se mueve la que esté en la ruta que enseña el plan; las de otros subvolúmenes no se tocan.
+**Subvolúmenes Btrfs.** Aunque estén en el mismo disco y montaje, si la papelera o sus
+carpetas `files` o `info` están en otro subvolumen, la simulación y la retirada avisan de que
+la papelera está en otro disco o volumen. No se mueve nada ni se quita el servicio.
+
+Una instantánea puede conservar el inodo y la marca del perfil. El plan se refiere a la
+carpeta que ocupa la ruta en ese momento. Si otra instantánea la sustituye mientras
+confirmas, se cancela el traslado y se conservan ambas carpetas.
+
+Para probar los dos casos en Linux, elige una carpeta privada en Btrfs con permiso para
+crear subvolúmenes e instantáneas. Necesitas la herramienta `btrfs` y soporte del sistema
+para retirar subvolúmenes vacíos con `rmdir`. Sustituye la ruta en esta orden y ejecútala
+sin `sudo` desde la raíz del código. La prueba crea y retira sus propios subvolúmenes
+temporales con datos ficticios. La terminal y el servicio son simulados.
+
+```sh
+TMPDIR="/ruta/privada/en/btrfs" cargo test --locked -p omabot-cli --bin omabot purge::tests::btrfs_ -- --ignored
+```
 
 **Qué carpeta usa el servicio.** Se calcula con lo que systemd tiene cargado: la unidad, sus
 drop-ins y el entorno de la sesión (`OMABOT_DATA_DIR`, `XDG_DATA_HOME` y `HOME`). La orden se niega si
@@ -338,7 +442,7 @@ El daemon no ejecuta tu shell ni lee sus archivos de arranque. Busca en este ord
 
 1. Entradas absolutas del `PATH` del servicio.
 2. `~/.local/bin`, `~/.cargo/bin`, `~/.npm-global/bin`, `~/.npm/bin`, `~/.local/share/pnpm/bin`,
-   `~/.local/share/pnpm` y `~/.bun/bin`.
+   `~/.local/share/pnpm`, `~/.bun/bin` y `~/.opencode/bin`.
 3. Si están en el entorno del servicio, `NPM_CONFIG_PREFIX/bin` (también `npm_config_prefix/bin`),
    `BUN_INSTALL/bin`, `PNPM_HOME/bin` y `PNPM_HOME`. También `pnpm/bin` y `pnpm` bajo
    `XDG_DATA_HOME` (por defecto `~/.local/share`). Los shims globales de pnpm reciben
@@ -353,6 +457,17 @@ El daemon no ejecuta tu shell ni lee sus archivos de arranque. Busca en este ord
    de mise, pero no se ejecutan sus shims. Un shim puede elegir otra versión desde la
    configuración del proyecto. Si solo se encuentra el shim, instala la CLI con mise
    o enlaza el ejecutable real desde `~/.local/bin`.
+
+5. Lo que hayan instalado otros gestores de Node, también de la versión mayor a la menor:
+   - nvm: `versions/node/*/bin` en `NVM_DIR`, `~/.nvm` y `~/.config/nvm`.
+   - fnm: `node-versions/*/installation/bin` en `FNM_DIR`, `~/.local/share/fnm` y `~/.fnm`.
+   - Volta: `tools/image/node/*/bin` y `tools/image/packages/*/bin` en `VOLTA_HOME` o `~/.volta`. Los de
+     `~/.volta/bin` son shims, que eligen programa según el proyecto, y no se ejecutan.
+
+Los controles (`scripts/check.sh`), la preparación del worktree y las precomprobaciones de las rutinas
+reciben el mismo PATH que los motores. `omabot doctor` lo mira desde dentro del servicio, en
+`service.tools`. Si una carpeta se descarta porque tu grupo puede escribir en ella, la nombra en
+`service.tool_dirs` con la orden que lo arregla.
 
 Se rechazan rutas relativas, repositorios Git (también worktrees) y los datos del daemon.
 Si el propio HOME es un repositorio de dotfiles, solo se ignora su marcador Git.
@@ -459,7 +574,7 @@ en una máquina con systemd.
 | --- | --- | --- |
 | `NoNewPrivileges=yes` | Ningún proceso gana privilegios con setuid | `sudo` y un `bwrap` instalado con setuid (el normal, con espacios de nombres de usuario, no lo necesita) |
 | `PrivateTmp=yes` | `/tmp` y `/var/tmp` propios: nadie lee ni planta ficheros ahí | Compartir ficheros contigo por `/tmp`, y un `OMABOT_SOCKET` en `/tmp`. El socket por defecto está en `$XDG_RUNTIME_DIR` |
-| `ProtectSystem=strict` y `ReadWritePaths=%h %t` | Todo es de solo lectura salvo tu carpeta y el directorio de ejecución | Repositorios, worktrees o datos fuera de tu carpeta: añade `ReadWritePaths=/ruta` en el drop-in |
+| `ProtectSystem=strict` y `ReadWritePaths=%h %t` | Todo es de solo lectura salvo tu carpeta y el directorio de ejecución | Repositorios, worktrees o datos fuera de tu carpeta: ver [abajo](#proyectos-fuera-de-tu-carpeta-personal) |
 | `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK` | Quita familias de sockets poco usadas (`AF_PACKET`, `AF_ALG`, `AF_VSOCK`…), superficie habitual de fallos del kernel | Herramientas que las usen, como algunas máquinas virtuales. `AF_NETLINK` se queda: Node lista con él las interfaces y `bwrap` levanta la red local |
 | `RestrictRealtime=yes` | Un bot no puede acaparar la CPU con prioridad de tiempo real | Audio profesional, que no es su trabajo |
 | `SystemCallFilter=~@clock @module @raw-io @reboot @swap` | Superficie del kernel que un usuario normal ya no puede usar con provecho | Nada conocido. Devuelve `EPERM` (`SystemCallErrorNumber`) en vez de matar el proceso |
@@ -498,10 +613,8 @@ ejemplo, así que no es nuevo, pero tiene efectos:
   - Antes de liberar un `target/`, el daemon mira si alguien trabaja en el worktree. Si no puede
     leer un `cargo` o un `rustc`, no borra; a otros procesos tuyos los ignora. Los cerrojos de
     Cargo se siguen respetando.
-  - El [ADR 0007](adr/0007-autorizacion-humana-no-es-uid.md) comprobará el ejecutable de quien
-    pide una acción alta leyendo `/proc/<pid>/exe`. Con esta unidad la app y la CLI quedarían
-    fuera, y el ADR manda negar. Hay que resolverlo al implementarlo: otra forma de identificar
-    al par o quitar estas dos directivas.
+  - Para saber qué programa le habla (la app, la CLI) pregunta fuera; ver
+    [Identificar a los clientes](#identificar-a-los-clientes).
 - **Dueño de los ficheros del sistema.** Dentro, los de root se ven como de `nobody`. Un programa
   que exija que su configuración sea de root puede quejarse; `ssh`, por ejemplo, con `/etc/ssh`.
   omaBOT comprueba el dueño de los motores antes de ejecutarlos y desde aquí no distingue a root
@@ -518,6 +631,97 @@ ProtectSystem=no
 ReadWritePaths=
 ```
 
+### Proyectos fuera de tu carpeta personal
+
+Al elegir la carpeta de un bot o de un canal, omaBOT comprueba si el servicio la ve. Si el bot programa
+(`dev` o `worker`), y al empezar una tarea en un repositorio, también que pueda escribir en ella; los
+demás pueden usar una de solo lectura. `omabot doctor` lo repite con las ya guardadas, en `repo.workdir`.
+
+- **En `/tmp` o `/var/tmp`.** El servicio tiene los suyos y no ve los tuyos. Mueve el proyecto a tu
+  carpeta personal.
+- **En otro disco o carpeta** (`/mnt`, `/srv`, `/run/media`…). El servicio puede leerla, pero no
+  escribir. Mueve el proyecto a tu carpeta personal o ejecuta `systemctl --user edit omabotd`, añade
+  estas líneas con tu ruta y reinicia omaBOT:
+
+  ```ini
+  [Service]
+  ReadWritePaths=-/mnt/datos/proyecto
+  ```
+
+  El guion permite que el servicio arranque aunque la carpeta falte, por ejemplo con el disco sin
+  montar. En ese caso, reinicia omaBOT después de montarlo. Si llegas a la carpeta por un enlace, pon la
+  ruta real. El instalador no admite `/`, `/usr` ni `/etc`.
+
+### El navegador y la sesión gráfica
+
+Al reiniciar el equipo, omaBOT puede arrancar antes que el escritorio. Por eso las variables de la
+pantalla (`WAYLAND_DISPLAY`, `DISPLAY` y `XAUTHORITY`) se piden al gestor de usuario cada vez que se abre
+una ventana del navegador, y las que tuviera el daemon al arrancar solo cuentan si el gestor no las
+tiene. Tu escritorio tiene que publicarlas ahí; Hyprland en Omarchy lo hace. `omabot doctor` lo mira en
+`service.display`.
+
+### Identificar a los clientes
+
+Actualizar desde omaBOT, quitar avisos, saltar o cerrar la guía y vincular 1Password exigen
+comprobar el programa que lo pide ([ADR 0007](adr/0007-autorizacion-humana-no-es-uid.md)). Como el
+servicio no puede leer `/proc/<pid>/exe` ni `environ` de la app y la CLI, pide esa lectura al gestor
+de usuario, sin quitar ninguna directiva:
+
+- **Un ayudante, no uno por conexión.** Con la primera conexión, `systemd-run --user` ejecuta
+  `omabotd peer-image` en una unidad `omabot-identidad-<pid>-<id>`. Es el mismo programa que está en
+  marcha (`/proc/<pid del daemon>/exe`), sin variables del cargador dinámico. Contesta en fila por
+  un par de sockets, se cierra tras un minuto sin preguntas y termina si el daemon desaparece.
+- **Qué contesta.** Instante de arranque, ruta, dispositivo e inodo del ejecutable, si hay variables
+  del cargador y si el ejecutable es escribible. El contenido del entorno no sale de él.
+- **Quién decide.** El daemon. Solo pregunta por el PID que el núcleo ató al socket, compara el
+  arranque con el que leyó al aceptar y vuelve a preguntar en cada petición protegida. Si el proceso
+  ha cambiado de programa o el PID ya es de otro, niega. También niega si el ayudante no ve al
+  propio daemon con el mismo dispositivo e inodo.
+- **Mientras no hay respuesta**, espera solo esa conexión. Cada petición espera como mucho 4 segundos
+  en total; después se niega.
+- **Si el gestor no contesta** (o no hay systemd) se niega. `omabot doctor` lo dice en
+  `client_identity`. Prueba `systemd-run --user --wait true`, reinicia omabotd y vuelve a abrir la
+  aplicación: una conexión que no se pudo identificar no lo intenta otra vez.
+
+Un proceso puede cambiar de programa entre conectarse y ser leído. Ya pasaba en la lectura directa
+(ADR 0007, alternativa B); aquí ese margen es mayor, sobre todo en la primera conexión, que espera a que
+arranque el ayudante. Esta comprobación no prueba que haya una persona.
+
+Otro proceso de tu usuario puede suplantar al ayudante; no es una frontera frente a él. Puede añadir
+un complemento a su unidad en `$XDG_RUNTIME_DIR/systemd/user`, o espiar el bus de sesión y quedarse
+una copia del descriptor. No gana nada que no pudiera ya sin el servicio: la lectura directa también
+se puede engañar cambiando de programa a tiempo o montando otro encima.
+
+La prueba `cargo test -p omabotd --test service_identity` lo comprueba con una unidad transitoria y
+las directivas de la unidad de ejemplo. Sin gestor de usuario se omite; con
+`OMABOT_REQUIRE_SERVICE_TEST=1`, falla.
+
+### 1Password
+
+`/usr/bin/op` es setgid (`onepassword-cli`), y con ese grupo lo reconoce la app de 1Password.
+`NoNewPrivileges` lo anula en todo lo que cuelga del servicio. Sin quitar la directiva, el daemon
+pide al gestor de usuario que lo ejecute fuera, solo mientras dura cada consulta:
+
+- `systemd-run --user` arranca `omabotd outside-run` en una unidad `omabot-ayudante-<pid>-<azar>`,
+  que lanza `/usr/bin/op`, sin shell y solo con `HOME`, `XDG_CONFIG_HOME`, `XDG_RUNTIME_DIR` y
+  `DBUS_SESSION_BUS_ADDRESS`. Solo admite los dos listados de cuentas y de entradas, no leer campos.
+- **No se usa `systemd-run --pipe`**: pasa los descriptores por el bus de sesión, y otro proceso de tu
+  usuario que lo espíe recibe una copia. El ayudante se conecta a un socket abstracto del daemon. Los
+  dos comprueban con quién hablan: el daemon exige que sea el proceso principal de esa unidad. Por el bus solo van un nombre aleatorio, un PID y un instante de
+  arranque; los argumentos y la salida, por ese socket.
+- Cancelar, agotar el plazo o cerrar el daemon mata a `op` y todo lo que haya lanzado, y la unidad
+  desaparece. La salida solo se entrega si termina bien y se corta a los 4 MiB. De sus mensajes de
+  error solo se sabe si los hubo; no se guardan ni llegan al diario. Tampoco deja volcados.
+- Si el gestor de usuario falla o no existe, por ejemplo en un contenedor, la consulta falla. No se
+  prueba otro camino: sin su setgid, 1Password rechazaría a `op` con un motivo que no es el suyo. La
+  aplicación solo dice que 1Password no está disponible; el motivo lo da `omabot doctor`, en
+  `service.onepassword`.
+- Los argumentos (identificadores, nunca claves) sí se ven en la lista de procesos mientras `op` está
+  en marcha, como al ejecutarlo a mano.
+
+No protege de otro proceso de tu usuario, que puede ejecutar `op` por su cuenta o ponerle un
+complemento a la unidad. Sin el servicio, `op` se ejecuta directamente.
+
 ## Medir la puntuación
 
 Sin instalar nada, desde el repositorio. Cuanto más baja, mejor:
@@ -531,6 +735,10 @@ Sin instalar nada, desde el repositorio. Cuanto más baja, mejor:
 )
 systemd-analyze security --offline=true packaging/systemd/omabotd.service
 ```
+
+Medido el 22 de diciembre de 2026 con systemd 262: **8,9** antes del endurecimiento y **7,5** con la
+unidad de ahora, las dos «EXPOSED». La cifra cambia con la versión de systemd: compara siempre las
+dos en el mismo equipo.
 
 Con el servicio instalado: `systemd-analyze --user security omabotd`.
 

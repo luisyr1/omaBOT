@@ -134,6 +134,8 @@ output=$("$repo_root/scripts/install.sh" "$case_root/origen binarios" 2>&1)
   fail "se anunció el escritorio sin instalarlo"
 [[ "$output" == *'no hay una interfaz web compilada'* ]] ||
   fail "no avisó que la interfaz web no está disponible en el paquete"
+[[ "$output" == *'no se podrá actualizar después'*'Binarios instalados en'* ]] ||
+  fail "no avisó, antes de copiar, de que esta instalación no se puede actualizar"
 echo "Primera instalación completada."
 first=$(sha256sum "$HOME/.local/bin/omabotd" "$HOME/.local/bin/omabot")
 assert_path_entry omabotd "$HOME/.local/bin/omabotd"

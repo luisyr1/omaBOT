@@ -1,0 +1,192 @@
+/* Piezas comunes de las páginas de Ajustes. Solo valen dentro de `.pane` (SettingsView.svelte). */
+
+.pane .card {
+  border-color: transparent;
+  box-shadow: var(--lift-1), var(--edge);
+}
+.pane .card .pill {
+  background: var(--bg-dark);
+}
+
+/* Avisos: el error se lee en su caja, no como una línea roja suelta. */
+.pane .page-inner p.result,
+.pane .page-inner p[role='alert'] {
+  margin: 0;
+  padding: 10px 14px;
+  border-radius: var(--r-2);
+  background: var(--bg-dark);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.pane .page-inner p.result.bad,
+.pane .page-inner p[role='alert']:not(.warn) {
+  background: var(--error-bg);
+  color: var(--error-text);
+}
+.pane .page-inner p.result.warn {
+  background: var(--warning-wash);
+}
+
+/* Todavía no hay nada, o no se puede leer. */
+.pane .blank {
+  margin: 0;
+  padding: 20px 16px;
+  border: 1px dashed var(--line);
+  border-radius: var(--r-2);
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.5;
+  text-align: center;
+}
+
+/* Una opción: qué es a la izquierda y su control a la derecha, todas en la misma vertical. */
+.pane .setting {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 260px);
+  align-items: center;
+  gap: 8px 28px;
+  padding-block: 16px;
+}
+.pane .setting + .setting {
+  border-top: 1px solid var(--line);
+}
+.pane .setting:first-of-type {
+  padding-top: 4px;
+}
+.pane .setting:last-of-type {
+  padding-bottom: 4px;
+}
+.pane .setting .what {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+.pane .setting .what > :first-child {
+  color: var(--text-strong);
+  font-size: 15px;
+  font-weight: 700;
+}
+.pane .setting .what > :not(:first-child) {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.45;
+}
+.pane .setting > .wide {
+  grid-column: 1 / -1;
+}
+.pane .setting:has(> .toggle-switch) {
+  grid-template-columns: minmax(0, 1fr) auto;
+  cursor: pointer;
+}
+
+.pane .hint + .setting {
+  padding-top: 18px;
+}
+/* Lo que no se puede cambiar se ve apagado. */
+.pane :is(.input, .select, .textarea):disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* Interruptor: es la casilla nativa, con su teclado y su nombre. */
+.pane input.toggle-switch {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  flex: none;
+  width: 40px;
+  height: 24px;
+  margin: 0;
+  border-radius: 999px;
+  background: var(--control-line);
+  cursor: pointer;
+  transition: background-color var(--t-1);
+}
+.pane input.toggle-switch::after {
+  content: '';
+  position: absolute;
+  inset: 3px auto auto 3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--bg-dark);
+  transition: transform var(--t-2) var(--ease-spring);
+}
+.pane input.toggle-switch:checked {
+  background: var(--blue);
+}
+.pane input.toggle-switch:checked::after {
+  transform: translateX(16px);
+}
+.pane input.toggle-switch:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* Datos de cómo está ahora: nombre pequeño y valor grande, en columnas. */
+.pane .facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px 36px;
+  margin: 0;
+}
+.pane .facts > div {
+  min-width: 0;
+}
+.pane .facts dt {
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 700;
+}
+.pane .facts dd {
+  margin: 2px 0 0;
+  color: var(--text-strong);
+  font-size: 16px;
+  font-weight: 800;
+  overflow-wrap: anywhere;
+}
+
+/* La explicación larga, a un clic. */
+.pane details.more > summary {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  color: var(--blue);
+  font-size: 13.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.pane details.more > summary::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  margin-inline: 2px 9px;
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  transform: rotate(-45deg);
+  transition: transform var(--t-1);
+}
+.pane details.more[open] > summary::before {
+  transform: rotate(45deg);
+}
+.pane details.more > :not(summary) {
+  margin: 4px 0 0;
+}
+
+/* La tabla de aprobaciones usa las variables del tema. */
+.pane .approval-stats h3 {
+  color: var(--text-strong);
+  font-size: 17px;
+}
+.pane .approval-stats :is(th, td) {
+  border-color: var(--line);
+}
+.pane .approval-stats .target.met {
+  color: var(--green);
+}
+
+@container (max-width: 620px) {
+  .pane .setting {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

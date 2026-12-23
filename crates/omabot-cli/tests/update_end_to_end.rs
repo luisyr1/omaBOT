@@ -336,6 +336,13 @@ fn cli_to_installer() {
             format!("[updates]\nurl='{URL}'"),
         )
         .unwrap();
+        // Como lo deja el instalador completo: sin la unidad no se ofrece actualizar (#1631).
+        fs::create_dir_all(root.join("systemd/user")).unwrap();
+        fs::write(
+            root.join("systemd/user/omabotd.service"),
+            "[Service]\nEnvironment=OMABOT_INSTALLATION_ID=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n",
+        )
+        .unwrap();
         assert!(
             omabot_proto::ownership::create_for_installation(
                 &root.join("data"),

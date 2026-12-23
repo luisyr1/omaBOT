@@ -25,7 +25,6 @@ use omabot_proto::{
     Bot, BotState, Channel, Event, MessageId, Question, QuestionId, QuestionState, Urgency, now_ms,
 };
 use tokio::sync::{oneshot, watch};
-use uuid::Uuid;
 
 use super::approvals::AskOutcome;
 use super::check_queue::CheckPause;
@@ -305,13 +304,17 @@ impl<'a> StallWatch<'a> {
         if let Ok(me) = hub.arc() {
             let front = hub.db(|s| s.front_bot()).ok().flatten();
             if let Some(front) = front.filter(|f| f.id != bot.id)
-                && let Err(e) = me.notify_bot(
+                && let Err(e) = me.post_task_notice(
                     &front,
                     format!(
                         "Aviso de omaBOT: {what} en su turno. No lo he cortado: la persona decide \
                          en la bandeja si lo cancela o sigue esperando. Si era trabajo tuyo, \
                          cuando acabe puedes reintentarlo o repartirlo de otra forma."
                     ),
+                    false,
+                    omabot_proto::TurnOrigin::System,
+                    None,
+                    Some(None),
                 )
             {
                 tracing::warn!(bot = %front.id, "no se pudo avisar al Coordinador: {e}");
@@ -321,7 +324,7 @@ impl<'a> StallWatch<'a> {
         let expires_in = hub.question_expiry(None);
         let now = now_ms();
         let q = Question {
-            id: Uuid::now_v7(),
+            id: omabot_store::new_id(),
             bot_id: bot.id,
             channel_id: Some(self.channel.id),
             question: format!("{what}. ¿Cancelo el turno o sigo esperando?"),
@@ -379,6 +382,7 @@ impl Drop for StallWatch<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
 
     #[test]
     fn stall_questions_are_recognised_by_text_and_options() {

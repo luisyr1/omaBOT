@@ -1850,6 +1850,7 @@ fn team_reply(hub: &Hub, prompt: &str, text: &str) -> Event {
         client_id: None,
         recipient_bot_id: None,
         in_reply_to: None,
+        replies_to: None,
         created_at_ms: now_ms(),
         attachments: Vec::new(),
     };
@@ -1858,6 +1859,7 @@ fn team_reply(hub: &Hub, prompt: &str, text: &str) -> Event {
         author: Author::Bot { bot_id: bot.id },
         text: text.into(),
         in_reply_to: Some(message.id),
+        replies_to: None,
         ..message.clone()
     };
     hub.db(|s| {
@@ -2997,6 +2999,72 @@ async fn thread_links_tasks_and_outbox_targets_without_broadcasting_across_gatew
         hub.gateway_thread_task(kind, &new_pair, "22").unwrap(),
         task
     );
+}
+
+/// Un mensaje desde el hilo de una tarea se atiende en ella, diga lo que diga lo citado (#1643).
+#[tokio::test]
+async fn a_thread_message_opens_the_task_of_its_thread() {
+    let hub = Hub::for_tests_with(|cfg| cfg.dev_check_attempts = 0);
+    let kind = GatewayKind::Discord;
+    let gw = FakeGw {
+        kind: Some(kind),
+        ..Default::default()
+    };
+    let config = StoredConfig {
+        enabled: true,
+        dm_only: false,
+        ..Default::default()
+    };
+    hub.save_gw_config(kind, &config).unwrap();
+    let chat = GatewayChat {
+        chat_id: "21".into(),
+        user_id: ME.into(),
+        name: "Sala".into(),
+        kind: GatewayChatKind::Group,
+        paired_at_ms: 123,
+        bot_id: None,
+        brief: false,
+        last_seen_ms: None,
+    };
+    hub.db(|s| s.pair_gateway_chat(kind, &chat)).unwrap();
+    let front = hub.test_front();
+    let repo = crate::worktrees::tests::Repo::new();
+    let mut tasks = vec![hub.gateway_thread_task(kind, &chat, "22").unwrap()];
+    tasks.push(hub.gateway_thread_task(kind, &chat, "23").unwrap());
+    for (task, n) in tasks.iter().zip([41, 42]) {
+        hub.update_task(*task, |t| {
+            t.assigned_bot_id = Some(front.id);
+            t.issue_number = Some(n);
+        })
+        .unwrap();
+        let path = repo.path().to_string_lossy().into_owned();
+        hub.start_task(*task, path, None, None).await.unwrap();
+    }
+    for busy in [false, true] {
+        let slot = match busy {
+            true => Some(hub.hold_dispatch_turn_for_tests(front.id).await),
+            false => None,
+        };
+        let known: Vec<_> = lock(&hub.gateways.turns).keys().copied().collect();
+        let arc = hub.clone();
+        arc.gateway_message(
+            &gw,
+            &chat,
+            "7",
+            "compara con la #42 y sigue".into(),
+            (None, Some("lo de la #42".into())),
+            Vec::new(),
+            Some("22".into()),
+        )
+        .await;
+        let turn = *lock(&hub.gateways.turns)
+            .keys()
+            .find(|id| !known.contains(id))
+            .unwrap();
+        drop(slot);
+        hub.await_turn(turn, Duration::from_secs(60)).await.unwrap();
+        assert_eq!(hub.bound_turn_task(turn), Some(Some(tasks[0])), "{busy}");
+    }
 }
 
 #[tokio::test]

@@ -136,7 +136,8 @@
 {/if}
 
 <style>
-  .task-grant { display: grid; flex-basis: 100%; gap: 0.5rem; border-left: 3px solid var(--blue); padding-left: 10px; }
-  .task-grant p, .task-grant-message { margin: 0; font-size: 13px; }
+  .task-grant { display: grid; flex-basis: 100%; gap: 10px; justify-items: start; padding: 12px 14px; border-radius: var(--r-2); background: var(--bg-dark); }
+  .task-grant button { min-height: 40px; }
+  .task-grant p, .task-grant-message { margin: 0; font-size: 13px; line-height: 1.5; color: var(--soft); }
   .task-grant-message { color: var(--red); }
 </style>

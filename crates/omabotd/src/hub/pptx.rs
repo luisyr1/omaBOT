@@ -549,7 +549,15 @@ fn slide_rels(n: usize) -> String {
 fn notes_xml(p: &Presentation, kind: SlideKind) -> String {
     let mut text = format!("Notas: {}. ", kind.title());
     for r in &p.results {
-        text.push_str(&format!("Fuente: {}, periodo: {}. ", r.source, r.period));
+        let value = match (&r.value, &r.unit) {
+            (Some(value), Some(unit)) if !unit.is_empty() => format!("{value} {unit}"),
+            (Some(value), _) => value.clone(),
+            (None, _) => "Sin dato".into(),
+        };
+        text.push_str(&format!(
+            "{}: {}; fuente: {}; periodo: {}. ",
+            r.label, value, r.source, r.period
+        ));
     }
     if !p.assumptions.is_empty() {
         text.push_str("Hipótesis: ");

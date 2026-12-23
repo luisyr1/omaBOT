@@ -1,9 +1,10 @@
 <script lang="ts">
   import { untrack } from 'svelte';
-  import { describeSchedule, isRoutineVersionConflict, previewNext, readSchedule, routineDate, selectionNotice, triggerFor } from './routine-editor';
+  import { describeSchedule, isRoutineVersionConflict, plainCron, previewNext, readSchedule, routineDate, selectionNotice, triggerFor } from './routine-editor';
   import type { RoutineDraft } from './routine-controller';
   import type { RoutineState } from './routine-editor';
   import type { Bot, Routine } from './types';
+  import './work-views.css';
 
   let { bots, draft = $bindable(), routine, currentRoutine, versionConflict, connected, current, save, cancel }: {
     bots: Bot[];
@@ -23,6 +24,9 @@
   const blocked = $derived(selectionNotice(current, 'vuelve a abrirla para editar la versión actual'));
   const unchanged = $derived(!!routine && JSON.stringify(schedule) === initialSchedule);
   const trigger = $derived(unchanged && routine ? routine.trigger : triggerFor(schedule, routine?.trigger));
+  /** El horario elegido, en una frase, mientras se edita. */
+  const spoken = $derived(schedule.mode === 'advanced' ? plainCron(schedule.cron, schedule.zone.trim() || undefined)
+    : trigger.kind === 'cron' && schedule.time ? describeSchedule({ trigger } as Routine) : undefined);
   const estimate = $derived(!unchanged && routine?.enabled !== false ? previewNext(schedule, Date.now()) : undefined);
   const valid = $derived(!!bots.find((bot) => bot.id === draft.botId) && !!draft.name.trim() && !!draft.instruction.trim()
     && (schedule.mode === 'advanced' ? !!schedule.cron.trim() : schedule.mode === 'keep'
@@ -47,7 +51,7 @@
   }
 </script>
 
-<form aria-label={routine ? 'Editar rutina' : 'Nueva rutina'} onsubmit={submit}>
+<form class="wv" aria-label={routine ? 'Editar rutina' : 'Nueva rutina'} onsubmit={submit}>
   <h2 tabindex="-1" use:focus>{routine ? 'Editar rutina' : 'Nueva rutina'}</h2>
   <fieldset disabled={pending}>
     <label>Nombre <input bind:value={draft.name} maxlength="80" required /></label>
@@ -56,6 +60,7 @@
       {#each bots as bot (bot.id)}<option value={bot.id}>{bot.name}</option>{/each}
     </select></label>
     <label>Instrucción <textarea bind:value={draft.instruction} maxlength="4000" rows="4" required></textarea></label>
+    <div class="schedule">
     <label>Horario <select bind:value={schedule.mode}>
       {#if routine && routine.trigger.kind !== 'cron'}<option value="keep">Conservar el disparador actual</option>{/if}
       <option value="daily">Cada día</option>
@@ -82,7 +87,9 @@
       <label>Zona horaria IANA (opcional) <input placeholder="Europe/Madrid" bind:value={schedule.zone} /></label>
       <p>Usa cinco campos: minuto, hora, día del mes, mes y día de la semana.</p>
     {/if}
-    <p aria-live="polite">
+    </div>
+    <p class="preview" aria-live="polite">
+      {#if spoken}<strong>{spoken}</strong>{/if}
       {#if routine?.enabled === false}Sin próxima ejecución: rutina inactiva.
       {:else if unchanged && routine?.next_run_ms != null}Próxima ejecución programada: {routineDate(routine.next_run_ms)}.
       {:else if estimate !== undefined}Próxima ejecución estimada: {routineDate(estimate)} (hora local).
@@ -102,12 +109,12 @@
   {/if}
   {#if error}<p role="alert">{error}</p>{/if}
   <div class="actions">
-    <button class="btn" type="submit" disabled={!valid || pending || !connected || !!blocked}>{pending ? 'Guardando…' : 'Guardar rutina'}</button>
+    <button class="btn primary" type="submit" disabled={!valid || pending || !connected || !!blocked}>{pending ? 'Guardando…' : 'Guardar rutina'}</button>
     {#if versionConflict && currentRoutine}
       <button class="btn" type="button" disabled={!valid || pending || !connected || current !== 'changed'}
         onclick={() => saveDraft(true)}>Guardar mi borrador sobre esta versión</button>
     {/if}
-    <button class="btn" type="button" disabled={pending} onclick={cancel}>Cancelar</button>
+    <button class="btn quiet" type="button" disabled={pending} onclick={cancel}>Cancelar</button>
   </div>
 </form>
 
@@ -116,14 +123,17 @@
 </script>
 
 <style>
-  form { padding: 1rem; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
-  h2 { margin-top: 0; }
-  fieldset { display: grid; gap: .75rem; border: 0; padding: 0; margin: 0 0 1rem; min-width: 0; }
-  label { display: grid; gap: .25rem; }
-  input, select, textarea { min-width: 0; padding: .5rem; color: var(--text-strong); background: var(--bg-dark); border: 1px solid var(--line); border-radius: 6px; font: inherit; }
+  form { padding: 22px 24px; border-radius: var(--r-3); background: var(--surface); box-shadow: var(--edge), var(--lift-2); font-weight: 500; }
+  h2 { margin: 0 0 16px; font-size: 20px; color: var(--text-strong); }
+  fieldset { display: grid; gap: 16px; border: 0; padding: 0; margin: 0 0 18px; min-width: 0; }
+  label { display: grid; gap: 6px; min-width: 0; font-size: 13.5px; font-weight: 600; color: var(--soft); }
+  .schedule { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: 12px; }
+  .schedule p { grid-column: 1 / -1; font-size: 13px; }
   p { color: var(--muted); margin: 0; overflow-wrap: anywhere; }
-  section { display: grid; gap: .35rem; padding: .75rem; border: 1px solid var(--line); border-radius: 8px; }
+  .preview { padding: 12px 14px; border-radius: var(--r-2); background: var(--neutral-wash); font-size: 14px; }
+  .preview strong { display: block; color: var(--text-strong); font-size: 15px; font-weight: 600; }
+  p[role='alert'] { margin-bottom: 12px; padding: 10px 14px; border-radius: var(--r-2); background: var(--error-wash); color: var(--text-strong); }
+  section { display: grid; gap: .35rem; margin-bottom: 12px; padding: 12px 14px; border-radius: var(--r-2); background: var(--bg-dark); }
   section h3, section p { margin: 0; }
   .actions { display: flex; flex-wrap: wrap; gap: .5rem; }
-  :is(input, select, textarea, button):focus-visible { outline: 2px solid var(--text-strong); outline-offset: 2px; }
 </style>

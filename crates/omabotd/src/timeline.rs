@@ -240,10 +240,11 @@ impl Hub {
 
     /// Tarea activa de un bot: la más reciente asignada a él que no esté cerrada ni fallida.
     pub(crate) fn active_task(&self, bot_id: BotId) -> Option<Task> {
-        self.db(|s| s.list_tasks(None, Some(bot_id)))
+        let active = |state: TaskState| !state.is_terminal() && state != TaskState::Failed;
+        self.db(|s| s.tasks_in(Some(bot_id), active))
             .ok()?
             .into_iter()
-            .find(|t| !t.state.is_terminal() && t.state != TaskState::Failed)
+            .next()
     }
 
     pub(crate) fn trace_turn_with_task(

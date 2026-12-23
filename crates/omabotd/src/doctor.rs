@@ -10,6 +10,7 @@
 //!   hub y las rutas del directorio personal salen con `~`.
 //! - Los ejecutables del PATH del daemon y su configuración deben ser fiables.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -26,6 +27,7 @@ use tokio::process::Command;
 use tokio::time::timeout;
 
 use crate::logging::SinkStatus;
+use crate::peer_process::SelfTest;
 use crate::redact::clip;
 use crate::secrets;
 
@@ -119,6 +121,46 @@ pub(crate) fn database_check(current: Option<u32>, latest: u32) -> DoctorCheck {
             Some("Mira `omabot logs`: el daemon no consigue consultar su base de datos."),
         ),
     }
+}
+
+// ─────────────────────────── Clientes ───────────────────────────
+
+/// ¿Puede el daemon saber qué programa hace cada petición? Si no, niega las que lo exigen.
+pub(crate) fn client_identity_check(tested: Result<(), SelfTest>) -> DoctorCheck {
+    let (why, suggestion) = match tested {
+        Ok(()) => {
+            return check(
+                "client_identity",
+                DoctorStatus::Ok,
+                false,
+                "Se puede comprobar qué programa hace cada petición.",
+                None,
+            );
+        }
+        Err(SelfTest::Manager) => (
+            "el gestor de servicios de tu usuario no responde",
+            "Comprueba que `systemd-run --user --wait true` funciona. Después reinicia omabotd y \
+             vuelve a abrir la aplicación.",
+        ),
+        Err(SelfTest::Kernel) => (
+            "este núcleo de Linux no identifica al proceso que se conecta",
+            "Actualiza a Linux 6.5 o posterior.",
+        ),
+        Err(SelfTest::System) => (
+            "todavía no se puede en este sistema",
+            "Por ahora solo funciona en Linux.",
+        ),
+    };
+    check(
+        "client_identity",
+        DoctorStatus::Warning,
+        false,
+        format!(
+            "No se puede comprobar qué programa hace cada petición: {why}. Se niegan actualizar \
+             desde omaBOT, quitar avisos, cerrar la guía y vincular 1Password."
+        ),
+        Some(suggestion),
+    )
 }
 
 // ─────────────────────────── Motores ───────────────────────────
@@ -505,6 +547,12 @@ pub(crate) fn missing_workdir_check(shown: &str) -> DoctorCheck {
     )
 }
 
+/// Carpeta de trabajo a la que el servicio no llega o en la que no puede escribir. El motivo ya
+/// dice cómo resolverlo.
+pub(crate) fn unusable_workdir_check(why: &str) -> DoctorCheck {
+    check("repo.workdir", DoctorStatus::Warning, false, why, None)
+}
+
 // ─────────────────────────── Log ───────────────────────────
 
 /// Destinos del log (#316). `None`: el proceso no los inició (tests).
@@ -559,6 +607,194 @@ pub(crate) fn log_check(status: Option<&SinkStatus>) -> DoctorCheck {
         format!("Destinos: {sinks}. Consúltalo con `omabot logs`."),
         None,
     )
+}
+
+// ───────────────────── Herramientas desde el servicio ─────────────────────
+
+/// Lo que ejecuta el propio daemon para lanzar controles y trabajar con los repositorios.
+#[cfg(target_os = "linux")]
+const OWN_TOOLS: &[&str] = &["bash", "git", "nice", "ionice"];
+#[cfg(not(target_os = "linux"))]
+const OWN_TOOLS: &[&str] = &["bash", "git"];
+/// Las que se buscan en `scripts/check.sh`: las habituales, que suelen instalarse fuera de `/usr`.
+const CHECK_TOOLS: &[&str] = &[
+    "cargo", "node", "npm", "npx", "pnpm", "yarn", "bun", "deno", "python3", "uv", "poetry", "go",
+    "make", "just", "cmake", "mvn", "gradle", "java", "dotnet", "ruby", "bundle", "php",
+    "composer", "docker", "podman",
+];
+
+/// Herramientas de [`CHECK_TOOLS`] que nombra un guion, sin contar sus comentarios.
+pub(crate) fn tools_in_script(script: &str) -> BTreeSet<&'static str> {
+    let words: BTreeSet<&str> = script
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        // Un nombre dentro de una ruta, una variable o un texto con guiones no es una orden.
+        .flat_map(|line| line.split(|c: char| c.is_whitespace() || "'\"`();|&{}".contains(c)))
+        .collect();
+    CHECK_TOOLS
+        .iter()
+        .copied()
+        .filter(|tool| words.contains(tool))
+        .collect()
+}
+
+/// Las que faltan en `path`, el PATH con el que el daemon lanza controles y preparación.
+pub(crate) fn missing_tools(
+    path: &std::ffi::OsStr,
+    wanted: impl IntoIterator<Item = &'static str>,
+) -> Vec<&'static str> {
+    let dirs: Vec<_> = std::env::split_paths(path).collect();
+    let executable = |file: &Path| {
+        std::fs::metadata(file).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    wanted
+        .into_iter()
+        .filter(|tool| !dirs.iter().any(|dir| executable(&dir.join(tool))))
+        .collect()
+}
+
+/// Lo que el daemon necesita ejecutar, mirado desde dentro: una terminal ve otro PATH. Las de
+/// los proyectos se deducen del guion, así que solo avisan.
+pub(crate) fn tools_check(
+    path: &std::ffi::OsStr,
+    of_projects: BTreeSet<&'static str>,
+) -> DoctorCheck {
+    let id = "service.tools";
+    let own = missing_tools(path, OWN_TOOLS.iter().copied());
+    let missing = missing_tools(path, of_projects);
+    if own.is_empty() && missing.is_empty() {
+        return check(
+            id,
+            DoctorStatus::Ok,
+            false,
+            "omaBOT encuentra las herramientas que usan los controles.",
+            None,
+        );
+    }
+    let mut detail = Vec::new();
+    if !own.is_empty() {
+        detail.push(format!(
+            "Falta para trabajar con proyectos: {}.",
+            own.join(", ")
+        ));
+    }
+    if !missing.is_empty() {
+        detail.push(format!(
+            "Tus controles (scripts/check.sh) nombran herramientas que omaBOT no encuentra: {}.",
+            missing.join(", ")
+        ));
+    }
+    check(
+        id,
+        DoctorStatus::Warning,
+        false,
+        detail.join(" "),
+        Some(
+            "Si te funcionan en la terminal, están en una carpeta que omaBOT no mira: enlázalas \
+             desde ~/.local/bin. Si no, instálalas.",
+        ),
+    )
+}
+
+/// Carpetas de programas que se ignoran porque otros pueden escribir en ellas. Es el motivo de que
+/// falte algo que en la terminal sí está.
+pub(crate) fn rejected_dirs_check(rejected: &[std::path::PathBuf]) -> Option<DoctorCheck> {
+    if rejected.is_empty() {
+        return None;
+    }
+    let quoted: Vec<String> = rejected
+        .iter()
+        .map(|dir| format!("'{}'", dir.display().to_string().replace('\'', "'\\''")))
+        .collect();
+    Some(check(
+        "service.tool_dirs",
+        DoctorStatus::Warning,
+        false,
+        format!(
+            "omaBOT no usa los programas de estas carpetas, porque otras cuentas o tu grupo pueden \
+             cambiarlos: {}.",
+            quoted.join(", ")
+        ),
+        Some(&format!(
+            "Si son solo tuyas, ejecuta: chmod go-w -- {}",
+            quoted.join(" ")
+        )),
+    ))
+}
+
+/// 1Password dentro del servicio. `works`: el gestor de usuario puede ejecutarlo fuera.
+#[cfg(target_os = "linux")]
+pub(crate) fn onepassword_check(works: bool) -> DoctorCheck {
+    let id = "service.onepassword";
+    if works {
+        return check(
+            id,
+            DoctorStatus::Ok,
+            false,
+            "omaBOT puede ejecutar programas fuera de su servicio, que es lo que necesita 1Password. \
+             No se ha ejecutado 1Password ni comprobado tu cuenta.",
+            None,
+        );
+    }
+    check(
+        id,
+        DoctorStatus::Warning,
+        false,
+        "1Password no funcionará: el gestor de servicios de tu usuario no puede ejecutarlo.",
+        Some("Comprueba que `systemd-run --user --wait true` funciona y reinicia omabotd."),
+    )
+}
+
+/// Pantalla en la que abrir el navegador al tomar el control.
+pub(crate) fn display_check(present: bool) -> DoctorCheck {
+    let id = "service.display";
+    if present {
+        return check(
+            id,
+            DoctorStatus::Ok,
+            false,
+            "Hay una sesión gráfica en la que abrir el navegador.",
+            None,
+        );
+    }
+    check(
+        id,
+        DoctorStatus::Unavailable,
+        false,
+        "omaBOT no ve ninguna sesión gráfica: no podrás tomar el control del navegador de un bot.",
+        Some(
+            "Inicia sesión en tu escritorio. Si ya lo has hecho, ejecuta en una terminal suya \
+             `systemctl --user import-environment WAYLAND_DISPLAY DISPLAY` y repite.",
+        ),
+    )
+}
+
+/// Todas las comprobaciones de esta sección. `scripts`: los controles de cada proyecto.
+pub(crate) async fn service_checks(scripts: Vec<std::path::PathBuf>) -> Vec<DoctorCheck> {
+    let tools = tokio::task::spawn_blocking(move || {
+        let of_projects = scripts
+            .iter()
+            .filter_map(|script| std::fs::read_to_string(script).ok())
+            .flat_map(|script| tools_in_script(&script))
+            .collect();
+        let tools = tools_check(&omabot_engines::tool_path(), of_projects);
+        let rejected = rejected_dirs_check(&omabot_engines::rejected_tool_dirs());
+        std::iter::once(tools).chain(rejected).collect()
+    });
+    let mut checks: Vec<DoctorCheck> = tools.await.unwrap_or_default();
+    #[cfg(target_os = "linux")]
+    {
+        if crate::outside_run::needed() && Path::new("/usr/bin/op").exists() {
+            checks.push(onepassword_check(crate::outside_run::available().await));
+        }
+        if crate::service_view::is_service() {
+            let environment = crate::service_view::graphical_environment().await;
+            checks.push(display_check(crate::service_view::has_display(
+                &environment,
+            )));
+        }
+    }
+    checks
 }
 
 // ───────────────────── Git, llavero, disco y reflink ─────────────────────
@@ -1005,6 +1241,44 @@ pub(crate) fn keep_awake_check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tools_of_a_script_are_looked_up_in_the_path_of_the_service() {
+        let script = "#!/usr/bin/env bash\n# usa node y docker\nset -e\nnpm ci && cargo test\n\
+             echo \"$(go version)\"; ./scripts/make/x.sh; CARGO_HOME=/x npm-check\n";
+        let tools = tools_in_script(script);
+        assert_eq!(
+            tools.iter().copied().collect::<Vec<_>>(),
+            ["cargo", "go", "npm"]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let add = |name: &str, mode| {
+            let file = dir.path().join(name);
+            std::fs::write(&file, "").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        for tool in OWN_TOOLS.iter().chain(&["npm", "go"]) {
+            add(tool, 0o755);
+        }
+        // Está, pero no se puede ejecutar.
+        add("cargo", 0o644);
+        let path = dir.path().as_os_str();
+        let check = tools_check(path, tools);
+        assert_eq!(check.status, DoctorStatus::Warning);
+        assert!(
+            check.detail.ends_with("no encuentra: cargo."),
+            "{}",
+            check.detail
+        );
+        assert_eq!(tools_check(path, BTreeSet::new()).status, DoctorStatus::Ok);
+        assert!(rejected_dirs_check(&[]).is_none());
+        let check = rejected_dirs_check(&["/casa/.cargo".into(), "/casa/mi bin".into()]).unwrap();
+        let fix = "chmod go-w -- '/casa/.cargo' '/casa/mi bin'";
+        assert!(check.suggestion.unwrap().ends_with(fix));
+        let check = tools_check("/no/existe".as_ref(), BTreeSet::new());
+        assert!(check.detail.contains("bash, git"), "{}", check.detail);
+    }
 
     fn cli(id: &str, status: EngineStatus) -> EngineInfo {
         EngineInfo {

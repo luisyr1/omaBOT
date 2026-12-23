@@ -49,7 +49,7 @@
 </script>
 
 <section aria-label="Puntos de control">
-  <button onclick={reload} disabled={busy}>Actualizar</button>
+  <button class="btn" onclick={reload} disabled={busy} aria-busy={busy}>Actualizar</button>
   {#if busy}<p role="status">Comprobando la carpeta de trabajo de la tarea…</p>{/if}
   {#if error}<p role="alert">{error}</p>{/if}
   {#if message}<p role="status">{message}</p>{/if}
@@ -57,9 +57,9 @@
     <ul>
       {#each points as point, index (point.id)}
         <li>
-          {new Date(point.created_at_ms).toLocaleString()} · {point.kind === 'btrfs' ? 'btrfs' : 'Git'}
-          {#if index === 0} · Último turno{/if}
-          <button onclick={() => preview(point)} disabled={busy}>Deshacer hasta aquí…</button>
+          <span>{new Date(point.created_at_ms).toLocaleString()} · {point.kind === 'btrfs' ? 'btrfs' : 'Git'}
+          {#if index === 0} · Último turno{/if}</span>
+          <button class="btn" onclick={() => preview(point)} disabled={busy}>Deshacer hasta aquí…</button>
         </li>
       {/each}
     </ul>
@@ -76,15 +76,19 @@
         <p>Sin diferencias de Git visibles. Pueden cambiar metadatos o directorios vacíos.</p>
       {/if}
       {#if pending.preview.truncated}<p>La vista previa se ha recortado.</p>{/if}
-      <button onclick={() => { pending = undefined; }}>Cancelar</button>
-      <button onclick={restore}>Confirmar restauración</button>
+      <button class="btn" onclick={() => { pending = undefined; }}>Cancelar</button>
+      <button class="btn danger" onclick={restore}>Confirmar restauración</button>
     </div>
   {/if}
 </section>
 
 <style>
-  section { padding: .8rem; overflow: auto; }
-  li { margin-block: .4rem; }
-  .preview { margin-block: 1rem; }
-  pre { max-height: 45vh; overflow: auto; user-select: text; }
+  section { padding: 1rem; overflow: auto; font-size: 14px; line-height: 1.5; }
+  p { color: var(--muted); }
+  p[role='alert'] { color: var(--red); }
+  ul { display: grid; gap: 8px; margin: 1rem 0; padding: 0; list-style: none; }
+  li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; padding: 10px 14px; border-radius: var(--r-2); background: var(--surface); box-shadow: var(--lift-1), var(--edge); }
+  .preview { margin-block: 1rem; padding: 16px; border: 1px solid var(--line); border-radius: var(--r-3); background: var(--surface); animation: rise-in var(--t-3) var(--ease-out) backwards; }
+  h3 { margin: 0; font-size: 16px; color: var(--text-strong); }
+  pre { max-height: 45vh; overflow: auto; padding: 12px; border-radius: var(--r-1); background: var(--bg-dark); font-family: var(--mono); font-size: 12.5px; user-select: text; }
 </style>

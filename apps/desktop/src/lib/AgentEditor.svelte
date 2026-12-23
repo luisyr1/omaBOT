@@ -1,6 +1,7 @@
 <!--
-  Panel «Nuevo agente» / «Editar agente». Al crear, primero se elige una plantilla (o «En
-  blanco»), que solo rellena el formulario; después todo es editable. La mascota grande de la
+  Panel «Nuevo agente» / «Editar agente». Al crear, primero se cuenta en una frase qué se quiere y la
+  IA auxiliar lo propone (BotFromPhrase.svelte, #1605), o se elige una plantilla (o «En blanco»), que
+  solo rellena el formulario; después todo es editable. La mascota grande de la
   izquierda se actualiza en directo con cada elección.
 
   El alma y las instrucciones son ficheros del workspace del bot (SOUL.md y AGENTS.md, ver
@@ -22,7 +23,9 @@
   import Mascot from './Mascot.svelte';
   import MascotEditor from './MascotEditor.svelte';
   import MemoryTab from './MemoryTab.svelte';
+  import BotFromPhrase from './BotFromPhrase.svelte';
   import BotHistory from './BotHistory.svelte';
+  import { botDraft } from './bot-draft-session.svelte';
   import PermissionsTab from './PermissionsTab.svelte';
   import ApprovalStats from './ApprovalStats.svelte';
   import { isDeveloper } from './permissionrules';
@@ -33,12 +36,12 @@
   import { api } from './api';
   import { addRuleSet, removeRuleSet, ruleSetVersion } from './reviewrules';
   import { MAX_ROUND_FILE_BYTES, isWatchConflict, watchStatus, type WatchFile } from './roundwatch';
-  import { lookFor, nameOf, type Look } from './look';
+  import { lookFor, nameOf } from './look';
   import { normalizeShape } from './mascot';
-  import { mascotToSave, type EditedLook } from './mascotEdit';
+  import { editable, mascotToSave, sameLook, type EditedLook } from './mascotEdit';
   import { quotaMode, quotaCandidates, fallbackSettings } from './quotaFallback';
   import { engineOption, engineStatus } from './status';
-  import { store } from './store.svelte';
+  import { store, type View } from './store.svelte';
   import { templateById, templates } from './templates.svelte';
   import {
     BOT_FILE_AGENTS,
@@ -46,6 +49,7 @@
     CAP_ATTACH_FILE,
     CAP_PAGE_PUBLISH,
     CAP_BACKGROUND,
+    CAP_CHANNEL_POST,
     CAP_WEB,
     CAP_BROWSER,
     CAP_COORDINATION,
@@ -94,10 +98,6 @@
   /** Aspecto de «En blanco». */
   const BLANK: EditedLook = { kind: 'gota', material: 'mixto', eyes: 'pastillas', gaze: 'frente', color: '#f5a9c8' };
 
-  function editable({ kind, material, eyes, gaze, color }: Look): EditedLook {
-    return { kind, material, eyes, gaze, color };
-  }
-
   // Valores iniciales: los del bot (al editar) o los de «En blanco». El panel se recrea al
   // cambiar de bot ({#key} en App.svelte), así que basta con leerlos una vez.
   const original = untrack(() => (botId ? store.botById(botId) : undefined));
@@ -108,6 +108,14 @@
   /** Al crear: primero la plantilla, luego el formulario. */
   let step = $state<'pick' | 'form'>(original ? 'form' : 'pick');
   let template = $state<string | undefined>(original?.template);
+  /** El formulario se ha rellenado con la propuesta de una frase; sus skills se activan al crear. */
+  let drafted = $state<{ skills: string[] }>();
+  /** Un omabotd anterior no sabe proponer: solo se ofrecen las plantillas. */
+  let canDraft = $state(false);
+  $effect.pre(() => {
+    // Un corte vacía las capacidades: lo que se está escribiendo no desaparece por eso.
+    if (store.connected) canDraft = store.connection.capabilities?.includes('bot_draft') ?? false;
+  });
   let name = $state(original ? nameOf(original) : '');
   let isFront = $state(wasFront);
   let mascot = $state<EditedLook>({ ...(opened ?? BLANK) });
@@ -146,6 +154,8 @@
   let nameNotice = $state<HTMLElement>();
   let errorNotice = $state<HTMLElement>();
   let submitButton = $state<HTMLButtonElement>();
+  /** Alto de la barra de guardar: lo que se enfoca se deja a la vista por encima de ella. */
+  let barHeight = $state(0);
 
   const catalog = $derived(store.engines);
   const engineEntry = $derived(
@@ -362,6 +372,63 @@
         personalConfig !== (live.personal_config ?? false) ||
         [...capabilities].sort().join() !== [...(live.capabilities ?? [])].sort().join()),
   );
+  /** Cualquier cambio del formulario sin guardar, para decirlo junto al botón. */
+  const unsaved = $derived(
+    !!live &&
+      (configDirty ||
+        roundDirty ||
+        fallbackDirty ||
+        watchSt.dirty ||
+        (injection !== null && injectionBlock !== (injection === 'block')) ||
+        name.trim() !== nameOf(live) ||
+        isFront !== !!live.is_front ||
+        workdir.trim() !== (live.workdir ?? '') ||
+        (!!opened && !sameLook(opened, mascot))),
+  );
+  /** Lo escrito para un agente nuevo, y cómo estaba al abrir el formulario. */
+  const written = $derived(JSON.stringify([name, isFront, mascot, engine, model, effort, personalConfig, skipWelcome, soul, instructions, workdir, capabilities]));
+  let untouched = $state('');
+  $effect(() => {
+    if (!original && step === 'form') untouched = untrack(() => written);
+  });
+  // Crearlo es otra cosa que guardar: aquí solo se avisa de que se pierde (#1668).
+  $effect(() => {
+    if (original || step !== 'form' || saving || created || !untouched || written === untouched) return;
+    store.hold = {
+      name: '',
+      canSave: false,
+      blocks: (next) => !(store.view.kind === 'agent' && next.kind === 'agent' && next.botId === null),
+      save: () => {},
+    };
+    return () => (store.hold = null);
+  });
+  /** A dónde se iba al elegir «Guardar y salir». */
+  let leavingTo: View | undefined;
+  // Mientras quede algo sin guardar, salir de la ficha se pregunta (#1668).
+  $effect(() => {
+    if (!original || !live || !unsaved || saving || deleting) return;
+    const { id } = original;
+    store.hold = {
+      name: nameOf(live),
+      canSave: !blocked,
+      // Volver a pedir la misma pestaña de la misma ficha no la cierra.
+      blocks: (next) => {
+        const now = store.view;
+        return !(now.kind === 'agent' && next.kind === 'agent' && next.botId === id && (next.tab ?? '') === (now.tab ?? ''));
+      },
+      save: (next) => {
+        leavingTo = next;
+        if (tab === 'files') tab = 'general';
+        void save(new Event('submit')).finally(() => (leavingTo = undefined));
+      },
+    };
+    return () => (store.hold = null);
+  });
+  /** «Cancelar» ya dice que los cambios se descartan. */
+  function cancel(bot: Bot) {
+    store.hold = null;
+    void store.openBot(bot);
+  }
   const pendingProposals = $derived(original ? store.botProposals.filter((p) => p.bot_id === original.id).length : 0);
 
   /** Tras aceptar una propuesta o volver a una versión: el formulario pasa a mostrar lo aplicado. */
@@ -386,6 +453,14 @@
 
   /** Rellena el formulario con una plantilla (`null`: en blanco). Conserva nombre y complementos. */
   function applyTemplate(t: BotTemplate | null) {
+    if (drafted) {
+      // Venía de una propuesta que ya no está: no hereda nada de ella.
+      drafted = undefined;
+      name = model = effort = workdir = '';
+      engine = initialEngine ?? 'default';
+      isFront = skipWelcome = personalConfig = false;
+      capabilities = [];
+    }
     template = t?.id;
     soul = t?.soul ?? '';
     instructions = t?.instructions ?? '';
@@ -397,8 +472,56 @@
     step = 'form';
   }
 
+  /** Rellena el formulario con la propuesta. Solo lleva los permisos que ha marcado la persona. */
+  function applyDraft() {
+    const draft = botDraft.current();
+    if (!draft || !botDraft.proposal) return false;
+    template = undefined;
+    drafted = { skills: draft.skills };
+    ({ name, soul, instructions, engine } = draft);
+    mascot = { ...botDraft.proposal.look };
+    capabilities = botDraft.allowed(store.plugins);
+    leaving = '';
+    model = effort = workdir = '';
+    isFront = skipWelcome = personalConfig = false;
+    error = null;
+    nameMissing = false;
+    tab = 'general';
+    return true;
+  }
+
+  /** Lo que se avisó de que se pierde al volver a la propuesta; insistir es aceptarlo. */
+  let leaving = '';
+
+  /** Lo puesto en el formulario que no cabe en la propuesta. */
+  function beyondDraft(): string[] {
+    const asked = botDraft.proposal?.draft.permissions.map((p) => p.capability) ?? [];
+    return [
+      model.trim() && 'el modelo', effort && 'el esfuerzo', workdir.trim() && 'la carpeta', isFront && 'que sea el principal',
+      personalConfig && 'tu configuración personal', skipWelcome && 'que no se presente',
+      capabilities.some((cap) => !asked.includes(cap)) && 'los permisos que has añadido',
+    ].filter((item) => typeof item === 'string' && item !== '') as string[];
+  }
+
   /** Vuelve a las plantillas, con el foco en la que estaba elegida: su botón ya no existe. */
   async function backToPick() {
+    error = null;
+    if (drafted && botDraft.proposal) {
+      const lost = beyondDraft().join(', ');
+      if (lost && lost !== leaving) {
+        leaving = lost;
+        return showSaveError(`La propuesta no guarda ${lost}. Si vuelves, se pierde: pulsa otra vez para volver, o crea el agente desde aquí.`);
+      }
+      // Lo retocado en el formulario vuelve a la propuesta.
+      Object.assign(botDraft.proposal.draft, { name, soul, instructions, engine });
+      botDraft.proposal.look = { ...mascot };
+      const asked = botDraft.proposal.draft.permissions.map((p) => p.capability);
+      botDraft.granted = capabilities.filter((cap) => asked.includes(cap));
+      step = 'pick';
+      await tick();
+      picker?.querySelector<HTMLElement>('#bot-draft-name')?.focus();
+      return;
+    }
     step = 'pick';
     await tick();
     const cards = [...(picker?.querySelectorAll<HTMLElement>('.tcard') ?? [])];
@@ -413,6 +536,13 @@
       errorNotice?.scrollIntoView({ block: 'nearest' });
     });
   }
+
+  // La barra crece con el aviso y podría tapar el botón que lo provocó: con su alto ya medido, se aparta.
+  $effect(() => {
+    if (!barHeight || !untrack(() => error)) return;
+    const focused = document.activeElement;
+    if (focused && focused !== submitButton && focused.closest('.form')) focused.scrollIntoView({ block: 'nearest' });
+  });
 
   /** El formulario desaparece con el botón que tenía el foco: lo recoge el que lo sustituye. */
   function keepFocus(button: HTMLElement) {
@@ -433,7 +563,16 @@
     capabilities = capabilities.includes(cap) ? capabilities.filter((c) => c !== cap) : [...capabilities, cap];
   }
 
+  /** Las capacidades con casilla en «Qué puede hacer». */
+  const LISTED = [
+    CAP_COORDINATION, CAP_DEV, CAP_WORKER, CAP_REVIEW, CAP_CHANNEL_POST, CAP_ATTACH_FILE, CAP_PAGE_PUBLISH, CAP_MEMORY, CAP_SKILLS,
+    CAP_SECRETS, CAP_VAULT, CAP_LOCAL_NOTES, CAP_BACKGROUND, CAP_WEB, CAP_BROWSER,
+  ];
+
   function spec(): BotSpec {
+    // Al crear no se concede nada que no se vea, como un complemento retirado mientras se rellenaba. Al editar, lo
+    // que ya tenía y no sale aquí se queda como estaba.
+    const shown = (cap: string) => LISTED.includes(cap) || usablePlugins.some((p) => pluginCap(p.id) === cap);
     return withSelectedEngine({
       name: name.trim(),
       template,
@@ -448,7 +587,7 @@
       instructions: original ? undefined : instructions.trim() || undefined,
       workdir: workdir.trim() || undefined,
       ...mascotToSave(original?.mascot, opened, mascot),
-      capabilities,
+      capabilities: original ? capabilities : capabilities.filter(shown),
     }, engine);
   }
 
@@ -469,16 +608,18 @@
   }
 
   /** Alta enviada sin acuse: puede estar guardada aunque aquí se viera un error. */
-  let unconfirmed: UnconfirmedCreation | undefined;
+  const own: { unconfirmed?: UnconfirmedCreation } = {};
 
   /** Da de alta el agente una sola vez. Sin valor: ya existía con otros datos y se ha avisado. */
   async function create(): Promise<Bot | undefined> {
     const wanted = spec();
-    if (unconfirmed) {
+    // La de una propuesta sobrevive a salir y volver, como ella.
+    const sent = drafted ? botDraft : own;
+    if (sent.unconfirmed) {
       // La lista compartida puede ser anterior al corte: decide una lectura nueva. Si falla, no se crea.
-      const retry = retryCreation(unconfirmed, await api.listBots(), wanted);
+      const retry = retryCreation(sent.unconfirmed, await api.listBots(), wanted);
       if (retry.kind !== 'create') {
-        unconfirmed = undefined;
+        sent.unconfirmed = undefined;
         if (!store.botById(retry.bot.id)) store.bots = mergeCreatedBot(store.bots, retry.bot, 'event');
         if (retry.kind === 'recovered') return retry.bot;
         const text = `«${nameOf(retry.bot)}» ya se creó antes del corte, sin tus últimos cambios. Puedes editarlo desde el equipo. Si quieres otro agente más con estos datos, vuelve a pulsar «Crear agente».`;
@@ -487,11 +628,24 @@
         return undefined;
       }
     }
-    unconfirmed = { beforeIds: new Set(store.bots.map((b) => b.id)), spec: wanted };
+    sent.unconfirmed = { beforeIds: new Set(store.bots.map((b) => b.id)), spec: wanted };
     // Al volver a la guía, sus eventos y la lectura estable mandan sobre un acuse tardío.
     const bot = onReturn ? await api.createBot(wanted) : await store.saveAgent(null, wanted);
-    unconfirmed = undefined;
+    sent.unconfirmed = undefined;
     return bot;
+  }
+
+  /** Ya creado: activa las skills que se veían al pulsar, si la persona le dejó usarlas. */
+  async function finishDraft(bot: Bot, skills: string[]) {
+    drafted = undefined;
+    if (gone) store.saveNotice = `${nameOf(bot)} ya está creado.`;
+    try {
+      if (skills.length) await api.setBotSkills(bot.id, skills);
+    } catch (err) {
+      store.saveNotice = `${nameOf(bot)} ya está creado, pero no se pudieron activar sus habilidades: ${err}. Actívalas en «Skills», al editarlo.`;
+    } finally {
+      botDraft.reset();
+    }
   }
 
   async function save(e: Event) {
@@ -514,6 +668,7 @@
     saving = true;
     error = null;
     const saved = name.trim();
+    let fromDraft = false;
     try {
       if (original) {
         const bot = await store.saveAgent(original.id, spec());
@@ -527,10 +682,17 @@
         await saveRound(bot.id);
         await saveFallback(bot.id);
         await saveInjection(bot.id);
-        if (!gone) await store.openBot(bot, { cancelled: () => gone });
+        if (!gone && leavingTo) store.view = leavingTo;
+        else if (!gone) await store.openBot(bot, { cancelled: () => gone });
       } else {
+        const skills = drafted && capabilities.includes(CAP_SKILLS) ? [...drafted.skills] : [];
+        if (drafted) {
+          if (botDraft.creating) return;
+          fromDraft = botDraft.creating = true;
+        }
         const bot = await create();
         if (!bot) return;
+        if (fromDraft) await finishDraft(bot, skills);
         if (onReturn) {
           if (!gone) onReturn();
           return;
@@ -546,6 +708,7 @@
       );
     } finally {
       saving = false;
+      if (fromDraft) botDraft.creating = false;
     }
   }
 
@@ -558,7 +721,10 @@
   // Retirado durante un corte, su `bot_deleted` no llega: la lista releída al reconectar lo dice, y
   // la ficha se cierra como la cierra ese evento.
   $effect(() => {
-    if (original && store.connected && store.teamLoad === 'ready' && !live) store.view = { kind: 'chat' };
+    if (original && store.connected && store.teamLoad === 'ready' && !live) {
+      store.hold = null;
+      store.view = { kind: 'chat' };
+    }
   });
 
   async function remove() {
@@ -599,6 +765,17 @@
     if (e.repeat && e.key === 'Enter') e.preventDefault();
   }
 </script>
+
+{#snippet shield()}
+  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 3v5c0 5-4 8-8 10-4-2-8-5-8-10V6z" /></svg>
+{/snippet}
+
+{#snippet sectionHead(title: string, hint = '')}
+  <div class="section-head">
+    <h2>{title}</h2>
+    {#if hint}<p>{hint}</p>{/if}
+  </div>
+{/snippet}
 
 {#snippet toggle(checked: boolean, onchange: () => void, label: string, hint: string, disabled = false)}
   <label class="toggle" class:disabled>
@@ -651,11 +828,22 @@
     <div class="page-inner">
       <header>
         <div>
-          <h1>Nuevo agente desde plantilla</h1>
-          <p class="lede">Elige una plantilla o empieza en blanco. La plantilla solo rellena el formulario: después podrás cambiarlo todo (nombre, mascota, motor, alma, instrucciones y capacidades).</p>
+          <h1>{canDraft ? 'Nuevo agente' : 'Nuevo agente desde plantilla'}</h1>
+          {#if !canDraft}
+            <p class="lede">Elige una plantilla o empieza en blanco. La plantilla solo rellena el formulario: después podrás cambiarlo todo (nombre, mascota, motor, alma, instrucciones y capacidades).</p>
+          {/if}
         </div>
       </header>
 
+      {#if canDraft}
+        <BotFromPhrase blank={BLANK} {error} saving={saving || botDraft.creating}
+          onCreate={() => { if (applyDraft()) void save(new Event('submit')); }}
+          onDetails={() => { if (applyDraft()) step = 'form'; }}
+          onTemplate={applyTemplate} />
+      {/if}
+
+      {#if !canDraft || !botDraft.proposal}
+      {#if canDraft}<h2 class="or">O parte de una plantilla</h2>{/if}
       <div class="tgroup">
         <div class="tgrid">
           <button type="button" class="tcard blank" onclick={() => applyTemplate(null)}>
@@ -689,6 +877,7 @@
         <span class="spacer"></span>
         <button type="button" class="btn" onclick={() => onReturn ? onReturn() : (store.view = { kind: 'chat' })}>{onReturn ? 'Volver al equipo' : 'Cancelar'}</button>
       </div>
+      {/if}
     </div>
   </div>
 {:else}
@@ -703,8 +892,8 @@
           {:else if original}
             Cambia su aspecto, su motor, su forma de ser o lo que puede hacer. Su historial se conserva.
           {:else}
-            {templateLabel ? `Plantilla «${templateLabel}»` : 'En blanco'}: todo lo de abajo es editable.
-            <button type="button" class="link" onclick={backToPick}>Elegir otra plantilla</button>
+            {drafted ? 'De tu frase' : templateLabel ? `Plantilla «${templateLabel}»` : 'En blanco'}: todo lo de abajo es editable.
+            <button type="button" class="link" onclick={backToPick}>{drafted ? 'Volver a la propuesta' : 'Elegir otra plantilla'}</button>
           {/if}
         </p>
       </div>
@@ -718,10 +907,13 @@
         <!-- Vista previa en directo -->
         <div class="preview card">
           <div class="stage" style:--c={mascot.color}>
-            <Mascot {...mascot} state={previewState} size={230} pad={18} />
+            <Mascot {...mascot} state={previewState} size={200} pad={14} />
           </div>
-          <span class="pv-name">{name.trim() || 'Sin nombre'}</span>
-          <span class="pv-role">{isFront ? 'Principal' : (templateLabel ?? 'Agente')}</span>
+          <div class="pv-id">
+            <span class="pv-name">{name.trim() || 'Sin nombre'}</span>
+            <span class="pv-role">{isFront ? 'Principal' : (templateLabel ?? 'Agente')}</span>
+            {#if templateById(template)?.blurb}<span class="pv-blurb">{templateById(template)?.blurb}</span>{/if}
+          </div>
           <div class="chipset states" role="group" aria-label="Probar estados">
             {#each PREVIEW_STATES as [st, label] (st)}
               <button type="button" aria-pressed={previewState === st} onclick={() => (previewState = st)}>{label}</button>
@@ -730,7 +922,7 @@
         </div>
       {/if}
 
-      <div class="form">
+      <div class="form" style:--bar="{barHeight}px">
         <div class="tabs" role="tablist" aria-label="Secciones">
           <button type="button" role="tab" aria-selected={tab === 'general'} onclick={() => (tab = 'general')}>General</button>
           <button type="button" role="tab" aria-selected={tab === 'soul'} onclick={() => (tab = 'soul')}>
@@ -765,8 +957,8 @@
         {#if tab === 'history' && original}
           <BotHistory botId={original.id} dirty={configDirty} onApplied={applied} />
         {:else if tab === 'permissions' && original}
-          <ApprovalStats />
           <PermissionsTab botId={original.id} botName={name.trim() || nameOf(original)} developer={isDeveloper(original)} />
+          <ApprovalStats front={store.front?.name} />
         {:else if tab === 'secrets' && original}
           <SecretsTab
             botId={original.id}
@@ -852,7 +1044,9 @@
             </section>
           {/if}
         {:else}
-        <section class="card grid2">
+        <section class="card">
+          {@render sectionHead('Identidad', 'Cómo se llama y qué sitio ocupa en el equipo.')}
+          <div class="grid2">
           <div class="field">
             <label class="field">
               <span>Nombre</span>
@@ -889,11 +1083,14 @@
               </p>
             {/if}
           </div>
+          </div>
         </section>
 
         <MascotEditor bind:look={mascot} />
 
-        <section class="card grid2">
+        <section class="card">
+          {@render sectionHead('IA', 'Con qué motor piensa y cuánto se lo piensa.')}
+          <div class="grid2">
           <label class="field">
             <span>Motor</span>
             <select class="select" bind:value={engine}>
@@ -955,10 +1152,12 @@
               )}
             </div>
           {/if}
+          </div>
         </section>
 
         {#if fallback}
           <section class="card">
+            {@render sectionHead('Si se agota la cuota', 'Qué hace cuando su IA no puede seguir.')}
             {#if fallback.quota_only !== undefined}
               <div class="caps">
                 {@render toggle(
@@ -1018,7 +1217,7 @@
 
         {#if injection}
           <section class="card">
-            <span class="label">Contenido externo</span>
+            {@render sectionHead('Contenido externo', 'Cómo trata lo que llega de fuera del equipo.')}
             <div class="caps">
               {@render toggle(
                 injectionBlock,
@@ -1032,6 +1231,7 @@
         {/if}
 
         <section class="card">
+          {@render sectionHead('Dónde trabaja')}
           <label class="field">
             <span>Directorio de trabajo</span>
             <input class="input mono" bind:value={workdir} placeholder="~/Documentos/proyecto (opcional)" />
@@ -1040,8 +1240,9 @@
         </section>
 
         <section class="card">
-          <span class="label">Capacidades</span>
-          <div class="caps">
+          {@render sectionHead('Qué puede hacer', 'Elige qué herramientas tiene. Puedes cambiarlas cuando quieras.')}
+          <div class="caps grid">
+            <span class="cap-group">En el equipo</span>
             {@render toggle(
               capabilities.includes(CAP_COORDINATION),
               () => toggleCap(CAP_COORDINATION),
@@ -1070,6 +1271,13 @@
               'Lee los cambios y las comprobaciones del PR de otro agente y publica su revisión con su complemento: comenta o pide cambios. Nunca aprueba ni fusiona.',
             )}
             {@render toggle(
+              capabilities.includes(CAP_CHANNEL_POST),
+              () => toggleCap(CAP_CHANNEL_POST),
+              'Escribir en canales',
+              'Publica mensajes por su cuenta en los canales de omaBOT, sin que se lo pidas cada vez.',
+            )}
+            <span class="cap-group">Ficheros y memoria</span>
+            {@render toggle(
               capabilities.includes(CAP_ATTACH_FILE) || capabilities.includes(CAP_COORDINATION),
               () => toggleCap(CAP_ATTACH_FILE),
               'Adjuntar ficheros',
@@ -1096,6 +1304,7 @@
               'Usar skills',
               'Carga las skills que le actives cuando las necesita y te propone guardar como skill lo que le ha funcionado. Nada se guarda sin que lo aceptes.',
             )}
+            <span class="cap-group sensitive">{@render shield()}Acceso delicado: claves y datos tuyos</span>
             {@render toggle(
               capabilities.includes(CAP_SECRETS),
               () => toggleCap(CAP_SECRETS),
@@ -1114,6 +1323,7 @@
               'Consultar notas locales',
               'Lee bloques Markdown de la bóveda configurada en el daemon. Las rutas quedan bajo esa raíz, no se siguen enlaces simbólicos y el contenido se marca como no fiable.',
             )}
+            <span class="cap-group">Herramientas</span>
             {@render toggle(
               capabilities.includes(CAP_BACKGROUND),
               () => toggleCap(CAP_BACKGROUND),
@@ -1132,6 +1342,7 @@
               'Navegador aislado',
               'Usa un perfil propio en Chromium, limitado a los dominios que permita el servicio de omaBOT. Los formularios se aprueban uno a uno.',
             )}
+            {#if usablePlugins.length}<span class="cap-group">Complementos</span>{/if}
             {#each usablePlugins as p (p.id)}
               {@render toggle(
                 capabilities.includes(pluginCap(p.id)),
@@ -1141,6 +1352,9 @@
               )}
             {/each}
           </div>
+          {#if drafted?.skills.length}
+            <p class="hint">Habilidades de tu propuesta: {drafted.skills.join(', ')}. {capabilities.includes(CAP_SKILLS) ? 'Se activarán al crearlo.' : 'Se activarán si marcas «Usar skills».'}</p>
+          {/if}
           {#if usablePlugins.length}
             <small class="hint">Con el complemento, el agente abre issues y PR, etiqueta y asigna con su identidad. Fusionar PR siempre es cosa tuya.</small>
           {:else}
@@ -1156,7 +1370,7 @@
           <!-- Rondas (#219): el daemon mira el equipo sin gastar turnos y solo despierta al
                agente, en solo lectura, si hay algo nuevo. -->
           <section class="card">
-            <span class="label">Rondas</span>
+            {@render sectionHead('Rondas')}
             <div class="caps">
               {@render toggle(
                 roundOn,
@@ -1233,12 +1447,13 @@
           </section>
         {/if}
 
-        {#if error}
-          <p class="result bad" role="alert" bind:this={errorNotice}>{error}</p>
-        {/if}
-
-        {#if tab !== 'files'}
-          <div class="actions">
+        {#if tab === 'general' && original && (!wasFront || others.length)}
+          <section class="card danger-zone" aria-labelledby="danger-title">
+            <div class="section-head">
+              <h2 id="danger-title">Retirar a {nameOf(original)}</h2>
+              <p>{wasFront ? 'Antes, elige quién atiende #general en su lugar.' : 'Deja de estar en el equipo. Se confirma con una segunda pulsación.'}</p>
+            </div>
+            <div class="actions">
             {#if original && !wasFront}
               <button type="button" class="btn danger" class:armed={armedDelete} aria-disabled={blocked} onkeydown={ignoreRepeat} onclick={remove}>
                 {deleting ? 'Retirando…' : armedDelete ? `¿Seguro? Pulsa otra vez` : 'Retirar del equipo'}
@@ -1257,12 +1472,31 @@
                 {deleting ? 'Retirando…' : armedDelete ? `¿Seguro? Pulsa otra vez` : 'Retirar y pasarle el puesto'}
               </button>
             {/if}
+            </div>
+          </section>
+        {/if}
+
+        <!-- Memoria, permisos y demás pestañas guardan por su cuenta: ahí la barra solo sale si falta algo del formulario. -->
+        {#if tab !== 'files' && (!original || unsaved || saving || error || ['general', 'soul', 'agents'].includes(tab))}
+          <div class="save-bar" bind:offsetHeight={barHeight}>
+            {#if error}
+              <p class="result bad" role="alert" bind:this={errorNotice}>{error}</p>
+            {/if}
+          <div class="actions">
+            {#if original}
+              <span class="saved" class:dirty={unsaved} role="status">
+                {unsaved ? 'Tienes cambios sin guardar' : 'Todo guardado'}
+              </span>
+            {/if}
             <span class="spacer"></span>
-            <button type="button" class="btn" onclick={() => onReturn ? onReturn() : original ? store.openBot(original) : backToPick()}>{onReturn ? 'Volver al equipo' : original ? 'Cancelar' : 'Atrás'}</button>
+            <button type="button" class="btn" onclick={() => onReturn ? onReturn() : original ? cancel(original) : backToPick()}>{onReturn ? 'Volver al equipo' : original ? 'Cancelar' : 'Atrás'}</button>
             <button type="submit" class="btn primary" aria-disabled={blocked} bind:this={submitButton}>
               {saving ? 'Guardando…' : original ? 'Guardar cambios' : 'Crear agente'}
             </button>
           </div>
+          </div>
+        {:else if error}
+          <p class="result bad" role="alert" bind:this={errorNotice}>{error}</p>
         {/if}
       </div>
     </div>
@@ -1288,6 +1522,86 @@
     display: flex;
     align-items: flex-end;
     justify-content: space-between;
+    gap: 12px;
+  }
+  .form > .card {
+    border-color: transparent;
+    box-shadow: var(--lift-1), var(--edge);
+    animation: card-in var(--t-3) var(--ease-out) backwards;
+  }
+  @keyframes card-in {
+    from {
+      transform: translateY(8px);
+    }
+  }
+  .section-head {
+    margin-bottom: 14px;
+  }
+  .section-head h2 {
+    margin: 0;
+    font-size: 17px;
+    color: var(--text-strong);
+  }
+  .section-head p {
+    margin: 3px 0 0;
+    font-size: 13.5px;
+    line-height: 1.45;
+    color: var(--muted);
+  }
+  /* Guardar siempre a la vista, con lo que falta por guardar y los errores al lado. */
+  .save-bar {
+    position: sticky;
+    bottom: 0;
+    z-index: 2;
+    display: grid;
+    gap: 8px;
+    padding: 12px 0 14px;
+    background: linear-gradient(transparent, var(--bg) 14px);
+  }
+  .save-bar .result {
+    margin: 0;
+    padding: 10px 14px;
+    border-radius: var(--r-2);
+    background: var(--error-bg);
+    color: var(--error-text);
+  }
+  .save-bar .actions {
+    padding: 10px 10px 10px 16px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-3);
+    background: var(--surface);
+    box-shadow: var(--lift-2), var(--edge);
+  }
+  /* Al llegar con el teclado a un control, la barra no lo tapa. */
+  .form > :not(.save-bar) :global(:is(input, select, textarea, button)) {
+    scroll-margin-block: 24px calc(var(--bar, 90px) + 12px);
+  }
+  .saved {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--muted);
+    font-size: 13.5px;
+  }
+  .saved::before {
+    content: '';
+    flex: none;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--green);
+    transition: background-color var(--t-2);
+  }
+  .saved.dirty {
+    color: var(--text-strong);
+  }
+  .saved.dirty::before {
+    background: var(--yellow);
+  }
+  .form > .danger-zone {
+    border-color: var(--error-line);
+    background: var(--error-wash);
+    box-shadow: none;
   }
   .layout {
     display: grid;
@@ -1313,7 +1627,18 @@
   .stage {
     border-radius: 50%;
     background: radial-gradient(closest-side, color-mix(in srgb, var(--c) 20%, transparent), transparent);
-    transition: background 0.3s;
+    transition: background var(--t-3);
+  }
+  .pv-id {
+    display: grid;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .pv-blurb {
+    margin-top: 8px;
+    color: var(--soft);
+    font-size: 14px;
+    line-height: 1.45;
   }
   .pv-name {
     font-size: 24px;
@@ -1400,14 +1725,17 @@
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     gap: 16px 18px;
   }
+  .or {
+    margin: 14px 0 -8px;
+    color: var(--muted);
+    font-size: 14px;
+  }
   .tgroup {
     margin-bottom: 18px;
   }
   .tgroup h2 {
-    font-size: 13px;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    color: var(--muted);
+    font-size: 17px;
+    color: var(--text-strong);
     margin: 0 0 10px;
   }
   .tgrid {
@@ -1422,20 +1750,28 @@
     gap: 2px;
     padding: 10px 12px 14px;
     border-radius: 16px;
-    border: 2px solid var(--line);
-    background: var(--bg-dark);
+    border: 2px solid transparent;
+    background: var(--surface);
+    box-shadow: var(--lift-1), var(--edge);
     color: var(--soft);
     cursor: pointer;
     text-align: center;
-    transition: border-color 0.15s, background 0.15s;
+    transition: border-color var(--t-1), transform var(--t-2) var(--ease-out);
   }
   .tcard:hover,
   .tcard:focus-visible {
     border-color: var(--c, var(--blue));
-    background: var(--surface);
+  }
+  .tcard:hover {
+    transform: translateY(-3px);
+  }
+  .tcard:active {
+    transform: scale(0.98);
   }
   .tcard.blank {
-    border-style: dashed;
+    border: 2px dashed var(--line);
+    background: transparent;
+    box-shadow: none;
   }
   .tname {
     font-weight: 900;
@@ -1450,22 +1786,31 @@
   }
   .tabs {
     display: flex;
+    flex-wrap: wrap;
     gap: 6px;
-    border-bottom: 2px solid var(--line);
   }
   .tabs button {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 36px;
+    padding: 6px 14px;
     border: 0;
-    background: none;
+    border-radius: 999px;
+    background: transparent;
     color: var(--muted);
     font-weight: 800;
-    padding: 8px 12px;
-    margin-bottom: -2px;
-    border-bottom: 2px solid transparent;
     cursor: pointer;
+    transition: background-color var(--t-1), color var(--t-1);
+  }
+  .tabs button:hover {
+    background: var(--neutral-wash);
+    color: var(--text);
   }
   .tabs button[aria-selected='true'] {
+    background: var(--surface);
+    box-shadow: var(--edge), inset 0 0 0 1.5px var(--blue);
     color: var(--text-strong);
-    border-bottom-color: var(--blue);
   }
   .tabs .pending {
     margin-left: 4px;
@@ -1508,10 +1853,37 @@
     gap: 10px;
     margin: 10px 0;
   }
+  .caps.grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 270px), 1fr));
+    gap: 14px 24px;
+    margin-top: 0;
+  }
+  .caps.grid .toggle {
+    align-items: flex-start;
+  }
+  .cap-group {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    grid-column: 1 / -1;
+    padding-top: 14px;
+    border-top: 1px solid var(--line);
+    color: var(--soft);
+    font-size: 13px;
+    font-weight: 800;
+  }
+  .cap-group:first-child {
+    padding-top: 0;
+    border-top: 0;
+  }
+  .cap-group.sensitive {
+    color: var(--yellow);
+  }
   .toggle {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 12px;
     cursor: pointer;
   }
   .toggle.disabled {
@@ -1538,7 +1910,7 @@
     border-radius: 999px;
     background: var(--line);
     position: relative;
-    transition: background 0.15s;
+    transition: background var(--t-1);
     flex: none;
   }
   .switch::after {
@@ -1550,7 +1922,7 @@
     height: 18px;
     border-radius: 50%;
     background: var(--text);
-    transition: transform 0.15s;
+    transition: transform var(--t-2) var(--ease-spring);
   }
   .toggle input:checked + .switch {
     background: var(--blue);
@@ -1577,6 +1949,7 @@
   }
   .actions {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 10px;
   }
@@ -1587,8 +1960,68 @@
     .layout {
       grid-template-columns: minmax(0, 1fr);
     }
+    /* Sin sitio para la columna, su ficha es una cabecera: quién es a la vista y el formulario debajo. */
     .preview {
       position: static;
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      gap: 4px 18px;
+      padding: 14px 20px 18px;
+      text-align: start;
+    }
+    .stage :global(.mascot) {
+      width: 148px !important;
+      height: 148px !important;
+    }
+    .stage :global(svg) {
+      width: 124px;
+      height: 124px;
+    }
+    .pv-id {
+      align-self: center;
+    }
+    .pv-blurb {
+      margin-top: 4px;
+    }
+    /* Los estados se prueban abajo, junto a lo que cambia la mascota (MascotEditor.svelte). */
+    .states {
+      display: none;
+    }
+  }
+  @container agent-editor (max-width: 560px) {
+    .grid2 {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .preview {
+      gap: 4px 10px;
+      padding: 12px;
+    }
+    .stage :global(.mascot) {
+      width: 104px !important;
+      height: 104px !important;
+    }
+    .stage :global(svg) {
+      width: 88px;
+      height: 88px;
+    }
+    .pv-id {
+      align-self: center;
+    }
+    .save-bar .actions {
+      gap: 8px;
+      padding: 10px;
+    }
+    .saved {
+      flex: 1 1 100%;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .form > .card {
+      animation: none;
+    }
+    .tcard:hover,
+    .tcard:active {
+      transform: none;
     }
   }
 </style>

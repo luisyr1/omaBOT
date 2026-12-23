@@ -65,8 +65,21 @@ import type {
 import type { SettingsPage } from './settings';
 import { ChatReplySnapshots, missingActiveReplies, rememberChatDispatch } from './chat-layout';
 import { newTurnFailure, requestTurnRetry, turnFailureAnnouncement, type TurnRetry } from './turn-retry';
+import { failureReason } from './chat';
+import { usageWaitOf, type UsageWait } from './usage-wait';
 import type { Dispatch } from './types';
 import type { MinutesDraft } from './minutes';
+
+/** Lo que frena la salida de una pantalla con cambios sin guardar. */
+export interface ViewHold {
+  /** De quién es la ficha; vacío si es un agente que aún no se ha creado. */
+  name: string;
+  /** ¿Se puede guardar ahora? */
+  canSave: boolean;
+  blocks: (next: View) => boolean;
+  /** Guarda y, si sale bien, va a `next`. */
+  save: (next: View) => void;
+}
 
 /** Qué ocupa la zona principal: el chat, Ajustes o una vista de trabajo. */
 export type View =
@@ -241,16 +254,35 @@ class OmabotStore {
   turnRetries = $state<Record<string, TurnRetry>>({});
   /** Último turno sin respuesta del chat abierto, para anunciarlo con qué hacer. */
   turnFailure = $state<{ id: string; channel_id: string; text: string } | null>(null);
+  /** Turnos que esperan a que se reinicie el límite de uso (usage-wait.ts). */
+  usageWaits = $state<Record<string, UsageWait>>({});
   /** Falló un guardado cuyo editor ya se cerró (agentSave.ts). Lo pinta App.svelte en
    * cualquier pantalla y, a diferencia de `notice`, no se borra al reconectar. */
   saveNotice = $state<string | null>(null);
-  view = $state<View>({ kind: 'chat' });
+  #view = $state<View>({ kind: 'chat' });
+  /** La ficha abierta tiene cambios sin guardar: no se sale de ella sin preguntar (#1668). */
+  hold = $state.raw<ViewHold | null>(null);
+  /** Pantalla a la que se iba cuando la frenó `hold`. La pregunta la hace CloseQuestion.svelte. */
+  pendingView = $state.raw<View | null>(null);
+  get view(): View {
+    return this.#view;
+  }
+  set view(next: View) {
+    if (this.hold?.blocks(next)) {
+      this.pendingView = next;
+      return;
+    }
+    this.pendingView = null;
+    this.#view = next;
+  }
   /** Mensaje al que saltar (un resultado de búsqueda): el chat lo enseña y lo resalta. */
   focusMessage = $state<string | null>(null);
   /** Paleta Ctrl+K y hoja de atajos (#130). */
   paletteOpen = $state(false);
   paletteRoutines = $state(false);
   pagesChannel = $state<string | null>(null);
+  /** Qué abrir en «Páginas» al llegar: la revisión de una página o el borrador de presentación. */
+  pagesTarget: { pageId: string } | 'presentation' | 'contacts' | null = null;
   helpOpen = $state(false);
   engines = $state<EngineCatalog | null>(null);
   enginesLoading = $state(false);
@@ -607,6 +639,7 @@ class OmabotStore {
     const failed = newTurnFailure(merged, before);
     if (failed) this.#announceTurnFailure(failed);
     this.#confirmSends(history.messages);
+    for (const { bot_id, turn_id } of history.active_replies ?? []) void this.#recoverUsageWait(bot_id, turn_id);
     for (const reply of missingActiveReplies(history.active_replies ?? [], ticket, merged)) {
       this.#ensure(ch.id, reply.turn_id, reply.bot_id);
     }
@@ -624,6 +657,7 @@ class OmabotStore {
     this.enginesLoading = true;
     try {
       this.engines = await api.listEngines(refresh);
+      this.#followEngineChecks();
       if (this.enginesError && this.notice === this.enginesError) this.notice = null;
       this.enginesError = null;
       return this.engines;
@@ -634,6 +668,21 @@ class OmabotStore {
     } finally {
       this.enginesLoading = false;
     }
+  }
+
+  #engineChecks: ReturnType<typeof setTimeout> | undefined;
+
+  /** Con un motor lento aún comprobándose, vuelve a leer el catálogo hasta que se sepa (#1668). */
+  #followEngineChecks() {
+    clearTimeout(this.#engineChecks);
+    if (!this.engines?.engines.some((engine) => engine.checking)) return;
+    this.#engineChecks = setTimeout(async () => {
+      if (this.enginesLoading) return; // Quien lo está leyendo sigue desde ahí.
+      const latest = await api.listEngines(false).catch(() => undefined);
+      if (!latest || this.enginesLoading) return;
+      this.engines = latest;
+      this.#followEngineChecks();
+    }, 1000);
   }
 
   async loadPlugins() {
@@ -763,6 +812,19 @@ class OmabotStore {
       this.notice = `No se pudo cargar #${channelName}: ${e}`;
     }
     this.#scheduleMarkRead();
+  }
+
+  /** Abre «Páginas» de un canal en la revisión de una página, o en su borrador de presentación. */
+  async openDraft(channelId: string, pageId?: string, tool: 'presentation' | 'contacts' = 'presentation') {
+    const channel = this.channels.find((c) => c.id === channelId);
+    if (!channel) {
+      this.notice = 'Ese chat ya no está: no se puede abrir su borrador.';
+      return;
+    }
+    await this.open(channel.name);
+    if (this.channel?.id !== channelId) return;
+    this.pagesTarget = pageId ? { pageId } : tool;
+    this.pagesChannel = channelId;
   }
 
   /** Bots en el orden de la barra (el principal y luego el equipo): los de Ctrl+1–9. */
@@ -1045,7 +1107,10 @@ class OmabotStore {
       if (c.id === channelId && newOwner) return [{ ...c, bot_id: newOwner }];
       return c.id === channelId || c.bot_id === id ? [] : [c];
     });
-    if (this.view.kind === 'agent' && this.view.botId === id) this.view = { kind: 'chat' };
+    if (this.view.kind === 'agent' && this.view.botId === id) {
+      this.hold = null; // Su ficha ya no se puede guardar.
+      this.view = { kind: 'chat' };
+    }
   }
 
   #applyTeam(list: Bot[], channels: Channel[], states: Record<string, BotState>) {
@@ -1712,12 +1777,36 @@ class OmabotStore {
     return (this.messages[channelId] ??= []);
   }
 
+  #noteUsageWait(entry: TimelineEntry) {
+    const found = usageWaitOf(entry);
+    if (found?.wait) this.usageWaits[found.turn] = found.wait;
+    else if (found) delete this.usageWaits[found.turn];
+  }
+
+  /** Al abrir la app con un turno esperando, nadie vuelve a contar por qué: se lee de su actividad. */
+  async #recoverUsageWait(botId: string, turnId: string) {
+    if (this.usageWaits[turnId] || (this.states[botId] ?? 'sleeping') !== 'sleeping') return;
+    const { entries } = await api.botTimeline(botId, 50).catch(() => ({ entries: [] }));
+    // Mientras se leía puede haber seguido o terminado.
+    if ((this.states[botId] ?? 'sleeping') !== 'sleeping') return;
+    for (const entry of entries) if (entry.turn_id === turnId) this.#noteUsageWait(entry);
+  }
+
   #find(id: string): UiMessage | undefined {
     for (const list of Object.values(this.messages)) {
       const m = list.find((x) => x.id === id);
       if (m) return m;
     }
     return undefined;
+  }
+
+  /** Cierra la burbuja de un turno que ha fallado. */
+  #failReply(m: UiMessage, error: string) {
+    m.streaming = false;
+    m.tool = undefined;
+    m.error = error;
+    // El daemon deja un aviso con el mismo id: se puede reintentar (#360).
+    m.retryable = true;
   }
 
   #ensure(channelId: string, id: string, botId: string): UiMessage {
@@ -1768,6 +1857,10 @@ class OmabotStore {
         const message = toUi(e.message);
         // Llega aunque ya haya una burbuja con su id (la respuesta que falló): se anuncia igual.
         if (message.retryable) this.#announceTurnFailure(message);
+        // La burbuja del turno pasa a decir el error como el aviso, también si aún «pensaba»: con un
+        // fallo rápido, el error llega antes de que el acuse del envío la cree.
+        const failed = message.retryable ? list.find((m) => m.id === message.id && !m.system) : undefined;
+        if (failed) this.#failReply(failed, failureReason(message.text));
         if (!list.some((m) => m.id === e.message.id)) {
           list.push(message);
           const change = compactionNotice(message);
@@ -1800,7 +1893,8 @@ class OmabotStore {
       }
       case 'tool_activity': {
         // Avisos del daemon sobre el motor (#40, #359): basta con su texto.
-        const plain = e.tool === 'engine_quiet' || e.tool === 'engine_fallback' || e.tool === 'engine_stalled';
+        const plain = e.tool === 'engine_quiet' || e.tool === 'engine_fallback' || e.tool === 'engine_stalled'
+          || e.tool === 'engine_usage_limit';
         const label = e.detail ? (plain ? e.detail : `${e.tool} · ${e.detail}`) : e.tool;
         const m = this.#find(e.message_id);
         if (m) m.tool = label;
@@ -1937,6 +2031,7 @@ class OmabotStore {
         break;
       }
       case 'timeline_entry':
+        this.#noteUsageWait(e.entry);
         for (const cb of this.#timelineListeners) cb(e.entry);
         break;
       case 'round_changed':
@@ -2013,10 +2108,15 @@ class OmabotStore {
         if (e.bot_id && e.message_id) this.#clearLivePlan(e.bot_id, e.message_id);
         const m = e.message_id ? this.#find(e.message_id) : undefined;
         if (m) {
-          m.streaming = false;
-          m.error = e.message;
-          // El daemon deja un aviso con el mismo id: se puede reintentar (#360).
-          m.retryable = true;
+          this.#failReply(m, e.message);
+        } else if (e.message_id) {
+          // omabotd deja enseguida un aviso con el mismo id en el chat: aquí solo si no llega (#1668).
+          const { message, message_id: id } = e;
+          setTimeout(() => {
+            const late = this.#find(id);
+            if (!late) this.notice = message;
+            else if (late.streaming) this.#failReply(late, message);
+          }, 1500);
         } else {
           this.notice = e.message;
         }

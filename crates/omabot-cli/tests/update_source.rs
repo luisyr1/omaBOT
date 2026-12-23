@@ -159,3 +159,91 @@ fn isolates_git_and_uses_xdg() {
         .unwrap();
     assert!(status.success());
 }
+
+#[test]
+fn keyring_helper_can_only_read() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let helper = tmp.path().join("helper");
+    let log = tmp.path().join("log");
+    fs::write(
+        &helper,
+        format!(
+            "#!/bin/sh\necho \"$1\" >> '{}'\ncat > /dev/null\necho username=ficticio\necho password=ficticia\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    let run = |action: &str, extra: &str| {
+        let mut child = Command::new("git")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args(source::credential_args(&helper))
+            .args(["credential", action])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        write!(
+            child.stdin.take().unwrap(),
+            "protocol=https\nhost=forja.example\n{extra}\n"
+        )
+        .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(run("fill", "").contains("password=ficticia"));
+    let known = "username=ficticio\npassword=ficticia\n";
+    run("approve", known);
+    run("reject", known);
+    assert_eq!(fs::read_to_string(&log).unwrap(), "get\n");
+}
+
+#[test]
+fn only_an_enabled_keyring_reaches_the_download() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = tmp.path();
+    let mut origin = fixture(root);
+    let wrapper = root.join("git");
+    let log = root.join("args");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexec /usr/bin/git \"$@\"\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let query = |origin: &UpdateSettings| {
+        let _ = fs::remove_file(&log);
+        let timeout = std::time::Duration::from_secs(30);
+        let result = source::query_with(origin, &root.join("cache"), &wrapper, timeout);
+        (result.is_ok(), fs::read_to_string(&log).unwrap())
+    };
+
+    let (ok, args) = query(&origin);
+    assert!(ok && !args.contains("credential") && !args.contains("followRedirects"));
+
+    origin.keyring = true;
+    let (ok, args) = query(&origin);
+    let with_helper: Vec<_> = args
+        .lines()
+        .filter(|line| line.contains("credential.helper="))
+        .collect();
+    // Sin el ayudante de la distribución no se descarga nada, ni a escondidas sin acceso.
+    if ok {
+        assert_eq!(with_helper.len(), 1, "{args}");
+        assert!(with_helper[0].contains("http.followRedirects=false"));
+        assert!(with_helper[0].contains(" fetch "));
+    } else {
+        assert!(!args.contains(" fetch "), "{args}");
+    }
+}

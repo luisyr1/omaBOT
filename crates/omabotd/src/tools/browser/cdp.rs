@@ -40,23 +40,18 @@ impl Cdp {
             .env("XDG_DATA_HOME", profile.join("data"));
         if visible {
             // Solo la ventana humana usa la red normal y recibe el entorno gráfico.
-            for key in [
-                "DISPLAY",
-                "WAYLAND_DISPLAY",
-                "XDG_RUNTIME_DIR",
-                "XAUTHORITY",
-            ] {
-                if let Some(value) = std::env::var_os(key) {
-                    command.env(key, value);
-                }
+            // Se lee ahora: el compositor puede haberlo publicado después de arrancar el daemon.
+            if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+                command.env("XDG_RUNTIME_DIR", runtime);
             }
-            if std::env::var_os("XAUTHORITY").is_none()
-                && let Some(home) = std::env::var_os("HOME")
-            {
+            if let Some(home) = std::env::var_os("HOME") {
                 command.env("XAUTHORITY", Path::new(&home).join(".Xauthority"));
             }
-            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-                command.env("XDG_SESSION_TYPE", "wayland");
+            for (key, value) in crate::service_view::graphical_environment().await {
+                command.env(key, value);
+                if key == "WAYLAND_DISPLAY" {
+                    command.env("XDG_SESSION_TYPE", "wayland");
+                }
             }
         } else {
             // Ni las pestañas no controladas ni los servicios de fondo pueden usar la red.

@@ -135,9 +135,9 @@
     align-items: center;
     gap: 12px;
     padding: 10px 12px;
-    border: 2px solid var(--line);
-    border-radius: 12px;
-    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--r-2);
+    background: var(--bg-dark);
   }
   .what {
     flex: 1;
@@ -171,5 +171,10 @@
   }
   .notice .link {
     padding: 0;
+    border: 0;
+    background: none;
+    color: var(--blue);
+    font-weight: 800;
+    cursor: pointer;
   }
 </style>

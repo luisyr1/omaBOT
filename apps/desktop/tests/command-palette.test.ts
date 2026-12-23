@@ -15,7 +15,11 @@ const entry = `
   import App from '../src/App.svelte';
   import { store } from '../src/lib/store.svelte';
   import { api } from '../src/lib/api';
+  import { setLanguagePreference } from '../src/lib/i18n';
   import '../src/app.css';
+
+  // Los textos que se comprueban son los españoles, sea cual sea el idioma del equipo.
+  setLanguagePreference('es');
 
   export async function check(layout = true) {
     let scrolled;
@@ -127,6 +131,44 @@ const entry = `
     active('Entrega 0');
     await key('Enter');
     expect(!input() && store.view.kind === 'tasks' && store.view.taskId === 't-0', 'Tarea incorrecta');
+
+    // Buscar una palabra no puede parar nada, y parar se pregunta (#1668).
+    const stopped = [];
+    store.cancel = async id => { stopped.push(id); };
+    await key('k', true);
+    api.search = async () => ({
+      hits: [{ kind: 'task', task_id: 'receta', title: 'Receta', snippet: [{ text: 'piñones', hit: true }], created_at_ms: 0 }], took_ms: 1,
+    });
+    await type('piñones');
+    expect(!list().textContent.includes('Parar todo'), 'Letras sueltas encuentran «Parar todo»');
+    await new Promise(resolve => setTimeout(resolve, 200));
+    active('Receta');
+    api.search = async () => ({ hits: [], took_ms: 1 });
+    await type('parar');
+    active('Parar todo');
+    await key('Enter');
+    const ask = () => document.querySelector('.palette [role=alertdialog]');
+    expect(ask()?.textContent.includes('¿Parar todo?') && !stopped.length, 'Paró sin preguntar');
+    expect(document.activeElement.textContent === 'No parar nada', 'El foco no está en lo que no para nada');
+    document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await settle();
+    expect(!ask() && document.activeElement === input() && input().value === 'parar' && !stopped.length, 'Escape no volvió a la búsqueda');
+    await key('Enter');
+    [...ask().querySelectorAll('button')].find(b => b.textContent === 'Parar todo').click();
+    await settle();
+    expect(!input() && !ask() && stopped.length === 1 && stopped[0] === null, 'Confirmar no paró todo una vez');
+    await key('k', true);
+    await type('rutinas');
+    expect(!list().textContent.includes('Parar todo'), 'Buscar las rutinas ofrece pararlas');
+    active('Rutinas');
+    await key('Enter');
+    expect(!input() && store.view.kind === 'routines' && stopped.length === 1, 'No abrió las rutinas');
+    for (const [words, found] of [['nuevo bot', 'Nuevo agente'], ['avisos', 'Te necesita']]) {
+      await key('k', true);
+      await type(words);
+      active(found);
+      await key('Escape');
+    }
   }
 `;
 

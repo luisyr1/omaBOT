@@ -3,12 +3,14 @@
 mod support;
 
 use omabot_proto::{
-    BOT_FILE_AGENTS, BOT_FILE_MEMORY, BotSpec, ChannelSpec, ErrorCode, Reply, Request,
+    Author, BOT_FILE_AGENTS, BOT_FILE_MEMORY, BotSpec, ChannelSpec, ErrorCode, Message, Reply,
+    Request,
     routines::{RoutineRunStatus, RoutineSpec},
     sharing::{ShareDocument, ShareGrant, ShareSource},
 };
 use serde_json::json;
 use support::{Client, FakeForges, TempDir, TestDaemon, save_plugin_with};
+use uuid::Uuid;
 
 async fn export(client: &mut Client, source: ShareSource) -> String {
     let reply = client.request(Request::ExportTemplate { source }).await;
@@ -952,10 +954,12 @@ async fn pack_removal_preview_reports_reasons_without_removing_resources() {
         by_name("preparar-manana").retention,
         Some(omabot_proto::PackRetention::Missing)
     );
+    // El bot se conserva por estar editado: su chat directo se queda con él.
     assert!(
         items
             .iter()
-            .any(|item| item.kind == "channel" && item.retention.is_none())
+            .filter(|item| item.kind == "channel")
+            .all(|item| item.retention == Some(omabot_proto::PackRetention::Shared))
     );
     assert!(
         items
@@ -976,4 +980,193 @@ async fn pack_removal_preview_reports_reasons_without_removing_resources() {
             .iter()
             .any(|bot| bot.id == installed_bots[0])
     );
+}
+
+#[tokio::test]
+async fn confirmed_pack_removal_requires_fresh_preview_and_preserves_deliveries() {
+    let dir = TempDir::new("retirada-confirmada-paquete");
+    let f = FakeForges::default();
+    let d = TestDaemon::start(&dir.0, &f, |_| {});
+    let mut c = Client::connect(&d.cfg).await;
+    let raw = include_str!("../../../apps/desktop/src/lib/packs/morning.json");
+    let (_, import_id, ..) = preview(&mut c, raw).await;
+    let Reply::TemplateImported {
+        channel: Some(channel),
+        ..
+    } = apply_with_origin(&mut c, raw, &import_id, vec![], pack("preparar-manana")).await
+    else {
+        panic!("instalación");
+    };
+
+    let Reply::PackRemovalPreview { preview_id, .. } = c
+        .request(Request::PreviewPackRemoval {
+            pack: "preparar-manana".into(),
+        })
+        .await
+    else {
+        panic!("vista previa");
+    };
+    // Un cambio después de que la persona vio la vista previa invalida la confirmación.
+    let bot = bots(&mut c)
+        .await
+        .into_iter()
+        .find(|bot| bot.name == "Correo y agenda")
+        .unwrap();
+    assert!(matches!(
+        c.request(Request::PutBotFile {
+            bot_id: bot.id,
+            name: BOT_FILE_AGENTS.into(),
+            content: "Editado tras revisar".into()
+        })
+        .await,
+        Reply::BotFile { .. }
+    ));
+    assert!(matches!(
+        c.request(Request::RemovePack {
+            pack: "preparar-manana".into(),
+            preview_id: preview_id.clone()
+        })
+        .await,
+        Reply::Error {
+            code: ErrorCode::Conflict,
+            ..
+        }
+    ));
+    assert!(bots(&mut c).await.iter().any(|entry| entry.id == bot.id));
+
+    // Mensajes en el canal cuentan como entregas: se conserva el historial y el canal.
+    omabot_store::Store::open(&d.cfg.data_dir)
+        .unwrap()
+        .insert_message(&Message {
+            id: Uuid::now_v7(),
+            channel_id: channel,
+            author: Author::Human,
+            text: "Entrega que debe conservarse".into(),
+            client_id: None,
+            recipient_bot_id: None,
+            in_reply_to: None,
+            replies_to: None,
+            created_at_ms: omabot_proto::now_ms(),
+            attachments: vec![],
+        })
+        .unwrap();
+    let Reply::PackRemovalPreview {
+        preview_id, items, ..
+    } = c
+        .request(Request::PreviewPackRemoval {
+            pack: "preparar-manana".into(),
+        })
+        .await
+    else {
+        panic!("vista previa actualizada");
+    };
+    assert!(items.iter().any(|item| item.kind == "channel"
+        && item.retention == Some(omabot_proto::PackRetention::HasDeliveries)));
+    let Reply::PackRemoved { removed, .. } = c
+        .request(Request::RemovePack {
+            pack: "preparar-manana".into(),
+            preview_id: preview_id.clone(),
+        })
+        .await
+    else {
+        panic!("retirada confirmada");
+    };
+    assert!(!removed.iter().any(|item| item.kind == "channel"));
+    assert!(!removed.iter().any(|item| item.name == "Correo y agenda"));
+    let store = omabot_store::Store::open(&d.cfg.data_dir).unwrap();
+    assert_eq!(
+        store
+            .recent_messages(channel, 10)
+            .unwrap()
+            .iter()
+            .filter(|message| message.text == "Entrega que debe conservarse")
+            .count(),
+        1
+    );
+    let log = store.pack_removals("preparar-manana").unwrap();
+    assert_eq!(log.len(), removed.len());
+    assert!(log.iter().all(|(_, _, id)| id == &preview_id));
+    assert!(log.iter().all(|(kind, reference, _)| {
+        removed
+            .iter()
+            .any(|item| &item.kind == kind && &item.reference == reference)
+    }));
+}
+
+#[tokio::test]
+async fn confirmed_removal_retires_an_intact_pack_completely() {
+    let dir = TempDir::new("retirada-paquete-intacto");
+    let f = FakeForges::default();
+    let d = TestDaemon::start(&dir.0, &f, |_| {});
+    let mut c = Client::connect(&d.cfg).await;
+    let raw = include_str!("../../../apps/desktop/src/lib/packs/morning.json");
+    let (_, import_id, ..) = preview(&mut c, raw).await;
+    let Reply::TemplateImported {
+        bots: installed_bots,
+        channel: Some(channel),
+        ..
+    } = apply_with_origin(&mut c, raw, &import_id, vec![], pack("preparar-manana")).await
+    else {
+        panic!("instalación");
+    };
+
+    let Reply::PackRemovalPreview {
+        preview_id, items, ..
+    } = c
+        .request(Request::PreviewPackRemoval {
+            pack: "preparar-manana".into(),
+        })
+        .await
+    else {
+        panic!("vista previa");
+    };
+    assert!(
+        !items.is_empty(),
+        "el paquete instaló elementos con propiedad registrada"
+    );
+    assert!(
+        items.iter().all(|item| item.retention.is_none()),
+        "los mensajes de sistema no cuentan como entregas"
+    );
+
+    let Reply::PackRemoved {
+        removed, failed, ..
+    } = c
+        .request(Request::RemovePack {
+            pack: "preparar-manana".into(),
+            preview_id: preview_id.clone(),
+        })
+        .await
+    else {
+        panic!("retirada confirmada");
+    };
+    assert!(failed.is_empty(), "fallos: {failed:?}");
+    assert_eq!(
+        removed.len(),
+        items.len(),
+        "se retiró cada recurso ofrecido"
+    );
+    let active_bots = bots(&mut c).await;
+    assert!(
+        installed_bots
+            .iter()
+            .all(|id| active_bots.iter().all(|bot| bot.id != *id))
+    );
+    let store = omabot_store::Store::open(&d.cfg.data_dir).unwrap();
+    assert!(
+        store
+            .find_channel(&channel.to_string())
+            .unwrap()
+            .unwrap()
+            .archived
+    );
+    assert!(!d.cfg.data_dir.join("skills/preparar-manana").exists());
+    let audit = store.pack_removals("preparar-manana").unwrap();
+    assert_eq!(audit.len(), removed.len());
+    assert!(audit.iter().all(|(_, _, id)| id == &preview_id));
+    assert!(removed.iter().all(|item| {
+        audit
+            .iter()
+            .any(|(kind, reference, _)| kind == &item.kind && reference == &item.reference)
+    }));
 }

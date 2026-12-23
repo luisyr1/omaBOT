@@ -35,7 +35,8 @@ omabot say "Resume las notas de hoy en tres puntos"
 `say` sends the text to the main bot and shows its reply as it arrives. The
 default channel is used unless you pass `-c CANAL`. If the bot is busy, `--modo`
 chooses what happens: `cola` (the default, wait for your turn), `dirigir` or
-`interrumpir`. Send `para` as the whole message to stop a busy bot.
+`interrumpir`. Send `para` as the whole message to stop a busy bot. With
+`--sin-esperar` (or `--no-wait`), `say` exits as soon as the message is accepted.
 
 To send text that starts with `-`, put it after `--`:
 

@@ -577,7 +577,7 @@ impl Hub {
             tidy::diff_text(&draft.changes)
         ));
         let suggestion = Suggestion {
-            id: Uuid::now_v7(),
+            id: omabot_store::new_id(),
             bot_id: bot.id,
             kind: SuggestionKind::Memory,
             resume_task: false,

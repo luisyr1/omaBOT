@@ -27,6 +27,8 @@ export interface PaletteItem {
   shortcut?: string;
   /** Sube en la lista (p. ej. bots con mensajes sin leer). */
   boost?: number;
+  /** Para cosas en marcha: antes de hacerlo se pregunta. */
+  confirm?: { title: string; detail: string; accept: string };
   run: () => void;
 }
 
@@ -70,18 +72,29 @@ export function fuzzyScore(query: string, text: string): number | null {
   return Math.min(score, 500) - Math.min(t.length, 99) / 10;
 }
 
-/** Puntuación de un elemento: la mejor entre su etiqueta, su pista y sus palabras clave. */
+/** Lo que solo casa por letras sueltas en orden queda por debajo (ver `fuzzyScore`). */
+const LITERAL_SCORE = 600;
+
+/**
+ * Puntuación de un elemento: la mejor entre su etiqueta, su pista y sus palabras clave. En lo que
+ * no es la etiqueta no valen las letras sueltas: «piñones» casaba con las palabras de «Parar todo».
+ */
 export function itemScore(query: string, item: PaletteItem): number | null {
   const label = fuzzyScore(query, item.label);
   const others = [item.keywords, item.hint]
     .filter((s): s is string => !!s)
     .map((s) => fuzzyScore(query, s))
-    .filter((s): s is number => s !== null)
+    .filter((s): s is number => s !== null && s >= LITERAL_SCORE)
     // Lo que no es la etiqueta cuenta menos.
     .map((s) => s / 2);
   const all = [label, ...others].filter((s): s is number => s !== null);
   if (!all.length) return null;
   return Math.max(...all) + (item.boost ?? 0);
+}
+
+/** ¿El elemento contiene la consulta tal cual, no solo sus letras sueltas? */
+export function matchesLiterally(query: string, item: PaletteItem): boolean {
+  return [item.label, item.keywords, item.hint].some((s) => (s ? (fuzzyScore(query, s) ?? 0) >= LITERAL_SCORE : false));
 }
 
 /**

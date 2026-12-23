@@ -252,6 +252,7 @@ mod tests {
             client_id: None,
             recipient_bot_id: None,
             in_reply_to: None,
+            replies_to: None,
             created_at_ms: 1,
             attachments: vec![],
         };

@@ -177,6 +177,7 @@ test('DocumentDraft: edición, ancla, envío único y eco fake con teclado en we
     await waitUntil(() => execute('return document.querySelector(".hunks > li:first-child")?.textContent.includes("Aceptado")'));
     assert.equal(await execute('return document.querySelector("#document-draft-text").value'),
       payload.edited_text.replace('Intro alfa beta', 'Inicio alfa beta'), 'aceptar el primer cambio actualiza solo ese tramo del borrador');
+    await new Promise((resolve) => setTimeout(resolve, 600)); // Entre dos decisiones hace falta medio segundo.
     await execute('document.querySelector(".hunks > li:last-child button:last-child").click()');
     await waitUntil(() => execute('return document.querySelector(".hunks > li:last-child")?.textContent.includes("Rechazado")'));
     const finalDraft = payload.edited_text.replace('Intro alfa beta', 'Inicio alfa beta');

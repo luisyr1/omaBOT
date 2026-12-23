@@ -5,20 +5,25 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct SourceRows {
     pub source: String,
     pub rows: Vec<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct SearchKey {
-    pub query: String,
-    pub page: String,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub page: Option<String>,
     pub device: Option<String>,
     pub country: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct PeriodMetrics {
     pub clicks: Option<u64>,
     pub impressions: Option<u64>,
@@ -28,6 +33,7 @@ pub struct PeriodMetrics {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct SearchComparison {
     pub key: SearchKey,
     pub previous: PeriodMetrics,
@@ -36,9 +42,12 @@ pub struct SearchComparison {
     pub ctr_change_points: MetricValue,
     pub clicks_change_relative: MetricValue,
     pub small_sample: bool,
+    pub high_volume_low_ctr: bool,
+    pub clicks_decline: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct QueryCompetition {
     pub query: String,
     pub device: Option<String>,
@@ -47,9 +56,13 @@ pub struct QueryCompetition {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct SearchReport {
     pub comparisons: Vec<SearchComparison>,
+    pub total_comparisons: usize,
     pub possible_internal_competition: Vec<QueryCompetition>,
+    #[serde(default)]
+    pub competition_available: bool,
 }
 
 /// Caída mínima para señalarla: por debajo, una bajada es ruido normal entre periodos.
@@ -64,7 +77,11 @@ pub struct SearchEvaluation {
     pub unevaluated_segments: Vec<SearchSegment>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub const MAX_SEARCH_REPORT_COMPARISONS: usize = 500;
+pub const MAX_SEARCH_REPORT_BYTES: usize = 512 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct SearchSegment {
     pub device: Option<String>,
     pub country: Option<String>,
@@ -72,7 +89,7 @@ pub struct SearchSegment {
 
 /// Evalúa CTR frente a la mediana de su segmento y caídas de clics comparables.
 /// Una caída cuenta si pierde al menos [`DECLINE_MIN_CLICKS`] clics y una proporción de
-/// [`DECLINE_MIN_RELATIVE`]. Se omite en muestras pequeñas y si falta un periodo.
+/// [`DECLINE_MIN_RELATIVE`]. Se omite en muestras pequeñas o si falta un periodo.
 pub fn evaluate(report: &SearchReport, volume: u64) -> SearchEvaluation {
     let mut segments: BTreeMap<(Option<String>, Option<String>), Vec<f64>> = BTreeMap::new();
     if volume > 0 {
@@ -141,6 +158,24 @@ pub fn evaluate(report: &SearchReport, volume: u64) -> SearchEvaluation {
     }
 }
 
+/// Prioriza las comparaciones señaladas y limita la respuesta del daemon.
+pub fn prioritize_and_limit(report: &mut SearchReport) {
+    report.comparisons.sort_by(|a, b| {
+        let a_priority = a.high_volume_low_ctr || a.clicks_decline;
+        let b_priority = b.high_volume_low_ctr || b.clicks_decline;
+        b_priority.cmp(&a_priority).then_with(|| {
+            let change = |row: &SearchComparison| {
+                row.previous
+                    .clicks
+                    .unwrap_or(0)
+                    .abs_diff(row.current.clicks.unwrap_or(0))
+            };
+            change(b).cmp(&change(a))
+        })
+    });
+    report.comparisons.truncate(MAX_SEARCH_REPORT_COMPARISONS);
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CsvReportError(pub String);
 
@@ -157,17 +192,40 @@ struct Totals {
 }
 
 type Columns = BTreeMap<&'static str, usize>;
-type Dimensions = (bool, bool);
+type Dimensions = (bool, bool, bool, bool);
 type ParsedPeriod = (BTreeMap<SearchKey, Totals>, Dimensions);
-const FIELDS: [(&str, &[&str]); 6] = [
-    ("query", &["consulta", "consultas", "query", "queries"]),
-    ("page", &["pagina", "paginas", "page", "pages"]),
+const FIELDS: [(&str, &[&str]); 7] = [
+    (
+        "query",
+        &[
+            "consulta",
+            "consultas",
+            "consulta principal",
+            "consultas principales",
+            "top queries",
+            "query",
+            "queries",
+        ],
+    ),
+    (
+        "page",
+        &[
+            "pagina",
+            "paginas",
+            "pagina principal",
+            "paginas principales",
+            "top pages",
+            "page",
+            "pages",
+        ],
+    ),
     ("clicks", &["clics", "clicks"]),
     ("impressions", &["impresiones", "impressions"]),
+    ("ctr", &["ctr", "% de clics", "porcentaje de clics"]),
     ("device", &["dispositivo", "device"]),
     ("country", &["pais", "country"]),
 ];
-const REQUIRED: [&str; 4] = ["query", "page", "clicks", "impressions"];
+const REQUIRED: [&str; 2] = ["clicks", "impressions"];
 
 /// Compara CSV anterior y actual. El umbral solo marca filas, nunca las excluye.
 pub fn compare_csv(
@@ -175,10 +233,21 @@ pub fn compare_csv(
     previous_csv: &str,
     current_source: &str,
     current_csv: &str,
-    impressions_threshold: u64,
+    small_sample_threshold: u64,
 ) -> Result<SearchReport, CsvReportError> {
-    let (previous, previous_dimensions) = parse_period(previous_csv)?;
-    let (current, current_dimensions) = parse_period(current_csv)?;
+    let previous_label = file_label("anterior", previous_source);
+    let current_label = file_label("actual", current_source);
+    let (previous, previous_dimensions) = parse_period(previous_csv, &previous_label)?;
+    let (current, current_dimensions) = parse_period(current_csv, &current_label)?;
+    let (before, now) = (
+        describe_dimensions(previous_dimensions),
+        describe_dimensions(current_dimensions),
+    );
+    if before != now {
+        return Err(CsvReportError(format!(
+            "Los dos archivos deben traer lo mismo: el archivo {previous_label} trae {before} y el archivo {current_label} trae {now}"
+        )));
+    }
     if previous_dimensions != current_dimensions {
         return Err(CsvReportError(
             "Los dos archivos deben traer las mismas columnas de dispositivo y país".into(),
@@ -187,7 +256,7 @@ pub fn compare_csv(
     let mut keys = BTreeSet::new();
     keys.extend(previous.keys().cloned());
     keys.extend(current.keys().cloned());
-    let comparisons = keys
+    let comparisons: Vec<SearchComparison> = keys
         .into_iter()
         .map(|key| {
             let before = previous.get(&key);
@@ -206,7 +275,9 @@ pub fn compare_csv(
                 small_sample: [before, after]
                     .into_iter()
                     .flatten()
-                    .any(|t| t.impressions_seen && t.impressions < impressions_threshold),
+                    .any(|t| t.impressions_seen && t.impressions < small_sample_threshold),
+                high_volume_low_ctr: false,
+                clicks_decline: false,
                 previous: previous_metrics,
                 current: current_metrics,
             }
@@ -222,9 +293,13 @@ pub fn compare_csv(
             continue;
         }
         pages
-            .entry((key.query.clone(), key.device.clone(), key.country.clone()))
+            .entry((
+                key.query.clone().unwrap_or_default(),
+                key.device.clone(),
+                key.country.clone(),
+            ))
             .or_default()
-            .insert(key.page.clone());
+            .insert(key.page.clone().unwrap_or_default());
     }
     let possible_internal_competition = pages
         .into_iter()
@@ -236,9 +311,12 @@ pub fn compare_csv(
             pages: pages.into_iter().collect(),
         })
         .collect();
+    let total_comparisons = comparisons.len();
     Ok(SearchReport {
         comparisons,
+        total_comparisons,
         possible_internal_competition,
+        competition_available: current_dimensions.0 && current_dimensions.1,
     })
 }
 
@@ -282,15 +360,38 @@ fn relative_change(current: Option<u64>, previous: Option<u64>) -> MetricValue {
     }
 }
 
-fn parse_period(csv: &str) -> Result<ParsedPeriod, CsvReportError> {
+/// Cómo se nombra un archivo en los errores. El periodo va siempre: Search Console llama igual a
+/// las descargas de los dos.
+fn file_label(period: &str, source: &str) -> String {
+    if source.is_empty() || source == period {
+        period.to_owned()
+    } else {
+        format!("{period} «{source}»")
+    }
+}
+
+fn describe_dimensions(d: Dimensions) -> &'static str {
+    match (d.0, d.1) {
+        (true, false) => "búsquedas",
+        (false, true) => "páginas",
+        (true, true) => "búsquedas y páginas",
+        _ => "ninguna dimensión",
+    }
+}
+
+fn parse_period(csv: &str, source: &str) -> Result<ParsedPeriod, CsvReportError> {
     let csv = csv.strip_prefix('\u{feff}').unwrap_or(csv);
     let delimiter = detect_delimiter(csv);
-    let rows = parse_csv(csv, delimiter)?;
+    let rows = parse_csv(csv, delimiter)
+        .map_err(|error| CsvReportError(format!("Archivo {source}: {}", error.0)))?;
     let Some(header) = rows.first() else {
-        return Err(CsvReportError("CSV vacío".into()));
+        return Err(CsvReportError(format!("Archivo {source}: CSV vacío")));
     };
-    let columns = recognize(header)?;
+    let columns = recognize(header)
+        .map_err(|error| CsvReportError(format!("Archivo {source}: {}", error.0)))?;
     let dimensions = (
+        columns.contains_key("query"),
+        columns.contains_key("page"),
         columns.contains_key("device"),
         columns.contains_key("country"),
     );
@@ -302,7 +403,7 @@ fn parse_period(csv: &str) -> Result<ParsedPeriod, CsvReportError> {
         let line = offset + 1;
         if row.len() != header.len() {
             return Err(CsvReportError(format!(
-                "Fila {line}: número de columnas incorrecto"
+                "Archivo {source}, fila {line}: número de columnas incorrecto"
             )));
         }
         let value = |field: &str| {
@@ -312,16 +413,20 @@ fn parse_period(csv: &str) -> Result<ParsedPeriod, CsvReportError> {
                 .map(|s| s.trim())
                 .unwrap_or("")
         };
-        let query = value("query");
-        let page = value("page");
-        if query.is_empty() || page.is_empty() {
-            return Err(CsvReportError(format!(
-                "Fila {line}: consulta y página no pueden estar vacías"
-            )));
+        for (field, name) in [("query", "consulta"), ("page", "página")] {
+            if columns.contains_key(field) && value(field).is_empty() {
+                return Err(CsvReportError(format!(
+                    "Archivo {source}, fila {line}: la {name} no puede estar vacía"
+                )));
+            }
         }
         let key = SearchKey {
-            query: query.into(),
-            page: page.into(),
+            query: columns
+                .contains_key("query")
+                .then(|| value("query").to_string()),
+            page: columns
+                .contains_key("page")
+                .then(|| value("page").to_string()),
             device: columns
                 .contains_key("device")
                 .then(|| value("device").to_string()),
@@ -342,25 +447,31 @@ fn parse_period(csv: &str) -> Result<ParsedPeriod, CsvReportError> {
             .get("impressions")
             .and_then(|index| header.get(*index))
             .ok_or_else(|| CsvReportError("Falta la columna impresiones".into()))?;
-        let clicks = optional_integer(value("clicks"), line, clicks_column)?;
-        let impressions = optional_integer(value("impressions"), line, impressions_column)?;
+        let clicks = optional_integer(value("clicks"), source, line, clicks_column)?;
+        let impressions = optional_integer(value("impressions"), source, line, impressions_column)?;
+        if let Some(column) = columns.get("ctr") {
+            optional_decimal(value("ctr"), source, line, &header[*column])?;
+        }
         if matches!((clicks, impressions), (Some(c), Some(i)) if c > i) {
             return Err(CsvReportError(format!(
-                "Fila {line}: los clics superan las impresiones"
+                "Archivo {source}, fila {line}: los clics superan las impresiones"
             )));
         }
         totals.clicks_missing |= clicks.is_none();
         totals.impressions_missing |= impressions.is_none();
         if let Some(n) = clicks {
-            totals.clicks = totals
-                .clicks
-                .checked_add(n)
-                .ok_or_else(|| CsvReportError(format!("Fila {line}: desbordamiento en clics")))?;
+            totals.clicks = totals.clicks.checked_add(n).ok_or_else(|| {
+                CsvReportError(format!(
+                    "Archivo {source}, fila {line}: desbordamiento en clics"
+                ))
+            })?;
             totals.clicks_seen = true;
         }
         if let Some(n) = impressions {
             totals.impressions = totals.impressions.checked_add(n).ok_or_else(|| {
-                CsvReportError(format!("Fila {line}: desbordamiento en impresiones"))
+                CsvReportError(format!(
+                    "Archivo {source}, fila {line}: desbordamiento en impresiones"
+                ))
             })?;
             totals.impressions_seen = true;
         }
@@ -368,13 +479,63 @@ fn parse_period(csv: &str) -> Result<ParsedPeriod, CsvReportError> {
     Ok((totals, dimensions))
 }
 
-fn optional_integer(value: &str, row: usize, column: &str) -> Result<Option<u64>, CsvReportError> {
+fn optional_integer(
+    value: &str,
+    source: &str,
+    row: usize,
+    column: &str,
+) -> Result<Option<u64>, CsvReportError> {
     if value.is_empty() {
         return Ok(None);
     }
-    value.parse::<u64>().map(Some).map_err(|_| {
+    ungrouped(value)
+        .and_then(|digits| digits.parse::<u64>().ok())
+        .map(Some)
+        .ok_or_else(|| {
+            CsvReportError(format!(
+                "Archivo {source}, fila {row}: «{column}» no es entero no negativo válido"
+            ))
+        })
+}
+
+/// Cifra sin separadores de miles. Solo se quitan si agrupan de tres en tres con un único signo:
+/// «1.234» es mil doscientos treinta y cuatro, pero «12,5» no es ciento veinticinco.
+fn ungrouped(value: &str) -> Option<String> {
+    let Some(separator) = value.chars().find(|c| !c.is_ascii_digit()) else {
+        return Some(value.to_owned());
+    };
+    if !matches!(separator, '.' | ',' | ' ' | '\u{a0}' | '\u{202f}') {
+        return None;
+    }
+    let mut groups = value.split(separator);
+    let first = groups.next()?;
+    let digits = |group: &str| group.bytes().all(|b| b.is_ascii_digit());
+    let mut plain = first.to_owned();
+    if !(1..=3).contains(&first.len()) || !digits(first) {
+        return None;
+    }
+    for group in groups {
+        if group.len() != 3 || !digits(group) {
+            return None;
+        }
+        plain.push_str(group);
+    }
+    Some(plain)
+}
+
+fn optional_decimal(
+    value: &str,
+    source: &str,
+    row: usize,
+    column: &str,
+) -> Result<Option<f64>, CsvReportError> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let normalized = value.trim_end_matches('%').trim().replace(',', ".");
+    normalized.parse::<f64>().map(Some).map_err(|_| {
         CsvReportError(format!(
-            "Fila {row}: «{column}» no es entero no negativo válido"
+            "Archivo {source}, fila {row}: «{column}» no es un porcentaje válido"
         ))
     })
 }
@@ -399,12 +560,10 @@ fn recognize(header: &[String]) -> Result<Columns, CsvReportError> {
         .filter(|key| !columns.contains_key(**key))
         .copied()
         .collect();
-    if !missing.is_empty() {
+    if !missing.is_empty() || (!columns.contains_key("query") && !columns.contains_key("page")) {
         let names = missing
             .iter()
             .map(|field| match *field {
-                "query" => "consulta",
-                "page" => "página",
                 "clicks" => "clics",
                 "impressions" => "impresiones",
                 _ => *field,
@@ -412,7 +571,11 @@ fn recognize(header: &[String]) -> Result<Columns, CsvReportError> {
             .collect::<Vec<_>>();
         return Err(CsvReportError(format!(
             "Faltan columnas obligatorias: {}",
-            names.join(", ")
+            if names.is_empty() {
+                "consulta o página".into()
+            } else {
+                names.join(", ")
+            }
         )));
     }
     Ok(columns)
@@ -492,7 +655,7 @@ mod tests {
         let a = report
             .comparisons
             .iter()
-            .find(|r| r.key.page.ends_with("/a"))
+            .find(|r| r.key.page.as_deref().is_some_and(|p| p.ends_with("/a")))
             .unwrap();
         assert_eq!(a.previous.ctr, MetricValue::Value(0.04));
         assert_eq!(a.current.ctr, MetricValue::Value(0.02));
@@ -504,7 +667,7 @@ mod tests {
         let only_current = report
             .comparisons
             .iter()
-            .find(|r| r.key.page.ends_with("/b"))
+            .find(|r| r.key.page.as_deref().is_some_and(|p| p.ends_with("/b")))
             .unwrap();
         assert_eq!(only_current.previous.ctr, MetricValue::Missing);
         assert_eq!(only_current.clicks_change_relative, MetricValue::Missing);
@@ -525,6 +688,94 @@ mod tests {
     }
 
     #[test]
+    fn acepta_exportaciones_de_busquedas_paginas_y_ambas_dimensiones() {
+        for (header, expected_query, expected_page) in [
+            (
+                "Top queries;Clicks;Impressions;CTR\nq;\"1.234\";2.000;\"1,5 %\"\n",
+                true,
+                false,
+            ),
+            (
+                "Top pages;Clicks;Impressions;CTR\nhttps://example.test/a;10;100;10 %\n",
+                false,
+                true,
+            ),
+            (
+                "Query;Page;Clicks;Impressions\nq;https://example.test/a;10;100\n",
+                true,
+                true,
+            ),
+        ] {
+            let report = compare_csv("antes", header, "ahora", header, 0).unwrap();
+            let key = &report.comparisons[0].key;
+            assert_eq!(key.query.is_some(), expected_query);
+            assert_eq!(key.page.is_some(), expected_page);
+            assert_eq!(
+                report.comparisons[0].previous.clicks,
+                Some(if header.contains("1.234") || header.contains("2.000") {
+                    1234
+                } else {
+                    10
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn lee_la_descarga_en_espanol_y_no_confunde_decimales_con_miles() {
+        let csv = |clicks: &str| {
+            format!(
+                "Consultas principales,Clics,Impresiones,CTR,Posición\nzapatos,{clicks},\"12.345\",\"0,5 %\",\"3,2\"\n"
+            )
+        };
+        let report = compare_csv("Consultas.csv", &csv("50"), "Consultas.csv", &csv("40"), 0);
+        let report = report.unwrap();
+        assert_eq!(report.comparisons[0].current.impressions, Some(12_345));
+        assert!(!report.competition_available);
+
+        for bad in ["\"12,5\"", "1.2345", "\"1.234,56\"", "-3", "1..234", ".123"] {
+            let error = compare_csv("Consultas.csv", &csv("50"), "Consultas.csv", &csv(bad), 0)
+                .unwrap_err();
+            assert!(
+                error
+                    .0
+                    .starts_with("Archivo actual «Consultas.csv», fila 2"),
+                "{bad}: {}",
+                error.0
+            );
+        }
+        let empty = "Páginas principales,Clics,Impresiones\n,1,10\n";
+        let error = compare_csv("anterior", empty, "actual", empty, 0).unwrap_err();
+        assert!(
+            error.0.starts_with("Archivo anterior, fila 2"),
+            "{}",
+            error.0
+        );
+    }
+
+    #[test]
+    fn rechaza_periodos_con_dimensiones_distintas_e_identifica_archivos() {
+        let error = compare_csv(
+            "busquedas.csv",
+            "Query;Clicks;Impressions\nq;1;10\n",
+            "paginas.csv",
+            "Page;Clicks;Impressions\nhttps://example.test;1;10\n",
+            0,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .0
+                .contains("archivo anterior «busquedas.csv» trae búsquedas")
+        );
+        assert!(
+            error
+                .0
+                .contains("archivo actual «paginas.csv» trae páginas")
+        );
+    }
+
+    #[test]
     fn acepta_bom_separador_punto_y_coma_comillas_acentos_y_detecta_filas_erroneas() {
         let before = "\u{feff}Consulta;Página;Clics;Impresiones\r\n\"café; molido\";https://example.com/a;1;10\r\n";
         let after =
@@ -539,7 +790,7 @@ mod tests {
             0,
         )
         .unwrap_err();
-        assert!(error.0.contains("Fila 2"));
+        assert!(error.0.contains("Archivo anterior «p.csv», fila 2"));
     }
 
     #[test]
@@ -588,7 +839,10 @@ mod tests {
         assert!(compare_csv("p", previous, "a", current, 0).is_ok());
         let impossible = "consultas,páginas,clics,impresiones\nq,https://example.com/a,3,2\n";
         let error = compare_csv("p", impossible, "a", current, 0).unwrap_err();
-        assert!(error.0.contains("Fila 2") && error.0.contains("clics superan las impresiones"));
+        assert!(
+            error.0.contains("Archivo anterior «p», fila 2")
+                && error.0.contains("clics superan las impresiones")
+        );
     }
 
     #[test]
@@ -636,7 +890,7 @@ mod tests {
         let index = report
             .comparisons
             .iter()
-            .position(|row| row.key.page.ends_with("/a"))
+            .position(|row| row.key.page.as_deref().is_some_and(|p| p.ends_with("/a")))
             .unwrap();
         assert_eq!(
             report.comparisons[index].clicks_change_relative,
@@ -646,7 +900,7 @@ mod tests {
         let small = report
             .comparisons
             .iter()
-            .position(|row| row.key.page.ends_with("/d"))
+            .position(|row| row.key.page.as_deref().is_some_and(|p| p.ends_with("/d")))
             .unwrap();
         assert!(!evaluation.clicks_decline[small]);
 
@@ -665,11 +919,50 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                evaluate(&report, 100).clicks_decline,
-                [expected],
+                evaluate(&report, 100).clicks_decline[0],
+                expected,
                 "{before} a {after}"
             );
         }
         assert!(!evaluation.high_volume_low_ctr[small]);
+    }
+
+    #[test]
+    fn umbral_pequeno_y_volumen_alto_son_independientes() {
+        for threshold in [100, 1000] {
+            let report = compare_csv(
+                "p",
+                "query,page,clicks,impressions\nconsulta,https://example.com/a,20,500\n",
+                "a",
+                "query,page,clicks,impressions\nconsulta,https://example.com/a,10,500\n",
+                threshold,
+            )
+            .unwrap();
+            let evaluation = evaluate(&report, 1000);
+            assert_eq!(evaluation.clicks_decline[0], threshold == 100);
+            assert!(!evaluation.high_volume_low_ctr[0]);
+            assert_eq!(report.comparisons[0].small_sample, threshold == 1000);
+            assert_eq!(report.comparisons[0].key.query.as_deref(), Some("consulta"));
+        }
+    }
+
+    #[test]
+    fn evaluate_no_reordena_ni_recorta_las_filas_de_la_cli() {
+        let mut csv = String::from("query,page,clicks,impressions\n");
+        for index in 0..600 {
+            csv.push_str(&format!("q{index:03},https://example.com/{index},10,500\n"));
+        }
+        let report = compare_csv("p", &csv, "a", &csv, 100).unwrap();
+        let _evaluation = evaluate(&report, 1000);
+        assert_eq!(report.total_comparisons, 600);
+        assert_eq!(report.comparisons.len(), 600);
+        assert_eq!(
+            report.comparisons.first().unwrap().key.query.as_deref(),
+            Some("q000")
+        );
+        assert_eq!(
+            report.comparisons.last().unwrap().key.query.as_deref(),
+            Some("q599")
+        );
     }
 }

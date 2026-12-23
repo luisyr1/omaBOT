@@ -94,21 +94,22 @@ pub async fn upload_attachment(
     Ok(attachment)
 }
 
-/// Bytes de un adjunto (para miniaturas). Los mayores de [`MAX_PREVIEW`] no se leen.
-#[tauri::command]
-pub async fn attachment_bytes(
-    bridge: BridgeState<'_>,
+/// Lee entero un adjunto que guarda omabotd, por su identificador. Los mayores de `limit` no se
+/// leen: se devuelve `too_big`, con el nombre delante.
+pub async fn read_attachment<R: Future<Output = Result<Reply, String>>>(
+    request: impl Fn(Request) -> R,
     id: AttachmentId,
-) -> Result<Response, String> {
+    limit: u64,
+    too_big: &str,
+) -> Result<(String, Vec<u8>), String> {
     let mut out = Vec::new();
     loop {
-        let reply = bridge
-            .request(Request::GetAttachment {
-                id,
-                offset: out.len() as u64,
-                length: None,
-            })
-            .await?;
+        let reply = request(Request::GetAttachment {
+            id,
+            offset: out.len() as u64,
+            length: None,
+        })
+        .await?;
         let Reply::AttachmentData {
             attachment,
             data,
@@ -118,21 +119,39 @@ pub async fn attachment_bytes(
         else {
             return Err(unexpected(reply));
         };
-        if attachment.size > MAX_PREVIEW {
-            return Err(format!(
-                "{} es demasiado grande para la vista previa",
-                attachment.name
-            ));
+        if attachment.size > limit {
+            return Err(format!("{} {too_big}", attachment.name));
         }
-        out.extend(
-            base64::engine::general_purpose::STANDARD
-                .decode(data)
-                .map_err(|e| format!("base64 de omabotd: {e}"))?,
-        );
+        let chunk = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|e| format!("base64 de omabotd: {e}"))?;
+        if chunk.is_empty() && !eof {
+            return Err("el adjunto llegó incompleto".into());
+        }
+        out.extend(chunk);
+        if out.len() as u64 > limit {
+            return Err(format!("{} {too_big}", attachment.name));
+        }
         if eof {
-            return Ok(Response::new(out));
+            return Ok((attachment.name, out));
         }
     }
+}
+
+/// Bytes de un adjunto (para miniaturas). Los mayores de [`MAX_PREVIEW`] no se leen.
+#[tauri::command]
+pub async fn attachment_bytes(
+    bridge: BridgeState<'_>,
+    id: AttachmentId,
+) -> Result<Response, String> {
+    let (_, bytes) = read_attachment(
+        |req| bridge.request(req),
+        id,
+        MAX_PREVIEW,
+        "es demasiado grande para la vista previa",
+    )
+    .await?;
+    Ok(Response::new(bytes))
 }
 
 /// Plan B del pegado en Wayland: si el portapapeles tiene una imagen (una captura de grim o
@@ -173,6 +192,47 @@ pub async fn paste_clipboard_image(bridge: BridgeState<'_>) -> Result<Option<Att
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// omabotd de mentira: entrega `bytes` en trozos de 4.
+    fn serve(bytes: &'static [u8], req: Request) -> Result<Reply, String> {
+        let Request::GetAttachment { id, offset, .. } = req else {
+            return Err("petición inesperada".into());
+        };
+        let at = offset as usize;
+        let end = (at + 4).min(bytes.len());
+        Ok(Reply::AttachmentData {
+            attachment: Attachment {
+                id,
+                name: "contrato.pdf".into(),
+                mime: "application/pdf".into(),
+                size: bytes.len() as u64,
+                sha256: None,
+                kind: omabot_proto::AttachmentKind::File,
+            },
+            offset,
+            data: base64::engine::general_purpose::STANDARD.encode(&bytes[at..end]),
+            eof: end == bytes.len(),
+        })
+    }
+
+    #[test]
+    fn reads_a_saved_attachment_whole_and_respects_the_limit() {
+        let read = |limit| {
+            tauri::async_runtime::block_on(read_attachment(
+                |req| async move { serve(b"%PDF-inventado", req) },
+                AttachmentId::nil(),
+                limit,
+                "es muy grande",
+            ))
+        };
+        assert_eq!(
+            read(14).unwrap(),
+            ("contrato.pdf".into(), b"%PDF-inventado".to_vec())
+        );
+        assert_eq!(read(13).unwrap_err(), "contrato.pdf es muy grande");
+    }
+
     #[test]
     fn percent_decoding() {
         assert_eq!(

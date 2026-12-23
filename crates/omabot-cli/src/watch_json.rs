@@ -4,8 +4,8 @@ use std::io::{self, BufRead, Write};
 use std::os::fd::AsRawFd;
 
 use omabot_proto::{
-    AttentionItem, AttentionKind, Author, BotId, BotState, ErrorCode, Event, Reply, Request,
-    ServerMessage,
+    AttentionItem, AttentionKind, Author, BotId, BotState, ErrorCode, Event, MascotLook, Reply,
+    Request, ServerMessage,
 };
 use serde::Serialize;
 
@@ -60,6 +60,7 @@ struct Snapshot {
     questions: Pending,
     approvals: Pending,
     front_bot_id: Option<BotId>,
+    front_mascot: Option<MascotLook>,
     last_message: Option<String>,
 }
 
@@ -81,7 +82,9 @@ impl Snapshot {
         let Reply::Bots { bots } = request(conn, Request::ListBots)? else {
             return Err("respuesta inesperada a list_bots".into());
         };
-        let front_bot_id = bots.iter().find(|bot| bot.is_front).map(|bot| bot.id);
+        let front = bots.iter().find(|bot| bot.is_front);
+        let front_bot_id = front.map(|bot| bot.id);
+        let front_mascot = front.and_then(|bot| bot.mascot.clone());
         let Reply::BotStates { states } = request(conn, Request::BotStates)? else {
             return Err("respuesta inesperada a bot_states".into());
         };
@@ -112,6 +115,7 @@ impl Snapshot {
             questions: Pending::new(&items, AttentionKind::Question, "Pregunta pendiente"),
             approvals: Pending::new(&items, AttentionKind::Approval, "Aprobación pendiente"),
             front_bot_id,
+            front_mascot,
             last_message,
         })
     }
@@ -408,6 +412,7 @@ mod tests {
             questions: Pending::new(&items, AttentionKind::Question, "Pregunta pendiente"),
             approvals: Pending::new(&items, AttentionKind::Approval, "Aprobación pendiente"),
             front_bot_id: Some(id),
+            front_mascot: Some(MascotLook::new("nube", "solido", "#7aa2f7")),
             last_message: Some("Hola\nmundo".into()),
         };
         let mut out = Vec::new();
@@ -416,7 +421,7 @@ mod tests {
         assert_eq!(
             String::from_utf8(out).unwrap(),
             concat!(
-                r#"{"version":1,"connected":true,"state":{"bots":[{"id":"00000000-0000-0000-0000-000000000001","name":"Coordi","state":"waiting_approval"}],"questions":{"count":1,"items":[{"id":"2","bot_id":"00000000-0000-0000-0000-000000000001","title":"Pregunta pendiente"}]},"approvals":{"count":1,"items":[{"id":"3","bot_id":"00000000-0000-0000-0000-000000000001","title":"Aprobación pendiente"}]},"front_bot_id":"00000000-0000-0000-0000-000000000001","last_message":"Hola\nmundo"}}"#,
+                r##"{"version":1,"connected":true,"state":{"bots":[{"id":"00000000-0000-0000-0000-000000000001","name":"Coordi","state":"waiting_approval"}],"questions":{"count":1,"items":[{"id":"2","bot_id":"00000000-0000-0000-0000-000000000001","title":"Pregunta pendiente"}]},"approvals":{"count":1,"items":[{"id":"3","bot_id":"00000000-0000-0000-0000-000000000001","title":"Aprobación pendiente"}]},"front_bot_id":"00000000-0000-0000-0000-000000000001","front_mascot":{"kind":"pompon","material":"felt","color":"#7aa2f7","accessory":"none","shape":"nube","style":"solido","eyes":"pastillas","gaze":"frente"},"last_message":"Hola\nmundo"}}"##,
                 "\n",
                 r#"{"version":1,"connected":false,"state":null}"#,
                 "\n",

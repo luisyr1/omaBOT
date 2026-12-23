@@ -12,6 +12,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { api } from './api';
+  import SectionHead from './SectionHead.svelte';
   import { store } from './store.svelte';
   import { judgeHelp, judgeLabel, parsePermissionRule as parse, ruleText } from './permissionrules';
   import type { ApprovalReviewStatus, PermissionEffect, PermissionMode, PermissionModeStatus, PermissionRule } from './types';
@@ -223,76 +224,63 @@
 </script>
 
 <section class="card">
-  <span class="label">Qué puede hacer {botName} sin preguntarte</span>
-  <p class="hint">
-    Cada regla dice qué hacer con una herramienta: <code>Herramienta(alcance)</code>, o solo
-    <code>Herramienta</code> para cualquier alcance. Si varias encajan, gana Denegar, después Preguntar, Auto-revisar y Permitir. Sin regla se aplica el modo de permisos. Lo prohibido (fusionar, forzar un push, secretos…) nunca se permite, diga lo que diga una regla.
-    Escribir en las rutas protegidas (sus instrucciones, <code>AGENTS.md</code>, <code>.omabot/</code>, los flujos
-    de CI, los hooks de git, <code>~/.ssh</code>…) se te pregunta siempre, una vez cada vez.
-  </p>
-  <p class="hint">
-    Ejemplos: <code>Bash(git status*)</code>, <code>Edit(src/**)</code>, <code>WebFetch(domain:docs.rs)</code>,
-    <code>pr_create</code>. Con <code>@persona</code> detrás, solo vale cuando lo pides tú en el chat (también
-    <code>@bot</code>, <code>@rutina</code>, <code>@ronda</code>, <code>@forja</code>, <code>@api</code>, <code>@reanudacion</code>,
-    <code>@sistema</code>): <code>Bash(git push:*) @persona</code>.
-  </p>
-  {#if claudeAllowed.length}
-    <p class="hint">
-      Claude Code las tiene permitidas de antemano:
-      {#each claudeAllowed as t, i (i)}<code>{t}</code>{i < claudeAllowed.length - 1 ? ', ' : ''}{/each}.
-    </p>
-  {/if}
-</section>
-
-<section class="card">
-  <span class="label">Modo de permisos de {botName}</span>
+  <SectionHead title="Modo de permisos de {botName}">
+    {#if mode}<span class="pill">{mode.effective === 'auto' ? 'Automático' : 'Preguntar'}</span>{/if}
+  </SectionHead>
   <p class="hint">Automático es el valor por defecto. En turnos tuyos sin contaminación, aprueba lecturas verificadas y ediciones dentro del espacio del bot. Si no puede verificar una acción, pregunta.</p>
   {#if mode}
     {#key mode}
-      <label class="hint">
-        Este bot
-        <select value={mode.override_mode ?? 'inherit'} disabled={modeBusy} onchange={(e) => changeMode(false, e.currentTarget.value)}>
+      <label class="setting">
+        <span class="what"><span>Este bot</span></span>
+        <select class="select" value={mode.override_mode ?? 'inherit'} disabled={modeBusy} onchange={(e) => changeMode(false, e.currentTarget.value)}>
           <option value="inherit">Heredar ({mode.global === 'auto' ? 'Automático' : 'Preguntar'})</option>
           <option value="ask">Preguntar</option>
           <option value="auto">Automático</option>
         </select>
       </label>
-      <label class="hint">
-        Valor global (bots sin excepción)
-        <select value={mode.global} disabled={modeBusy} onchange={(e) => changeMode(true, e.currentTarget.value)}>
+      <label class="setting">
+        <span class="what"><span>Valor global (bots sin excepción)</span></span>
+        <select class="select" value={mode.global} disabled={modeBusy} onchange={(e) => changeMode(true, e.currentTarget.value)}>
           <option value="ask">Preguntar</option>
           <option value="auto">Automático</option>
         </select>
       </label>
     {/key}
   {:else if !modeError}
-    <p class="hint">Leyendo el modo de permisos…</p>
+    <p class="blank" role="status">Leyendo el modo de permisos…</p>
   {/if}
-  {#if modeError}<p class="hint" role="alert">{modeError}</p>{/if}
+  {#if modeError}<p role="alert">{modeError}</p>{/if}
 </section>
 
 <section class="card">
-  <span class="label">{judgeLabel} de {botName}</span>
+  <SectionHead title="Qué puede hacer {botName} sin preguntarte">
+    {#if saved}<span class="pill">{saved.length} {saved.length === 1 ? 'regla' : 'reglas'}</span>{/if}
+  </SectionHead>
   <p class="hint">
-    {judgeHelp} Los motivos quedan en la actividad del bot o de su tarea.
+    Cada regla dice qué hacer con una herramienta: <code>Herramienta(alcance)</code>, o solo
+    <code>Herramienta</code> para cualquier alcance. Si varias encajan, gana Denegar, después Preguntar, Auto-revisar y Permitir. Sin regla se aplica el modo de permisos. Lo prohibido (fusionar, forzar un push, secretos…) nunca se permite, diga lo que diga una regla.
+    Escribir en las rutas protegidas (sus instrucciones, <code>AGENTS.md</code>, <code>.omabot/</code>, los flujos
+    de CI, los hooks de git, <code>~/.ssh</code>…) se te pregunta siempre, una vez cada vez.
   </p>
-  {#if review}
+  <details class="more">
+    <summary>Ejemplos y quién lo pide</summary>
     <p class="hint">
-      {review.enabled ? 'Activado' : 'Desactivado'}.
-      Presupuesto compartido al consultar: {review.used_today} de {review.daily_limit} juicios usados hoy (UTC).
+      Ejemplos: <code>Bash(git status*)</code>, <code>Edit(src/**)</code>, <code>WebFetch(domain:docs.rs)</code>,
+      <code>pr_create</code>. Con <code>@persona</code> detrás, solo vale cuando lo pides tú en el chat (también
+      <code>@bot</code>, <code>@rutina</code>, <code>@ronda</code>, <code>@forja</code>, <code>@api</code>, <code>@reanudacion</code>,
+      <code>@sistema</code>): <code>Bash(git push:*) @persona</code>.
     </p>
-    <button class="btn" type="button" disabled={reviewBusy} onclick={toggleReview}>
-      {review.enabled ? 'Desactivar revisión automática de permisos' : 'Activar revisión automática de permisos'}
-    </button>
-  {:else if !reviewError}
-    <p class="hint">Leyendo el estado de la revisión automática de permisos…</p>
+  </details>
+  {#if claudeAllowed.length}
+    <p class="hint">
+      Claude Code las tiene permitidas de antemano:
+      {#each claudeAllowed as t, i (i)}<code>{t}</code>{i < claudeAllowed.length - 1 ? ', ' : ''}{/each}.
+    </p>
   {/if}
-  {#if reviewError}<p class="hint" role="alert">{reviewError}</p>{/if}
-</section>
 
-<section class="card">
+  <div class="rule-list">
   {#if !saved}
-    <p class="hint">{error ? '' : 'Leyendo sus permisos…'}</p>
+    {#if !error}<p class="blank" role="status">Leyendo sus permisos…</p>{/if}
   {:else}
     {#if developer}
       <p class="hint">Añade los permisos de serie que falten. El conjunto se limita a la carpeta de trabajo verificada de la tarea.</p>
@@ -301,7 +289,7 @@
         onclick={applyDeveloperRules}>Aplicar reglas de programador</button>
     {/if}
     {#if !rows.length}
-      <p class="hint empty">Sin reglas: se aplica el modo de permisos efectivo.</p>
+      <p class="blank">Sin reglas: se aplica el modo de permisos efectivo.</p>
     {:else}
       <ol class="rules">
         {#each rows as r, i (r.key)}
@@ -391,11 +379,47 @@
   {#if error && !saved}
     <p class="result bad" role="alert">{error}</p>
   {/if}
+  </div>
+</section>
+
+<section class="card">
+  <SectionHead title="{judgeLabel} de {botName}">
+    {#if review}<span class="pill {review.enabled ? 'ok' : 'off'}">{review.enabled ? 'Activado' : 'Desactivado'}</span>{/if}
+  </SectionHead>
+  <p class="hint">
+    {judgeHelp} Los motivos quedan en la actividad del bot o de su tarea.
+  </p>
+  {#if review}
+    <p class="hint">
+      Presupuesto compartido al consultar: {review.used_today} de {review.daily_limit} juicios usados hoy (UTC).
+    </p>
+    <button class="btn apart" type="button" disabled={reviewBusy} onclick={toggleReview}>
+      {review.enabled ? 'Desactivar revisión automática de permisos' : 'Activar revisión automática de permisos'}
+    </button>
+  {:else if !reviewError}
+    <p class="blank" role="status">Leyendo el estado de la revisión automática de permisos…</p>
+  {/if}
+  {#if reviewError}<p role="alert">{reviewError}</p>{/if}
 </section>
 
 <style>
-  .card p {
+  .hint {
     margin: 6px 0 0;
+    line-height: 1.5;
+  }
+  .rule-list {
+    display: grid;
+    gap: 10px;
+    margin-top: 16px;
+    padding-top: 16px;
+    border-top: 1px solid var(--line);
+  }
+  .rule-list > .btn {
+    justify-self: start;
+  }
+  .apart {
+    margin-top: 12px;
+    white-space: normal;
   }
   code {
     font-family: var(--mono);
@@ -415,7 +439,7 @@
     gap: 8px;
   }
   .row .input {
-    flex: 1;
+    flex: 1 1 160px;
     min-width: 0;
     padding: 8px 12px;
   }
@@ -485,6 +509,17 @@
   }
   .empty {
     margin: 4px 0 0;
+  }
+  /* Con poco ancho, el texto de la regla baja a su línea y se lee entero. */
+  @container agent-editor (max-width: 560px) {
+    .rules .row,
+    .row.add {
+      flex-wrap: wrap;
+    }
+    .rules .effect,
+    .add .effect {
+      flex: 1 1 calc(100% - 40px);
+    }
   }
   .foot {
     margin-top: 14px;

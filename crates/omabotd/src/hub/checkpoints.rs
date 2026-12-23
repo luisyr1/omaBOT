@@ -199,9 +199,8 @@ impl Hub {
         blocking(move || {
             let _guard = lock(&hub.checkpoint_io);
             let active = hub
-                .list_tasks(None, None)?
+                .tasks_in(|state| !state.is_terminal())?
                 .into_iter()
-                .filter(|t| !t.state.is_terminal())
                 .map(|t| t.id)
                 .collect();
             checkpoints::maintain(&hub.worktrees_root(), &active, low).map_err(bad)

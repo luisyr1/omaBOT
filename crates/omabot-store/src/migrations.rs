@@ -8,7 +8,7 @@ use rusqlite::{Connection, TransactionBehavior};
 use crate::{Result, StoreError};
 
 #[cfg(unix)]
-mod backups;
+pub(crate) mod backups;
 
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
@@ -68,6 +68,9 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0055_task_failure_incidents.sql"),
     include_str!("../migrations/0056_minutes_source_text.sql"),
     include_str!("../migrations/0057_pack_installs.sql"),
+    include_str!("../migrations/0058_pack_removals.sql"),
+    include_str!("../migrations/0059_message_replies_to.sql"),
+    include_str!("../migrations/0060_password_manager_links.sql"),
 ];
 
 /// Versión que deja aplicada la migración que contiene `fragment` (tests de una migración

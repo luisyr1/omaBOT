@@ -2,8 +2,9 @@
 // plantilla o, en último caso, uno derivado de forma determinista de su `mascot_seed`.
 
 import { templateById } from './templates.svelte';
+import { UNNAMED } from './bot-name';
 import type { Bot } from './types';
-import { EYES, normalizeShape, type MascotEyes, type MascotGaze, type MascotKind, type MascotMaterial } from './mascot';
+import { EYES, normalizeShape, type MascotAccessory, type MascotEyes, type MascotGaze, type MascotKind, type MascotMaterial } from './mascot';
 
 /** Colores de bot de la paleta Tokyo Night del diseño; el primero es el del bot principal. */
 export const BOT_COLORS = ['#7aa2f7', '#bb9af7', '#9ece6a', '#e0af68', '#f7768e', '#7dcfff', '#ff9e64', '#f5a9c8'];
@@ -13,6 +14,8 @@ export interface Look {
   material: MascotMaterial;
   eyes: MascotEyes;
   gaze: MascotGaze;
+  /** Lo que lleva puesto; falta si va con el rasgo de su forma. */
+  accessory?: MascotAccessory;
   color: string;
   accent: string;
   /** Desfase del reloj de la mascota (ver Mascot.svelte). */
@@ -31,7 +34,7 @@ export function lookFor(bot: Bot | undefined): Look {
   return { ...base, color: BOT_COLORS[1 + (seed % 4)], eyes: EYES[(seed >>> 8) % EYES.length] };
 }
 
-/** Nombre a mostrar (sin bot todavía: el principal sembrado, Coordi). */
+/** Nombre a mostrar (sin bot todavía, «tu asistente»: no se inventa uno). */
 export function nameOf(bot: Bot | undefined): string {
-  return bot?.name ?? 'Coordi';
+  return bot?.name ?? UNNAMED;
 }

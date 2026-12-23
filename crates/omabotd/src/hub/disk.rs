@@ -92,6 +92,7 @@ impl Hub {
         let mut status = DiskStatus {
             thresholds,
             checked_at_ms: now_ms(),
+            backup: self.backup_status().await,
             ..DiskStatus::default()
         };
         let mut mounts: HashSet<Option<String>> = HashSet::new();

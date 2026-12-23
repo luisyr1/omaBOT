@@ -121,8 +121,39 @@ fn hidden(uid: u32) -> bool {
     let overflow = fs::read_to_string("/proc/sys/kernel/overflowuid")
         .ok()
         .and_then(|text| text.trim().parse().ok());
-    overflow == Some(uid)
-        && fs::read_to_string("/proc/self/uid_map").is_ok_and(|map| maps_root(&map) == Some(false))
+    overflow == Some(uid) && outside_is_hidden()
+}
+
+/// ¿Corre este proceso en un espacio de nombres de usuario que no conoce a root, como el que
+/// crea el gestor de usuario para `PrivateTmp` y `ProtectSystem`?
+pub fn outside_is_hidden() -> bool {
+    fs::read_to_string("/proc/self/uid_map").is_ok_and(|map| maps_root(&map) == Some(false))
+}
+
+/// `systemd-run --user` de los directorios del sistema, con el entorno justo para hablar con
+/// el gestor. `None` si no está. Lo que lance corre fuera de este espacio de nombres.
+pub fn user_manager_run() -> Option<Command> {
+    let mut command = user_manager_start()?;
+    command.args(["--pipe", "--wait"]);
+    Some(command)
+}
+
+/// Como [`user_manager_run`], sin esperar a que termine ni pasarle los descriptores: por el bus
+/// de sesión no viaja ninguno.
+pub fn user_manager_start() -> Option<Command> {
+    let runner = TOOL_DIRS
+        .iter()
+        .map(|dir| Path::new(dir).join("systemd-run"))
+        .find(|runner| runner.is_file())?;
+    let mut command = Command::new(runner);
+    command.env_clear().env("LC_ALL", "C");
+    for key in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    command.args(["--user", "--quiet", "--collect"]);
+    Some(command)
 }
 
 /// ¿Tiene root identidad propia en este `uid_map`? `None` si no se entiende.
@@ -186,20 +217,13 @@ fn nanoseconds(time: &str) -> Option<i64> {
 /// Pide al gestor de usuario un `stat` de `paths`, sin seguir enlaces. `None` si no
 /// contesta. Que falte alguna ruta no es un fallo: su línea no aparece.
 fn query(paths: &[&Path]) -> Option<String> {
-    let dir = TOOL_DIRS
+    let stat = TOOL_DIRS
         .iter()
-        .map(Path::new)
-        .find(|dir| dir.join("systemd-run").is_file() && dir.join("stat").is_file())?;
-    let mut command = Command::new(dir.join("systemd-run"));
-    command.env_clear().env("LC_ALL", "C");
-    for key in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
-        if let Some(value) = std::env::var_os(key) {
-            command.env(key, value);
-        }
-    }
-    let mut child = command
-        .args(["--user", "--quiet", "--pipe", "--wait", "--collect", "--"])
-        .arg(dir.join("stat"))
+        .map(|dir| Path::new(dir).join("stat"))
+        .find(|stat| stat.is_file())?;
+    let mut child = user_manager_run()?
+        .arg("--")
+        .arg(stat)
         // Los nanosegundos salen de `%z`: el `stat` de uutils (Ubuntu) redondea `%.9Z`.
         .args(["-c", "%u %d %i %Z %z %n", "--"])
         .args(paths)

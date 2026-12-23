@@ -34,11 +34,14 @@ async function renderGuide(savedEngine?: string, catalog = engines, confirmedAcc
     optimizeDeps: { noDiscovery: true, include: [] },
   });
   try {
-    const [{ default: Onboarding }, { store }, { render }] = await Promise.all([
+    const [{ default: Onboarding }, { store }, { render }, { setLanguagePreference }] = await Promise.all([
       vite.ssrLoadModule('/src/lib/Onboarding.svelte'),
       vite.ssrLoadModule('/src/lib/store.svelte.ts'),
       vite.ssrLoadModule('svelte/server'),
+      vite.ssrLoadModule('/src/lib/i18n.ts'),
     ]);
+    // Los textos que se comprueban son los españoles, sea cual sea el idioma del equipo.
+    setLanguagePreference('es');
     Object.assign(store, {
       status: { onboarding_bot_id: bot.id, default_engine: 'claude' } as Status,
       bots: [bot],
@@ -75,7 +78,7 @@ test('la bienvenida ordena IA listas, pasos pendientes y opciones restantes con 
   assert.match(html, /<summary[^>]*>Cómo instalarla<\/summary>[\s\S]*?<pre[^>]*><code[^>]*>printf 'Instalación ficticia'<\/code><\/pre>[\s\S]*?>Copiar<\/button>/);
 });
 
-test('los pasos de acceso y Coordi conservan el indicador y terminan abriendo el chat', async () => {
+test('los pasos de acceso y nombre conservan el indicador y terminan abriendo el chat', async () => {
   const access = await renderGuide('openai-ficticio');
   assert.match(access, /Prepara el acceso/);
   assert.match(access, /Clave de API/);
@@ -84,7 +87,7 @@ test('los pasos de acceso y Coordi conservan el indicador y terminan abriendo el
   const ready = engines.map((entry) => entry.id === 'openai-ficticio'
     ? { ...entry, status: { state: 'ready' as const }, has_api_key: true }
     : entry);
-  // Con la clave ya guardada, el paso 2 confirma el acceso antes de pasar a Coordi.
+  // Con la clave ya guardada, el paso 2 confirma el acceso antes de pasar al nombre.
   const savedKey = await renderGuide('openai-ficticio', ready);
   assert.match(savedKey, /Prepara el acceso/);
   assert.match(savedKey, /Proveedor ficticio ya tiene acceso\./);
@@ -92,7 +95,8 @@ test('los pasos de acceso y Coordi conservan el indicador y terminan abriendo el
   assert.doesNotMatch(savedKey, /no necesita ninguna clave/);
   assert.doesNotMatch(savedKey, /Clave de API/);
   const step3 = await renderGuide('openai-ficticio', ready, 'openai-ficticio');
-  assert.match(step3, /Prepara a Coordi/);
+  assert.match(step3, /Ponle nombre a tu asistente/);
+  assert.doesNotMatch(step3, /Coordi/, 'el nombre de serie se cuela en la guía');
   assert.match(step3, /Abrir el chat/);
   assert.equal((step3.match(/btn primary/g) ?? []).length, 1, 'un solo botón principal en el paso 3');
   assert.ok(step3.indexOf('id="guide-mascot"') < step3.indexOf('Abrir el chat'), '«Abrir el chat» va debajo del desplegable');
@@ -101,7 +105,7 @@ test('los pasos de acceso y Coordi conservan el indicador y terminan abriendo el
   const guide = readFileSync(new URL('../src/lib/Onboarding.svelte', import.meta.url), 'utf8');
   const app = readFileSync(new URL('../src/App.svelte', import.meta.url), 'utf8');
   const chat = readFileSync(new URL('../src/lib/Chat.svelte', import.meta.url), 'utf8');
-  assert.match(guide, /Prepara a Coordi/);
+  assert.doesNotMatch(guide.replace(/<(script|style)[\s\S]*?<\/\1>/g, ''), /\bCoordi\b/, 'un texto de la guía da el nombre por hecho');
   assert.match(guide, /Al terminar se abrirá el chat con una idea para tu primer encargo/);
   assert.match(guide, /onclick=\{\(\) => finish\(engine\)\}>Abrir el chat<\/button>/);
   assert.match(app, /async function openGuidedChat\(bot: Bot, team = false\)[\s\S]*?await openChat\(bot\)/);
@@ -181,14 +185,15 @@ test('el catálogo descarta el detalle del fallo y al recuperarse solo retira su
 test('una CLI lista indica qué sesión se comprobó y ofrece «Siguiente» sin pedir clave', async () => {
   const access = await renderGuide('claude');
   assert.match(access, /Prepara el acceso/);
-  assert.match(access, /Tu sesión personal de Claude Code está activa\. El acceso de Coordi aún no se ha comprobado\./);
+  assert.match(access, /Tu sesión personal de Claude Code está activa\. El acceso de tu asistente aún no se ha comprobado\./);
   assert.match(access, /Esta IA no necesita ninguna clave\./);
   assert.match(access, />Siguiente<\/button>/);
   assert.doesNotMatch(access, /Clave de API|type="password"/);
   assert.doesNotMatch(access, /guide-mascot/);
 
   const step3 = await renderGuide('claude', engines, 'claude');
-  assert.match(step3, /Prepara a Coordi/);
+  assert.match(step3, /Ponle nombre a tu asistente/);
+  assert.doesNotMatch(step3, /Coordi/, 'el nombre de serie se cuela en la guía');
   assert.match(step3, /<strong>Claude Code<\/strong>/);
   assert.doesNotMatch(step3, /Clave de API/);
 
@@ -222,5 +227,34 @@ test('el texto de los estados supera contraste AA en las tres pieles oscuras', (
     const background = declarations.match(/--bg:\s*(#[a-f0-9]{6})/i)?.[1];
     assert.ok(foreground && background, `faltan colores de ${selector}`);
     assert.ok(ratio(foreground, background) >= 4.5, `${selector} no alcanza 4.5:1`);
+  }
+});
+
+test('una IA instalada que tarda en contestar no se esconde: sale comprobándose (#1668)', async () => {
+  const slow = engine('claude', 'Claude Code', 'unchecked', { available: false, checking: true });
+  const html = await renderGuide(undefined, [slow, ...engines.slice(2)]);
+  assert.ok(html.includes('Otras opciones'));
+  assert.ok(html.indexOf('Claude Code') < html.indexOf('Otras opciones'));
+  assert.match(html, /Comprobando…/);
+});
+
+test('el catálogo se vuelve a leer solo mientras un motor se comprueba', async () => {
+  const vite = await createServer({ server: { middlewareMode: true, hmr: false, watch: null }, optimizeDeps: { noDiscovery: true, include: [] } });
+  try {
+    const { store } = await vite.ssrLoadModule('/src/lib/store.svelte.ts');
+    const { api } = await vite.ssrLoadModule('/src/lib/api.ts');
+    const asked: boolean[] = [];
+    api.listEngines = async (refresh: boolean) => {
+      asked.push(refresh);
+      const checking = asked.length < 3;
+      return { engines: [engine('claude', 'Claude Code', checking ? 'unchecked' : 'ready', { checking })], default_engine: 'claude', checked_at_ms: 1 };
+    };
+    await store.loadEngines(true);
+    assert.equal(store.enginesLoading, false, 'la guía no se queda esperando');
+    await new Promise((resolve) => setTimeout(resolve, 3500));
+    assert.deepEqual(asked, [true, false, false]);
+    assert.equal(store.engines.engines[0].status.state, 'ready');
+  } finally {
+    await vite.close();
   }
 });

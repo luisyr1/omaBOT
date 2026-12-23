@@ -98,6 +98,118 @@ async fn search_messages_memory_and_jump_to_the_message() {
 }
 
 #[tokio::test]
+async fn evaluates_search_console_csv_without_persisting_or_sending_it() {
+    let hub = Hub::for_tests();
+    let sentinel = "CSV_SENTINEL_NO_PERSIST_7c9f3b";
+    let before =
+        format!("query,page,clicks,impressions\n{sentinel},https://ejemplo.test/a,20,500\n");
+    let after =
+        format!("query,page,clicks,impressions\n{sentinel},https://ejemplo.test/a,10,500\n");
+    let reply = hub
+        .handle(Request::SearchReportEvaluate {
+            previous_name: "antes.csv".into(),
+            previous_csv: before.into(),
+            current_name: "ahora.csv".into(),
+            current_csv: after.into(),
+            small_sample_threshold: 100,
+            volume: 1000,
+        })
+        .await
+        .0;
+    let Reply::SearchReportEvaluated { report, .. } = reply else {
+        panic!("esperaba SearchReportEvaluated: {reply:?}")
+    };
+    assert_eq!(report.comparisons.len(), 1);
+    assert!(report.comparisons[0].clicks_decline);
+    assert!(!report.comparisons[0].high_volume_low_ctr);
+    assert!(!report.comparisons[0].small_sample);
+    assert_eq!(report.total_comparisons, 1);
+    let debug = format!(
+        "{:?}",
+        Request::SearchReportEvaluate {
+            previous_name: "antes.csv".into(),
+            previous_csv: sentinel.into(),
+            current_name: "ahora.csv".into(),
+            current_csv: "otro dato privado".into(),
+            small_sample_threshold: 100,
+            volume: 1000,
+        }
+    );
+    assert!(debug.contains("bytes"));
+    assert!(!debug.contains(sentinel), "{debug}");
+    assert!(!debug.contains("otro dato privado"), "{debug}");
+
+    fn assert_no_sentinel(path: &std::path::Path, sentinel: &str) {
+        for entry in std::fs::read_dir(path).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                assert_no_sentinel(&path, sentinel);
+            } else if let Ok(bytes) = std::fs::read(&path) {
+                assert!(
+                    !bytes
+                        .windows(sentinel.len())
+                        .any(|window| window == sentinel.as_bytes()),
+                    "el CSV se persistió en {}",
+                    path.display()
+                );
+            }
+        }
+    }
+    assert_no_sentinel(&hub.config.data_dir, sentinel);
+
+    let Reply::Error { message, .. } = hub
+        .handle(Request::SearchReportEvaluate {
+            previous_name: "grande.csv".into(),
+            previous_csv: "x".repeat(512 * 1024 + 1).into(),
+            current_name: "vacío.csv".into(),
+            current_csv: "".into(),
+            small_sample_threshold: 100,
+            volume: 1000,
+        })
+        .await
+        .0
+    else {
+        panic!("el tamaño excesivo debe devolver Error")
+    };
+    assert!(message.contains("512 KiB"), "{message}");
+}
+
+#[tokio::test]
+async fn search_report_caps_at_500_and_puts_flagged_rows_first() {
+    let hub = Hub::for_tests();
+    let mut before = String::from("query,page,clicks,impressions\n");
+    let mut after = String::from("query,page,clicks,impressions\n");
+    for index in 0..600 {
+        before.push_str(&format!(
+            "q{index:03},https://example.test/{index},20,500\n"
+        ));
+        let clicks = if index == 599 { 10 } else { 20 };
+        after.push_str(&format!(
+            "q{index:03},https://example.test/{index},{clicks},500\n"
+        ));
+    }
+    let reply = hub
+        .handle(Request::SearchReportEvaluate {
+            previous_name: "antes.csv".into(),
+            previous_csv: before.into(),
+            current_name: "ahora.csv".into(),
+            current_csv: after.into(),
+            small_sample_threshold: 100,
+            volume: 1000,
+        })
+        .await
+        .0;
+    let Reply::SearchReportEvaluated { report, .. } = reply else {
+        panic!("esperaba SearchReportEvaluated: {reply:?}")
+    };
+    assert_eq!(report.total_comparisons, 600);
+    assert_eq!(report.comparisons.len(), 500);
+    assert_eq!(report.comparisons[0].key.query.as_deref(), Some("q599"));
+    assert!(report.comparisons[0].clicks_decline);
+    assert!(!report.comparisons[1].clicks_decline);
+}
+
+#[tokio::test]
 async fn secrets_never_reach_the_index() {
     let hub = Hub::for_tests();
     let general = hub.db(|s| s.find_channel("general")).unwrap().unwrap();

@@ -18,7 +18,6 @@ use omabot_proto::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{sync::watch, time::Instant};
-use uuid::Uuid;
 
 use super::{Failure, Hub, TurnEnd, TurnId, TurnStatus, bad, cancel_requested, lock, not_found};
 
@@ -427,7 +426,7 @@ impl Hub {
 
     fn new_goal_turn(&self, bot: BotId, task: TaskId, parent: Option<TurnId>) -> TurnId {
         let signal = lock(&self.goals.0).get(&task).map(|a| a.stop.clone());
-        self.new_turn_tracked(bot, Uuid::now_v7(), None, parent, signal, None)
+        self.new_turn_tracked(bot, omabot_store::new_id(), None, parent, signal, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -677,13 +676,14 @@ fn goal_prompt(
         text.push_str("\nDATOS>>>");
     }
     Message {
-        id: Uuid::now_v7(),
+        id: omabot_store::new_id(),
         channel_id: channel.id,
         author: Author::System,
         text,
         client_id: None,
         recipient_bot_id: None,
         in_reply_to: None,
+        replies_to: None,
         created_at_ms: now_ms(),
         attachments: Vec::new(),
     }
@@ -691,9 +691,10 @@ fn goal_prompt(
 
 fn turn_error(error: TurnEnd) -> End {
     match error {
-        TurnEnd::Failed(e) | TurnEnd::Stuck(e) | TurnEnd::Provider { error: e, .. } => {
-            End::blocked(e)
-        }
+        TurnEnd::Failed(e)
+        | TurnEnd::LostSession(e)
+        | TurnEnd::Stuck(e)
+        | TurnEnd::Provider { error: e, .. } => End::blocked(e),
         TurnEnd::UsageLimit { error, .. } => End::blocked(error),
         TurnEnd::Cancelled(_) => End::blocked("Se canceló el turno del bot."),
         TurnEnd::Empty { .. } => End::blocked("El bot terminó sin entregar evidencia."),
@@ -706,6 +707,7 @@ mod tests {
     use omabot_engines::{BoxFuture, EngineError, EngineEvent, EngineStream, Turn};
     use omabot_proto::{Reply, Request};
     use tokio::sync::Notify;
+    use uuid::Uuid;
 
     #[derive(Default)]
     struct FakeJudge {

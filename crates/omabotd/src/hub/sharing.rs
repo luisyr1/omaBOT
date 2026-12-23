@@ -7,8 +7,8 @@ use std::{
 
 use omabot_proto::{
     BOT_FILE_AGENTS, BOT_FILE_SOUL, Bot, BotSpec, DEFAULT_CHANNEL, ErrorCode, Event,
-    MAX_BOT_SKILLS, PLUGIN_CAPABILITY_PREFIX, PackRemovalPreviewItem, PackRetention, Reply,
-    TOOL_CAPABILITIES, now_ms,
+    MAX_BOT_SKILLS, PLUGIN_CAPABILITY_PREFIX, PackRemovalFailure, PackRemovalPreviewItem,
+    PackRetention, Reply, TOOL_CAPABILITIES, now_ms,
     routines::{
         MAX_ROUTINES_PER_BOT, MIN_ROUTINE_INTERVAL_MS, Routine, RoutineSpec, RoutineTrigger,
     },
@@ -193,8 +193,15 @@ impl Review {
     }
 }
 
+/// Estado de un paquete instalado: lo que vio la persona y las huellas con que se calculó.
+struct PackRemovalSnapshot {
+    preview_id: String,
+    items: Vec<PackRemovalPreviewItem>,
+    current_hashes: Vec<(String, String, String)>,
+}
+
 impl Hub {
-    pub(crate) fn preview_pack_removal(&self, pack: &str) -> Result<Reply, Failure> {
+    fn pack_removal_snapshot(&self, pack: &str) -> Result<PackRemovalSnapshot, Failure> {
         if !self.dbx(|store| store.pack_is_installed(pack))? {
             return Err(not_found(format!(
                 "el paquete «{pack}» no tiene una instalación registrada"
@@ -242,6 +249,20 @@ impl Hub {
                             ),
                         ));
                         names.insert((item.kind.clone(), item.reference.clone()), skill.info.name);
+                    } else if self
+                        .skills
+                        .has_retired_skill(&item.reference)
+                        .map_err(bad)?
+                    {
+                        current_hashes.push((
+                            item.kind.clone(),
+                            item.reference.clone(),
+                            item.installed_hash.clone(),
+                        ));
+                        names.insert(
+                            (item.kind.clone(), item.reference.clone()),
+                            item.reference.clone(),
+                        );
                     }
                 }
                 _ => {}
@@ -267,7 +288,15 @@ impl Hub {
                     ),
                     Some(omabot_store::PackItemRetention::Shared) => (
                         Some(PackRetention::Shared),
-                        Some("Lo usa otro paquete o un bot que no es de este."),
+                        Some("Lo usa otro paquete o un bot que se conserva."),
+                    ),
+                    Some(omabot_store::PackItemRetention::HasDeliveries) => (
+                        Some(PackRetention::HasDeliveries),
+                        Some("Tiene mensajes o entregas que se conservan."),
+                    ),
+                    Some(omabot_store::PackItemRetention::Protected) => (
+                        Some(PackRetention::Protected),
+                        Some("Es el bot principal; conserva su puesto y sus conversaciones."),
                     ),
                 };
                 PackRemovalPreviewItem {
@@ -279,9 +308,155 @@ impl Hub {
                 }
             })
             .collect();
+        let snapshot = serde_json::to_vec(&(pack, &current_hashes, &items)).map_err(json_error)?;
+        let preview_id = format!("{:x}", Sha256::digest(snapshot));
+        Ok(PackRemovalSnapshot {
+            preview_id,
+            items,
+            current_hashes,
+        })
+    }
+
+    pub(crate) fn preview_pack_removal(&self, pack: &str) -> Result<Reply, Failure> {
+        let PackRemovalSnapshot {
+            preview_id, items, ..
+        } = self.pack_removal_snapshot(pack)?;
         Ok(Reply::PackRemovalPreview {
             pack: pack.to_owned(),
+            preview_id,
             items,
+        })
+    }
+
+    pub(crate) fn remove_pack(&self, pack: &str, preview_id: &str) -> Result<Reply, Failure> {
+        let _config = lock(&self.config_lock);
+        let _skills = lock(&self.skill_writes);
+        let snapshot = self.pack_removal_snapshot(pack)?;
+        let current_hashes = snapshot.current_hashes;
+        if snapshot.preview_id != preview_id {
+            return Err((
+                ErrorCode::Conflict,
+                "el estado del paquete ha cambiado desde la vista previa; vuelve a revisarlo"
+                    .into(),
+            ));
+        }
+
+        let mut removed = Vec::new();
+        let mut failed = Vec::new();
+        let mut eligible = snapshot
+            .items
+            .into_iter()
+            .filter(|item| item.retention.is_none())
+            .collect::<Vec<_>>();
+        eligible.sort_by_key(|item| match item.kind.as_str() {
+            "channel" => 0,
+            "bot" => 1,
+            "skill" => 2,
+            _ => 3,
+        });
+        for item in eligible {
+            if item.kind == "skill" {
+                let result = self.skills.remove_with_record(&item.reference, || {
+                    self.dbx(|store| {
+                        store.record_pack_removal(pack, "skill", &item.reference, preview_id)
+                    })
+                    .map_err(|(_, reason)| reason)
+                });
+                if let Err(reason) = result {
+                    failed.push(PackRemovalFailure {
+                        kind: item.kind,
+                        reference: item.reference,
+                        name: item.name,
+                        reason,
+                    });
+                    continue;
+                }
+                removed.push(item.clone());
+                let cleanup = self
+                    .dbx(|store| store.forget_pack_skill(&item.reference))
+                    .and_then(|()| {
+                        self.dbx(|store| store.remove_skill_everywhere(&item.reference))
+                            .map(|_| ())
+                    });
+                if let Err((_, reason)) = cleanup {
+                    failed.push(PackRemovalFailure {
+                        kind: item.kind,
+                        reference: item.reference,
+                        name: item.name,
+                        reason: skill_cleanup_failure_reason(&reason),
+                    });
+                } else {
+                    self.skills_changed(None);
+                }
+                continue;
+            }
+
+            let result = match item.kind.as_str() {
+                "bot" => self
+                    .dbx(|store| store.remove_pack_bot(pack, &item.reference, preview_id))
+                    .map_err(|(_, reason)| reason)
+                    .and_then(|did_remove| {
+                        if !did_remove {
+                            return Ok(false);
+                        }
+                        let id = item
+                            .reference
+                            .parse::<omabot_proto::BotId>()
+                            .map_err(|_| "la referencia del bot no es válida".to_owned())?;
+                        self.finish_bot_deletion(id);
+                        tracing::info!(bot = %id, "bot retirado al quitar paquete");
+                        self.emit(Event::BotDeleted { bot_id: id });
+                        Ok(true)
+                    }),
+                "channel" => self
+                    .dbx(|store| {
+                        store.remove_pack_channel(
+                            pack,
+                            &item.reference,
+                            preview_id,
+                            &current_hashes,
+                        )
+                    })
+                    .map_err(|(_, reason)| reason)
+                    .inspect(|did_remove| {
+                        if *did_remove
+                            && let Ok(Some(channel)) =
+                                self.dbx(|store| store.find_channel(&item.reference))
+                        {
+                            self.emit(Event::ChannelUpdated { channel });
+                        }
+                    }),
+                _ => Err("tipo de recurso desconocido".to_owned()),
+            };
+            match result {
+                Ok(true) => removed.push(item),
+                Ok(false) => failed.push(PackRemovalFailure {
+                    kind: item.kind,
+                    reference: item.reference,
+                    name: item.name,
+                    reason: "El recurso dejó de ser elegible; vuelve a generar la vista previa."
+                        .into(),
+                }),
+                Err(reason) => failed.push(PackRemovalFailure {
+                    kind: item.kind,
+                    reference: item.reference,
+                    name: item.name,
+                    reason,
+                }),
+            }
+        }
+        if let Err((_, reason)) = self.dbx(|store| store.forget_empty_pack_installs(pack)) {
+            failed.push(PackRemovalFailure {
+                kind: "pack".into(),
+                reference: pack.to_owned(),
+                name: pack.to_owned(),
+                reason,
+            });
+        }
+        Ok(Reply::PackRemoved {
+            pack: pack.to_owned(),
+            removed,
+            failed,
         })
     }
 
@@ -855,6 +1030,10 @@ impl Hub {
     }
 }
 
+fn skill_cleanup_failure_reason(reason: &str) -> String {
+    format!("La skill quedó apartada en .retiradas, pero falló la limpieza: {reason}")
+}
+
 fn changed_value(value: Option<serde_json::Value>, known: &[String]) -> bool {
     let Some(mut value) = value else { return true };
     let mut changed = false;
@@ -876,4 +1055,17 @@ fn share_free_text(path: &str) -> bool {
             | ["", "bots", _, "routines", _, "name" | "instruction"]
             | ["", "skills", _, "description" | "body"]
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::skill_cleanup_failure_reason;
+
+    #[test]
+    fn skill_cleanup_failure_notice_says_skill_was_parked() {
+        assert_eq!(
+            skill_cleanup_failure_reason("error de prueba"),
+            "La skill quedó apartada en .retiradas, pero falló la limpieza: error de prueba"
+        );
+    }
 }

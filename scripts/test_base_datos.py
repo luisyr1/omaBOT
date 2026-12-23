@@ -10,6 +10,7 @@ import sys
 import signal
 import tempfile
 import unittest
+import warnings
 from unittest import mock
 
 
@@ -30,6 +31,7 @@ class PruebasBaseDatos(unittest.TestCase):
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA wal_autocheckpoint=0")
         self.conn.execute("CREATE TABLE ficticia (valor TEXT)")
+        self.conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, body TEXT)")
         self.conn.execute("INSERT INTO ficticia VALUES ('dato ficticio')")
         self.conn.commit()
         self.assertTrue((self.data / "omabot.sqlite-wal").exists())
@@ -379,6 +381,60 @@ class PruebasBaseDatos(unittest.TestCase):
             with self.assertRaisesRegex(base.ErrorCopia, "identificar un proceso"):
                 base.comprobar_procesos(self.data)
 
+    def test_otra_instancia_solo_se_admite_con_otros_datos_acreditados(self):
+        proc = self.root / "proc-otra"
+        (proc / "self" / "fd").mkdir(parents=True)
+        otros = self.root / "otros-datos"
+        otros.mkdir()
+        (self.data / "dentro").mkdir()
+        daemon = proc / "98770"
+        (daemon / "fd").mkdir(parents=True)
+        (daemon / "stat").write_text("98770 (omabotd) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n")
+        (daemon / "comm").write_text("omabotd\n")
+
+        def comprobar(entorno, argumentos=b"/opt/omabotd\0"):
+            (daemon / "cmdline").write_bytes(argumentos)
+            (daemon / "environ").write_bytes(b"".join(os.fsencode(par) + b"\0" for par in entorno))
+            with mock.patch.object(base, "PROC_ROOT", proc):
+                base.comprobar_procesos(self.data)
+
+        propio = f"OMABOT_DATA_DIR={otros}"
+        comprobar(["PATH=/usr/bin", propio])
+        comprobar([], b"/opt/omabotd\0mcp\0--bot\0x\0")
+        comprobar([], b"/proc/123/exe\0peer-image\0")
+        for base_datos in (self.root / "xdg", self.root / "casa" / ".local" / "share"):
+            (base_datos / "omabot").mkdir(parents=True)
+        comprobar([f"XDG_DATA_HOME={self.root / 'xdg'}", "HOME=/nada"])
+        comprobar([f"HOME={self.root / 'casa'}"])
+        self.data.joinpath("omabot").mkdir()
+        casos = {
+            "sin declarar": ([], None),
+            "los mismos datos": ([f"OMABOT_DATA_DIR={self.data}"], None),
+            "dentro de los datos": ([f"OMABOT_DATA_DIR={self.data / 'dentro'}"], None),
+            "alrededor de los datos": ([f"OMABOT_DATA_DIR={self.data.parent}"], None),
+            "predeterminada dentro de los datos": ([f"XDG_DATA_HOME={self.data}"], None),
+            "repetida, primero esta": ([f"OMABOT_DATA_DIR={self.data}", propio], None),
+            "ruta relativa": (["OMABOT_DATA_DIR=otros-datos"], None),
+            "no existe": ([f"OMABOT_DATA_DIR={self.root / 'nada'}"], None),
+            "con perfil en argumentos": ([propio], b"/opt/omabotd\0--profile\0x\0"),
+            "con perfil en el entorno": ([propio, "OMABOT_PROFILE=x"], None),
+        }
+        for nombre, (entorno, argumentos) in casos.items():
+            with self.subTest(nombre), self.assertRaisesRegex(base.ErrorCopia, "omabotd de tu usuario"):
+                comprobar(entorno, *([argumentos] if argumentos else []))
+        # Declarar otra carpeta no basta si tiene abierto algo de esta.
+        (daemon / "fd" / "7").symlink_to(self.data / "omabot.sqlite")
+        with self.assertRaisesRegex(base.ErrorCopia, "ficheros de la carpeta de datos"):
+            comprobar([propio])
+        with self.assertRaisesRegex(base.ErrorCopia, "ficheros de la carpeta de datos"):
+            comprobar([], b"/opt/omabotd\0mcp\0--bot\0x\0")
+        (daemon / "fd" / "7").unlink()
+        (daemon / "environ").unlink()
+        (daemon / "environ").mkdir()
+        (daemon / "cmdline").write_bytes(b"/opt/omabotd\0")
+        with mock.patch.object(base, "PROC_ROOT", proc), self.assertRaisesRegex(base.ErrorCopia, "omabotd de tu usuario"):
+            base.comprobar_procesos(self.data)
+
     def test_sqlite_abierto_bloquea_consolidacion(self):
         self.conn.close()
         db = self.data / "omabot.sqlite"
@@ -433,12 +489,97 @@ class PruebasBaseDatos(unittest.TestCase):
             proceso.wait(timeout=5)
             proceso.stdout.close()
 
+    def test_automatic_restore_preserves_the_snapshot_and_allows_rollback(self):
+        self.check_automatic_restore(51, "")
+
+    def test_retry_snapshot_with_schema_zero_restores_rows(self):
+        self.check_automatic_restore(0, "reintento-2")
+
+    def check_automatic_restore(self, version, slot):
+        db = self.data / "omabot.sqlite"
+        backups = self.data / "backups"
+        backups.mkdir(mode=0o700)
+        folder = backups / slot
+        folder.mkdir(mode=0o700, exist_ok=True)
+        snapshot = folder / f"pre-migracion-{version}.db"
+        # La migración real también usa VACUUM INTO antes de cambiar el esquema.
+        self.conn.execute(f"PRAGMA user_version={version}")
+        self.conn.execute("UPDATE ficticia SET valor='antes de migrar'")
+        self.conn.commit()
+        self.conn.execute("VACUUM INTO ?", (str(snapshot),))
+        snapshot.chmod(0o600)
+        signature = base.firma_copia(snapshot)
+        self.conn.execute("PRAGMA user_version=52")
+        self.conn.execute("UPDATE ficticia SET valor='después de migrar'")
+        self.conn.commit()
+        self.conn.close()
+        original = base.digest(db)
+
+        previous = base.recuperar(self.data, snapshot, automatica=True, confirmacion="sí",
+                                  process_check=lambda _: None)
+        self.assertEqual(base.firma_copia(snapshot), signature)
+        self.assertEqual(base.validar_copia(previous, self.data, False)[1], 52)
+        self.assertEqual(base.digest(previous / db.name), original)
+        with closing(sqlite3.connect(db)) as restored:
+            self.assertEqual(restored.execute("PRAGMA user_version").fetchone(), (version,))
+            self.assertEqual(restored.execute("SELECT valor FROM ficticia").fetchall(),
+                             [("antes de migrar",)])
+
+        base.recuperar(self.data, previous, confirmacion="sí", process_check=lambda _: None)
+        self.conn = sqlite3.connect(db)
+        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone(), (52,))
+        self.assertEqual(self.conn.execute("SELECT valor FROM ficticia").fetchall(),
+                         [("después de migrar",)])
+        self.assertEqual(base.firma_copia(snapshot), signature)
+
+    def test_automatic_restore_rejects_empty_file_or_rollback_journal(self):
+        backups = self.data / "backups"
+        backups.mkdir(mode=0o700)
+        snapshot = backups / "pre-migracion-0.db"
+        self.conn.execute("VACUUM INTO ?", (str(snapshot),))
+        self.conn.close()
+        original = base.firma_conjunto_actual(self.data)
+        Path(f"{snapshot}-journal").touch()
+        with self.assertRaisesRegex(base.ErrorCopia, "auxiliares"):
+            base.recuperar(self.data, snapshot, automatica=True, confirmacion="sí", process_check=lambda _: None)
+        empty = backups / "pre-migracion-1.db"
+        empty.touch(mode=0o600)
+        with self.assertRaisesRegex(base.ErrorCopia, "vacía"):
+            base.recuperar(self.data, empty, automatica=True, confirmacion="sí", process_check=lambda _: None)
+        self.assertEqual(base.firma_conjunto_actual(self.data), original)
+        self.assertFalse(list(backups.glob("pre-recuperacion-*")))
+
+    def test_pending_journal_prevents_backup_and_restore(self):
+        snapshot = self.copy()
+        self.conn.close()
+        journal = self.data / "omabot.sqlite-journal"
+        journal.write_bytes(b"diario de prueba")
+        original = base.digest(self.data / "omabot.sqlite")
+        with self.assertRaisesRegex(base.ErrorCopia, "diario"):
+            self.copy("otra copia")
+        with self.assertRaisesRegex(base.ErrorCopia, "diario"):
+            base.recuperar(self.data, snapshot, confirmacion="sí", process_check=lambda _: None)
+        self.assertEqual(base.digest(self.data / "omabot.sqlite"), original)
+        self.assertEqual(journal.read_bytes(), b"diario de prueba")
+        self.assertFalse((self.data / "backups").exists())
+
+    def test_restore_never_backs_up_an_orphaned_wal(self):
+        snapshot = self.copy()
+        partial = self.root / "incompleta"
+        partial.mkdir()
+        wal = partial / "omabot.sqlite-wal"
+        wal.write_bytes(b"auxiliar de prueba")
+        with self.assertRaisesRegex(base.ErrorCopia, "Falta omabot.sqlite"):
+            base.recuperar(partial, snapshot, confirmacion="sí", process_check=lambda _: None)
+        self.assertEqual(list(partial.iterdir()), [wal])
+        self.assertEqual(wal.read_bytes(), b"auxiliar de prueba")
+
     def test_datos_obligatorio_y_copia_automatica_explicita(self):
         result = subprocess.run([sys.executable, str(SCRIPT), "guardar", "--destino", str(self.root / "c")], capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("base de datos lista", result.stderr)
         auto_dir = self.data / "backups"
-        auto_dir.mkdir()
+        auto_dir.mkdir(mode=0o700)
         automatic = auto_dir / "pre-migracion-51.db"
         self.conn.execute("PRAGMA wal_checkpoint(FULL)")
         self.conn.close()
@@ -446,15 +587,155 @@ class PruebasBaseDatos(unittest.TestCase):
         shutil.copyfile(self.data / "omabot.sqlite", automatic)
         with self.assertRaises(base.ErrorCopia):
             base.validar_copia(automatic, self.data, False)
+        # El nombre declara versión 51; la base de este fixture aún es versión 0.
+        with self.assertRaisesRegex(base.ErrorCopia, "user_version es 0"):
+            base.validar_copia(automatic, self.data, True)
+        automatic.unlink()
+        automatic = auto_dir / "pre-migracion-0.db"
+        shutil.copyfile(self.data / "omabot.sqlite", automatic)
         self.assertEqual(base.validar_copia(automatic, self.data, True)[1], 0)
         retry = auto_dir / "reintento-2"
         retry.mkdir(mode=0o700)
-        retry_copy = retry / "pre-migracion-51.db"
+        retry_copy = retry / "pre-migracion-0.db"
         shutil.copyfile(automatic, retry_copy)
         self.assertEqual(base.validar_copia(retry_copy, self.data, True)[1], 0)
         Path(f"{automatic}-wal").touch()
         with self.assertRaisesRegex(base.ErrorCopia, "auxiliares"):
             base.validar_copia(automatic, self.data, True)
+
+    def test_copia_automatica_valida_version_messages_y_version_soportada(self):
+        backups = self.data / "backups"
+        backups.mkdir(mode=0o700)
+        snapshot = backups / "pre-migracion-7.db"
+        with closing(sqlite3.connect(snapshot)) as conn:
+            conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY)")
+            conn.execute("PRAGMA user_version=7")
+        snapshot.chmod(0o600)
+        self.assertEqual(base.validar_copia(snapshot, self.data, True)[1], 7)
+        with closing(sqlite3.connect(snapshot)) as conn:
+            conn.execute("PRAGMA user_version=8")
+        with self.assertRaisesRegex(base.ErrorCopia, "user_version es 8"):
+            base.validar_copia(snapshot, self.data, True)
+        with closing(sqlite3.connect(snapshot)) as conn:
+            conn.execute("PRAGMA user_version=7")
+            conn.execute("DROP TABLE messages")
+        with self.assertRaisesRegex(base.ErrorCopia, "no contiene la tabla messages"):
+            base.validar_copia(snapshot, self.data, True)
+        with closing(sqlite3.connect(snapshot)) as conn:
+            conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY)")
+            conn.execute("PRAGMA user_version=60")
+        migraciones = self.root / "migrations"
+        migraciones.mkdir()
+        (migraciones / "0059_actual.sql").touch()
+        (migraciones / "0063_futura.sql").touch()
+        (migraciones / "9000-no-migracion.sql").touch()
+        with self.assertRaisesRegex(base.ErrorCopia, r"más nuevo que el soportado \(63\)"):
+            base.validar_esquema(snapshot, 64, esperada=64, migrations_dir=migraciones)
+
+    def test_recupera_una_copia_diaria(self):
+        self.conn.execute("PRAGMA wal_checkpoint(FULL)")
+        diarias = self.data / "backups" / "diarias"
+        diarias.parent.mkdir(mode=0o700)
+        diarias.mkdir(mode=0o700)
+        diaria = diarias / "diaria-000012-2026-12-22-v0.db"
+        self.conn.execute("VACUUM INTO ?", (str(diaria),))
+        diaria.chmod(0o600)
+        self.conn.execute("INSERT INTO ficticia VALUES ('posterior')")
+        self.conn.commit()
+        self.conn.close()
+        with self.assertRaisesRegex(base.ErrorCopia, "requiere --automatica"):
+            base.validar_copia(diaria, self.data, False)
+        # Ni un nombre de otra carpeta ni una versión que no es la suya.
+        fuera = diarias.parent / diaria.name
+        fuera.write_bytes(diaria.read_bytes())
+        otra = diarias / "diaria-000013-2026-12-23-v9.db"
+        otra.write_bytes(diaria.read_bytes())
+        with self.assertRaisesRegex(base.ErrorCopia, "requiere --automatica"):
+            base.validar_copia(fuera, self.data, True)
+        with self.assertRaisesRegex(base.ErrorCopia, "user_version es 0"):
+            base.validar_copia(otra, self.data, True)
+        diarias.chmod(0o755)
+        with self.assertRaisesRegex(base.ErrorCopia, "permisos 0700"):
+            base.validar_copia(diaria, self.data, True)
+        diarias.chmod(0o700)
+
+        anterior = base.recuperar(self.data, diaria, automatica=True, confirmacion="sí", process_check=lambda _: None)
+        with closing(sqlite3.connect(self.data / "omabot.sqlite")) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM ficticia").fetchone()[0], 1)
+        with closing(sqlite3.connect(anterior / "omabot.sqlite")) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM ficticia").fetchone()[0], 2)
+        self.assertTrue(diaria.exists())
+
+    def test_copia_automatica_exige_backups_y_reintento_privados(self):
+        backups = self.data / "backups"
+        backups.mkdir(mode=0o700)
+        snapshot = backups / "pre-migracion-0.db"
+        with closing(sqlite3.connect(snapshot)) as conn:
+            conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY)")
+        snapshot.chmod(0o600)
+        os.chmod(backups, 0o755)
+        with self.assertRaisesRegex(base.ErrorCopia, "permisos 0700"):
+            base.validar_copia(snapshot, self.data, True)
+        os.chmod(backups, 0o700)
+        self.assertEqual(base.validar_copia(snapshot, self.data, True)[1], 0)
+        retry = backups / "reintento-1"
+        retry.mkdir(mode=0o700)
+        retry_snapshot = retry / snapshot.name
+        retry_snapshot.write_bytes(snapshot.read_bytes())
+        retry_snapshot.chmod(0o600)
+        os.chmod(retry, 0o755)
+        with self.assertRaisesRegex(base.ErrorCopia, "carpeta reintento-1.*permisos 0700"):
+            base.validar_copia(retry_snapshot, self.data, True)
+
+    def test_esquema_sin_directorio_de_migraciones_omite_el_maximo_y_avisa(self):
+        migraciones = self.root / "no-existe"
+        with warnings.catch_warnings(record=True) as recibidas:
+            warnings.simplefilter("always")
+            self.assertIsNone(base.version_esquema(migraciones))
+            self.assertTrue(any("no se comprobará la versión máxima" in str(w.message) for w in recibidas))
+            self.assertEqual(base.version_esquema(migraciones), None)
+        db = self.root / "base.db"
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY)")
+        with warnings.catch_warnings(record=True) as recibidas:
+            warnings.simplefilter("always")
+            base.validar_esquema(db, 100, esperada=100, migrations_dir=migraciones)
+        self.assertTrue(recibidas)
+
+    def test_distingue_base_activa_danada_y_avisos_restos_recuperacion(self):
+        db = self.data / "omabot.sqlite"
+        self.conn.close()
+        db.write_bytes(b"sqlite roto")
+        backups = self.data / "backups"
+        backups.mkdir(exist_ok=True)
+        os.chmod(backups, 0o700)
+        copia = backups / "pre-migracion-0.db"
+        with closing(sqlite3.connect(copia)) as conn:
+            conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY)")
+        copia.chmod(0o600)
+        with self.assertRaisesRegex(base.ErrorCopia, "base activa.*SQLite") as error:
+            base.recuperar(self.data, copia, automatica=True, confirmacion="sí", process_check=lambda _: None)
+        self.assertIn("omabot.sqlite-wal", str(error.exception))
+        self.assertIn("mueve juntos", str(error.exception))
+        self.assertIn("no los borres", str(error.exception))
+        self.assertNotIn("La copia está dañada", str(error.exception))
+        backups = self.data / "backups"
+        backups.mkdir(exist_ok=True)
+        temporal = backups / ".pre-recuperacion-abc.provisional"
+        temporal.mkdir()
+        etapa = self.data / ".recuperacion-xyz"
+        etapa.mkdir()
+        self.assertEqual({p.name for p in base.restos_recuperacion(self.data)}, {temporal.name, etapa.name})
+
+    def test_error_al_crear_snapshot_activo_informa_la_causa_sin_declarar_dano(self):
+        copia = self.copy()
+        for causa in ("No hay espacio libre suficiente.", "Permission denied"):
+            with self.subTest(causa=causa), mock.patch.object(base, "crear_snapshot", side_effect=base.ErrorCopia(causa)):
+                with self.assertRaisesRegex(base.ErrorCopia, "No se pudo crear o verificar el snapshot") as error:
+                    base.recuperar(self.data, copia, confirmacion="sí", process_check=lambda _: None)
+                self.assertIn(causa, str(error.exception))
+                self.assertNotIn("base activa está dañada", str(error.exception))
+                self.assertNotIn("La copia está dañada", str(error.exception))
 
 
 if __name__ == "__main__":

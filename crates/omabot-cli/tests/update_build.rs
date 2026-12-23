@@ -36,6 +36,7 @@ exec "$@"
         &root.join("npm"),
         r#"
 [ "$PWD" = "$HOME/tree/apps/desktop" ]
+[ "$(/usr/bin/nice)" = 19 ]
 case "$*" in
   'ci --no-audit --no-fund'|'run build') ;;
   *) exit 2 ;;
@@ -59,6 +60,8 @@ fi
         r#"
 [ "$PWD" = "$HOME/tree" ]
 [ "$RUSTUP_AUTO_INSTALL" = 0 ]
+[ "$CARGO_BUILD_JOBS" -ge 1 ]
+[ "$(/usr/bin/nice)" = 19 ]
 [ "$*" = "build --release --locked --target-dir $CARGO_BUILD_BUILD_DIR -p omabotd -p omabot-cli -p omabot-desktop --features omabot-desktop/custom-protocol" ]
 echo cargo >> "$HOME/log"
 case_name=$(/bin/cat "$HOME/case")

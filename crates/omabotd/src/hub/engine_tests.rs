@@ -629,6 +629,7 @@ async fn two_turns_share_the_system_prompt_byte_by_byte() {
         client_id: None,
         recipient_bot_id: None,
         in_reply_to: None,
+        replies_to: None,
         created_at_ms: now_ms(),
         attachments: vec![],
     };

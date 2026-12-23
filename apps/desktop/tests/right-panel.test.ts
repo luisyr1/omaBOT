@@ -222,7 +222,7 @@ test('el interruptor exige compatibilidad y no sustituye la definición de la ru
 test('el panel se desmonta al plegarlo y sus pestañas siguen el orden de teclado', () => {
   const app = readFileSync(new URL('../src/App.svelte', import.meta.url), 'utf8');
   assert.match(app, /<div[^>]*inert=\{overlay\}>\s*<Chat .*\/>\s*<\/div>\s*\{#if panelOpen\}\s*\{#await import\('\.\/lib\/RightPanel\.svelte'\)/);
-  assert.match(app, /inert=\{overlay \|\| \(compact && !navigationOpen\)\} aria-hidden=\{compact && !navigationOpen\}>\s*<Sidebar\s+onNavigate=\{\(\) => \{ if \(compact\) void closeNavigation\(\); \}\}\s+onOpenPalette=\{\(\) => \{ if \(compact\) navigationOpen = false; \}\}\s+\/>/);
+  assert.match(app, /inert=\{overlay \|\| \(compact && !navigationOpen\)\} aria-hidden=\{compact && !navigationOpen\}>\s*<Sidebar\s+naming=\{[^\n]+\}\s+onNavigate=\{\(\) => \{ if \(compact\) void closeNavigation\(\); \}\}\s+onOpenPalette=\{\(\) => \{ if \(compact\) navigationOpen = false; \}\}\s+\/>/);
   assert.match(app, /class="main-content" inert=\{compact && navigationOpen\}/);
   assert.equal(tabFromKey('bot', 'ArrowRight'), 'attention');
   assert.equal(tabFromKey('attention', 'ArrowLeft'), 'bot');

@@ -12,6 +12,9 @@ pub const CAP_UTILITY_MODELS: &str = "utility_models";
 pub const CAP_TASK_GRANTS: &str = "task_grants";
 pub const CAP_CREATE_INITIAL_TEAM: &str = "create_initial_team";
 
+/// Proponer un bot a partir de una frase (`draft_bot`, #1605).
+pub const CAP_BOT_DRAFT: &str = "bot_draft";
+
 /// `expected_updated_at_ms` al cambiar, borrar o ejecutar una rutina (#647). Un daemon que no
 /// la anuncia ignora el campo y actúa sin comprobar nada.
 pub const CAP_ROUTINE_EXPECTED_VERSION: &str = "routine_expected_version";
@@ -29,6 +32,7 @@ pub const PROTOCOL_CAPABILITIES: &[&str] = &[
     "set_routine_enabled",
     CAP_ROUTINE_EXPECTED_VERSION,
     CAP_CREATE_INITIAL_TEAM,
+    CAP_BOT_DRAFT,
 ];
 
 pub fn supports_protocol(version: u32) -> bool {

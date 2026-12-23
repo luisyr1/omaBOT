@@ -56,6 +56,13 @@
       store.view = { kind: 'gateways' };
     }
   }
+
+  const ICONS: Record<keyof typeof CATEGORIES, string> = {
+    code: 'M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16',
+    messaging: 'M4 5h16v11H9l-5 4zM8 9h8m-8 3h6',
+    office: 'M4 6h16v13H4zM4 7l8 6 8-6',
+    marketing: 'M4 10v4h3l9 5V5L7 10zM19 9v6',
+  };
 </script>
 
 <section class="finder" aria-labelledby="complement-finder-title" bind:this={root}>
@@ -105,6 +112,9 @@
       <li data-complement={entry.id}>
         <details bind:open={finder.opened[entry.id]}>
           <summary>
+            <span class="logo" class:pending={entry.target.type === 'pending'} aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d={ICONS[entry.category]} /></svg>
+            </span>
             <span class="name">
               <strong>{entry.title}</strong>
               <span class="hint">{entry.blurb}</span>
@@ -185,24 +195,28 @@
   .query { grid-column: 1 / -1; }
   .summary-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; min-height: 44px; }
   .hint { margin: 0; }
-  .finder > ul { margin: 0; padding: 0; list-style: none; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); }
-  .finder > ul > li + li { border-top: 1px solid var(--line); }
-  summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 12px 14px; border-radius: 14px; cursor: pointer; }
-  summary::before {
-    content: '';
-    flex: none;
-    width: 8px;
-    height: 8px;
-    border: solid var(--muted);
-    border-width: 0 2px 2px 0;
-    transform: rotate(-45deg);
+  /* Un catálogo: tarjetas parejas, y la que se abre ocupa el ancho para leerla entera. */
+  .finder > ul { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 290px), 1fr)); gap: 12px; margin: 0; padding: 0; list-style: none; }
+  .finder > ul > li { min-width: 0; border: 1px solid transparent; border-radius: var(--r-3); background: var(--surface); box-shadow: var(--lift-1), var(--edge); transition: border-color var(--t-1), transform var(--t-2) var(--ease-out); }
+  .finder > ul > li:hover { border-color: var(--control-line); }
+  .finder > ul > li:not(:has(details[open])):hover { transform: translateY(-2px); }
+  .finder > ul > li:has(details[open]) { grid-column: 1 / -1; }
+  summary { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 10px 14px; padding: 16px; border-radius: var(--r-3); cursor: pointer; list-style: none; }
+  summary::-webkit-details-marker { display: none; }
+  summary .pill { grid-column: 2; justify-self: start; background: var(--bg-dark); }
+  .logo { display: grid; place-items: center; width: 44px; height: 44px; border-radius: var(--r-2); background: color-mix(in srgb, var(--blue) 14%, var(--bg)); color: var(--blue); }
+  /* Lo que aún no existe se ve hueco, además de decirlo su etiqueta. */
+  .logo.pending { border: 1.5px dashed var(--control-line); background: transparent; color: var(--muted); }
+  .sheet { animation: open var(--t-2) var(--ease-out) backwards; }
+  @keyframes open { from { opacity: 0; transform: translateY(-6px); } }
+  @media (prefers-reduced-motion: reduce) {
+    .sheet { animation: none; }
+    .finder > ul > li:not(:has(details[open])):hover { transform: none; }
   }
-  details[open] > summary::before { transform: rotate(45deg); }
-  summary:hover { background: var(--surface-2); }
   summary:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
-  .name { display: flex; flex: 1 1 200px; flex-direction: column; min-width: 0; overflow-wrap: anywhere; }
+  .name { display: flex; flex-direction: column; gap: 3px; min-width: 0; overflow-wrap: anywhere; }
   .name strong { color: var(--text-strong); }
-  .sheet { display: flex; flex-direction: column; align-items: flex-start; gap: 14px; padding: 4px 14px 16px; }
+  .sheet { display: flex; flex-direction: column; align-items: flex-start; gap: 14px; padding: 4px 18px 18px; }
   dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 12px 20px; width: 100%; margin: 0; }
   dt { color: var(--muted); font-size: 13px; font-weight: 800; }
   dd { margin: 2px 0 0; overflow-wrap: anywhere; line-height: 1.45; }

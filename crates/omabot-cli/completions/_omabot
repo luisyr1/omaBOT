@@ -3,7 +3,7 @@
 _omabot() {
   local -a root_commands subcommands
   local subcommand_position=3
-  root_commands=(status actualizar modelos config doctor bugreport revisar-contactos informe-campana informe-ventas-netas informe-busquedas bots bot permisos run team plantillas say enviar cola queue watch buscar search tasks objetivo goal dispatches audit paginas recibos puntos notas merge worktrees disco disk procesos processes bandeja inbox questions answer cancel nueva new-chat parar stop retomar resume aparte btw reanudar front proposals accept reject history revert logs service uninstall rutinas ronda sugerencias borradores memoria memory skills boveda bóveda secretos api webhooks web pasarela pasarelas parte terminal rapido rápido abrir open uso usage inyeccion inyección respaldo help --help --version)
+  root_commands=(status actualizar modelos config doctor bugreport revisar-contactos informe-campana informe-facturas informe-ventas-netas informe-busquedas bots bot permisos run team plantillas say enviar cola queue watch buscar search tasks objetivo goal dispatches audit paginas recibos puntos notas merge worktrees disco disk procesos processes bandeja inbox questions answer cancel nueva new-chat parar stop retomar resume aparte btw reanudar front proposals accept reject history revert logs service uninstall rutinas ronda sugerencias borradores memoria memory skills boveda bóveda secretos api webhooks web pasarela pasarelas parte terminal rapido rápido abrir open uso usage inyeccion inyección respaldo help --help --version)
   if (( CURRENT == 2 )); then
     _describe 'comando omabot' root_commands
     return
@@ -23,7 +23,7 @@ _omabot() {
     recibos) subcommands=(verificar exportar) ;;
     puntos) subcommands=(deshacer último); subcommand_position=4 ;;
     notas) subcommands=(diff nueva borrar enviar); subcommand_position=4 ;;
-    service) subcommands=(install enable status uninstall) ;;
+    service) subcommands=(install renovar enable status uninstall) ;;
     rutinas) subcommands=(crear activar desactivar borrar ejecutar historial propuestas aceptar rechazar) ;;
     ronda) subcommands=(config) ;;
     sugerencias) subcommands=(ver aceptar descartar) ;;

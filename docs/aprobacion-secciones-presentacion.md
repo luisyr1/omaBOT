@@ -1,5 +1,37 @@
 # Diseño acotado: conservar diapositivas aprobadas
 
+## Decisión tomada (22 de diciembre de 2026)
+
+Se hace la **opción A**, en el borrador de la aplicación de escritorio:
+
+1. Basta con conservar el contenido: texto, datos y notas. No se promete identidad visual ni binaria.
+2. «Exportar lo aprobado» se niega si alguna diapositiva no tiene versión aprobada, y dice cuáles. El borrador
+   completo se sigue exportando aparte, sin presentarse como aprobado.
+3. Un cambio de diseño no invalida aprobaciones; se avisa de que el aspecto cambia.
+4. El PPTX se genera entero con el constructor actual. No se copian fragmentos OOXML.
+
+Cómo queda, y en qué se aparta de la propuesta de abajo:
+
+- `PresentationDraft.approved` es opcional: una copia por identificador de diapositiva con su contenido, los datos del
+  gráfico si lo lleva, las que iban delante y el diseño con que se aprobó (`DECK_LOOK`). Sin aprobaciones, lo guardado
+  tiene la misma forma que antes.
+- No hay número de revisión ni huella: que una diapositiva esté aprobada o haya cambiado se calcula comparando con su
+  copia. Si vuelve a decir lo mismo, vuelve a estar aprobada.
+- Una diapositiva con cambios posteriores se exporta en su versión aprobada, y se dice. Una aprobada que se quita del
+  borrador bloquea la exportación hasta que la persona la recupera o la quita también de lo aprobado.
+- La versión anterior de la aplicación abre el borrador, pero al guardarlo omite `approved`. Por eso hay una copia en
+  `<clave>:aprobadas`, que solo se usa si el borrador guardado ha perdido lo suyo. El borrador va primero: si no cabe, la
+  copia le cede el sitio, salvo que sea lo único que queda de lo aprobado.
+- Si dos ventanas chocan y la persona elige una, se queda también con las aprobaciones de esa; las de la otra se
+  pierden con ella, como dice el aviso.
+- Al enviar una revisión, el mensaje dice al bot qué diapositivas están aprobadas (`approved_slides`). Es una petición, no
+  una garantía: lo que las protege es la copia.
+
+Fuera de este corte: manifiesto en la Biblioteca y aprobación en el exportador del daemon. El editor tampoco tiene botones para
+duplicar, añadir o quitar diapositivas; hoy eso solo llega por propuestas del bot. Una copia con otro identificador no nace aprobada.
+
+Lo que sigue es el análisis previo, tal como se escribió.
+
 ## Alcance y evidencia actual
 
 Este documento describe opciones para la pendiente de #925. No cambia el modelo ni el protocolo. Los hechos siguientes se comprobaron en `main` (`562a0e8a`), que ya integra los PR #1252, #1267, #1272, #1302, #1308, #1311, #1327 y #1403.
@@ -39,4 +71,4 @@ El ensamblado recibe un manifiesto ordenado de IDs y revisiones aprobadas. Recha
 
 Recomiendo la opción A para una primera implementación acotada: modelo tipado de aprobación por sección, manifiesto explícito y generación completa mediante el constructor actual. Es compatible con la Biblioteca actual y evita convertir omaBOT en editor OOXML genérico. Debe describirse como conservación de contenido aprobado, no como identidad visual o binaria exacta.
 
-Antes de implementar, la persona debe decidir: (1) si basta conservar contenido/notas o se exige fidelidad visual exacta; (2) qué hacer con una sección sin aprobación; (3) si un cambio de tema invalida todas las aprobaciones; y (4) si aprueba A o acepta el coste OOXML de B. No se debe cambiar código, esquema ni dependencias hasta esa decisión.
+Resuelto arriba. Antes de implementar, la persona debía decidir: (1) si basta conservar contenido/notas o se exige fidelidad visual exacta; (2) qué hacer con una sección sin aprobación; (3) si un cambio de tema invalida todas las aprobaciones; y (4) si aprueba A o acepta el coste OOXML de B.

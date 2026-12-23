@@ -71,14 +71,14 @@
   }
 </script>
 
-<section class="receipts" aria-labelledby="receipts-heading">
+<section class="card receipts" aria-labelledby="receipts-heading">
   <h2 id="receipts-heading">Recibos de acciones</h2>
-  <p>Auditoría encadenada con SHA-256. No incluye textos, argumentos, destinos ni credenciales.</p>
+  <p class="hint">Auditoría encadenada con SHA-256. No incluye textos, argumentos, destinos ni credenciales.</p>
   <div class="buttons">
-    <button disabled={!store.connected} aria-disabled={unavailable} onclick={() => run('load')}>
+    <button type="button" class="btn" disabled={!store.connected} aria-disabled={unavailable} aria-busy={pending.startsWith('Consultando')} onclick={() => run('load')}>
       {head === null ? 'Cargar recibos' : 'Actualizar'}
     </button>
-    <button disabled={!store.connected} aria-disabled={unavailable} onclick={() => run('verify')}>Verificar cadena</button>
+    <button type="button" class="btn" class:done={!!verification && !verification.problem} disabled={!store.connected} aria-disabled={unavailable} aria-busy={pending.startsWith('Verificando')} onclick={() => run('verify')}>Verificar cadena</button>
   </div>
   {#if !store.connected}
     <p role="status">Sin conexión. Cuando se restablezca, pulsa «Cargar recibos».</p>
@@ -121,17 +121,22 @@
     </details>
   {/each}
   {#if cursor !== undefined && cursor > 1}
-    <button bind:this={moreButton} disabled={!store.connected} aria-disabled={unavailable} onclick={() => run('load', cursor)}>Cargar anteriores</button>
+    <button type="button" class="btn" bind:this={moreButton} disabled={!store.connected} aria-disabled={unavailable} onclick={() => run('load', cursor)}>Cargar anteriores</button>
   {/if}
-  <p>Exportación en la terminal con <code>omabot recibos exportar</code>.</p>
+  <p class="hint">Exportación en la terminal con <code>omabot recibos exportar</code>.</p>
 </section>
 
 <style>
-  .receipts { margin: 1.5rem 0; }
-  .buttons { display: flex; flex-wrap: wrap; gap: .5rem; }
-  button[aria-disabled="true"] { opacity: .6; }
-  details { margin-block: .4rem; }
-  summary { cursor: pointer; }
-  dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .25rem .75rem; }
+  .receipts { min-width: 0; }
+  h2 { margin: 0; color: var(--text-strong); font-size: 18px; }
+  p { margin: 10px 0; line-height: 1.45; }
+  .buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-block: 12px; }
+  .btn[aria-disabled='true'] { opacity: 0.6; }
+  details { border-top: 1px solid var(--line); }
+  summary { min-height: 40px; padding-block: 9px; color: var(--text); cursor: pointer; overflow-wrap: anywhere; }
+  summary:hover { color: var(--text-strong); }
+  dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 14px; margin: 0 0 12px; font-size: 13.5px; }
+  dt { color: var(--muted); }
   dd { margin: 0; overflow-wrap: anywhere; }
+  code { font-family: var(--mono); font-size: 12.5px; }
 </style>

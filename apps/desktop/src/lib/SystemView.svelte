@@ -22,6 +22,8 @@
   let result = $state<FreeSpacePlan | null>(null);
   let targets = $state(false);
   let procs = $state<BotProcess[]>([]);
+  /** Ya se han podido leer: sin ello, una lista vacía no significa que no quede ninguno. */
+  let procsRead = $state(false);
   let busy = $state(false);
   let error = $state<string | null>(null);
   let note = $state<string | null>(null);
@@ -63,7 +65,8 @@
     if (s < 60) return 'hace un momento';
     if (s < 3600) return `hace ${Math.floor(s / 60)} min`;
     if (s < 86400) return `hace ${Math.floor(s / 3600)} h`;
-    return `hace ${Math.floor(s / 86400)} días`;
+    const days = Math.floor(s / 86400);
+    return `hace ${days} ${days === 1 ? 'día' : 'días'}`;
   }
 
   function botName(id?: string): string {
@@ -116,6 +119,7 @@
         const list = await api.listProcesses();
         if (!active) return;
         procs = list;
+        procsRead = true;
         if (!pending && !list.length) return;
       } catch (err) {
         if (!active) return;
@@ -195,8 +199,6 @@
       </p>
     </header>
 
-    <ReceiptsPanel />
-
     {#if error}
       <p class="result bad" role="alert">{error}</p>
     {/if}
@@ -218,7 +220,7 @@
         <ul class="plain">
           {#each disk.filesystems as f (f.path)}
             <li>
-              <b class="mono">{f.mount ?? f.path}</b>: {size(f.free_bytes)} libres de {size(f.total_bytes)}
+              <span class="space"><b>{size(f.free_bytes)} libres</b> de {size(f.total_bytes)} <span class="mono">{f.mount ?? f.path}</span></span>
               <span class="bar" aria-hidden="true"
                 ><span class:low={f.low} style="width: {Math.min(100, 100 - (f.free_bytes / Math.max(1, f.total_bytes)) * 100)}%"
                 ></span></span
@@ -230,16 +232,25 @@
 
         {#if disk.breakdown?.length}
           <h4>Lo que ocupa omaBOT</h4>
-          <table>
+          <table class="usage">
             <tbody>
               {#each disk.breakdown as i (i.kind)}
                 <tr class:sub={i.kind === 'targets'}>
-                  <td>{ITEM_LABEL[i.kind] ?? i.kind}</td>
+                  <th scope="row">{ITEM_LABEL[i.kind] ?? i.kind}</th>
                   <td class="num">{size(i.size_bytes)}</td>
                 </tr>
               {/each}
             </tbody>
           </table>
+        {/if}
+
+        {#if disk.backup}
+          <p class="hint">
+            Copia diaria de tus datos: {disk.backup.last_at_ms ? `la última, ${ago(disk.backup.last_at_ms)}` : disk.backup.error ? 'sin datos de la última' : 'aún no hay ninguna'}{disk
+              .backup.error
+              ? `. El último intento falló: ${disk.backup.error}`
+              : ''}. Lo que borres en omaBOT sigue en las copias hasta que se renuevan.
+          </p>
         {/if}
 
         <h4>Liberar espacio</h4>
@@ -250,7 +261,7 @@
           compilar.
         </p>
         <div class="row">
-          <label class="check"><input type="checkbox" bind:checked={targets} disabled={busy} /> Incluir target/</label>
+          <label class="check"><input class="toggle-switch" type="checkbox" bind:checked={targets} disabled={busy} /> Incluir target/</label>
           <span class="spacer"></span>
           <button class="btn" disabled={busy || !store.connected} onclick={preview}>Ver qué se borraría</button>
         </div>
@@ -305,18 +316,22 @@
             <span>y del (%) del disco</span>
             <input class="input" inputmode="numeric" bind:value={thresholdPct} />
           </label>
-          <button class="btn" type="submit" disabled={busy || !store.connected}>Guardar</button>
+          <button class="btn primary" type="submit" disabled={busy || !store.connected}>Guardar</button>
         </form>
         <p class="hint">Avisa una vez en la bandeja, con este desglose, y el aviso se va solo cuando vuelve a haber sitio. 0 lo apaga.</p>
       {:else if !store.connected}
-        <p class="hint">Sin conexión con omabotd.</p>
+        <p class="blank" role="status">Sin conexión con omabotd.</p>
+      {:else if busy}
+        <p class="blank" role="status">Midiendo el disco…</p>
+      {:else if error}
+        <p class="blank">No hay datos del disco. Pulsa «Volver a medir» para reintentar.</p>
       {/if}
     </article>
 
     <article class="card block">
       <div class="top">
         <h3>Procesos de los bots</h3>
-        <span class="pill {loose ? 'warn' : 'ok'}">{procs.length} vivos · {loose} sueltos</span>
+        <span class="pill {!procsRead ? 'off' : loose ? 'warn' : 'ok'}">{procsRead ? `${procs.length} vivos · ${loose} sueltos` : 'Sin confirmar'}</span>
         <span class="spacer"></span>
         <button class="btn" disabled={busy || !store.connected} onclick={loadProcs}>Actualizar</button>
         <button class="btn danger" disabled={busy || !loose || !store.connected} onclick={() => stop({ leftovers: true })}
@@ -324,7 +339,7 @@
         >
       </div>
       {#if !procs.length}
-        <p class="hint">No queda ningún proceso de los bots.</p>
+        <p class="blank">{procsRead ? 'No queda ningún proceso de los bots.' : store.connected ? 'Todavía no se han podido leer los procesos.' : 'Sin conexión con omabotd.'}</p>
       {/if}
       {#each groups as [botId, list] (botId)}
         <div class="group">
@@ -350,6 +365,8 @@
         </div>
       {/each}
     </article>
+
+    <ReceiptsPanel />
   </div>
 </section>
 
@@ -357,8 +374,7 @@
   .block {
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    max-width: 860px;
+    gap: 12px;
   }
   .top,
   .row {
@@ -376,10 +392,13 @@
     font-weight: 900;
     color: var(--text-strong);
   }
+  /* Cada apartado del disco se separa con una línea: medir, limpiar y avisar son cosas distintas. */
   h4 {
-    margin: 8px 0 0;
-    font-size: 14px;
-    font-weight: 900;
+    margin: 10px 0 0;
+    padding-top: 16px;
+    border-top: 1px solid var(--line);
+    font-size: 15px;
+    font-weight: 800;
     color: var(--text-strong);
   }
   .plain,
@@ -402,13 +421,31 @@
     color: var(--muted, inherit);
     overflow-wrap: anywhere;
   }
+  .hint {
+    margin: 0;
+    line-height: 1.5;
+  }
+  .space {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 8px;
+    color: var(--muted);
+  }
+  .space b {
+    color: var(--text-strong);
+    font-size: 20px;
+  }
+  .space .mono {
+    margin-left: auto;
+  }
   .bar {
     display: block;
-    height: 6px;
-    border-radius: 3px;
-    background: var(--surface-2);
+    height: 10px;
+    border-radius: 5px;
+    background: var(--bg-dark);
     overflow: hidden;
-    margin-top: 4px;
+    margin-top: 8px;
   }
   .bar span {
     display: block;
@@ -418,19 +455,26 @@
   .bar span.low {
     background: var(--red);
   }
-  table {
+  .usage {
+    width: 100%;
+    max-width: 520px;
     border-collapse: collapse;
   }
-  td {
-    padding: 2px 12px 2px 0;
+  .usage :is(th, td) {
+    padding: 6px 0;
+    color: var(--text);
+    font-weight: 600;
+    text-align: left;
   }
-  tr.sub td:first-child {
-    padding-left: 16px;
-    opacity: 0.8;
+  .usage tr.sub th {
+    padding-left: 18px;
+    color: var(--muted);
   }
-  .num {
+  .usage .num {
+    color: var(--text-strong);
+    font-variant-numeric: tabular-nums;
     text-align: right;
-    font-family: var(--mono);
+    white-space: nowrap;
   }
   .check {
     display: flex;
@@ -442,15 +486,31 @@
     flex-direction: column;
     gap: 4px;
   }
+  form.row {
+    align-items: flex-end;
+  }
+  form .field {
+    width: 150px;
+  }
+  .paths li {
+    padding: 8px 0;
+  }
+  .paths li + li {
+    border-top: 1px solid var(--line);
+  }
+  .paths .btn.small {
+    margin-left: auto;
+  }
   .group {
     display: flex;
     flex-direction: column;
     gap: 6px;
-    padding-top: 6px;
+    padding-top: 12px;
     border-top: 1px solid var(--line);
   }
   .btn.small {
-    padding: 2px 8px;
-    font-size: 12px;
+    min-height: 32px;
+    padding: 2px 12px;
+    font-size: 13px;
   }
 </style>

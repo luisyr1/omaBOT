@@ -10,6 +10,7 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
   import { api } from './api';
+  import SectionHead from './SectionHead.svelte';
   import { store } from './store.svelte';
   import { MAX_PROFILE_PROPOSAL_CHARS, byteLength, type IdentityFile, type ProfileProposal } from './types';
 
@@ -152,14 +153,10 @@
 
     {#if proposals.length}
       <section class="card proposals" aria-labelledby="proposals-title">
-        <div class="head">
-          <span class="label" id="proposals-title">Propuestas de tus agentes</span>
+        <SectionHead id="proposals-title" title="Propuestas de tus agentes"
+          hint="Tus agentes no pueden cambiar USER.md: te proponen qué añadir y tú decides. Lo que aceptes se añade al final y lo ven todos desde su siguiente mensaje.">
           <span class="pill warn">{proposals.length} {proposals.length === 1 ? 'pendiente' : 'pendientes'}</span>
-        </div>
-        <p class="hint">
-          Tus agentes no pueden cambiar USER.md: te proponen qué añadir y tú decides. Lo que aceptes se añade al
-          final y lo ven todos desde su siguiente mensaje.
-        </p>
+        </SectionHead>
         {#if dirty}
           <p class="result warn" role="status">Guarda o deshaz tus cambios en USER.md antes de aceptar una propuesta.</p>
         {/if}
@@ -245,11 +242,14 @@
     {/if}
 
     <section class="card">
+      <SectionHead title="Lo que saben de ti" hint="Escríbelo como se lo contarías a alguien que empieza a trabajar contigo.">
+        {#if file}<span class="pill {dirty ? 'warn' : content.trim() ? 'ok' : 'off'}" role="status">{dirty ? 'Sin guardar' : content.trim() ? 'Guardado' : 'Vacío'}</span>{/if}
+      </SectionHead>
       <label class="field">
         <span>USER.md</span>
         <textarea
           class="textarea"
-          rows="18"
+          rows="14"
           bind:value={content}
           disabled={!file}
           placeholder={'Me llamo…\nTrabajo en…\nPrefiero respuestas cortas y en español.'}
@@ -267,7 +267,7 @@
     {#if error}
       <p class="result bad" role="alert">{error}</p>
     {:else if saved && !dirty}
-      <p class="result ok">Guardado.</p>
+      <p class="result ok" role="status">Guardado.</p>
     {:else if accepted && !dirty}
       <p class="result ok">Añadido a USER.md: «{accepted}».</p>
     {/if}
@@ -282,9 +282,6 @@
 </form>
 
 <style>
-  .card {
-    margin-top: 16px;
-  }
   textarea {
     font-family: var(--mono);
     font-size: 13px;
@@ -300,19 +297,9 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    margin-top: 16px;
   }
   .spacer {
     flex: 1;
-  }
-  .head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-  }
-  .proposals .hint {
-    margin: 4px 0 0;
   }
   .result.warn {
     color: var(--yellow);
@@ -326,7 +313,7 @@
     flex-direction: column;
   }
   .list li {
-    padding: 10px 0;
+    padding: 14px 0;
     border-bottom: 1px solid var(--line);
   }
   .list li:last-child {
@@ -367,7 +354,8 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    margin-top: 8px;
+    margin-top: 10px;
+    flex-wrap: wrap;
   }
   .confirm {
     font-weight: 700;

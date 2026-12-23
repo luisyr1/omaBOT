@@ -189,6 +189,151 @@ fn say_by_bot_name_steers_and_exits_without_waiting_for_an_event() {
 }
 
 #[test]
+fn say_without_waiting_exits_when_the_turn_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    // Sin suscripción: la respuesta no se lee. El texto entra por stdin, como desde la barra.
+    let out = run(
+        dir.path(),
+        &["say", "-c", "Forja", "--sin-esperar"],
+        "-c hola",
+        |req| match req {
+            Request::SendMessage { channel, text, .. } if channel == DM && text == "-c hola" => {
+                Reply::MessageAccepted {
+                    message_id: TEAM.parse().unwrap(),
+                    channel_id: DM.parse().unwrap(),
+                    bot_id: BOT.parse().unwrap(),
+                    reply_id: FRONT.parse().unwrap(),
+                    responders: Vec::new(),
+                    delivery: omabot_proto::Delivery::Started,
+                    note: None,
+                }
+            }
+            other => panic!("{other:?}"),
+        },
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "Enviado.\n");
+}
+
+/// Qué hace el daemon de mentira con el mensaje.
+#[derive(Clone, Copy, PartialEq)]
+enum Fate {
+    /// Conecta, pero no contesta a nada (como parado con SIGSTOP).
+    Hung,
+    /// Lee el mensaje y no contesta.
+    Silent,
+    /// Lee el mensaje y cierra.
+    Dropped,
+    /// Lo pone en cola y cierra.
+    QueuedThenDropped,
+}
+
+fn say_to(fate: Fate, args: &[&str]) -> (Output, Duration, usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("daemon.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut sent = 0;
+        for line in BufReader::new(stream.try_clone().unwrap()).lines() {
+            let Ok(line) = line else { break };
+            if fate == Fate::Hung {
+                continue;
+            }
+            let ClientMessage { id, req } = serde_json::from_str(&line).unwrap();
+            let reply = match req {
+                Request::Hello {
+                    protocol_version, ..
+                } => Reply::Hello {
+                    protocol_version,
+                    daemon_version: "0".into(),
+                    min_supported: None,
+                    capabilities: vec![],
+                },
+                Request::Subscribe { .. } => Reply::Subscribed {
+                    last_seq: None,
+                    resync_required: false,
+                },
+                Request::SendMessage { .. } => {
+                    sent += 1;
+                    match fate {
+                        Fate::QueuedThenDropped => Reply::MessageAccepted {
+                            message_id: TEAM.parse().unwrap(),
+                            channel_id: DM.parse().unwrap(),
+                            bot_id: BOT.parse().unwrap(),
+                            reply_id: FRONT.parse().unwrap(),
+                            responders: Vec::new(),
+                            delivery: omabot_proto::Delivery::Queued,
+                            note: None,
+                        },
+                        Fate::Dropped => break,
+                        _ => continue,
+                    }
+                }
+                other => panic!("{other:?}"),
+            };
+            stream
+                .write_all(to_line(&ServerMessage::Reply { id, reply }).as_bytes())
+                .unwrap();
+            if sent > 0 {
+                break;
+            }
+        }
+        sent
+    });
+    let start = std::time::Instant::now();
+    let out = Command::new(env!("CARGO_BIN_EXE_omabot"))
+        .args(args)
+        .env("OMABOT_SOCKET", &socket)
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    (out, start.elapsed(), server.join().unwrap())
+}
+
+#[test]
+fn say_accepted_into_the_queue_succeeds_even_if_the_connection_drops() {
+    for args in [&["say", "--sin-esperar", "Hola"][..], &["say", "Hola"]] {
+        let (out, _, sent) = say_to(Fate::QueuedThenDropped, args);
+        assert_eq!((out.status.code(), sent), (Some(0), 1), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("En cola"));
+    }
+}
+
+#[test]
+fn say_without_an_answer_admits_it_does_not_know_and_does_not_repeat() {
+    for args in [&["say", "--sin-esperar", "Hola"][..], &["say", "Hola"]] {
+        let (out, _, sent) = say_to(Fate::Dropped, args);
+        assert_eq!((out.status.code(), sent), (Some(75), 1), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("no se sabe si el mensaje ha llegado")
+        );
+    }
+}
+
+#[test]
+fn say_without_waiting_gives_up_on_a_hung_daemon() {
+    // Colgado antes de recibir el mensaje: no se envió. Después: no se sabe.
+    let cases = [
+        (Fate::Hung, 1, 0, "no se ha enviado"),
+        (Fate::Silent, 75, 1, "no se sabe"),
+    ];
+    let runs = cases.map(|(fate, ..)| {
+        std::thread::spawn(move || say_to(fate, &["say", "--sin-esperar", "Hola"]))
+    });
+    for (run, (_, code, sent, text)) in runs.into_iter().zip(cases) {
+        let (out, took, got) = run.join().unwrap();
+        assert_eq!((out.status.code(), got), (Some(code), sent), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(text),
+            "{out:?}"
+        );
+        assert!(took < Duration::from_secs(20), "{took:?}");
+    }
+}
+
+#[test]
 fn queue_by_bot_name_filters_the_direct_channel_not_all_the_bots_messages() {
     let dir = tempfile::tempdir().unwrap();
     let out = run(

@@ -20,6 +20,36 @@ use omabot_proto::{Author, Bot, Channel, ErrorCode, Event, Message, MessageId, R
 
 use super::{After, Failure, Hub, TURN_NOTICE_REASON_CHARS, TurnId, TurnJob, bad, not_found};
 
+/// Motivo de un turno sin respuesta: en llano y con qué hacer si se reconoce el fallo, y detrás lo
+/// que dijo el motor, que la app pliega (#1668). Lo que no se reconoce va tal cual. `from_account`:
+/// el proveedor rechazó la cuenta o llegó a su límite; sin eso, un 401 puede ser de cualquier otra
+/// cosa y solo se explica el fallo de red del motor.
+fn failure_text(reason: &str, from_account: bool) -> String {
+    let clip = |text: &str| crate::redact::clip(text, TURN_NOTICE_REASON_CHARS).0;
+    // La sesión perdida ya llega explicada, con la orden para volver a iniciarla.
+    let (what, original) = match reason.split_once(SIGNED_OUT_DETAIL) {
+        Some((what, original)) if what.contains("ha perdido la sesión") => {
+            (Some(what.to_owned()), original)
+        }
+        _ => (
+            (from_account || omabot_engines::limits::provider_failure(reason).is_none())
+                .then(|| {
+                    let now = jiff::ZonedDateTime::now();
+                    omabot_engines::limits::plain_explanation(reason, &now)
+                })
+                .flatten(),
+            reason,
+        ),
+    };
+    match what {
+        Some(what) => format!("{what}\n\nMensaje original: {}", clip(original)),
+        None => clip(reason),
+    }
+}
+
+/// Lo que separa la explicación de `Hub::signed_out_turn` del error del motor.
+const SIGNED_OUT_DETAIL: &str = " Detalle: ";
+
 impl Hub {
     /// Ningún turno termina en silencio (#360): deja en el canal un aviso del sistema con el
     /// motivo. Tiene el id del turno (`reply_id`) y responde (`in_reply_to`) al mensaje al que
@@ -32,9 +62,9 @@ impl Hub {
         prompt: &Message,
         reply_id: TurnId,
         reason: &str,
+        from_account: bool,
     ) {
-        let (reason, _) =
-            crate::redact::clip(self.redact(reason.trim()).trim(), TURN_NOTICE_REASON_CHARS);
+        let reason = failure_text(self.redact(reason.trim()).trim(), from_account);
         let notice = Message {
             id: reply_id,
             channel_id: channel.id,
@@ -43,6 +73,7 @@ impl Hub {
             client_id: None,
             recipient_bot_id: None,
             in_reply_to: Some(prompt.id),
+            replies_to: None,
             created_at_ms: now_ms(),
             attachments: vec![],
         };
@@ -205,6 +236,7 @@ mod tests {
                     client_id: None,
                     recipient_bot_id: None,
                     in_reply_to: None,
+                    replies_to: None,
                     created_at_ms: now_ms(),
                     attachments: vec![],
                 };
@@ -218,7 +250,7 @@ mod tests {
                 .unwrap();
                 let failed = hub.new_turn(bot.id);
                 hub.bind_turn_task(failed, automatic.then_some(tasks[0]));
-                hub.post_turn_failed(&bot, &channel, &prompt, failed, "fallo ficticio");
+                hub.post_turn_failed(&bot, &channel, &prompt, failed, "fallo ficticio", true);
                 failed
             });
             (failed_ids, tasks[0], repo)
@@ -452,6 +484,46 @@ mod tests {
             assert_eq!(notice.author, Author::System);
             assert!(notice.text.contains(reason), "{}", notice.text);
         }
+    }
+
+    #[tokio::test]
+    async fn known_failures_say_what_to_do_and_keep_the_original() {
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Agenda", &[]);
+        for (text, what, original) in [
+            ("/sin-red", "Revisa tu conexión", "Could not resolve host"),
+            ("/cuota", "Mira tu plan", "exceeded your current quota"),
+            ("/auth", "Revísala en Ajustes", "invalid x-api-key"),
+        ] {
+            say(&hub, &bot, text).await;
+            let notice = thread(&hub, &bot).pop().unwrap().text;
+            let (head, detail) = notice.split_once("\n\nMensaje original: ").unwrap();
+            assert!(
+                head.starts_with("El turno de Agenda terminó sin respuesta: "),
+                "{head}"
+            );
+            assert!(head.contains(what), "{head}");
+            assert!(!head.contains(original), "{head}");
+            assert!(detail.contains(original), "{detail}");
+        }
+        // Lo que no se reconoce no se esconde ni se adorna.
+        assert_eq!(
+            failure_text("fallo raro del motor", true),
+            "fallo raro del motor"
+        );
+        // Lo que no viene del motor no se atribuye a la IA.
+        let own = "no se pudo preparar la carpeta: HTTP 401";
+        assert_eq!(failure_text(own, false), own);
+        // La sesión perdida conserva su orden, sin una segunda explicación.
+        assert_eq!(
+            failure_text(
+                "El motor codex ha perdido la sesión: vuelve a iniciarla con `codex login` en una \
+                 terminal y reintenta el mensaje. No es un fallo del bot. Detalle: Please log in",
+                true
+            ),
+            "El motor codex ha perdido la sesión: vuelve a iniciarla con `codex login` en una \
+             terminal y reintenta el mensaje. No es un fallo del bot.\n\nMensaje original: Please log in"
+        );
     }
 
     #[tokio::test]

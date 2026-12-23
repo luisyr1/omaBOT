@@ -1,0 +1,2 @@
+# Casi todas las PR añaden líneas aquí: se juntan las de los dos lados, sin conflicto.
+scripts/publicacion-rutas-publicas.txt merge=union

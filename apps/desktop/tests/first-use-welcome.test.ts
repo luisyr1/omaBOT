@@ -44,20 +44,30 @@ const entry = `
         throw Error('Se adelantó la configuración en «' + title + '»');
       const button = [...document.querySelectorAll('.guide button:enabled')]
         .find(el => el.textContent.trim() === action);
+      const field = document.querySelector('#guide-name');
+      if (field) {
+        // Sin nombre no sigue: lo pide junto al campo y no guarda nada.
+        if (field.value || document.querySelector('.guide').textContent.includes('Coordi')) throw Error('El nombre de serie se cuela en la guía');
+        button.click();
+        await until(() => document.querySelector('#guide-name-error'), 'No pide el nombre');
+        if (updates() || document.activeElement !== field) throw Error('Guardó sin nombre o no llevó al campo');
+        field.value = ' Doña  Bruma 🦊 ';
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+      }
       if (!visible(button)) throw Error('Falta la acción «' + action + '»');
       button.click();
     }
     await step('¿Con qué IA quieres trabajar?', 'Usar esta IA');
     await step('Prepara el acceso', 'Siguiente', 'claude');
-    await step('Prepara a Coordi', 'Abrir el chat', 'claude', 'claude');
+    await step('Ponle nombre a tu asistente', 'Abrir el chat', 'claude', 'claude');
     const editor = await until(() => document.querySelector('#msg'), 'No se abrió el chat');
     if (store.current !== 'general' || store.channel?.id !== 'canal-coordi')
       throw Error('Se esperaba #general con Coordi y se abrió #' + store.current);
-    if (editor.closest('main')?.querySelector('h1')?.textContent.trim() !== 'Coordi'
+    if (editor.closest('main')?.querySelector('h1')?.textContent.trim() !== 'Doña Bruma 🦊'
         || store.front?.id !== id || store.activeBot?.id !== id)
       throw Error('Coordi debe ser el bot principal y encabezar el chat activo');
     if (document.querySelector('.guide') || guideProgress(id) !== 'complete'
-        || updates() !== 1 || journey.team.length !== 1 || journey.team[0].name !== 'Coordi'
+        || updates() !== 1 || journey.team.length !== 1 || journey.team[0].name !== 'Doña Bruma 🦊'
         || journey.team[0].engine !== 'claude' || journey.sent.length || journey.requests.includes('create_bot'))
       throw Error('Se esperaba solo Coordi con la IA elegida y sin envíos ni altas');
   }

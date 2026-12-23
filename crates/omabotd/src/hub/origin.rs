@@ -228,7 +228,22 @@ impl Hub {
                     t.tainted = Some(why.to_owned());
                     true
                 }
-                _ => false,
+                Some(_) => false,
+                None => {
+                    // No debería pasar. Queda dicho y, desde aquí, este turno pregunta.
+                    tracing::error!(bot = %bot_id, turn = %turn, "turno sin origen al contaminarse");
+                    turns.insert(
+                        turn,
+                        TurnCtx {
+                            origin: TurnOrigin::System,
+                            request_message: None,
+                            native_permission_inputs: false,
+                            tainted: Some(why.to_owned()),
+                            denied: Vec::new(),
+                        },
+                    );
+                    true
+                }
             }
         };
         if first {
@@ -267,7 +282,7 @@ impl Hub {
     }
 
     /// Turno en curso de un bot.
-    fn current_turn(&self, bot_id: BotId) -> Option<TurnId> {
+    pub(super) fn current_turn(&self, bot_id: BotId) -> Option<TurnId> {
         self.turn_of(bot_id).0
     }
 

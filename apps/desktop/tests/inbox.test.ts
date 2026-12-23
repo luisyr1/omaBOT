@@ -8,6 +8,7 @@ import {
   DEFAULT_NOTIFY,
   NoticeLimiter,
   approvalInWords,
+  mustSeeOrder,
   approveAnswer,
   attentionLoadFailed,
   attentionSummary,
@@ -374,4 +375,11 @@ test('preparar el mensaje para el principal no pisa ni mezcla trabajo a medias (
   assert.equal(composerBusy({ text: '', replyTo: 'mensaje-1' }, 0, false, prompt), true);
   assert.equal(composerBusy(undefined, 1, false, prompt), true);
   assert.equal(composerBusy(undefined, 0, true, prompt), true);
+});
+
+test('la orden exacta no se tapa con riesgo alto, sin clasificar o sin explicación', () => {
+  const explain = (more: object) => ({ request: 'orden', ...more }) as Parameters<typeof mustSeeOrder>[0];
+  for (const more of [{ risk: 'high' }, {}, { risk: 'otro' }, { risk: 'low', unclassified: true }]) assert.equal(mustSeeOrder(explain(more), true), true, JSON.stringify(more));
+  for (const risk of ['low', 'medium']) assert.equal(mustSeeOrder(explain({ risk }), true), false, risk);
+  assert.deepEqual([mustSeeOrder(undefined, true), mustSeeOrder(undefined, false)], [true, false]);
 });

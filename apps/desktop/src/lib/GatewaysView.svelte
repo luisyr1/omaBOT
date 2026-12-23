@@ -142,15 +142,22 @@
     return bot ? nameOf(bot) : '—';
   }
 
+  /** Estado conocido de cada servicio; sin foto de las pasarelas todavía, no se supone nada. */
+  function known(id: GatewayKind): GatewayStatus | null {
+    return id === kind ? status : store.gateways[id] ?? null;
+  }
+  function pill(s: GatewayStatus | null): { text: string; cls: string } {
+    if (!s) return { text: 'Sin confirmar', cls: 'off' };
+    if (!s.configured) return { text: 'Sin token', cls: 'off' };
+    return { text: STATE_LABEL[s.state] ?? s.state, cls: { connected: 'ok', error: 'bad', connecting: 'warn', off: 'off' }[s.state] ?? 'off' };
+  }
+
   const STATE_LABEL: Record<string, string> = {
     off: 'Apagada',
     connecting: 'Conectando…',
     connected: 'Conectada',
     error: 'Parada',
   };
-  const pillClass = $derived(
-    status?.state === 'connected' ? 'ok' : status?.state === 'error' ? 'bad' : status?.state === 'connecting' ? 'warn' : 'off',
-  );
 </script>
 
 <section class="page">
@@ -164,16 +171,19 @@
       </p>
     </header>
 
-    <OpenAiApiCard />
-
-    <label class="field">
-      <span>Servicio de mensajería</span>
-      <select class="input" value={kind} onchange={(e) => selectProvider(e.currentTarget.value as GatewayKind)} disabled={busy}>
-        {#each Object.entries(PROVIDERS) as [id, service]}
-          <option value={id}>{service.label}</option>
+    <fieldset disabled={busy}>
+      <legend>Servicio de mensajería</legend>
+      <div class="services">
+        {#each Object.entries(PROVIDERS) as [id, service] (id)}
+          {@const now = pill(known(id as GatewayKind))}
+          <label class="service">
+            <input type="radio" name="gateway-kind" value={id} checked={kind === id} onchange={() => selectProvider(id as GatewayKind)} />
+            <span class="logo" aria-hidden="true">{service.mark}</span>
+            <span class="title"><b>{service.label}</b><span class="pill {now.cls}">{now.text}</span></span>
+          </label>
         {/each}
-      </select>
-    </label>
+      </div>
+    </fieldset>
 
     <article class="card gateway">
       <div class="top">
@@ -184,11 +194,6 @@
             {#if status?.account}Tu bot: <b class="mono">{status.account}</b>{:else}{provider.setup}{/if}
           </span>
         </div>
-        {#if status?.configured}
-          <span class="pill {pillClass}">{STATE_LABEL[status.state] ?? status.state}</span>
-        {:else}
-          <span class="pill off">Sin token</span>
-        {/if}
       </div>
 
       {#if status?.delivery_paused_since_ms != null}
@@ -226,20 +231,20 @@
       </form>
 
       {#if status?.configured}
-        <div class="checks">
-          <label class="check">
-            <input type="checkbox" checked={status.enabled} disabled={busy} onchange={(e) => setEnabled(e.currentTarget.checked)} />
-            Encendida
+        <div class="options">
+          <label class="setting">
+            <span class="what"><span>Encendida</span></span>
+            <input class="toggle-switch" type="checkbox" checked={status.enabled} disabled={busy} onchange={(e) => setEnabled(e.currentTarget.checked)} />
           </label>
-          <label class="check">
-            <input type="checkbox" checked={status.dm_only} disabled={busy} onchange={(e) => setDmOnly(e.currentTarget.checked)} />
-            Solo chats privados (recomendado)
+          <label class="setting">
+            <span class="what"><span>Solo chats privados (recomendado)</span></span>
+            <input class="toggle-switch" type="checkbox" checked={status.dm_only} disabled={busy} onchange={(e) => setDmOnly(e.currentTarget.checked)} />
           </label>
           {#if kind !== 'telegram' && !status.dm_only}
-            <label class="check">
-              <input type="checkbox" checked={!!status.mentions_only} disabled={busy}
+            <label class="setting">
+              <span class="what"><span>Solo menciones en salas</span></span>
+              <input class="toggle-switch" type="checkbox" checked={!!status.mentions_only} disabled={busy}
                 onchange={(e) => run(() => api.configureGateway(kind, { mentions_only: e.currentTarget.checked }))} />
-              Solo menciones en salas
             </label>
           {/if}
         </div>
@@ -247,7 +252,7 @@
         <section class="block">
           <h4>Chats emparejados</h4>
           {#if status.chats.length === 0}
-            <p class="hint">Ninguno todavía. Pide un código y mándalo a tu bot desde {provider.label}.</p>
+            <p class="blank">Ninguno todavía. Pide un código y mándalo a tu bot desde {provider.label}.</p>
           {:else}
             <ul class="list">
               {#each status.chats as c (c.chat_id)}
@@ -260,6 +265,7 @@
                   </div>
                   <label class="check small">
                     <input
+                      class="toggle-switch"
                       type="checkbox"
                       checked={!!c.brief}
                       disabled={busy}
@@ -283,7 +289,7 @@
               <span class="hint">Cinco códigos equivocados lo anulan. Solo ese chat, y solo tú en él, podrá hablar con omaBOT.</span>
             </div>
           {:else}
-            <button class="btn" onclick={pair} disabled={busy || !status.enabled || !store.connected}>
+            <button class="btn pair" onclick={pair} disabled={busy || !status.enabled || !store.connected}>
               Emparejar un chat
             </button>
             {#if !status.enabled}<span class="hint">Enciéndela antes: el código se lee desde ella.</span>{/if}
@@ -307,10 +313,13 @@
           </section>
         {/if}
 
-        <p class="hint">
-          Desde {provider.label}: escribe para hablar con el Coordinador, <code>/bot</code> para cambiar de bot, <code>/parar</code> (o <code>/parar todo</code>), <code>/reanudar</code>,
-          <code>/pendientes</code> y <code>/parte si</code>. {kind !== 'telegram' ? 'Si el servicio interpreta la barra, escribe «omabot /parar» como texto. ' : ''}Las preguntas llegan con botones; los secretos nunca se dan desde allí.
-        </p>
+        <details class="more">
+          <summary>Qué puedes escribir desde {provider.label}</summary>
+          <p class="hint">
+            Desde {provider.label}: escribe para hablar con el Coordinador, <code>/bot</code> para cambiar de bot, <code>/parar</code> (o <code>/parar todo</code>), <code>/reanudar</code>,
+            <code>/pendientes</code> y <code>/parte si</code>. {kind !== 'telegram' ? 'Si el servicio interpreta la barra, escribe «omabot /parar» como texto. ' : ''}Las preguntas llegan con botones; los secretos nunca se dan desde allí.
+          </p>
+        </details>
 
         <div class="row">
           <span class="spacer"></span>
@@ -324,15 +333,77 @@
         <p class="result bad" role="alert">{error}</p>
       {/if}
     </article>
+
+    <OpenAiApiCard />
   </div>
 </section>
 
 <style>
+  .page-inner {
+    max-width: 860px;
+  }
   .gateway {
     display: flex;
     flex-direction: column;
-    gap: 14px;
-    max-width: 760px;
+    gap: 18px;
+  }
+  fieldset {
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+  legend {
+    margin-bottom: 10px;
+    padding: 0;
+    color: var(--text-strong);
+    font-size: 17px;
+    font-weight: 800;
+  }
+  .services {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+    gap: 12px;
+  }
+  .service {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 14px;
+    border: 2px solid transparent;
+    border-radius: var(--r-3);
+    background: var(--surface);
+    box-shadow: var(--lift-1), var(--edge);
+    transition: border-color var(--t-1);
+  }
+  .service:hover {
+    border-color: var(--control-line);
+  }
+  .service:has(input:checked) {
+    border-color: var(--blue);
+  }
+  .service:has(input:focus-visible) {
+    outline: 2px solid var(--cyan);
+    outline-offset: 2px;
+  }
+  /* El control nativo cubre la tarjeta, transparente: recibe el clic, el foco y las flechas. */
+  .service input {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    opacity: 0;
+    cursor: pointer;
+  }
+  .service .pill {
+    align-self: flex-start;
+    margin-top: 4px;
+    background: var(--bg-dark);
+  }
+  .service b {
+    color: var(--text-strong);
   }
   .top {
     display: flex;
@@ -372,19 +443,23 @@
   }
   .row {
     display: flex;
-    align-items: flex-end;
+    flex-wrap: wrap;
+    align-items: flex-start;
     gap: 10px;
   }
   .grow {
-    flex: 1;
+    flex: 1 1 240px;
+  }
+  /* A la altura del campo, no de su ayuda. */
+  form .btn {
+    min-height: 44px;
+    margin-top: 25px;
+  }
+  .pair {
+    align-self: flex-start;
   }
   .spacer {
     flex: 1;
-  }
-  .checks {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 18px;
   }
   .check {
     display: flex;
@@ -396,11 +471,6 @@
   }
   .check.small {
     font-size: 13px;
-  }
-  .check input {
-    width: 18px;
-    height: 18px;
-    accent-color: var(--blue);
   }
   .block {
     display: flex;
@@ -417,16 +487,17 @@
   }
   .list li {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 12px;
-    padding: 8px 10px;
-    border: 1px solid var(--line);
-    border-radius: 10px;
+    gap: 8px 14px;
+    padding: 10px 14px;
+    border-radius: var(--r-2);
+    background: var(--bg-dark);
   }
   .who {
     display: flex;
     flex-direction: column;
-    flex: 1;
+    flex: 1 1 200px;
     min-width: 0;
   }
   .code {

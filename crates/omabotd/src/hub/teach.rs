@@ -289,6 +289,7 @@ mod tests {
             client_id: None,
             recipient_bot_id: None,
             in_reply_to: None,
+            replies_to: None,
             attachments: vec![],
             created_at_ms: now_ms(),
         };
@@ -308,6 +309,7 @@ mod tests {
             client_id: None,
             recipient_bot_id: None,
             in_reply_to: Some(question),
+            replies_to: None,
             attachments: vec![],
             created_at_ms: now_ms(),
         };

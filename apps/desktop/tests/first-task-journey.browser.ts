@@ -190,6 +190,8 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
       const settle = () => command('POST', '/execute/async', {
         script: 'const done = arguments[arguments.length - 1]; requestAnimationFrame(() => requestAnimationFrame(() => done(true)));', args: [],
       });
+      /** Entre dos decisiones hace falta medio segundo, como haría una persona. */
+      const pause = () => new Promise((resolve) => setTimeout(resolve, 600));
       let shots = 0;
       const capture = async (name: string) => {
         if (!captures) return;
@@ -625,6 +627,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
           await ready('copia', 4);
           assert.deepEqual(await answers(), [{ id: WRITE, answer: 'Permitir' }]);
           await shot('solo-primera');
+          await pause();
           await execute(`const b = document.querySelector(arguments[0] + ' [data-keyboard-decision="approve"]');
             b.click(); b.click(); return true;`, [card('copia')]);
           await ready('pendiente-1', 2);
@@ -641,6 +644,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
           await settle();
           assert.equal(await batches(), 1);
           assert.equal(await calls(), 1);
+          await pause();
           await press('d');
           await waitUntil(async () => (await outcome()).includes('Denegado a Redactor') || null, driver, outcome);
           assert.match(await outcome(), /2 peticiones iguales/);
@@ -670,6 +674,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
           assert.deepEqual((await answers()).slice(4), [{ id: 'primer-clic', answer: 'Permitir' }]);
           assert.deepEqual(await grantsOf(), []);
 
+          await pause();
           await press('s');
           await waitUntil(async () => (await outcome()).includes('Permitido para esta sesión a Redactor') || null, driver, outcome);
           assert.deepEqual((await answers()).slice(5), [{ id: 'sesion', answer: 'Permitir', grant: true }]);
@@ -1119,6 +1124,14 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
         : scenario === 'alta-corte' ? 'alta&reabrir=1'
         : scenario.startsWith('alta-ajustes') ? 'chat&alta=ajustes' : 'chat';
       await command('POST', '/url', { url: `http://127.0.0.1:${appPort}/e2e/journey-gallery.html?start=${start}` });
+      if (scenario === 'recorrido') {
+        // «01:00» y «01:06» solo se muestran sin fecha si el encargo es de hoy.
+        // Ambas formas de leer el reloj deben coincidir y respetar las fechas explícitas.
+        assert.deepEqual(await execute(`
+          const day = d => [d.getFullYear(), d.getMonth() + 1, d.getDate()];
+          return [day(new Date()), day(new Date(Date.now())), new Date(0).getTime()];
+        `), [[2026, 2, 18], [2026, 2, 18], 0]);
+      }
       if (keyboard) {
         // Acciones de WebDriver sobre el foco del navegador. La región viva se comprueba
         // en el DOM de la galería simulada. La locución de Orca requiere una prueba manual.
@@ -1489,7 +1502,9 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
 
           // 2. «En blanco» abre el formulario; «Elegir otra plantilla» y «Atrás» vuelven sin perder el foco.
           await keys(TAB);
-          await focusOn('.tcard.blank', 'el primer Tab de las plantillas');
+          await focusOn('.back', 'el primer Tab de las plantillas');
+          await keys(TAB);
+          await focusOn('.tcard.blank', 'el segundo Tab de las plantillas');
           await capture('plantillas');
           await keys(enter);
           await focusOn(NAME_FIELD, 'al elegir «En blanco»');
@@ -1650,6 +1665,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
           const selectedKey = (): Promise<string | null> => execute(`return document.querySelector('section.inbox li[aria-current="true"]')?.dataset.attentionKey ?? null`);
           const confirmMerge = async () => {
             await tabToLabel(CARD, 'Fusionar');
+            await pause();
             await keys(enter);
             // Repetir Intro no fusiona: el foco va a «Cancelar».
             assert.equal((await where()).text, 'Cancelar');
@@ -1946,6 +1962,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
             const refuse = `${inInbox} form.secret button[type="button"]`;
             await waitUntil(() => execute('return !!document.querySelector(arguments[0])', [refuse]), driver, text);
             await tabTo(refuse);
+            await pause();
             await keys(enter + enter);
             await waitUntil(() => execute('return !document.querySelector(arguments[0])', [refuse]), driver, text);
             assert.deepEqual(await journey('answers.map((a) => a.answer)'), ['No']);
@@ -1976,7 +1993,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
           const shown = await guideText();
           for (const text of [
             'No hay datos del catálogo de motores: no se encontró ningún motor. Esto no significa que falte iniciar sesión',
-            'Puedes pulsar «Saltar» para abrir el chat con Coordi sin cambiar el motor.',
+            'Puedes pulsar «Saltar» para abrir el chat con tu asistente sin cambiar el motor.',
             'Retoma la guía en Ajustes → General → Retomar la guía; para configurar la IA directamente, ve a Ajustes → Motores → Modelos.',
             'Para preparar el primer equipo, ve a Ajustes → Bots y permisos → Preparar el equipo.',
           ]) assert.ok(shown.includes(text), `sin motores falta «${text}»: «${shown}»`);
@@ -2135,14 +2152,20 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
           await keys(TAB);
           visibleOn('tab-siguiente', await note('tab-siguiente'), 'Siguiente');
 
-          // Paso 2 → 3: Intro en «Siguiente»; Tab pasa por la mascota y llega a «Abrir el chat».
+          // Paso 2 → 3: Intro en «Siguiente»; Tab pasa por el nombre y la mascota y llega a «Abrir el chat».
           await keys(enter);
           await waitUntil(async () => (await guideText()).includes('Forma de la mascota') || null, driver, guideText);
           await settle();
-          visibleOn('paso-coordi', await note('paso-coordi'), 'Prepara a Coordi', false);
+          visibleOn('paso-coordi', await note('paso-coordi'), 'Ponle nombre a tu asistente', false);
+          // Primero, su nombre; luego, «Sorpréndeme», cuatro ideas y «Otras ideas».
           await keys(TAB);
+          assert.equal(await execute(`return document.activeElement.id`), 'guide-name', 'Tab desde el título no llega al nombre');
+          await keys('Coordi');
+          for (let i = 0; i < 7; i++) await keys(TAB);
           const mascot = await note('tab-mascota');
-          assert.ok(mascot.at.startsWith('select#guide-mascot'), `Tab desde el título llega a ${mascot.at} («${mascot.text}»)`);
+          // La forma se elige con un grupo de opciones: una sola parada de Tab y flechas dentro.
+          assert.equal(await execute(`return document.activeElement.matches('#guide-mascot input[type=radio]:checked')`), true,
+            `Tab desde las ideas llega a ${mascot.at} («${mascot.text}»)`);
           assert.ok(mascot.inView && !mascot.covered && mascot.ring, 'la mascota sin foco visible, fuera de la ventana o tapada');
           await keys(TAB);
           visibleOn('tab-abrir', await note('tab-abrir'), 'Abrir el chat');
@@ -2199,7 +2222,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
             assert.ok(seen.inView && !seen.covered, `${step}: «${label}» fuera de la ventana (${seen.inView}) o tapado (${seen.covered})`);
             if (ring) assert.ok(seen.ring, `${step}: «${label}» sin indicador de foco`);
           };
-          const MISSING = 'Ollama está disponible, pero Coordi necesita un modelo. Descarga uno en una terminal, por ejemplo con ollama pull <modelo>';
+          const MISSING = 'Ollama está disponible, pero tu asistente necesita un modelo. Descarga uno en una terminal, por ejemplo con ollama pull <modelo>';
           /** Sin modelo: Ollama no se puede elegir ni se ofrece seguir, y la tarjeta dice qué falta. */
           const stillMissing = async (step: string) => {
             const shown = await guideText();
@@ -2253,7 +2276,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
           await recheck('Ollama ya se puede elegir.');
           visibleOn('tras-descargar', await note('tras-descargar'), 'Volver a comprobar');
           const ready = await guideText();
-          for (const text of ['Listas para usar', 'Lista', 'Propuesta', 'Modelo para Coordi']) {
+          for (const text of ['Listas para usar', 'Lista', 'Propuesta', 'Modelo para tu asistente']) {
             assert.ok(ready.includes(text), `tras descargar el modelo falta «${text}»: «${ready}»`);
           }
           assert.ok(!ready.includes('Falta un modelo') && !ready.includes('Necesitan un paso'), `tras descargar el modelo sigue pendiente: «${ready}»`);
@@ -2285,11 +2308,17 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
           await keys(enter);
           await waitUntil(async () => (await guideText()).includes('Forma de la mascota') || null, driver, guideText);
           await settle();
-          visibleOn('paso-coordi', await note('paso-coordi'), 'Prepara a Coordi', false);
+          visibleOn('paso-coordi', await note('paso-coordi'), 'Ponle nombre a tu asistente', false);
           assert.ok((await guideText()).includes('Modelo: Qwen 3 8B'), 'el último paso no muestra el modelo elegido');
+          // Primero, su nombre; luego, «Sorpréndeme», cuatro ideas y «Otras ideas».
           await keys(TAB);
+          assert.equal(await execute(`return document.activeElement.id`), 'guide-name', 'Tab desde el título no llega al nombre');
+          await keys('Coordi');
+          for (let i = 0; i < 7; i++) await keys(TAB);
           const mascot = await note('tab-mascota');
-          assert.ok(mascot.at.startsWith('select#guide-mascot'), `Tab desde el título llega a ${mascot.at} («${mascot.text}»)`);
+          // La forma se elige con un grupo de opciones: una sola parada de Tab y flechas dentro.
+          assert.equal(await execute(`return document.activeElement.matches('#guide-mascot input[type=radio]:checked')`), true,
+            `Tab desde las ideas llega a ${mascot.at} («${mascot.text}»)`);
           await keys(TAB);
           visibleOn('tab-abrir', await note('tab-abrir'), 'Abrir el chat');
           assert.equal(await fitsWidth(), true, 'el último paso no cabe a lo ancho');
@@ -2414,7 +2443,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
             await keys(enter);
             await waitUntil(async () => (await guideText()).includes('Forma de la mascota') || null, driver, guideText);
             await settle();
-            visibleOn('paso-coordi', await note('paso-coordi'), 'Prepara a Coordi', false);
+            visibleOn('paso-coordi', await note('paso-coordi'), 'Ponle nombre a tu asistente', false);
             assert.equal(await alerts(), '', 'tras guardar la clave sigue un aviso de error');
             const attempts = await saves();
             assert.equal(attempts.length, 3, 'la clave no se guarda tres veces');
@@ -2443,14 +2472,20 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
             await keys(enter);
             await waitUntil(async () => (await guideText()).includes('Forma de la mascota') || null, driver, guideText);
             await settle();
-            visibleOn('paso-coordi', await note('paso-coordi'), 'Prepara a Coordi', false);
+            visibleOn('paso-coordi', await note('paso-coordi'), 'Ponle nombre a tu asistente', false);
             assert.equal((await saves()).length, 1, 'elegir otra IA vuelve a guardar la clave');
           }
 
-          // Paso 3: Tab pasa por la mascota y llega a «Abrir el chat»; Intro abre el chat.
+          // Paso 3: Tab pasa por el nombre y la mascota y llega a «Abrir el chat»; Intro abre el chat.
+          // Primero, su nombre; luego, «Sorpréndeme», cuatro ideas y «Otras ideas».
           await keys(TAB);
+          assert.equal(await execute(`return document.activeElement.id`), 'guide-name', 'Tab desde el título no llega al nombre');
+          await keys('Coordi');
+          for (let i = 0; i < 7; i++) await keys(TAB);
           const mascot = await note('tab-mascota');
-          assert.ok(mascot.at.startsWith('select#guide-mascot'), `Tab desde el título llega a ${mascot.at} («${mascot.text}»)`);
+          // La forma se elige con un grupo de opciones: una sola parada de Tab y flechas dentro.
+          assert.equal(await execute(`return document.activeElement.matches('#guide-mascot input[type=radio]:checked')`), true,
+            `Tab desde las ideas llega a ${mascot.at} («${mascot.text}»)`);
           await keys(TAB);
           visibleOn('tab-abrir', await note('tab-abrir'), 'Abrir el chat');
           assert.equal(await fitsWidth(), true, 'el último paso no cabe a lo ancho');
@@ -2727,6 +2762,8 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
             await keys(enter);
             await waitUntil(async () => (await guideText()).includes('Forma de la mascota') || null, driver, guideText);
             await settle();
+            await tabUntil(`el.id === 'guide-name'`, 'el nombre');
+            await keys('Coordi');
             await tabUntil(`el.textContent.trim() === 'Abrir el chat'`, '«Abrir el chat»');
             visibleOn(`${mode}-abrir`, await note(`${mode}-abrir`), 'Abrir el chat');
             await keys(enter);
@@ -3510,6 +3547,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
         await checkpoint('acceso', '.guide');
         await click('.guide button', 'Siguiente');
         await checkpoint('mascota', '.guide');
+        await execute(`const field = document.querySelector('#guide-name'); field.value = 'Coordi'; field.dispatchEvent(new Event('input', { bubbles: true }))`);
         await click('.guide button', 'Abrir el chat');
         await waitUntil(async () => (await text()).includes('Prueba tu primer encargo'), driver, text);
         assert.doesNotMatch(await text(), /puedo repartir el trabajo/);
@@ -3800,7 +3838,8 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
       const panel = await waitUntil(() => execute(`
         const aside = document.getElementById('right-panel');
         const button = [...aside.querySelectorAll('button')].find((b) => b.textContent.includes('Ver actividad de Redactor'));
-        if (!button) return null;
+        // Entra deslizándose: se mide cuando ha llegado.
+        if (!button || aside.getAnimations().some((a) => a.playState === 'running')) return null;
         const r = aside.getBoundingClientRect();
         return { inside: r.left >= 0 && r.right <= innerWidth + 1, text: button.textContent.trim().replace(/\\s+/g, ' ') };`), driver, text);
       assert.equal(panel.inside, true, 'el panel cabe en la ventana');

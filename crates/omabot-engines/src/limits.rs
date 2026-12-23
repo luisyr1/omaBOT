@@ -57,6 +57,23 @@ const HTTP_400: [&str; 6] = [
     "400 bad request",
 ];
 
+/// Parte fija del aviso de [`first_use_error`] cuando el motor ya no tiene la sesión.
+const LOST_SESSION_MARK: &str = "ya no tiene la sesión";
+
+/// ¿Dice el motor que no tiene la sesión que se le pidió retomar?
+pub fn lost_session(error: &str) -> bool {
+    let error = error.to_lowercase();
+    [
+        LOST_SESSION_MARK,
+        "no conversation found with session id",
+        "no rollout found for thread id",
+        "thread not found",
+        "session not found",
+    ]
+    .iter()
+    .any(|p| error.contains(p))
+}
+
 /// ¿Es `text` un rechazo de la petición por su contenido, un HTTP 400 (#338)?
 ///
 /// Con la suscripción de Claude por OAuth, el proveedor ha llegado a rechazar peticiones por
@@ -181,6 +198,17 @@ pub(crate) fn first_use_error(engine: &str, text: &str) -> Option<String> {
         crate::ENGINE_OPENCODE => "opencode",
         _ => "el motor",
     };
+    if lost_session(text) {
+        // De la salida solo se copia el id: con él, el daemon olvida esa sesión y abre otra.
+        let id = text
+            .split(|c: char| !(c.is_ascii_hexdigit() || c == '-'))
+            .find_map(|t| uuid::Uuid::parse_str(t).ok())
+            .map(|id| format!(" {id}"))
+            .unwrap_or_default();
+        return Some(format!(
+            "{nombre} {LOST_SESSION_MARK}{id}. Vuelve a intentarlo."
+        ));
+    }
     if signed_out(text) {
         return Some(match login_command(engine) {
             Some(command) => format!(
@@ -357,6 +385,80 @@ pub fn provider_failure(text: &str) -> Option<ProviderFailure> {
     } else {
         None
     }
+}
+
+/// Señales de que la conexión que falló es la del motor con su proveedor, y no la de una
+/// herramienta que el motor cita en su error (Docker, una base de datos…).
+const PROVIDER_CALL: [&str; 5] = [
+    "error sending request",
+    "api error: connection error",
+    "unable to connect to api",
+    "unable to connect to anthropic",
+    "stream disconnected before completion",
+];
+
+/// Servicios que no son la IA: un error que los nombra no se atribuye a ella.
+const OTHER_SERVICES: [&str; 14] = [
+    "docker",
+    "podman",
+    "github",
+    "gitlab",
+    "gitea",
+    "git",
+    "ssh",
+    "npm",
+    "registry",
+    "postgres",
+    "postgresql",
+    "mysql",
+    "redis",
+    "crates.io",
+];
+
+/// Explica en llano un fallo del motor que se reconoce: qué ha pasado y qué hacer (#1668). Quien
+/// lo enseña debe dejar `text` a mano; si no se reconoce o hay duda, `None`, y se enseña `text`
+/// tal cual. Más estricto que [`provider_failure`] y [`network_failure`], que deciden reintentos.
+pub fn plain_explanation(text: &str, now: &ZonedDateTime) -> Option<String> {
+    let lower = text.to_lowercase();
+    if has_marker(&lower, &OTHER_SERVICES) {
+        return None;
+    }
+    if let Some(Some(reset)) = usage_limit_reset(text, now) {
+        let at = i64::try_from(reset)
+            .ok()
+            .and_then(|ms| Timestamp::from_millisecond(ms).ok())
+            .map(|t| t.to_zoned_datetime(now.time_zone().clone()));
+        let when = match at {
+            Some(at) if at.date() == now.date() => at.strftime(" a las %H:%M").to_string(),
+            Some(at) => at.strftime(" el %d/%m a las %H:%M").to_string(),
+            None => String::new(),
+        };
+        return Some(format!(
+            "se ha llegado al límite de uso de la IA. Se reinicia{when}: espera hasta entonces."
+        ));
+    }
+    let fixed = match provider_failure(text) {
+        Some(ProviderFailure::Quota) => {
+            "se ha agotado lo que tu cuenta de IA te deja usar. Mira tu plan en la web del \
+             proveedor o elige otro motor para el bot."
+        }
+        Some(ProviderFailure::Billing) => {
+            "tu cuenta de IA no tiene saldo o tiene un pago pendiente. Revísalo en la web del \
+             proveedor."
+        }
+        Some(ProviderFailure::Auth) => {
+            "la IA no ha aceptado la clave o la sesión. Revísala en Ajustes, en «Motores»."
+        }
+        Some(ProviderFailure::SignedOut) => {
+            "la sesión con la IA no está iniciada o ha caducado. Vuelve a iniciarla."
+        }
+        None if network_failure(text) && PROVIDER_CALL.iter().any(|m| lower.contains(m)) => {
+            "no se ha podido conectar con la IA. Revisa tu conexión a internet o, si el modelo \
+             está en este equipo, que esté en marcha."
+        }
+        None => return None,
+    };
+    Some(fixed.into())
 }
 
 /// Clase de fallo que se reconoce en `text`, como una frase fija sin nada de `text`. La frase
@@ -541,6 +643,45 @@ fn ms_of(t: Timestamp) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn known_failures_are_explained_and_the_rest_are_not() {
+        let now: jiff::ZonedDateTime = "2026-12-22T22:50:00[UTC]".parse().unwrap();
+        for (text, start) in [
+            (
+                "You exceeded your current quota, please check your plan",
+                "se ha agotado",
+            ),
+            (
+                "API Error: 401 authentication_error",
+                "la IA no ha aceptado",
+            ),
+            ("Your credit balance is too low", "tu cuenta de IA no tiene"),
+            ("Not logged in · Please run /login", "la sesión con la IA"),
+            (
+                "error sending request: Could not resolve host: x",
+                "no se ha podido conectar",
+            ),
+            (
+                "Claude AI usage limit reached|1798066500",
+                "se ha llegado al límite de uso de la IA. Se reinicia el 23/12 a las 22:55:",
+            ),
+        ] {
+            let said = super::plain_explanation(text, &now).unwrap_or_else(|| panic!("{text}"));
+            assert!(said.starts_with(start), "{said}");
+        }
+        for text in [
+            "panicked at src/main.rs",
+            "API Error: 400 invalid",
+            "",
+            // No es la IA, o no se sabe.
+            "falló la herramienta docker: failed to connect to the docker API at unix:///run/docker.sock",
+            "connect ECONNREFUSED 127.0.0.1:5432",
+            "git fetch: Could not resolve host: forja.invalid",
+            "npm ERR! 401 Unauthorized - please log in",
+        ] {
+            assert_eq!(super::plain_explanation(text, &now), None, "{text}");
+        }
+    }
 
     #[test]
     fn network_failures_are_recognized() {

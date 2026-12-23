@@ -25,7 +25,7 @@ export type MascotKind =
 export type MascotMaterial = 'trazo' | 'solido' | 'mixto';
 export type MascotEyes = 'pastillas' | 'puntos' | 'rendija' | 'uno' | 'contento';
 export type MascotGaze = 'frente' | 'lado';
-/** Heredado de #117: se conserva en el protocolo, pero no se pinta. */
+/** Lo que lleva puesto; `none` (o nada) es el rasgo de serie de su forma (mascotTraits.ts). */
 export type MascotAccessory = 'none' | 'headset' | 'beanie' | 'glasses' | 'bow';
 
 export const KIND_LABELS: Record<MascotKind, string> = {
@@ -63,6 +63,15 @@ export const EYES = Object.keys(EYES_LABELS) as MascotEyes[];
 export const GAZE_LABELS: Record<MascotGaze, string> = { frente: 'Al frente', lado: 'De lado' };
 export const GAZES = Object.keys(GAZE_LABELS) as MascotGaze[];
 
+export const ACCESSORY_LABELS: Record<MascotAccessory, string> = {
+  none: 'De serie',
+  headset: 'Cascos',
+  beanie: 'Gorro',
+  glasses: 'Gafas',
+  bow: 'Pajarita',
+};
+export const ACCESSORIES = Object.keys(ACCESSORY_LABELS) as MascotAccessory[];
+
 /** Equivalentes de la familia anterior (#117); los mismos que `MascotLook::normalized`. */
 const LEGACY_KINDS: Record<string, MascotKind> = {
   pompon: 'nube',
@@ -89,6 +98,8 @@ export interface MascotShape {
   material: MascotMaterial;
   eyes: MascotEyes;
   gaze: MascotGaze;
+  /** Solo si lleva algo puesto. */
+  accessory?: MascotAccessory;
 }
 
 /** Lo que llega del protocolo: `shape` y `style` mandan sobre `kind` y `material`. */
@@ -99,15 +110,18 @@ export interface MascotInput {
   style?: string;
   eyes?: string;
   gaze?: string;
+  accessory?: string;
 }
 
 /** Traduce lo que venga (actual, de #117 o desconocido) a valores del sistema nuevo. */
 export function normalizeShape(m: MascotInput): MascotShape {
+  const worn = pick(m.accessory, ACCESSORIES, {}, 'none');
   return {
     kind: pick(m.shape ?? m.kind, KINDS, LEGACY_KINDS, 'nube'),
     material: pick(m.style ?? m.material, MATERIALS, LEGACY_MATERIALS, 'solido'),
     eyes: pick(m.eyes, EYES, {}, 'pastillas'),
     gaze: pick(m.gaze, GAZES, {}, 'frente'),
+    ...(worn === 'none' ? {} : { accessory: worn }),
   };
 }
 

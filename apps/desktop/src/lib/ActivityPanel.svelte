@@ -330,8 +330,8 @@
       <p>No se pudo leer la actividad de {nameOf(store.botById(target.id))}.</p>
       <button type="button" class="retry" onclick={() => retries++}>Reintentar</button>
     </div>
-  {:else if loading && !milestones.length}<p role="status">Cargando actividad…</p>
-  {:else if !milestones.length}<p role="status">{nameOf(store.botById(target.id))} no ha tenido turnos recientes en este canal.</p>
+  {:else if loading && !milestones.length}<p class="quiet" role="status">Cargando actividad…</p>
+  {:else if !milestones.length}<p class="quiet" role="status">{nameOf(store.botById(target.id))} no ha tenido turnos recientes en este canal.</p>
   {:else}
     <!-- Solo turnos (en curso, terminados juntos, errores): los mensajes ya están en el chat. -->
     <ul class="recent" aria-label="Turnos recientes de {nameOf(store.botById(target.id))}">
@@ -519,11 +519,30 @@
 <style>
   .recent {
     display: grid;
-    gap: 4px;
+    gap: 6px;
     margin: 0;
     padding: 0;
     list-style: none;
     overflow-wrap: anywhere;
+  }
+  .recent li {
+    position: relative;
+    padding-inline-start: 18px;
+  }
+  .recent li::before {
+    content: '';
+    position: absolute;
+    inset-block-start: calc(0.72em - 3.5px);
+    inset-inline-start: 2px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+    opacity: 0.6;
+  }
+  .quiet {
+    margin: 0;
+    color: var(--muted);
   }
   .recent time {
     margin-left: 0;
@@ -542,9 +561,11 @@
   }
   .retry {
     justify-self: start;
-    min-height: 44px;
+    min-height: 36px;
     border: 1px solid var(--line);
-    border-radius: 8px;
+    border-radius: 10px;
+    font-weight: 800;
+    cursor: pointer;
     color: var(--text-strong);
     background: var(--surface);
     padding: 4px 12px;
@@ -586,24 +607,36 @@
     flex-wrap: wrap;
     gap: 6px;
   }
+  /* Encendido es lo normal y no grita; apagado se ve apagado. */
   .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 32px;
+    padding: 3px 11px;
     border: 1px solid var(--line);
+    border-radius: 999px;
     background: transparent;
     color: var(--muted);
-    font-size: 12px;
-    font-weight: 800;
-    padding: 3px 10px;
-    border-radius: 999px;
+    font-size: 12.5px;
+    font-weight: 600;
     cursor: pointer;
+    transition: background-color var(--t-1), border-color var(--t-1), transform var(--t-2) var(--ease-spring);
+  }
+  .chip:hover {
+    border-color: var(--control-line);
+  }
+  .chip:active {
+    transform: scale(0.95);
   }
   .chip.on {
-    background: var(--surface);
+    border-color: transparent;
+    background: var(--neutral-tint);
     color: var(--text-strong);
-    border-color: var(--blue);
   }
   .chip .n {
-    font-weight: 700;
-    color: var(--muted);
+    color: var(--soft);
+    font-variant-numeric: tabular-nums;
   }
   .status {
     font-size: 12px;
@@ -616,8 +649,13 @@
     color: var(--blue);
     font-weight: 800;
     font-size: 12.5px;
-    padding: 2px 4px;
+    min-height: 28px;
+    padding: 2px 6px;
+    border-radius: 7px;
     cursor: pointer;
+  }
+  .link:hover:not(:disabled) {
+    background: var(--neutral-wash);
   }
   .link:disabled {
     opacity: 0.5;
@@ -646,8 +684,9 @@
     padding-bottom: 8px;
   }
   .empty {
-    margin: 0;
+    margin: 10px 0;
     color: var(--muted);
+    font-size: 14px;
   }
   .turn {
     display: flex;
@@ -719,6 +758,10 @@
     list-style: none;
     min-width: 0;
   }
+  .tool summary:hover {
+    background: var(--neutral-wash);
+    border-radius: 11px;
+  }
   .tool summary::-webkit-details-marker {
     display: none;
   }
@@ -726,7 +769,7 @@
     content: '▸';
     color: var(--muted);
     font-size: 11px;
-    transition: transform 0.15s;
+    transition: transform var(--t-1) var(--ease-out);
   }
   .tool[open] summary::before {
     transform: rotate(90deg);
@@ -767,11 +810,9 @@
     padding: 0 10px 10px;
   }
   .label {
-    font-size: 11.5px;
-    font-weight: 800;
+    font-size: 12.5px;
+    font-weight: 700;
     color: var(--muted);
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
   }
   .hint {
     font-size: 12px;
@@ -833,6 +874,7 @@
     border-radius: 12px;
     padding: 8px 12px;
     cursor: pointer;
+    transition: border-color var(--t-1), background-color var(--t-1);
   }
   .task:hover {
     border-color: var(--control-line);
@@ -841,8 +883,6 @@
     font-size: 11.5px;
     font-weight: 800;
     color: var(--yellow);
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
   }
   .ttitle {
     font-weight: 800;

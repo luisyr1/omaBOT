@@ -18,15 +18,19 @@ import sqlite3
 import sys
 import tempfile
 import uuid
+import warnings
 
 
 FILES = ("omabot.sqlite", "omabot.sqlite-wal", "omabot.sqlite-shm")
+SQLITE_SIDECARS = ("wal", "shm", "journal")
 MANIFEST = "manifiesto.json"
 PROC_ROOT = Path("/proc")
 
 
 class ErrorCopia(Exception):
-    pass
+    def __init__(self, mensaje: str, *, sqlite_errorname: str | None = None):
+        super().__init__(mensaje)
+        self.sqlite_errorname = sqlite_errorname
 
 
 def renombrar_nuevo(origen: Path, destino: Path):
@@ -180,6 +184,41 @@ def comprobar_descriptores(proc: Path, raiz_datos: str, inodos: set[tuple[int, i
     return inaccesible
 
 
+def usa_otros_datos(proc: Path, raiz_datos: str) -> bool:
+    """El entorno del daemon lleva a otra carpeta de datos, ni dentro ni alrededor de esta.
+
+    Con argumentos podría elegir un perfil, y sin entorno no se sabe cuál usa: ante cualquier
+    duda se responde que no. El puente de herramientas de un bot (`omabotd mcp`) y el
+    ayudante que identifica clientes (`omabotd peer-image`) no abren los datos: hablan con
+    su daemon.
+    """
+    try:
+        argumentos = [a for a in (proc / "cmdline").read_bytes().split(b"\0") if a]
+        if argumentos[1:2] in ([b"mcp"], [b"peer-image"]):
+            return True
+        entorno = {}
+        for par in (proc / "environ").read_bytes().split(b"\0"):
+            nombre, igual, valor = par.partition(b"=")
+            if igual:
+                # Si una variable se repite, vale la primera, como para el daemon.
+                entorno.setdefault(nombre, valor)
+        declarada = os.fsdecode(entorno.get(b"OMABOT_DATA_DIR", b""))
+        if not declarada:
+            # La predeterminada, con las mismas reglas que el daemon.
+            base = os.fsdecode(entorno.get(b"XDG_DATA_HOME", b""))
+            casa = os.fsdecode(entorno.get(b"HOME", b""))
+            if not os.path.isabs(base) and os.path.isabs(casa):
+                base = os.path.join(casa, ".local", "share")
+            declarada = os.path.join(base, "omabot") if base else ""
+        if len(argumentos) != 1 or entorno.get(b"OMABOT_PROFILE") or not os.path.isabs(declarada):
+            return False
+        otra = Path(declarada).resolve(strict=True)
+    except (OSError, ValueError, RuntimeError):
+        return False
+    propia = Path(raiz_datos)
+    return otra.is_dir() and otra != propia and otra not in propia.parents and propia not in otra.parents
+
+
 def comprobar_procesos(datos: Path, *, admitir_ausente=False):
     datos = sin_enlaces(datos, debe_existir=not admitir_ausente)
     if datos.exists() and datos.stat().st_uid != os.geteuid():
@@ -196,6 +235,9 @@ def comprobar_procesos(datos: Path, *, admitir_ausente=False):
             if estado == "desaparecido":
                 continue
             if estado == "omabotd":
+                # Otra instancia con sus propios datos no estorba, pero tiene que quedar probado.
+                if usa_otros_datos(proc, raiz_datos) and not comprobar_descriptores(proc, raiz_datos, inodos):
+                    continue
                 raise ErrorCopia("Hay un omabotd de tu usuario en marcha; deténlo y vuelve a intentarlo.")
             if estado == "ilegible":
                 raise ErrorCopia("No se pudo identificar un proceso de tu usuario en /proc; no se ha hecho nada.")
@@ -274,7 +316,13 @@ def firma_fichero(path: Path):
     return (*identidad, huella[1])
 
 
+def check_rollback_journal(datos: Path):
+    if os.path.lexists(datos / "omabot.sqlite-journal"):
+        raise ErrorCopia("Hay un diario SQLite pendiente. Conserva los archivos y revisa la base antes de continuar.")
+
+
 def firma_conjunto_actual(datos: Path):
+    check_rollback_journal(datos)
     info = datos.stat()
     return ((info.st_dev, info.st_ino), tuple(
         (name, firma_fichero(datos / name) if regular(datos / name) else None)
@@ -283,7 +331,7 @@ def firma_conjunto_actual(datos: Path):
 
 
 def firma_base_consolidada(db: Path):
-    auxiliares = [Path(f"{db}-wal"), Path(f"{db}-shm")]
+    auxiliares = [Path(f"{db}-{suffix}") for suffix in SQLITE_SIDECARS]
     if any(os.path.lexists(path) for path in auxiliares):
         raise ErrorCopia("Apareció un auxiliar SQLite tras consolidar; no se ha reemplazado la base.")
     return firma_fichero(db)
@@ -298,9 +346,9 @@ def firma_copia(copia: Path):
         return ("directorio", identidad, nombres, contenido)
     if stat.S_ISREG(info.st_mode):
         principal = firma_fichero(copia)
-        auxiliares = tuple((f"{copia.name}-{sufijo}",
-                            firma_fichero(Path(f"{copia}-{sufijo}")) if os.path.lexists(Path(f"{copia}-{sufijo}")) else None)
-                           for sufijo in ("wal", "shm"))
+        auxiliares = tuple((f"{copia.name}-{suffix}",
+                            firma_fichero(Path(f"{copia}-{suffix}")) if os.path.lexists(Path(f"{copia}-{suffix}")) else None)
+                           for suffix in SQLITE_SIDECARS)
         return ("fichero", identidad, principal, auxiliares)
     raise ErrorCopia("La copia cambió o no es una ruta normal.")
 
@@ -313,11 +361,52 @@ def sqlite_info(db: Path) -> tuple[int, str]:
         version = int(conn.execute("PRAGMA user_version").fetchone()[0])
         result = conn.execute("PRAGMA integrity_check").fetchone()[0]
     except sqlite3.Error as exc:
-        raise ErrorCopia("La base no se puede verificar como SQLite.") from exc
+        raise ErrorCopia("La base no se puede verificar como SQLite.",
+                         sqlite_errorname=getattr(exc, "sqlite_errorname", None)) from exc
     finally:
         if conn is not None:
             conn.close()
     return version, result
+
+
+def version_esquema(migrations_dir: Path | None = None) -> int | None:
+    migrations_dir = migrations_dir or Path(__file__).resolve().parent.parent / "crates/omabot-store/migrations"
+    if not migrations_dir.is_dir():
+        warnings.warn(
+            f"No se encuentra {migrations_dir}; no se comprobará la versión máxima del esquema.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return None
+    versiones = (
+        int(match.group(1))
+        for path in migrations_dir.iterdir()
+        if (match := re.fullmatch(r"([0-9]{4})_.+\.sql", path.name)) and path.is_file()
+    )
+    return max(versiones, default=0)
+
+
+def validar_esquema(db: Path, version: int, *, esperada: int | None = None,
+                    migrations_dir: Path | None = None):
+    maximo = version_esquema(migrations_dir)
+    if maximo is not None and version > maximo:
+        raise ErrorCopia(f"La copia usa el esquema {version}, más nuevo que el soportado ({maximo}).")
+    if esperada is not None and version != esperada:
+        raise ErrorCopia(f"La copia automática indica versión {esperada}, pero su user_version es {version}.")
+    try:
+        with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=1) as conn:
+            existe = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'").fetchone()
+    except sqlite3.Error as exc:
+        raise ErrorCopia("La copia no se puede leer como SQLite.") from exc
+    if not existe:
+        raise ErrorCopia("La copia no contiene la tabla messages; no es una base de omaBOT válida.")
+
+
+def validar_directorio_privado(path: Path):
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o700):
+        raise ErrorCopia(f"La carpeta {path.name} de la copia automática debe pertenecer a tu usuario y tener permisos 0700.")
 
 
 def validar_integridad(db: Path, sidecars: list[Path], parent: Path) -> int:
@@ -327,7 +416,7 @@ def validar_integridad(db: Path, sidecars: list[Path], parent: Path) -> int:
             copiar_fichero(source, copia / source.name, None, "verificar")
         version, resultado = sqlite_info(copia / db.name)
         if resultado != "ok":
-            raise ErrorCopia("La comprobación de integridad de la base ha fallado.")
+            raise ErrorCopia("La copia está dañada: falló la comprobación de integridad.")
     return version
 
 
@@ -342,14 +431,18 @@ def crear_snapshot(sources: list[Path], destino: Path, parent: Path, hook=None, 
                     raise ErrorCopia("La copia cambió mientras se preparaba; no se ha cambiado la base.")
         src = dst = None
         try:
-            src = sqlite3.connect(fuente / FILES[0], timeout=1)
+            # La copia automática se llama pre-migracion-N.db. Abre el fichero
+            # principal que se copió, sin crear una base vacía si falta (#742).
+            source_db = fuente / sources[0].name
+            src = sqlite3.connect(source_db.absolute().as_uri() + "?mode=ro", uri=True, timeout=1)
             dst = sqlite3.connect(destino, timeout=1)
             src.backup(dst)
             cursor = dst.execute("PRAGMA journal_mode=DELETE")
             cursor.fetchone()
             cursor.close()
         except sqlite3.Error as exc:
-            raise ErrorCopia("No se pudo consolidar la copia SQLite.") from exc
+            raise ErrorCopia("No se pudo consolidar la copia SQLite.",
+                             sqlite_errorname=getattr(exc, "sqlite_errorname", None)) from exc
         finally:
             if dst is not None:
                 dst.close()
@@ -409,8 +502,8 @@ def guardar(datos: Path, destino: Path, hook=None, before_publish=None) -> Path:
     padre = destino.parent
     if not padre.is_dir():
         raise ErrorCopia("La carpeta del destino debe existir.")
-    origenes = [datos / n for n in FILES if regular(datos / n)]
-    if not origenes or origenes[0].name != FILES[0]:
+    origenes = fuentes_actuales(datos)
+    if not origenes:
         raise ErrorCopia("No se encontró omabot.sqlite en la ruta de datos.")
     total = sum(p.stat().st_size for p in origenes)
     espacio(padre, total * 2)
@@ -441,6 +534,7 @@ def guardar(datos: Path, destino: Path, hook=None, before_publish=None) -> Path:
         punto_fallo(hook, "guardar:publicar")
         if before_publish:
             before_publish()
+        check_rollback_journal(datos)
         renombrar_nuevo(nombre_tmp, destino)
         sincronizar_directorio(padre)
         return destino
@@ -457,16 +551,26 @@ def validar_copia(copia: Path, datos: Path, automatica: bool, temp_parent: Path 
         backup_root = (datos / "backups").resolve()
         parent = copia.parent.resolve()
         en_reintento = parent.parent == backup_root and re.fullmatch(r"reintento-[1-3]", parent.name)
-        if not automatica or (parent != backup_root and not en_reintento) or not re.fullmatch(r"pre-migracion-[0-9]+\.db", copia.name):
-            raise ErrorCopia("La copia automática requiere --automatica y un pre-migracion-N.db de backups o reintento-N.")
+        diaria = parent.parent == backup_root and parent.name == "diarias"
+        # El número final de ambos nombres es la versión del esquema.
+        patron = r"diaria-[0-9]{6,}-[0-9]{4}-[0-9]{2}-[0-9]{2}-v([0-9]+)\.db" if diaria else r"pre-migracion-([0-9]+)\.db"
+        nombre = re.fullmatch(patron, copia.name)
+        if not automatica or (parent != backup_root and not en_reintento and not diaria) or not nombre:
+            raise ErrorCopia("La copia automática requiere --automatica y un pre-migracion-N.db de backups o reintento-N, o una diaria-*.db de backups/diarias.")
+        validar_directorio_privado(backup_root)
+        if en_reintento or diaria:
+            validar_directorio_privado(parent)
         if not regular(copia):
             raise ErrorCopia("La copia no está completa.")
-        if os.path.lexists(Path(f"{copia}-wal")) or os.path.lexists(Path(f"{copia}-shm")):
+        if any(os.path.lexists(Path(f"{copia}-{suffix}")) for suffix in SQLITE_SIDECARS):
             raise ErrorCopia("La copia automática tiene auxiliares; no se ha recuperado.")
+        if not copia.stat().st_size:
+            raise ErrorCopia("La copia automática está vacía. Elige otra copia antes de continuar.")
         version = validar_integridad(copia, [], temp_parent)
+        validar_esquema(copia, version, esperada=int(nombre.group(1)))
         return [copia], version, dt.datetime.fromtimestamp(copia.stat().st_mtime, dt.timezone.utc).isoformat()
     if automatica:
-        raise ErrorCopia("--automatica solo sirve para un fichero pre-migracion-*.db.")
+        raise ErrorCopia("--automatica solo sirve para un fichero pre-migracion-*.db o diaria-*.db.")
     if not copia.is_dir() or stat.S_IMODE(copia.stat().st_mode) != 0o700:
         raise ErrorCopia("La copia debe ser una carpeta privada (permisos 0700).")
     manifest_path = copia / MANIFEST
@@ -504,7 +608,19 @@ def validar_copia(copia: Path, datos: Path, automatica: bool, temp_parent: Path 
 
 
 def fuentes_actuales(datos: Path) -> list[Path]:
-    return [datos / n for n in FILES if regular(datos / n)]
+    check_rollback_journal(datos)
+    sources = [datos / n for n in FILES if regular(datos / n)]
+    if sources and sources[0].name != FILES[0]:
+        raise ErrorCopia("Falta omabot.sqlite. Conserva los auxiliares y revisa la carpeta de datos.")
+    return sources
+
+
+def restos_recuperacion(datos: Path) -> list[Path]:
+    restos = list(datos.glob(".recuperacion-*"))
+    backups = datos / "backups"
+    if backups.is_dir():
+        restos.extend(backups.glob(".pre-recuperacion-*.provisional"))
+    return sorted(restos)
 
 
 def publicar_respaldo_actual(datos: Path, sources: list[Path], hook=None) -> Path:
@@ -617,8 +733,26 @@ def recuperar(datos: Path, copia: Path, automatica=False, hook=None, confirmacio
     version_actual = "no existe"
     fecha_actual = "no existe"
     if current:
-        with tempfile.TemporaryDirectory(prefix=".previsualizar-") as temp:
-            version_actual, _ = crear_snapshot(current, Path(temp) / FILES[0], Path(temp), prefijo="previsualizar-actual")
+        try:
+            with tempfile.TemporaryDirectory(prefix=".previsualizar-") as temp:
+                version_actual, _ = crear_snapshot(current, Path(temp) / FILES[0], Path(temp), prefijo="previsualizar-actual")
+        except ErrorCopia as exc:
+            detalle = str(exc)
+            sqlite_danada = exc.sqlite_errorname in {"SQLITE_CORRUPT", "SQLITE_NOTADB", "SQLITE_FORMAT"}
+            lectura_ilegible = detalle == "La base no se puede verificar como SQLite." and exc.sqlite_errorname is None
+            if (sqlite_danada or lectura_ilegible
+                    or "comprobación de integridad" in detalle):
+                raise ErrorCopia(
+                    f"La base activa está dañada o no se puede leer: {detalle} "
+                    "Detén omaBOT y, antes de recuperar, mueve juntos omabot.sqlite y sus auxiliares "
+                    "omabot.sqlite-wal, omabot.sqlite-shm y omabot.sqlite-journal a otra carpeta de respaldo; "
+                    "no los borres."
+                ) from exc
+            codigo = f" (SQLite: {exc.sqlite_errorname})" if exc.sqlite_errorname else ""
+            raise ErrorCopia(f"No se pudo crear o verificar el snapshot de la base activa: {detalle}{codigo}") from exc
+        except OSError as exc:
+            causa = exc.strerror or str(exc)
+            raise ErrorCopia(f"No se pudo crear el snapshot de la base activa: {causa}") from exc
         fecha_actual = dt.datetime.fromtimestamp(max(p.stat().st_mtime for p in current), dt.timezone.utc).isoformat()
     if firma_actual_plan != firma_conjunto_actual(datos) or firma_copia_plan != firma_copia(copia):
         raise ErrorCopia("La base o la copia cambió mientras se preparaba el plan; no se ha cambiado nada.")
@@ -702,7 +836,7 @@ def main(argv=None):
     p_restore = sub.add_parser("recuperar")
     p_restore.add_argument("--datos", help=ayuda_datos)
     p_restore.add_argument("--copia", required=True, help="carpeta guardada con manifiesto o fichero automático")
-    p_restore.add_argument("--automatica", action="store_true", help="acepta backups/pre-migracion-*.db sin auxiliares")
+    p_restore.add_argument("--automatica", action="store_true", help="acepta backups/pre-migracion-*.db y backups/diarias/diaria-*.db sin auxiliares")
     p_restore.add_argument("--socket", help="socket de esta instancia si no es el predeterminado")
     args = parser.parse_args(argv)
     if not args.datos:
@@ -711,6 +845,9 @@ def main(argv=None):
     try:
         datos = Path(args.datos)
         fds = bloqueo_y_comprobacion(datos, args.socket)
+        restos = restos_recuperacion(datos)
+        if restos:
+            print("Aviso: quedan restos de una recuperación interrumpida: " + ", ".join(p.name for p in restos), file=sys.stderr)
         if args.orden == "guardar":
             resultado = guardar(datos, Path(args.destino), before_publish=lambda: comprobar_procesos(datos))
             print(f"Copia verificada: {resultado}")

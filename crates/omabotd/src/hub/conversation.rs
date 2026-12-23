@@ -12,7 +12,6 @@ use std::sync::Mutex;
 use omabot_proto::{
     Author, BotId, ChannelId, Event, Message, NEW_CONVERSATION_MARK, Reply, now_ms,
 };
-use uuid::Uuid;
 
 use super::{After, Failure, Hub, lock, not_found};
 
@@ -58,13 +57,14 @@ impl Hub {
             .dbx(|s| s.find_channel(&channel_id.to_string()))?
             .ok_or_else(|| not_found(format!("no existe el canal {channel_id}")))?;
         let message = Message {
-            id: Uuid::now_v7(),
+            id: omabot_store::new_id(),
             channel_id: channel.id,
             author: Author::System,
             text: separator_text(&bot.name),
             client_id: None,
             recipient_bot_id: None,
             in_reply_to: None,
+            replies_to: None,
             created_at_ms: now_ms(),
             attachments: vec![],
         };
@@ -100,6 +100,7 @@ mod tests {
     use omabot_proto::{Bot, ErrorCode, Request};
     use std::sync::Arc;
     use std::time::Duration;
+    use uuid::Uuid;
 
     async fn send_and_wait(hub: &Arc<Hub>, bot: &Bot, text: &str) {
         let (reply, after) = hub

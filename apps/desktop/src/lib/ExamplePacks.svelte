@@ -8,8 +8,11 @@
   import { AVAILABILITIES } from './complements';
   import { finder } from './complement-finder.svelte';
   import { findPacks, packDiff, packRaw, relatedComplements, vetPack, type Pack, type PackDiff } from './packs';
-  import { removalKind, removalReason, sharing, splitRemoval, type PackRemovalPreview, type SharePreview } from './sharing';
+  import { removalKind, removalReason, removalUntouched, sharing, splitRemoval, type PackRemovalFailure, type PackRemovalItem, type PackRemovalPreview, type SharePreview } from './sharing';
+  import Mascot from './Mascot.svelte';
+  import { normalizeShape } from './mascot';
   import { store } from './store.svelte';
+  import { templateById } from './templates.svelte';
 
   interface Review { preview: SharePreview; diff: PackDiff; problems: string[] }
 
@@ -17,19 +20,52 @@
   let reviews = $state<Record<string, Review | undefined>>({});
   let busy = $state<string | null>(null);
   let notes = $state<Record<string, { status?: string; error?: string; warnings?: string[] }>>({});
-  let removals = $state<Record<string, { preview?: PackRemovalPreview; note?: string; error?: string } | undefined>>({});
+  let removals = $state<Record<string, { preview?: PackRemovalPreview; note?: string; error?: string; removed?: PackRemovalItem[]; failed?: PackRemovalFailure[]; again?: boolean } | undefined>>({});
 
   const packs = $derived(findPacks(finder.filters.query));
 
-  async function previewRemoval(pack: Pack) {
+  /** `unsure`: se mira después de una retirada que no se pudo confirmar. */
+  async function previewRemoval(pack: Pack, unsure = false) {
     busy = pack.id;
     removals[pack.id] = undefined;
     try {
       removals[pack.id] = { preview: await sharing.previewRemoval(pack.id) };
     } catch (e) {
       removals[pack.id] = /no tiene una instalación registrada/.test(String(e))
-        ? { note: 'Este paquete no consta como instalado, así que no hay nada que retirar. Si lo instalaste antes de que omaBOT apuntara de dónde viene cada cosa, tendrás que quitar sus bots y su canal a mano.' }
-        : { error: `No se ha podido consultar qué se quitaría. No se ha cambiado nada; vuelve a intentarlo. Detalle: ${String(e)}` };
+        ? { note: unsure ? 'Este paquete ya no consta como instalado: no queda nada que retirar.' : 'Este paquete no consta como instalado, así que no hay nada que retirar. Si lo instalaste antes de que omaBOT apuntara de dónde viene cada cosa, tendrás que quitar sus bots y su canal a mano.' }
+        : unsure
+          ? { error: `No se ha podido mirar cómo ha quedado, así que sigue sin saberse si se retiró. Detalle: ${String(e)}`, again: true }
+          : { error: `No se ha podido consultar qué se quitaría. No se ha cambiado nada; vuelve a intentarlo. Detalle: ${String(e)}` };
+    } finally {
+      busy = null;
+    }
+    await tick();
+    document.querySelector<HTMLElement>(`[data-pack="${pack.id}"] [data-removal]`)?.focus();
+  }
+
+  async function confirmRemoval(pack: Pack) {
+    const preview = removals[pack.id]?.preview;
+    if (!preview || !splitRemoval(preview).removed.length) return;
+    busy = pack.id;
+    try {
+      const result = await sharing.removePack(pack.id, preview.preview_id);
+      const failures = result.failed ?? [];
+      removals[pack.id] = {
+        note: result.removed.length && failures.length
+          ? `Retirada parcial: se archivaron o apartaron ${result.removed.length} elementos; fallaron ${failures.length}.`
+          : result.removed.length
+            ? `Retirada confirmada: ${result.removed.length} elementos; bots y canales archivados, habilidades apartadas en .retiradas dentro de la biblioteca de skills. Puedes recuperarlas devolviendo su carpeta a skills/<nombre>. Se conservaron los mensajes y las entregas.`
+            : failures.length
+              ? `No se pudieron retirar ${failures.length} elementos.`
+              : 'No se retiró ningún elemento; el estado cambió. Vuelve a revisar qué se quitaría.',
+        removed: result.removed,
+        failed: failures,
+      };
+    } catch (e) {
+      const detail = String((e as { message?: string } | null)?.message ?? e);
+      removals[pack.id] = removalUntouched(e)
+        ? { error: `No se ha retirado nada. El estado puede haber cambiado; vuelve a generar la vista previa. Detalle: ${detail}` }
+        : { error: `No se sabe si se ha retirado: no ha llegado la confirmación. Vuelve a mirar cómo ha quedado antes de repetirla. Detalle: ${detail}`, again: true };
     } finally {
       busy = null;
     }
@@ -102,8 +138,18 @@
       {@const current = reviews[pack.id]}
       {@const note = notes[pack.id]}
       <li data-pack={pack.id}>
-        <h3>{pack.title}</h3>
-        <p class="hint">{pack.blurb}</p>
+        <header>
+          <span class="crew" aria-hidden="true">
+            {#each pack.document.bots as bot, i (bot.name)}
+              {@const look = templateById(bot.template)?.mascot}
+              <Mascot {...normalizeShape(look ?? { kind: 'nube', material: 'mixto' })} color={look?.color} state="idle" seed={(i + 1) * 613} size={46} pad={3} still />
+            {/each}
+          </span>
+          <div>
+            <h3>{pack.title}</h3>
+            <p class="hint">{pack.blurb}</p>
+          </div>
+        </header>
 
         <ol class="steps">
           <li>
@@ -202,7 +248,7 @@
 
           <li>
             <b>5. Quitarlo más adelante</b>
-            <span class="hint">Mira qué se quitaría y qué se conservaría. Es solo una consulta: no borra nada.</span>
+            <span class="hint">Mira qué se quitaría y qué se conservaría. Al confirmar, bots y canales se archivan; las habilidades se apartan y se pueden recuperar. Se conservan las entregas y conversaciones.</span>
             <button type="button" class="btn" disabled={!store.connected || busy !== null}
               aria-label={`Ver qué se quitaría de ${pack.title}`}
               onclick={() => previewRemoval(pack)}>Ver qué se quitaría</button>
@@ -211,8 +257,20 @@
               <div class="review" data-removal tabindex="-1" role="group" aria-label={`Qué se quitaría de ${pack.title}`}>
                 {#if removal.error}
                   <p role="alert">{removal.error}</p>
+                  {#if removal.again}
+                    <button type="button" class="btn" disabled={!store.connected || busy !== null}
+                      onclick={() => previewRemoval(pack, true)}>Volver a mirar</button>
+                    {#if !store.connected}<span class="hint">Podrás hacerlo cuando vuelva la conexión.</span>{/if}
+                  {/if}
                 {:else if removal.note}
                   <p>{removal.note}</p>
+                  {#if removal.removed?.length}
+                    <ul>{#each removal.removed as item (item.kind + item.reference)}<li>{removalKind(item.kind)} «{item.name}»</li>{/each}</ul>
+                  {/if}
+                  {#if removal.failed?.length}
+                    <p><b>No se pudieron retirar</b></p>
+                    <ul>{#each removal.failed as item (item.kind + item.reference)}<li>{removalKind(item.kind)} «{item.name}»<span class="line hint">{item.reason}</span></li>{/each}</ul>
+                  {/if}
                 {:else if removal.preview}
                   {@const groups = splitRemoval(removal.preview)}
                   <p><b>Se quitaría</b></p>
@@ -227,6 +285,10 @@
                   {/if}
                   {#if groups.missing}<p class="hint">{groups.missing === 1 ? 'Otro elemento del paquete ya no existe.' : `Otros ${groups.missing} elementos del paquete ya no existen.`}</p>{/if}
                   <p class="hint">No se ha quitado ni cambiado nada.</p>
+                  {#if groups.removed.length}
+                    <button type="button" class="btn danger" disabled={busy !== null || !store.connected}
+                      onclick={() => confirmRemoval(pack)}>Confirmar retirada de estos elementos</button>
+                  {/if}
                 {/if}
               </div>
             {/if}
@@ -241,15 +303,25 @@
 <style>
   .packs { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
   h2 { margin: 0; font-size: 20px; color: var(--text-strong); }
-  h3 { margin: 0; font-size: 16px; color: var(--text-strong); }
+  h3 { margin: 0 0 3px; font-size: 18px; color: var(--text-strong); }
   .hint { margin: 0; }
   .packs > ul { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 12px; }
-  .packs > ul > li { padding: 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); overflow-wrap: anywhere; }
-  .steps { margin: 10px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 12px; }
-  .steps > li { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
-  .trial, .review { width: 100%; padding: 12px 14px; border: 1px dashed var(--control-line); border-radius: 12px; }
+  .packs > ul > li { padding: 18px 20px; border-radius: var(--r-3); background: var(--surface); box-shadow: var(--lift-1), var(--edge); overflow-wrap: anywhere; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+  header > div { flex: 1 1 220px; min-width: 0; }
+  .crew { display: flex; margin-inline-start: -4px; }
+  .crew > :global(* + *) { margin-inline-start: -12px; }
+  .steps { margin: 18px 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; }
+  .steps > li:not(:last-child) { padding-bottom: 18px; }
+  .steps b { color: var(--text-strong); }
+  /* Los pasos cuelgan de una línea: son un recorrido, no cinco opciones. */
+  .steps > li::before { content: ''; position: absolute; top: 7px; left: 0; width: 9px; height: 9px; border: 2px solid var(--control-line); border-radius: 50%; }
+  .steps > li:not(:last-child)::after { content: ''; position: absolute; top: 21px; bottom: -3px; left: 6px; width: 1px; background: var(--line); }
+  .steps > li { position: relative; padding-left: 26px; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+  .trial, .review { width: 100%; padding: 12px 14px; border: 1px dashed var(--control-line); border-radius: var(--r-2); background: var(--bg-dark); }
   .trial p, .review p { margin: 0; }
   [data-removal] { display: grid; gap: 8px; }
+  [data-removal] .btn { justify-self: start; }
   [data-removal] ul { margin: 0; padding-inline-start: 20px; display: grid; gap: 6px; }
   .sample + .sample { margin-top: 10px; }
   .sample ul, .warnings, .related { margin: 6px 0; padding-inline-start: 20px; }

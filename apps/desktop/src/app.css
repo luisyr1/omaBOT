@@ -61,7 +61,36 @@
   --heading: var(--sans);
   --mono: 'JetBrains Mono', ui-monospace, monospace;
   --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+  /* Movimiento, relieve y forma: iguales en las tres pieles (docs/diseno-visual.md). */
+  --t-1: 120ms;
+  --t-2: 200ms;
+  --t-3: 320ms;
+  --t-4: 520ms;
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-in: cubic-bezier(0.5, 0, 0.9, 0.4);
+  --ease-in-out: cubic-bezier(0.6, 0, 0.2, 1);
+  /* Muelle con un solo rebote corto. */
+  --ease-spring: linear(0, 0.22 8%, 0.62 19%, 0.93 31%, 1.05 42%, 1.07 50%, 1.03 63%, 0.995 78%, 1);
+  --r-1: 8px;
+  --r-2: 12px;
+  --r-3: 18px;
+  --r-4: 26px;
+  --lift-1: 0 1px 2px var(--shadow-light);
+  --lift-2: 0 4px 14px var(--shadow-light), 0 1px 2px var(--shadow-light);
+  --lift-3: 0 14px 40px var(--shadow), 0 3px 10px var(--shadow-light);
+  --edge: inset 0 1px 0 color-mix(in srgb, var(--text-strong) 7%, transparent);
+  --glow: color-mix(in srgb, var(--blue) 26%, transparent);
   color-scheme: dark;
+}
+
+/* Con movimiento reducido las transiciones no duran: lo que cambia, cambia ya. */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --t-1: 0ms;
+    --t-2: 0ms;
+    --t-3: 0ms;
+    --t-4: 0ms;
+  }
 }
 
 :root[data-skin='grafito'] {
@@ -105,15 +134,34 @@
 
 :root[data-omarchy-scheme='light'] {
   color-scheme: light;
+  /* Sobre fondo claro la misma sombra pesa el triple y el filo de luz se vería gris. */
+  --shadow-light: #00000014;
+  --shadow: #00000024;
+  --shadow-deep: #0000003d;
+  --overlay: #18181b66;
+  --edge: inset 0 1px 0 #ffffffb3;
   --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
 }
 
 h1, h2, h3, h4, h5, h6 {
   font-family: var(--heading);
+  text-wrap: balance;
 }
 
 * {
   box-sizing: border-box;
+}
+
+blockquote {
+  margin: 0 0 0.8em;
+  padding: 0.1em 0 0.1em 1em;
+  border-inline-start: 3px solid var(--line);
+  color: var(--soft);
+}
+hr {
+  margin: 1.4em 0;
+  border: 0;
+  border-block-start: 1px solid var(--line);
 }
 
 html,
@@ -134,9 +182,48 @@ body,
 
 button,
 input,
+select,
 textarea {
   font: inherit;
   color: inherit;
+}
+
+/* Controles que ningún componente viste: sin esto salen con el aspecto del navegador. */
+:where(button, select, textarea, input:not([type='checkbox'], [type='radio'], [type='range'], [type='file'], [type='color'])):where(:not([class])) {
+  min-height: 34px;
+  padding: 6px 12px;
+  border: 1px solid var(--control-line);
+  border-radius: var(--r-1);
+  background: var(--bg-dark);
+  color: var(--text);
+}
+:where(button):where(:not([class], :disabled)) {
+  cursor: pointer;
+}
+:where(button):where(:not([class], :disabled)):hover {
+  color: var(--text-strong);
+}
+:where(button, select, textarea, input):where(:not([class])):where(:disabled) {
+  opacity: 0.55;
+}
+
+/* Todas las listas llevan la misma flecha. El hueco y la flecha van
+   con `!important` porque los componentes ponen `padding` y `background` de golpe. */
+select:not([multiple], .select) {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-inline-end: 32px !important;
+  background-image: var(--select-arrow) !important;
+  background-repeat: no-repeat !important;
+  background-position: right 11px center !important;
+  cursor: pointer;
+}
+
+input[type='checkbox'],
+input[type='radio'],
+input[type='range'],
+progress {
+  accent-color: var(--blue);
 }
 
 ::selection {
@@ -146,12 +233,21 @@ textarea {
 
 ::-webkit-scrollbar {
   width: 10px;
+  height: 10px;
 }
 ::-webkit-scrollbar-thumb {
   background: var(--line);
   border-radius: 10px;
-  border: 2px solid transparent;
+  border: 3px solid transparent;
   background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--control-line);
+  border-width: 2px;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
@@ -168,6 +264,65 @@ textarea {
 .paused *::after {
   animation-play-state: paused !important;
   transition: none !important;
+}
+
+/* Cambio de piel (skinPreview.ts): durante un momento, y solo entonces, los colores se funden. */
+.skin-fade,
+.skin-fade *,
+.skin-fade *::before,
+.skin-fade *::after {
+  transition: background-color var(--t-3), border-color var(--t-3), color var(--t-3), fill var(--t-3), stroke var(--t-3) !important;
+}
+
+/* La selección que viaja (`glide` de motion.ts). Cada lista le da su fondo. */
+.glide {
+  position: absolute;
+  inset: 0 auto auto 0;
+  pointer-events: none;
+  opacity: 0;
+  transition: transform var(--t-2) var(--ease-out), opacity var(--t-1);
+}
+
+/* Una pulsación que no ha contado (`decisionIgnored`). Vacía no se ve, pero sigue ahí para el lector. */
+.decision-note {
+  position: fixed;
+  z-index: 60;
+  inset: 84px 16px auto;
+  width: fit-content;
+  max-width: min(420px, calc(100vw - 32px));
+  margin-inline: auto;
+  padding: 10px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-2);
+  background: var(--surface);
+  box-shadow: var(--edge), var(--lift-3);
+  color: var(--text-strong);
+  font-size: 14px;
+  line-height: 1.45;
+  pointer-events: none;
+}
+.decision-note:empty {
+  opacity: 0;
+}
+
+/* Copia que se despide (`farewell` de motion.ts): no repite las entradas. */
+.farewell,
+.farewell * {
+  animation: none !important;
+  pointer-events: none !important;
+}
+
+@keyframes rise-in {
+  from { opacity: 0; transform: translateY(8px); }
+}
+@keyframes pop-in {
+  from { opacity: 0; transform: scale(0.6); }
+}
+@keyframes fade-in {
+  from { opacity: 0; }
+}
+@keyframes dialog-in {
+  from { opacity: 0; transform: translateY(14px) scale(0.965); }
 }
 
 /* ───────────── Pantallas de ajustes y panel de agente ───────────── */
@@ -188,8 +343,9 @@ textarea {
 }
 .page h1 {
   margin: 0;
-  font-size: 26px;
-  font-weight: 900;
+  font-size: 24px;
+  font-weight: 800;
+  letter-spacing: -0.01em;
   color: var(--text-strong);
 }
 .page .lede {
@@ -202,8 +358,9 @@ textarea {
 .card {
   background: var(--surface-2);
   border: 1px solid var(--line);
-  border-radius: 18px;
+  border-radius: var(--r-3);
   padding: 18px 20px;
+  box-shadow: var(--lift-1), var(--edge);
 }
 .field {
   display: flex;
@@ -233,6 +390,14 @@ textarea {
   color: var(--text);
   font-size: 15px;
   outline: none;
+  transition: border-color var(--t-1), box-shadow var(--t-1), background-color var(--t-1);
+}
+:is(.input, .select, .textarea):hover:not(:disabled, :focus) {
+  border-color: var(--soft);
+}
+:is(.input, .select, .textarea):disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 .select {
   appearance: none;
@@ -251,6 +416,7 @@ textarea {
 .select:focus,
 .textarea:focus {
   border-color: var(--cyan);
+  box-shadow: 0 0 0 4px var(--glow);
 }
 .input::placeholder,
 .textarea::placeholder {
@@ -265,41 +431,155 @@ textarea {
   font-family: var(--mono);
   font-size: 13px;
 }
+/* Un botón para toda la app: lo secundario pesa poco, lo principal (`primary`) lleva el color y lo
+   que solo acompaña (`quiet`) no tiene caja. Nunca por debajo de 32 px de alto. */
 .btn {
-  border: 2px solid var(--line);
-  background: var(--surface);
-  color: var(--text);
-  border-radius: 12px;
-  padding: 9px 16px;
-  font-weight: 800;
-  font-size: 14px;
-  cursor: pointer;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 8px;
+  min-height: 34px;
+  padding: 6px 14px;
+  border: 1px solid color-mix(in srgb, var(--control-line) 45%, var(--line));
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 700;
   white-space: nowrap;
+  cursor: pointer;
+  /* Activarse es inmediato: a medio fundido, el texto no se leería. */
+  transition: transform var(--t-2) var(--ease-spring), border-color var(--t-1), filter var(--t-1);
 }
 .btn:hover:not(:disabled) {
   border-color: var(--control-line);
+  background: color-mix(in srgb, var(--surface) 88%, var(--text));
+  color: var(--text-strong);
+}
+.btn:active:not(:disabled),
+.chipset button:active:not(:disabled) {
+  transform: scale(0.97);
+  transition-duration: var(--t-1);
 }
 .btn.primary {
-  background: var(--blue);
   border-color: var(--blue);
+  background: var(--blue);
   color: var(--on-accent);
 }
 .btn.primary:hover:not(:disabled) {
+  border-color: var(--blue);
+  background: var(--blue);
+  color: var(--on-accent);
   filter: brightness(1.08);
+}
+.btn.quiet {
+  border-color: transparent;
+  background: transparent;
+  color: var(--soft);
+}
+.btn.quiet:hover:not(:disabled) {
+  background: var(--neutral-tint);
+  color: var(--text-strong);
 }
 .btn.danger {
   color: var(--red);
 }
-.btn.danger.armed {
-  background: var(--red);
+.btn.danger:hover:not(:disabled, .armed) {
   border-color: var(--red);
+  color: var(--red);
+}
+.btn.danger.armed {
+  border-color: var(--red);
+  background: var(--red);
   color: var(--on-accent);
 }
 .btn:disabled {
   opacity: 0.5;
+  cursor: default;
+}
+/* Ocupado (`aria-busy`): el giro va a saltos y solo existe mientras dura el trabajo. */
+.btn[aria-busy='true']::before {
+  content: '';
+  flex: none;
+  width: 1em;
+  height: 1em;
+  border: 2px solid currentColor;
+  border-inline-end-color: transparent;
+  border-radius: 50%;
+  animation: btn-busy 900ms steps(12) infinite;
+}
+@keyframes btn-busy {
+  to { transform: rotate(1turn); }
+}
+/* Hecho (`.done`): una marca que aparece una vez. */
+.btn.done::before {
+  content: '✓';
+  color: var(--green);
+  font-weight: 900;
+  line-height: 1;
+  animation: pop-in var(--t-3) var(--ease-spring) backwards;
+}
+@media (prefers-reduced-motion: reduce) {
+  .btn[aria-busy='true']::before { animation: none; }
+}
+/* Interruptor: un `button` con `role="switch"` y la clase `switch`; el texto va dentro. */
+button.switch {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px;
+  border: 0;
+  border-radius: 999px;
+  background: none;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 800;
+  cursor: pointer;
+}
+button.switch::after {
+  content: '';
+  flex: none;
+  box-sizing: border-box;
+  width: 40px;
+  height: 24px;
+  border: 2px solid var(--control-line);
+  border-radius: 999px;
+  background: var(--bg-dark);
+  transition: background-color var(--t-2), border-color var(--t-2);
+}
+button.switch::before {
+  content: '';
+  position: absolute;
+  inset-block-start: calc(50% - 7px);
+  inset-inline-end: 25px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--control-line);
+  transition: transform var(--t-3) var(--ease-spring), background-color var(--t-2);
+}
+button.switch:hover:not(:disabled) {
+  color: var(--text-strong);
+}
+button.switch:active:not(:disabled)::before {
+  transform: scale(1.15, 0.9);
+}
+button.switch[aria-checked='true'] {
+  color: var(--text);
+}
+button.switch[aria-checked='true']::after {
+  border-color: var(--blue);
+  background: var(--blue);
+}
+button.switch[aria-checked='true']::before {
+  background: var(--on-accent);
+  transform: translateX(16px);
+}
+button.switch:disabled {
+  opacity: 0.55;
   cursor: default;
 }
 .pill {
@@ -357,6 +637,7 @@ textarea {
   font-weight: 800;
   font-size: 14px;
   cursor: pointer;
+  transition: transform var(--t-2) var(--ease-spring), border-color var(--t-1), background-color var(--t-1), color var(--t-1);
 }
 .chipset button:hover {
   border-color: var(--control-line);
@@ -373,6 +654,7 @@ a.md-link {
   text-decoration: underline;
   text-decoration-color: color-mix(in srgb, var(--blue) 45%, transparent);
   text-underline-offset: 2px;
+  transition: text-decoration-color var(--t-1);
   overflow-wrap: anywhere;
 }
 a.md-link:hover {

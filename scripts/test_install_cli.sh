@@ -60,6 +60,27 @@ status=$("$cli" service status)
   echo "La CLI real no identificó la unidad simulada" >&2
   exit 1
 }
+# Con cambios de la persona, la orden que se sugiere deja otra vez una unidad que se puede
+# actualizar: la de omaBOT, con el programa instalado y la misma identidad.
+id=abababababababababababababababab
+mkdir -p "$HOME/.local/bin"
+cp -- "$cli" "$HOME/.local/bin/omabot"
+cp -- "$tmp/bin/omabotd" "$HOME/.local/bin/omabotd"
+rm -- "$OMABOT_TEST_UNIT"
+"$cli" service install --bin "$HOME/.local/bin/omabotd" --perfil-nuevo "$id" >/dev/null
+echo 'Nice=5' >> "$OMABOT_TEST_UNIT"
+if "$cli" service renovar --simular 2>"$tmp/editada"; then exit 1; fi
+suggested=$(tail -n 1 "$tmp/editada")
+[[ "$suggested" == "mv -n -- "* ]]
+bash -c "$suggested" >/dev/null
+status=$("$cli" service status)
+[[ "${status%%$'\n'*}" == "Unidad:   $OMABOT_TEST_UNIT (la de omaBOT)" ]]
+grep -Fxq "ExecStart=$HOME/.local/bin/omabotd" "$OMABOT_TEST_UNIT"
+grep -Fxq "Environment=OMABOT_INSTALLATION_ID=$id" "$OMABOT_TEST_UNIT"
+grep -Fxq 'Nice=5' "$OMABOT_TEST_UNIT.mia"
+"$cli" service renovar | grep -q 'al día'
+rm -- "$OMABOT_TEST_UNIT.mia" "$HOME/.local/bin/"{omabot,omabotd}
+
 "$cli" uninstall >/dev/null
 [[ ! -e "$OMABOT_TEST_UNIT" && "$(cat "$OMABOT_TEST_STATE")" == inactive ]] || {
   echo "La CLI real no paró y retiró la unidad simulada" >&2

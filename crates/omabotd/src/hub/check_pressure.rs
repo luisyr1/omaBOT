@@ -82,6 +82,30 @@ impl Hub {
             == Some(CheckWhere::Ci)
     }
 
+    pub(crate) fn pr_unverified(&self, task: &Task) -> bool {
+        self.pr_mode_is(task, "unverified")
+    }
+
+    pub(super) fn needs_full_check(&self, task: &Task) -> bool {
+        self.pr_mode_is(task, "local_pending")
+    }
+
+    pub(crate) fn require_full_check(&self, task: &Task, number: u64) -> Result<(), Failure> {
+        self.dbx(|s| s.put_setting(&pr_where_key(task, number), "local_pending"))?;
+        self.forge_wake.notify_one();
+        Ok(())
+    }
+
+    fn pr_mode_is(&self, task: &Task, mode: &str) -> bool {
+        task.pr_number.is_some_and(|number| {
+            self.db(|s| s.get_setting(&pr_where_key(task, number)))
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some(mode)
+        })
+    }
+
     pub(crate) fn checks_in_ci_for(&self, task: &Task) -> bool {
         let Some(number) = task.pr_number else {
             // Hasta abrir un PR no hay un circuito acreditado. El histórico no
@@ -93,8 +117,8 @@ impl Hub {
             .ok()
             .flatten();
         match saved.as_deref() {
-            Some("ci") => true,
-            Some("local") => false,
+            Some("ci" | "unverified") => true,
+            Some("local" | "local_pending") => false,
             _ => {
                 self.is_ci_managed(task, number)
                     || self.config.checks.where_from_env == Some(CheckWhere::Ci)
@@ -106,10 +130,15 @@ impl Hub {
         &self,
         task: &Task,
         number: u64,
-        ci: bool,
+        ci: Option<bool>,
     ) -> Result<(), Failure> {
-        self.dbx(|s| s.put_setting(&pr_where_key(task, number), if ci { "ci" } else { "local" }))?;
-        if ci {
+        let mode = match ci {
+            Some(true) => "ci",
+            Some(false) => "local",
+            None => "unverified",
+        };
+        self.dbx(|s| s.put_setting(&pr_where_key(task, number), mode))?;
+        if ci != Some(false) {
             self.forge_wake.notify_one();
         }
         Ok(())

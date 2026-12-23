@@ -6,6 +6,7 @@
   // Mientras se envía o sin conexión, los controles no se desactivan (`disabled` les quitaría el
   // foco): el campo queda de solo lectura y los botones, con `aria-disabled`. Si falla, lo escrito
   // sigue en el campo, oculto, para reintentar con Intro; Escape lo borra.
+  import DecisionFailure from './DecisionFailure.svelte';
   import { SECRET_OFFLINE, SECRET_TOO_SHORT, secretFailure, secretTooShort } from './secret-entry';
   import { store } from './store.svelte';
 
@@ -51,6 +52,7 @@
     void send('save');
   }}
 >
+  <DecisionFailure text={error} id={errorId} onclose={() => (error = '')} />
   <input
     type="password"
     autocomplete="off"
@@ -70,15 +72,17 @@
   <button class="btn" type="button" aria-disabled={unavailable} onclick={() => void send('refuse')}>No dárselo</button>
 </form>
 <!-- Siempre presente: una región viva que nace con el texto no se anuncia. -->
+<div class="foot">
 <p class="progress" role="status">{busy === 'save' ? 'Guardando en el llavero…' : busy === 'refuse' ? 'Respondiendo…' : ''}</p>
-{#if error}<p class="failure" id={errorId} role="alert">{error}</p>{/if}
 <p class="note">
   Va directo al llavero del sistema: ni el bot ni el chat ven el valor. El bot lo recibirá como
   <code>${name}</code> en sus órdenes; puedes revocarlo en su pestaña «Secretos».
 </p>
+</div>
 
 <style>
   .secret {
+    position: relative;
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
@@ -87,8 +91,8 @@
     flex: 1;
     min-width: 12em;
     padding: 8px 12px;
-    border-radius: 12px;
-    border: 2px solid var(--line);
+    border-radius: var(--r-2);
+    border: 1.5px solid var(--line);
     background: var(--bg-dark);
     color: var(--text);
     font-size: 15px;
@@ -102,17 +106,21 @@
     opacity: 0.5;
     cursor: default;
   }
-  .progress,
-  .failure {
+  .progress {
     margin: 0;
     font-size: 14px;
     overflow-wrap: anywhere;
   }
-  .progress:empty {
-    display: none;
+  /* Ocupa el sitio de la nota: una línea más movería los botones que se acaban de pulsar. */
+  .foot {
+    position: relative;
   }
-  .failure {
-    color: var(--error-text);
+  .progress {
+    position: absolute;
+    inset: 0 0 auto;
+  }
+  .progress:not(:empty) + .note {
+    visibility: hidden;
   }
   .note {
     margin: 0;

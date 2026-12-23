@@ -122,6 +122,11 @@ const RULES: &[Rule] = &[
     },
 ];
 
+/// Cierre de una clave privada PEM.
+static KEY_END: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"-----END[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----").expect("cierre de clave")
+});
+
 static COMPILED: LazyLock<(RegexSet, Vec<Regex>)> = LazyLock::new(|| {
     let set = RegexSet::new(RULES.iter().map(|r| r.pattern)).expect("patrones de redacción");
     let each = RULES
@@ -162,6 +167,48 @@ pub fn redact<'a>(text: &'a str, known: &[String]) -> Cow<'a, str> {
         if let Cow::Owned(s) = replaced {
             out = Cow::Owned(s);
         }
+    }
+    out
+}
+
+/// Como [`redact`], sobre las líneas de un trozo (sin saltos dentro) y sin cambiar cuántas son:
+/// un secreto de varias líneas deja una marca en cada una. Lo que se corta por el final, como
+/// una clave privada sin cerrar, no pasa de este trozo. Si lo que falta es el principio, se
+/// tapa desde el comienzo del trozo hasta su cierre.
+pub(crate) fn redact_lines(lines: &[&str], known: &[String]) -> Vec<String> {
+    let mut out = redact_whole_lines(lines, known);
+    // Los cierres con su principio ya no están: el que queda es de una clave partida.
+    if let Some(last) = out.iter().rposition(|line| KEY_END.is_match(line)) {
+        for line in out.iter_mut().take(last + 1) {
+            *line = MARK.to_owned();
+        }
+    }
+    out
+}
+
+fn redact_whole_lines(lines: &[&str], known: &[String]) -> Vec<String> {
+    let text = lines.join("\n");
+    let whole = redact(&text, known);
+    let whole: Vec<&str> = whole.split('\n').collect();
+    if whole.len() == lines.len() {
+        return whole.into_iter().map(str::to_owned).collect();
+    }
+    // Se han juntado líneas: las que no salen igual redactadas de una en una son del secreto.
+    let mut out: Vec<String> = lines
+        .iter()
+        .map(|line| redact(line, known).into_owned())
+        .collect();
+    let first = out.iter().zip(&whole).take_while(|(a, b)| a == *b).count();
+    let last = out
+        .iter()
+        .rev()
+        .zip(whole.iter().rev())
+        .take(whole.len().saturating_sub(first))
+        .take_while(|(a, b)| a == *b)
+        .count();
+    let end = out.len().saturating_sub(last);
+    for line in out.iter_mut().take(end).skip(first) {
+        *line = MARK.to_owned();
     }
     out
 }
@@ -457,6 +504,39 @@ mod tests {
 
     fn r(s: &str) -> String {
         redact(s, &[]).into_owned()
+    }
+
+    #[test]
+    fn redacted_lines_keep_their_number_and_what_surrounds_the_secret() {
+        let begin = concat!("-----BEGIN PRIV", "ATE KEY-----");
+        let end = concat!("-----END PRIV", "ATE KEY-----");
+        let key = r(begin);
+        let lines = |l: &[&str]| redact_lines(l, &[]);
+        assert_eq!(lines(&["uno", "", "dos"]), ["uno", "", "dos"]);
+        assert_eq!(
+            lines(&["antes", begin, "AAAA", "BBBB", end, "después", "fin"]),
+            ["antes", key.as_str(), MARK, MARK, MARK, "después", "fin"]
+        );
+        // Sin cerrar, tapa hasta el final del trozo, pero no se come ninguna línea.
+        assert_eq!(
+            lines(&["antes", begin, "codigo();", "fin"]),
+            ["antes", key.as_str(), MARK, MARK]
+        );
+        // Sin su principio, tapa desde el comienzo del trozo hasta el cierre.
+        assert_eq!(
+            lines(&["AAAA", "BBBB", end, "después"]),
+            [MARK, MARK, MARK, "después"]
+        );
+        assert_eq!(
+            lines(&["AAAA", end, "medio", begin, "CCCC", end, "fin"]),
+            [MARK, MARK, "medio", key.as_str(), MARK, MARK, "fin"]
+        );
+        // Un secreto conocido de varias líneas también se tapa entero.
+        let known = ["secreto-uno\nsecreto-dos".to_owned()];
+        assert_eq!(
+            redact_lines(&["a", "secreto-uno", "secreto-dos", "b"], &known),
+            ["a", MARK, MARK, "b"]
+        );
     }
 
     /// Un ejemplo (falso) por patrón: el secreto desaparece y el contexto se conserva.

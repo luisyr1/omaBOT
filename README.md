@@ -1,6 +1,8 @@
 # omaBOT
 
-omaBOT es un equipo de bots para Omarchy. Hablas con un bot principal, Coordi, que puede repartir encargos entre los demás bots de tu equipo. La aplicación de escritorio sirve para conversar con ellos y seguir su trabajo.
+omaBOT es un equipo de bots para Omarchy. Hablas con un bot principal, al que tú pones nombre (de serie, Coordi), que puede repartir encargos entre los demás bots de tu equipo. La aplicación de escritorio sirve para conversar con ellos y seguir su trabajo.
+
+omaBOT es un proyecto independiente: no es un producto oficial de Omarchy ni está respaldado por sus autores.
 
 ## Instalar y empezar
 
@@ -92,6 +94,10 @@ o.bind("SUPER + B", "omaBOT rápido", "omabot rapido")
 ```
 
 En un `hyprland.conf` clásico: `bind = SUPER, B, exec, omabot rapido`. Reglas de ventana, enlaces `omabot://` y cómo probarlo: «Chat rápido» en [docs/app.md](docs/app.md).
+
+#### Tu bot en la barra de Omarchy
+
+Un complemento opcional enseña el estado de tu bot principal y lo que te espera en la barra del shell. Cómo ponerlo y quitarlo: [docs/barra-omarchy.md](docs/barra-omarchy.md).
 
 ### Servicio de usuario
 

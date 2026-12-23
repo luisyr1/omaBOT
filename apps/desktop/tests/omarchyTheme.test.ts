@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { blend, contrast, mascotThemeColor, mascotThemeOpacity, MASCOT_COLORS, nearestColor } from '../src/lib/mascotPalette.ts';
+import { blend, contrast, mascotThemeColor, mascotThemeOpacity, MASCOT_COLORS } from '../src/lib/mascotPalette.ts';
 import { omarchySession } from '../src/lib/omarchySession.ts';
 import { omarchyTheme } from '../src/lib/omarchyTheme.ts';
 import { initSkin, setSkin, updateOmarchyTheme } from '../src/lib/skin.ts';
@@ -23,13 +23,50 @@ test('Omarchy exige colores base legibles y no pasa CSS externo', () => {
         assert.ok(contrast(palette[name], palette[surface]) >= 4.5);
       }
     }
-    assert.equal(mascotThemeColor(nearestColor('#7aa2f7'), palette), palette.blue);
     const backgrounds = [palette.bg, palette.surface, palette['bg-dark'], palette.user];
     for (const swatch of MASCOT_COLORS) {
       const ink = mascotThemeColor(swatch, palette);
       for (const alpha of [0.1, 0.35]) {
         const opacity = mascotThemeOpacity(ink, alpha, backgrounds);
         for (const base of backgrounds) assert.ok(contrast(ink, blend(ink, base, opacity)) >= 3);
+      }
+    }
+  }
+});
+
+/** Tono (grados) y distancia entre canales, para saber si un color sigue siendo el mismo. */
+function hue(hex: string) {
+  const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+  const [hi, lo] = [Math.max(r, g, b), Math.min(r, g, b)];
+  const h = hi === lo ? 0 : hi === r ? (g - b) / (hi - lo) : hi === g ? 2 + (b - r) / (hi - lo) : 4 + (r - g) / (hi - lo);
+  return { h: (h * 60 + 360) % 360, vivid: hi - lo };
+}
+
+test('cada bot conserva su color con cualquier tema de Omarchy, claro u oscuro', () => {
+  const themes = [
+    colors,
+    { background: '#eeeeee', foreground: '#111111', accent: '#005599' },
+    // Sin colores propios legibles: sus señales acaban en negro, pero las mascotas no.
+    { background: '#ffffff', foreground: '#000000', accent: '#6e6e6e' },
+    { background: '#fdf6e3', foreground: '#3b4a50', accent: '#268bd2', yellow: '#b58900', selection: '#d8d0b8' },
+  ];
+  for (const raw of themes) {
+    const palette = omarchyTheme({ colors: raw })?.tokens;
+    assert.ok(palette);
+    const seen = MASCOT_COLORS.map((swatch) => ({ ...swatch, shown: mascotThemeColor(swatch, palette) }));
+    for (const { id, hex, shown } of seen) {
+      for (const base of [palette.bg, palette.surface, palette['bg-dark'], palette.user]) {
+        assert.ok(contrast(shown, base) >= 3, `${id} sobre ${base}: ${contrast(shown, base).toFixed(2)}`);
+      }
+      const [was, now] = [hue(hex), hue(shown)];
+      if (was.vivid < 40) continue;
+      const turn = Math.abs(((now.h - was.h + 540) % 360) - 180);
+      assert.ok(turn < 6 && now.vivid > 60, `${id} sigue siendo ${id}: ${shown}`);
+    }
+    for (const [i, a] of seen.entries()) {
+      for (const b of seen.slice(i + 1)) {
+        const far = [1, 3, 5].reduce((sum, n) => sum + Math.abs(parseInt(a.shown.slice(n, n + 2), 16) - parseInt(b.shown.slice(n, n + 2), 16)), 0);
+        assert.ok(far >= 24, `${a.id} y ${b.id} se distinguen: ${a.shown} ${b.shown}`);
       }
     }
   }

@@ -16,11 +16,14 @@ pub use library::{BotLibrary, LibraryFile, LibraryFileRef, LibraryLink};
 pub mod airtable;
 pub mod box_files;
 pub mod goals;
+mod task_bots;
 pub use goals::{GoalSpec, GoalState, TaskGoal};
+pub use task_bots::{TaskBot, TaskBotPlace};
 pub mod approval_stats;
 pub mod attachments;
 pub mod attention;
 pub mod awake;
+pub mod bot_draft;
 pub mod botversions;
 pub mod brief;
 pub mod campaign_report;
@@ -95,6 +98,10 @@ pub use attention::{
     MAX_ATTENTION_TITLE_CHARS, sort_attention,
 };
 pub use awake::{AwakeHolder, AwakeKind, AwakeWork, KeepAwakeMode, KeepAwakeStatus};
+pub use bot_draft::{
+    BotDraft, BotDraftFailure, BotDraftOutcome, BotDraftPermission, MAX_BOT_DRAFT_PHRASE_CHARS,
+    MAX_BOT_DRAFT_TEXT_BYTES,
+};
 pub use botversions::{
     BotConfig, BotProposal, BotProposalId, BotProposalState, BotVersion, BotVersionSource,
     ConfigChange, ConfigField, DEFAULT_BOT_VERSIONS, DiffLine, DiffOp,
@@ -197,7 +204,7 @@ pub use skills::{
     SkillSource, skill_name_error, valid_skill_name,
 };
 pub use system::{
-    BotProcess, CheckSettings, CheckSettingsLimits, CheckSettingsPatch, CheckWhere,
+    BackupStatus, BotProcess, CheckSettings, CheckSettingsLimits, CheckSettingsPatch, CheckWhere,
     DEFAULT_DISK_MIN_FREE_BYTES, DEFAULT_DISK_MIN_FREE_PERCENT, DiskItemKind, DiskStatus,
     DiskThresholds, DiskUsageItem, FilesystemUsage, FreeKind, FreeSpaceItem, FreeSpacePlan,
     ProcessKind, StoppedProcess, fmt_bytes,
@@ -1139,6 +1146,10 @@ pub struct EngineEntry {
     /// Si es true, ready y needs_login solo describen la sesión personal de la CLI base, no la de un bot.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub personal_session_only: bool,
+    /// Está instalado, pero tarda en contestar: se sigue comprobando en segundo plano y `status`
+    /// aún puede cambiar. Falta en daemons anteriores.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checking: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     #[serde(default)]
@@ -1300,10 +1311,17 @@ pub struct Message {
     pub recipient_bot_id: Option<BotId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_reply_to: Option<MessageId>,
+    /// Mensajes que contesta esta respuesta (puede incluir el mensaje de `in_reply_to`).
+    #[serde(default, skip_serializing_if = "option_vec_is_empty")]
+    pub replies_to: Option<Vec<MessageId>>,
     pub created_at_ms: i64,
     /// Ficheros adjuntos (fichas; el contenido se pide con [`Request::GetAttachment`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
+}
+
+fn option_vec_is_empty<T>(value: &Option<Vec<T>>) -> bool {
+    value.as_ref().is_none_or(Vec::is_empty)
 }
 
 /// Versión del formato de [`DoctorReport`]. Sube solo si un cambio rompe a quien lo lee;
@@ -1910,6 +1928,25 @@ pub enum Request {
     TestUtilityModel {
         usage: UtilityUse,
     },
+    /// Propone un bot a partir de una frase con el motor auxiliar general (#1605). Con
+    /// `current` y `change`, ajusta ese borrador; con `current` solo, propone otro distinto. No
+    /// crea nada. Responde [`Reply::BotDraft`].
+    DraftBot {
+        /// Lo elige el cliente, para poder cancelarla.
+        request_id: Uuid,
+        phrase: String,
+        /// Motor auxiliar que vio la persona antes de pedirlo: si ha cambiado, no se llama.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_engine: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        current: Option<Box<BotDraft>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        change: Option<String>,
+    },
+    /// Cancela una propuesta en marcha. Responde [`Reply::BotDraftCancelled`].
+    CancelBotDraft {
+        request_id: Uuid,
+    },
     /// Activa o desactiva la explicación orientativa (#554).
     SetApprovalDescription {
         enabled: bool,
@@ -2031,6 +2068,11 @@ pub enum Request {
     /// Vista previa de los recursos de un paquete que se podrían retirar, sin modificarlos.
     PreviewPackRemoval {
         pack: String,
+    },
+    /// Confirma una retirada únicamente contra la vista previa que vio la persona.
+    RemovePack {
+        pack: String,
+        preview_id: String,
     },
     /// `channel` admite nombre (`general` o `#general`) o UUID. `attachments`: adjuntos ya
     /// subidos con [`Request::UploadAttachment`] y aún sin mensaje. Con adjuntos, `text`
@@ -2176,6 +2218,15 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         channel: Option<String>,
     },
+    /// Compara y evalúa dos exportaciones CSV en memoria, sin guardarlas ni enviarlas al chat.
+    SearchReportEvaluate {
+        previous_name: String,
+        previous_csv: SearchCsv,
+        current_name: String,
+        current_csv: SearchCsv,
+        small_sample_threshold: u64,
+        volume: u64,
+    },
     /// Estado actual de la mascota de cada bot (para pintar al conectar sin esperar eventos).
     BotStates,
     /// Catálogo de motores. Se detecta una vez y se guarda; `refresh` vuelve a detectar.
@@ -2293,6 +2344,9 @@ pub enum Request {
     ListDispatches {
         task_id: TaskId,
     },
+    /// Dónde está ahora el bot de cada tarea abierta y desde cuándo (#1643): trabajando en ella,
+    /// en otra, en cola, esperando una respuesta o parado. Responde [`Reply::TaskBots`].
+    ListTaskBots,
     /// Preguntas de los bots a la persona: las pendientes (o todas con `all`), de la más
     /// antigua a la más nueva.
     ListQuestions {
@@ -2995,6 +3049,39 @@ pub enum Request {
     GatewayRemove {
         gateway: GatewayKind,
     },
+    /// Revisa un CSV de contactos (#916) con [`contacts_report::review_csv`]. Solo lectura: no
+    /// guarda el CSV ni lo registra. → [`Reply::ContactsCsvReviewed`].
+    ReviewContactsCsv {
+        /// Su `Debug` solo muestra el tamaño.
+        csv: contacts_report::CsvText,
+    },
+}
+
+/// CSV de una petición de evaluación; su representación de depuración solo expone el tamaño.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct SearchCsv(pub String);
+
+impl From<String> for SearchCsv {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for SearchCsv {
+    fn from(value: &str) -> Self {
+        Self(value.into())
+    }
+}
+
+impl std::fmt::Debug for SearchCsv {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SearchCsv")
+            .field("bytes", &self.0.len())
+            .finish()
+    }
 }
 
 /// Comentario de revisión ligado a una aparición exacta del fragmento del documento.
@@ -3058,6 +3145,7 @@ impl Request {
                 | Request::GetUtilityModels
                 | Request::SetUtilityModel { .. }
                 | Request::TestUtilityModel { .. }
+                | Request::DraftBot { .. }
                 | Request::ListReceipts { .. }
                 | Request::VerifyReceipts
                 | Request::ExportTemplate { .. }
@@ -3352,7 +3440,15 @@ pub enum Reply {
     /// Recursos registrados y motivo de conservación; `retention: None` indica elegible.
     PackRemovalPreview {
         pack: String,
+        preview_id: String,
         items: Vec<PackRemovalPreviewItem>,
+    },
+    /// Recursos que se retiraron realmente; los conservados no se incluyen.
+    PackRemoved {
+        pack: String,
+        removed: Vec<PackRemovalPreviewItem>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        failed: Vec<PackRemovalFailure>,
     },
     Templates {
         templates: Vec<BotTemplate>,
@@ -3409,6 +3505,12 @@ pub enum Reply {
     SearchResults {
         hits: Vec<SearchHit>,
         took_ms: u32,
+    },
+    /// Comparación y evaluación calculadas desde `Request::SearchReportEvaluate`.
+    SearchReportEvaluated {
+        report: search_report::SearchReport,
+        /// Dispositivos y países que no se pudieron evaluar.
+        unevaluated_segments: Vec<search_report::SearchSegment>,
     },
     /// Un elemento por bot; los que no han tenido turnos desde que arrancó el daemon, `idle`.
     BotStates {
@@ -3481,6 +3583,14 @@ pub enum Reply {
         text: String,
         elapsed_ms: u64,
         warning: Option<String>,
+    },
+    /// Borrador de bot, o por qué no lo hay (#1605).
+    BotDraft {
+        request_id: Uuid,
+        outcome: BotDraftOutcome,
+    },
+    BotDraftCancelled {
+        request_id: Uuid,
     },
     /// Interruptor de explicación orientativa y motor utilitario destinatario.
     ApprovalDescription {
@@ -3714,6 +3824,10 @@ pub enum Reply {
     Dispatches {
         dispatches: Vec<Dispatch>,
     },
+    /// Dónde está el bot de cada tarea abierta ([`Request::ListTaskBots`]).
+    TaskBots {
+        tasks: Vec<TaskBot>,
+    },
     Question {
         question: Question,
     },
@@ -3867,6 +3981,9 @@ pub enum Reply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         keyring_status: Option<KeyringStatus>,
     },
+    ContactsCsvReviewed {
+        review: contacts_report::ContactsCsvReview,
+    },
 }
 
 /// Por qué se conserva un recurso al retirar su paquete.
@@ -3880,6 +3997,10 @@ pub enum PackRetention {
     Edited,
     /// Lo usa otro paquete o un bot ajeno a este.
     Shared,
+    /// Tiene mensajes o entregas que deben conservarse.
+    HasDeliveries,
+    /// Es el bot principal; retirarlo requiere designar un sustituto.
+    Protected,
     /// Motivo de un daemon más nuevo: el cliente enseña `retention_reason`.
     #[serde(other)]
     Other,
@@ -3898,6 +4019,16 @@ pub struct PackRemovalPreviewItem {
     /// El mismo motivo, listo para enseñarlo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention_reason: Option<String>,
+}
+
+/// Recurso elegible que no se pudo retirar durante una confirmación parcial.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackRemovalFailure {
+    pub kind: String,
+    pub reference: String,
+    pub name: String,
+    pub reason: String,
 }
 
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -4332,6 +4463,25 @@ pub fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn message_replies_to_is_optional_and_omitted_when_empty() {
+        let id = Uuid::nil();
+        let old_json = format!(
+            r#"{{"id":"{id}","channel_id":"{id}","author":{{"kind":"human"}},"text":"hola","created_at_ms":1}}"#
+        );
+        let decoded: Message = serde_json::from_str(&old_json).unwrap();
+        assert_eq!(decoded.replies_to, None);
+        let encoded = serde_json::to_string(&decoded).unwrap();
+        assert!(!encoded.contains("replies_to"));
+        let mut with_empty = decoded;
+        with_empty.replies_to = Some(Vec::new());
+        assert!(
+            !serde_json::to_string(&with_empty)
+                .unwrap()
+                .contains("replies_to")
+        );
+    }
 
     #[test]
     fn unknown_event_keeps_envelope_and_does_not_hide_bad_known_events() {

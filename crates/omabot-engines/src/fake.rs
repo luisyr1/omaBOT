@@ -33,7 +33,8 @@
 //! `/auth` con uno de credenciales rechazadas (HTTP 401) y con `/cuota-con-efectos` como
 //! `/cuota` pero después de usar una herramienta. Con `/cuota-con-uso` informa de cinco tokens
 //! de entrada antes del error, sin ejecutar herramientas. `/error-proveedor <texto>`
-//! pasa el error simulado por el mismo clasificador que las CLI.
+//! pasa el error simulado por el mismo clasificador que las CLI; `/error-tras-escribir <texto>`
+//! falla con ese texto después de usar una herramienta.
 //!
 //! Con `/sesion-perdida` termina con el error de una CLI que ha perdido la sesión (#371).
 //!
@@ -293,7 +294,8 @@ fn waiting(prompt: &str) -> Option<(u64, bool)> {
         Some(rest) => (rest, false),
         None => (p.strip_prefix("/espera")?, true),
     };
-    Some((rest.trim().parse().ok()?, steerable))
+    // Solo la primera línea: detrás puede ir otro mensaje de la persona, juntado en la cola.
+    Some((rest.lines().next()?.trim().parse().ok()?, steerable))
 }
 
 fn command_prompt(prompt: &str) -> &str {
@@ -471,6 +473,21 @@ impl Engine for FakeEngine {
                         return;
                     }
                     let command = turn.prompt.as_str();
+                    if let Some(message) = command.strip_prefix("/error-tras-escribir ") {
+                        let events = [
+                            EngineEvent::ToolUse {
+                                tool: "fake_bash".into(),
+                                detail: "touch hecho".into(),
+                            },
+                            EngineEvent::Error(message.to_owned()),
+                        ];
+                        for event in events {
+                            if tx.send(event).await.is_err() {
+                                break;
+                            }
+                        }
+                        return;
+                    }
                     if let Some(message) = command.strip_prefix("/error-proveedor ") {
                         for event in crate::limits::error_events(message.to_owned()) {
                             if tx.send(event).await.is_err() {

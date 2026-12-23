@@ -19,7 +19,6 @@ use omabot_proto::{
     DiffNote, DiffNoteId, DiffNotesSent, DiffSide, ErrorCode, Event, MAX_DIFF_EXTRA_CHARS,
     MAX_DIFF_NOTE_CHARS, MAX_PENDING_DIFF_NOTES, Task, TaskDiff, TaskId, now_ms,
 };
-use uuid::Uuid;
 
 use super::feedback::{defang, fence};
 use super::{Failure, Hub, bad, not_found};
@@ -305,7 +304,7 @@ impl Hub {
         })
         .await?;
         let note = DiffNote {
-            id: Uuid::now_v7(),
+            id: omabot_store::new_id(),
             task_id,
             path,
             line,
@@ -428,6 +427,7 @@ mod tests {
     use super::*;
     use crate::worktrees::tests::{Repo, git_in};
     use omabot_proto::{Author, Bot, CAP_DEV, Reply, Request, TaskState, TimelineItem};
+    use uuid::Uuid;
 
     fn note(path: &str, line: u32, body: &str) -> DiffNote {
         DiffNote {

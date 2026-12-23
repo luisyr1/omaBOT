@@ -252,7 +252,7 @@ impl Hub {
                 Err(detail) => {
                     if a.ci == MergeCi::Success {
                         a.ci = MergeCi::Unknown;
-                    } else {
+                    } else if a.ci != MergeCi::NoChecks {
                         a.blockers
                             .push(format!("la CI de la cabecera está {}", a.ci.label()));
                     }
@@ -348,7 +348,10 @@ impl Hub {
                 tracing::info!(task = %task.id, pr = pr.number, "solicitud de merge invalidada: {}", why.join(", "));
                 if let Ok(Some(front)) = self.db(|s| s.front_bot()) {
                     let text = invalidated_notice(task, pr, &old.head_sha, &why.join(", "));
-                    if let Err(e) = self.notify_bot(&front, text) {
+                    let scope = self.notice_scope(front.id, task.id);
+                    let origin = omabot_proto::TurnOrigin::System;
+                    if let Err(e) = self.post_task_notice(&front, text, false, origin, None, scope)
+                    {
                         tracing::warn!(bot = %front.id, "no se pudo avisar al Coordinador: {e}");
                     }
                 }
@@ -380,7 +383,9 @@ impl Hub {
         };
         let body = self.redact(pr.body.as_deref().unwrap_or(""));
         let text = ready_notice(task, dev.as_deref(), pr, reviews, files.as_deref(), &body);
-        let turn = match self.post_notice(&front, text, true) {
+        let scope = self.notice_scope(front.id, task.id);
+        let origin = omabot_proto::TurnOrigin::System;
+        let turn = match self.post_task_notice_after(&front, text, true, origin, None, scope) {
             Ok(Some(turn)) => turn,
             Ok(None) => return,
             Err(e) => {
@@ -605,7 +610,7 @@ impl Hub {
         };
         let record = |outcome: MergeOutcomeKind, sha: &str, detail: Option<String>| {
             let approval = MergeApproval {
-                id: Uuid::now_v7(),
+                id: omabot_store::new_id(),
                 task_id: task.id,
                 repo: repo.to_string(),
                 pr_number: number,

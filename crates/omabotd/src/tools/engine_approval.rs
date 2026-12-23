@@ -511,7 +511,7 @@ fn approval_prompt() -> Tool {
                 format!("«{tool}»: {summary}")
             };
             let (turn, task) = hub.turn_of(bot.id);
-            let measurement = hub.approval_opening(uuid::Uuid::now_v7(), omabot_proto::now_ms());
+            let measurement = hub.approval_opening(omabot_store::new_id(), omabot_proto::now_ms());
             let registered = Arc::new(AtomicBool::new(false));
             let receipt = crate::hub::receipts::ReceiptDraft::new("aprobacion", "solicitada")
                 .operation("motor")
@@ -2886,6 +2886,7 @@ mod tests {
                 client_id: None,
                 recipient_bot_id: None,
                 in_reply_to: None,
+                replies_to: None,
                 created_at_ms: omabot_proto::now_ms(),
                 attachments: Vec::new(),
             })

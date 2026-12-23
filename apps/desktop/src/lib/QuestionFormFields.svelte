@@ -117,7 +117,7 @@
               {disabled}
               onclick={() => pick(f, o)}
             >
-              {#if f.kind === 'multi'}{on ? '☑' : '☐'}{/if}
+              <span class="mark" class:round={f.kind !== 'multi'} aria-hidden="true"></span>
               {o}
             </button>
           {/each}
@@ -158,29 +158,35 @@
   .qform {
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 16px;
   }
   .progress {
-    font-size: 12px;
-    font-weight: 800;
+    font-size: 13px;
+    font-weight: 700;
     color: var(--muted);
   }
   fieldset {
     border: 0;
     margin: 0;
     padding: 0;
+    min-width: 0;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 8px;
+  }
+  fieldset.invalid [role='alert'] {
+    font-size: 13.5px;
+    color: var(--red);
   }
   legend {
     padding: 0;
-    margin-bottom: 4px;
+    margin-bottom: 8px;
     font-size: 14px;
     font-weight: 800;
     color: var(--soft);
   }
   .opt {
+    margin-left: 0.3em;
     font-weight: 400;
     color: var(--muted);
   }
@@ -190,38 +196,76 @@
     gap: 8px;
   }
   .choice {
-    border: 2px solid var(--line);
-    background: var(--surface);
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    min-height: 40px;
+    max-width: 100%;
+    padding: 7px 16px 7px 12px;
+    border: 1.5px solid var(--line);
+    border-radius: var(--r-2);
+    background: transparent;
     color: var(--text);
-    border-radius: 999px;
-    padding: 6px 14px;
-    font-weight: 800;
-    font-size: 14px;
+    font-weight: 700;
+    font-size: 14.5px;
+    text-align: left;
+    overflow-wrap: anywhere;
     cursor: pointer;
+    transition: border-color var(--t-1), background var(--t-1), transform var(--t-2) var(--ease-spring);
+  }
+  .choice:hover:not(:disabled) {
+    border-color: var(--control-line);
+  }
+  .choice:active:not(:disabled) {
+    transform: scale(0.97);
   }
   .choice.on {
     border-color: var(--blue);
+    background: var(--neutral-wash);
     color: var(--text-strong);
   }
   .choice:disabled {
     opacity: 0.5;
     cursor: default;
   }
+  .mark {
+    flex: none;
+    width: 16px;
+    height: 16px;
+    padding: 2.5px;
+    border: 1.5px solid var(--control-line);
+    border-radius: 5px;
+    background-color: transparent;
+    background-clip: content-box;
+    transition: background-color var(--t-2), border-color var(--t-1);
+  }
+  .mark.round {
+    padding: 0;
+    background-clip: border-box;
+    border-radius: 50%;
+    box-shadow: inset 0 0 0 3px var(--surface-2);
+  }
+  .on .mark {
+    border-color: var(--blue);
+    background-color: var(--blue);
+  }
   input {
     min-width: 0;
-    padding: 8px 12px;
-    border-radius: 12px;
-    border: 2px solid var(--line);
+    padding: 9px 14px;
+    border-radius: var(--r-2);
+    border: 1.5px solid var(--line);
     background: var(--bg-dark);
     color: var(--text);
     font-size: 15px;
     outline: none;
+    transition: border-color var(--t-1);
   }
   input:focus {
-    border-color: var(--control-line);
+    border-color: var(--cyan);
   }
   .actions {
     display: flex;
+    flex-wrap: wrap;
     gap: 8px;
     justify-content: flex-end;
   }

@@ -50,6 +50,7 @@ fn history_latency() {
         client_id: None,
         recipient_bot_id: None,
         in_reply_to: None,
+        replies_to: None,
         created_at_ms: i,
         attachments: vec![],
     };

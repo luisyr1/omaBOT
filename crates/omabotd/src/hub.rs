@@ -6,6 +6,8 @@ pub(crate) mod approval_review;
 pub(crate) mod approval_writer;
 pub(crate) mod approvals;
 pub(crate) mod attention;
+mod backup;
+mod bot_draft;
 mod botsecrets;
 mod botversions;
 mod brief;
@@ -38,6 +40,7 @@ mod groups;
 mod injection;
 mod jobs;
 mod turn_queue;
+mod turn_root;
 pub(crate) mod vault;
 pub(crate) use jobs::JobResult;
 mod external_agents;
@@ -148,6 +151,8 @@ pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 #[derive(Default)]
 struct SendContext {
     in_reply_to: Option<MessageId>,
+    /// Tarea del hilo de una pasarela desde el que se escribe: manda sobre lo que diga el texto.
+    task: Option<TaskId>,
     client_id: Option<String>,
 }
 
@@ -322,10 +327,17 @@ enum TurnEnd {
     Empty {
         effects: bool,
     },
+    /// El motor ya no tiene la sesión que se retomaba, y lo dijo antes de hacer nada: se puede
+    /// repetir con otra (#1643).
+    LostSession(String),
 }
 
 impl From<String> for TurnEnd {
     fn from(error: String) -> Self {
+        // Viene de preparar o lanzar el turno: aún no ha hecho nada.
+        if omabot_engines::limits::lost_session(&error) {
+            return TurnEnd::LostSession(error);
+        }
         TurnEnd::Failed(error)
     }
 }
@@ -452,6 +464,7 @@ pub struct Hub {
     fake: Arc<FakeEngine>,
     claude: Arc<ClaudeCodeEngine>,
     secrets: Arc<dyn SecretStore>,
+    pub(crate) manager_lock: tokio::sync::Mutex<()>,
     vault_lock: tokio::sync::Mutex<()>,
     claude_setup_lock: tokio::sync::Mutex<()>,
     /// Motor de cada bot, construido en su primer turno. Se descarta al cambiar la
@@ -485,6 +498,7 @@ pub struct Hub {
     openai_api: openai_api::ApiRuntime,
     webhooks: webhooks::Runtime,
     approval_review: approval_review::ReviewState,
+    bot_drafts: bot_draft::Active,
     #[cfg(test)]
     approval_description_engine: Mutex<Option<Arc<dyn omabot_engines::Engine>>>,
     /// Borradores que se están enviando (#346).
@@ -537,6 +551,8 @@ pub struct Hub {
     jobs: jobs::Jobs,
     /// Aviso de poco disco (#388).
     disk: disk::DiskState,
+    /// Copia diaria de la base (#1650).
+    backup: backup::BackupState,
     checkpoint_io: Arc<Mutex<()>>,
     #[cfg(test)]
     fail_next_worktree_identity_open: std::sync::atomic::AtomicBool,
@@ -761,6 +777,7 @@ impl Hub {
             share_nonce: Uuid::now_v7(),
             #[cfg(test)]
             test_dirs: Mutex::new(Vec::new()),
+            manager_lock: tokio::sync::Mutex::new(()),
             vault_lock: tokio::sync::Mutex::new(()),
             claude_setup_lock: tokio::sync::Mutex::new(()),
             pause,
@@ -806,6 +823,7 @@ impl Hub {
             openai_api: openai_api::ApiRuntime::default(),
             webhooks: webhooks::Runtime::default(),
             approval_review: Default::default(),
+            bot_drafts: Default::default(),
             #[cfg(test)]
             approval_description_engine: Default::default(),
             drafts_sending: Default::default(),
@@ -821,6 +839,7 @@ impl Hub {
             quiet: Default::default(),
             jobs: Default::default(),
             disk: Default::default(),
+            backup: Default::default(),
             checkpoint_io: Default::default(),
             #[cfg(test)]
             fail_next_worktree_identity_open: std::sync::atomic::AtomicBool::new(false),
@@ -2035,6 +2054,11 @@ impl Hub {
 
     fn create_bot(&self, spec: BotSpec) -> Result<Bot, Failure> {
         let mut spec = self.validate_spec(spec)?;
+        check_chosen_folder(
+            spec.workdir.as_deref(),
+            None,
+            writes_in_folder(&spec.capabilities),
+        )?;
         // Lo que irá a SOUL.md y AGENTS.md; en SQLite, la copia (sin textos vacíos).
         let texts = (
             spec.soul.take().unwrap_or_default(),
@@ -2072,6 +2096,11 @@ impl Hub {
             spec.mascot = None;
         }
         let mut spec = self.validate_spec(spec)?;
+        check_chosen_folder(
+            spec.workdir.as_deref(),
+            current.workdir.as_deref(),
+            writes_in_folder(&spec.capabilities),
+        )?;
         if current.is_front && !spec.is_front {
             return Err(bad(format!(
                 "{} es el bot principal: marca otro como principal en su lugar",
@@ -2209,6 +2238,14 @@ impl Hub {
             }
         }
         self.dbx(|s| s.delete_bot(id))?;
+        self.finish_bot_deletion(id);
+        tracing::info!(bot = %id, "bot retirado");
+        self.emit(Event::BotDeleted { bot_id: id });
+        Ok(Reply::Done)
+    }
+
+    /// Limpieza común tras retirar un bot por la petición normal o por un paquete.
+    pub(super) fn finish_bot_deletion(&self, id: BotId) {
         lock(&self.engines).remove(&id);
         self.reactions.remove(id);
         lock(&self.states).remove(&id);
@@ -2216,9 +2253,6 @@ impl Hub {
         self.forget_bot_secrets(id);
         self.forget_bot_forge_tokens(id);
         self.browser.forget(id);
-        tracing::info!(bot = %id, "bot retirado");
-        self.emit(Event::BotDeleted { bot_id: id });
-        Ok(Reply::Done)
     }
 
     // ───────────────────────── Ficheros de identidad ─────────────────────────
@@ -2939,6 +2973,7 @@ impl Hub {
                 origin,
             } => self.import_template(&document, &preview_id, &grants, origin.as_ref())?,
             Request::PreviewPackRemoval { pack } => self.preview_pack_removal(&pack)?,
+            Request::RemovePack { pack, preview_id } => self.remove_pack(&pack, &preview_id)?,
             Request::CreateBot(spec) => Reply::Bot {
                 bot: self.create_bot_and_welcome(spec)?,
             },
@@ -3044,6 +3079,23 @@ impl Hub {
                 self.set_utility_model(usage, choice).await?
             }
             Request::TestUtilityModel { usage } => self.test_utility_model(usage).await?,
+            Request::DraftBot {
+                request_id,
+                phrase,
+                expected_engine,
+                current,
+                change,
+            } => {
+                self.draft_bot(
+                    request_id,
+                    &phrase,
+                    expected_engine.as_deref(),
+                    current.map(|draft| *draft),
+                    change.as_deref(),
+                )
+                .await?
+            }
+            Request::CancelBotDraft { request_id } => self.cancel_bot_draft(request_id),
             Request::GetApprovalDescription => self.approval_description_settings(None)?,
             Request::GetApprovalStats => Reply::ApprovalStats {
                 days: self.approval_stats(now_ms())?,
@@ -3124,6 +3176,45 @@ impl Hub {
                 limit,
                 channel: channel.as_deref(),
             })?,
+            Request::SearchReportEvaluate {
+                previous_name,
+                previous_csv,
+                current_name,
+                current_csv,
+                small_sample_threshold,
+                volume,
+            } => {
+                let total_bytes = previous_csv.0.len().saturating_add(current_csv.0.len());
+                if total_bytes > omabot_proto::search_report::MAX_SEARCH_REPORT_BYTES {
+                    return Err(bad(format!(
+                        "Los dos CSV superan el límite conjunto de {} KiB",
+                        omabot_proto::search_report::MAX_SEARCH_REPORT_BYTES / 1024
+                    )));
+                }
+                let mut report = omabot_proto::search_report::compare_csv(
+                    &previous_name,
+                    &previous_csv.0,
+                    &current_name,
+                    &current_csv.0,
+                    small_sample_threshold,
+                )
+                .map_err(|error| bad(error.0))?;
+                let evaluation = omabot_proto::search_report::evaluate(&report, volume);
+                for (row, (low_ctr, decline)) in report.comparisons.iter_mut().zip(
+                    evaluation
+                        .high_volume_low_ctr
+                        .iter()
+                        .zip(&evaluation.clicks_decline),
+                ) {
+                    row.high_volume_low_ctr = *low_ctr;
+                    row.clicks_decline = *decline;
+                }
+                omabot_proto::search_report::prioritize_and_limit(&mut report);
+                Reply::SearchReportEvaluated {
+                    report,
+                    unevaluated_segments: evaluation.unevaluated_segments,
+                }
+            }
             Request::BotStates => {
                 let bots = self.dbx(|s| s.list_bots())?;
                 Reply::BotStates {
@@ -3201,6 +3292,9 @@ impl Hub {
             } => self.timeline_page(None, Some(task_id), limit, before)?,
             Request::ListDispatches { task_id } => Reply::Dispatches {
                 dispatches: self.list_dispatches(task_id)?,
+            },
+            Request::ListTaskBots => Reply::TaskBots {
+                tasks: self.task_bots(now_ms())?,
             },
             Request::ListQuestions { all } => Reply::Questions {
                 questions: self.dbx(|s| s.list_questions(!all))?,
@@ -3465,6 +3559,7 @@ impl Hub {
                         in_reply_to,
                         client_id,
                         effort,
+                        None,
                     )
                     .await;
             }
@@ -3836,6 +3931,11 @@ impl Hub {
                     attachment,
                 }
             }
+            // Solo lectura (#916): ni se guarda ni se registra; los errores no citan celdas.
+            Request::ReviewContactsCsv { csv } => Reply::ContactsCsvReviewed {
+                review: omabot_proto::contacts_report::review_csv(&csv)
+                    .map_err(|e| (ErrorCode::BadRequest, e.0))?,
+            },
         };
         Ok((reply, After::Nothing))
     }
@@ -4033,13 +4133,14 @@ impl Hub {
             let _admission = self.update.admit()?;
             let bots = self.group_responders(&channel, &text).await?;
             let prompt = Message {
-                id: Uuid::now_v7(),
+                id: omabot_store::new_id(),
                 channel_id: channel.id,
                 author: Author::Human,
                 text,
                 client_id: context.client_id,
                 recipient_bot_id: None,
                 in_reply_to,
+                replies_to: None,
                 created_at_ms: now_ms(),
                 attachments,
             };
@@ -4112,13 +4213,14 @@ impl Hub {
     ) -> Result<(Reply, After), Failure> {
         let context = context.unwrap_or_default();
         let prompt = Message {
-            id: Uuid::now_v7(),
+            id: omabot_store::new_id(),
             channel_id: channel.id,
             author: Author::Human,
             text,
             client_id: context.client_id,
             recipient_bot_id: None,
             in_reply_to: context.in_reply_to,
+            replies_to: None,
             created_at_ms: now_ms(),
             attachments,
         };
@@ -4126,9 +4228,12 @@ impl Hub {
         if origin != omabot_proto::TurnOrigin::Api {
             self.title_if_first(&channel, &prompt);
         }
-        let reply_id = Uuid::now_v7();
+        let reply_id = omabot_store::new_id();
         let (tracker, receiver) = ci.unzip();
         self.new_turn_tracked(bot.id, reply_id, None, None, None, tracker);
+        if let Some(task) = context.task {
+            self.bind_turn_task(reply_id, Some(task));
+        }
         let reply = Reply::MessageAccepted {
             message_id: prompt.id,
             channel_id: channel.id,
@@ -4247,6 +4352,34 @@ impl Hub {
         }
         // Turno de rutina (#354): con su motor, su modelo y solo sus herramientas.
         let bot = self.bot_for_turn(reply_id, bot);
+        // La tarea se cerró mientras el aviso esperaba: ya no hay nada que hacer con él.
+        if self.notice_outlived_its_task(reply_id, &prompt) {
+            tracing::info!(bot = %bot.id, turn = %reply_id, "aviso de una tarea ya cerrada: sin turno");
+            self.post_channel_note(
+                &channel,
+                &format!(
+                    "{} no ha atendido el último aviso de una tarea: se cerró mientras esperaba. \
+                     Si llevaba notas tuyas que aún importan, díselo aquí.",
+                    bot.name
+                ),
+            );
+            self.finish_cancelled(&bot, &channel, reply_id, String::new(), true);
+            return;
+        }
+        // Antes de añadirle al mensaje a qué responde: solo cuenta lo que dice quien escribe.
+        if self.bound_turn_task(reply_id).is_none() && !self.is_round_turn(reply_id) {
+            let task = self.pick_turn_task(
+                bot.id,
+                &turn_root::TurnHint {
+                    author: &prompt.author,
+                    origin: self.turn_origin(reply_id),
+                    direct: bot.channel_id == Some(channel.id),
+                    text: &prompt.text,
+                    in_reply_to: prompt.in_reply_to,
+                },
+            );
+            self.bind_turn_task(reply_id, task);
+        }
         // Lo que el bot tiene que saber del mensaje de la persona (#379, #382): las
         // reacciones que no conocía y a qué responde.
         let prompt = self.decorate_prompt(bot.id, prompt);
@@ -4282,6 +4415,7 @@ impl Hub {
             .hold_for(crate::awake::Work::Turn, Some(bot.id), None);
         // Por qué el turno terminó sin respuesta, para avisar en el canal (#360).
         let mut failed: Option<String> = None;
+        let mut from_account = false;
         let end = match self
             .drive_with_usage_waits(&bot, &channel, &prompt, reply_id, &mut cancel)
             .await
@@ -4312,7 +4446,7 @@ impl Hub {
                 failed = Some(msg.clone());
                 WorkerTurnEnd::Blocked(format!("su motor ha perdido la sesión: {msg}"))
             }
-            Err(TurnEnd::Failed(msg)) => {
+            Err(TurnEnd::Failed(msg) | TurnEnd::LostSession(msg)) => {
                 self.release_prompt(reply_id);
                 failed = Some(msg.clone());
                 self.fail_turn(&bot, reply_id, &msg)
@@ -4322,6 +4456,7 @@ impl Hub {
             Err(TurnEnd::UsageLimit { error: msg, .. }) => {
                 self.release_prompt(reply_id);
                 failed = Some(msg.clone());
+                from_account = true;
                 match self.fail_turn(&bot, reply_id, &msg) {
                     WorkerTurnEnd::Failed(m) => {
                         WorkerTurnEnd::Blocked(format!("llegó al límite de uso: {m}"))
@@ -4334,6 +4469,7 @@ impl Hub {
             }) => {
                 self.release_prompt(reply_id);
                 failed = Some(msg.clone());
+                from_account = true;
                 match self.fail_turn(&bot, reply_id, &msg) {
                     WorkerTurnEnd::Failed(m) => {
                         WorkerTurnEnd::Blocked(format!("su motor {}: {m}", kind.reason()))
@@ -4368,7 +4504,7 @@ impl Hub {
             && self.turn_origin(reply_id) != Some(omabot_proto::TurnOrigin::Routine)
             && self.turn_override(reply_id).is_none()
         {
-            self.post_turn_failed(&bot, &channel, &prompt, reply_id, &reason);
+            self.post_turn_failed(&bot, &channel, &prompt, reply_id, &reason, from_account);
         }
         if end == WorkerTurnEnd::Done
             && self.dev_checks_enabled()
@@ -4463,14 +4599,17 @@ impl Hub {
         }
         let front = self.db(|s| s.front_bot()).ok().flatten();
         if let Some(front) = front.filter(|f| f.id != bot.id)
-            && let Err(e) = self.notify_bot_after(
+            && let Err(e) = self.post_task_notice(
                 &front,
                 format!(
                     "Aviso de omaBOT: {} se ha atascado y le he cortado el turno. {msg}",
                     bot.name
                 ),
                 false,
+                omabot_proto::TurnOrigin::System,
                 Some(turn),
+                // Es el turno de otro: no se atiende en una tarea propia.
+                Some(None),
             )
         {
             tracing::warn!(bot = %front.id, "no se pudo avisar al Coordinador: {e}");
@@ -4505,6 +4644,7 @@ impl Hub {
         // Un turno vacío se reintenta una vez solo (#360).
         let mut retried_empty = false;
         let mut retried_sign_in = false;
+        let mut retried_session = false;
         loop {
             // Límite de uso del bot que puso la persona (#38): vale para todos sus motores, así
             // que no se pasa a ningún respaldo.
@@ -4572,6 +4712,27 @@ impl Hub {
                 // start_engine_turn vuelve a reconciliar antes de lanzar el mismo motor.
                 retried_sign_in = true;
                 tracing::info!(bot = %bot.id, engine, "sesión perdida: se reintenta tras reconciliar");
+                continue;
+            }
+            // La borró su CLI: se olvida solo esa y se empieza otra, una vez (#1643).
+            if !retried_session
+                && !*cancel.borrow()
+                && let Err(TurnEnd::LostSession(error)) = &end
+                && self
+                    .db(|s| s.forget_lost_session(bot.id, channel.id, error))
+                    .unwrap_or(false)
+            {
+                retried_session = true;
+                tracing::info!(bot = %bot.id, turn = %reply_id, "la sesión del motor ya no existe: se abre otra");
+                current.text = format!(
+                    "{}\n\n{}",
+                    self.session_handoff_context(
+                        channel.id,
+                        prompt.id,
+                        "El motor ya no tiene tu sesión anterior: esta es nueva."
+                    ),
+                    prompt.text
+                );
                 continue;
             }
             if let Err(TurnEnd::Empty { effects }) = &end {
@@ -4907,6 +5068,12 @@ impl Hub {
                 "Contexto de omaBOT para el relevo por cuota.",
             ));
         }
+        if !round
+            && goal.is_none()
+            && let Some(note) = self.turn_root_note(bot, task.as_ref())
+        {
+            volatile.notes.push(note);
+        }
         if !round && let Some(note) = self.take_terminal_note(bot.id, channel.id) {
             volatile.notes.push(note);
         }
@@ -4920,7 +5087,7 @@ impl Hub {
         // Nunca reanudar un hilo de otra raíz. Las sesiones antiguas sin marca no
         // tienen una raíz acreditada y se abren de nuevo con contexto del chat.
         let scope = session_scope(cwd.as_deref(), task_id, write_access);
-        let (epoch, session_id, summary, rotated) = self
+        let (epoch, session_id, summary, rotated, returning) = self
             .db(|s| {
                 let epoch = self.session_epochs.current(bot.id, channel.id);
                 let (session, rotated) = if mode.fresh_session {
@@ -4928,12 +5095,15 @@ impl Hub {
                 } else {
                     scoped_session(s, bot, channel.id, engine.name(), &scope)?
                 };
+                // Vuelve a la sesión de esta tarea tras haber estado en otra.
+                let returning = session.is_some()
+                    && s.engine_session(bot.id, channel.id, engine.name())? != session;
                 let summary = if !mode.fresh_session && session.is_none() {
                     compaction::load_summary(s, bot.id, channel.id)?
                 } else {
                     None
                 };
-                Ok((epoch, session, summary, rotated))
+                Ok((epoch, session, summary, rotated, returning))
             })
             .map_err(|e| e.to_string())?;
         if let Some(summary) = summary {
@@ -4949,6 +5119,13 @@ impl Hub {
             volatile
                 .notes
                 .push(self.session_handoff_context(channel.id, prompt.id, note));
+        }
+        if returning {
+            volatile.notes.push(self.session_handoff_context(
+                channel.id,
+                prompt.id,
+                "Retomas la sesión que tenías aquí. Desde entonces has trabajado en otra cosa.",
+            ));
         }
         let bridge = !round && self.engine_bridge() && engine.permission_bridge(&prompt.text);
         if auxiliary && !round && !engine.tool_free() && !bridge {
@@ -5497,11 +5674,30 @@ impl Hub {
                         client_id: None,
                         recipient_bot_id: None,
                         in_reply_to: Some(prompt.id),
+                        replies_to: Some({
+                            // Solo es la lista del lote si lleva el propio mensaje. En un traspaso
+                            // entre bots el mensaje es otra respuesta, con las suyas.
+                            let mut targets = prompt
+                                .replies_to
+                                .clone()
+                                .filter(|ids| ids.contains(&prompt.id))
+                                .unwrap_or_else(|| vec![prompt.id]);
+                            targets.extend(self.busy.take_directed_messages(reply_id));
+                            targets.sort_unstable();
+                            targets.dedup();
+                            targets
+                        }),
                         created_at_ms: now_ms(),
                         attachments: attachments.clone(),
                     };
                     self.db(|s| s.insert_message(&msg))
                         .map_err(|e| e.to_string())?;
+                    // Los que llegaron mientras se guardaba la respuesta.
+                    for target in self.busy.take_directed_messages(reply_id) {
+                        if let Err(error) = self.db(|s| s.add_reply_target(reply_id, target)) {
+                            tracing::warn!(%error, "no se pudo enlazar un mensaje con su respuesta");
+                        }
+                    }
                     self.record_message(bot.id, &msg);
                     self.emit(Event::MessageDone {
                         message_id: reply_id,
@@ -5597,6 +5793,14 @@ impl Hub {
                                         && (visible || !partial.is_empty())),
                                 engine: engine.name(),
                             },
+                            // Con algo hecho o dicho, repetirlo lo haría dos veces.
+                            None if !effects
+                                && !visible
+                                && partial.is_empty()
+                                && omabot_engines::limits::lost_session(&error) =>
+                            {
+                                TurnEnd::LostSession(error)
+                            }
                             None => TurnEnd::Failed(error),
                         },
                     };
@@ -5895,7 +6099,7 @@ impl Hub {
 
     /// Da de alta un turno nuevo de `bot_id` y devuelve su id (el de la respuesta).
     fn new_turn(&self, bot_id: BotId) -> TurnId {
-        self.new_turn_with_id(bot_id, Uuid::now_v7(), None)
+        self.new_turn_with_id(bot_id, omabot_store::new_id(), None)
     }
 
     /// Da de alta el turno `id` (el de un mensaje que sale de la cola, #357).
@@ -6013,6 +6217,7 @@ impl Hub {
                 client_id: None,
                 recipient_bot_id: None,
                 in_reply_to: None,
+                replies_to: None,
                 created_at_ms: now_ms(),
                 // Lo que adjuntara con `attach_file` queda huérfano y se limpia al arrancar.
                 attachments: vec![],
@@ -6177,7 +6382,7 @@ impl Hub {
             .ok_or_else(|| not_found(format!("no existe el canal de {}", bot.name)))?;
         // El id del mensaje se acuña antes que el del turno: los mensajes se ordenan por id y
         // la respuesta tiene que ir detrás.
-        let prompt_id = Uuid::now_v7();
+        let prompt_id = omabot_store::new_id();
         // El turno que escribe lo pone en marcha (#358): si la persona lo ha parado, no se
         // encarga nada más; si lo para después, este se para con él.
         let parent = self.turn_of(from.id).0;
@@ -6193,7 +6398,12 @@ impl Hub {
         }
         // Si el que escribe está en un chat de grupo, el turno sigue en su misma cadena (así,
         // lo que el destinatario escriba después en un canal gasta del mismo límite).
-        let reply_id = self.new_turn_full(bot.id, Uuid::now_v7(), self.chain_of(from.id), parent);
+        let reply_id = self.new_turn_full(
+            bot.id,
+            omabot_store::new_id(),
+            self.chain_of(from.id),
+            parent,
+        );
         let prompt = Message {
             id: prompt_id,
             channel_id: channel.id,
@@ -6202,6 +6412,7 @@ impl Hub {
             client_id: None,
             recipient_bot_id: Some(to),
             in_reply_to: None,
+            replies_to: None,
             created_at_ms: now_ms(),
             attachments: vec![],
         };
@@ -6326,8 +6537,74 @@ impl Hub {
         Ok(tasks)
     }
 
+    /// Las tareas en uno de esos estados, sin leer las demás ([`Store::tasks_in`]).
+    pub(crate) fn tasks_in(&self, state: impl Fn(TaskState) -> bool) -> Result<Vec<Task>, Failure> {
+        let mut tasks = self.dbx(|s| s.tasks_in(None, state))?;
+        for task in &mut tasks {
+            self.check_queue.annotate(task);
+        }
+        Ok(tasks)
+    }
+
     /// Crea una tarea (`pending`, o `assigned` si ya tiene bot) y emite `task_created`.
-    pub(crate) fn create_task(&self, mut task: Task) -> Result<Task, Failure> {
+    pub(crate) fn create_task(&self, task: Task) -> Result<Task, Failure> {
+        self.create_task_inner(task, false)
+    }
+
+    /// Una tarea parada pudo retomarse durante la consulta a la forja. Vuelve a
+    /// comprobar la disponibilidad bajo el mismo cerrojo que guarda la asignación.
+    pub(crate) fn create_issue_task(&self, task: Task) -> Result<Task, Failure> {
+        self.create_task_inner(task, true)
+    }
+
+    pub(crate) fn dev_bots(store: &Store) -> omabot_store::Result<crate::assign::DevBots> {
+        Ok(crate::assign::DevBots::new(
+            store.list_bots()?,
+            store.tasks_in(None, crate::assign::is_busy)?,
+        ))
+    }
+
+    /// Un programador mueve una tarea a la vez. Los demás perfiles pueden llevar varias.
+    /// `task` todavía no cuenta entre las que ocupan al bot.
+    fn require_free_bot(
+        store: &Store,
+        task: &Task,
+        assigning_issue: bool,
+    ) -> omabot_store::Result<()> {
+        let Some(bot) = task.assigned_bot_id else {
+            return Ok(());
+        };
+        let devs = Self::dev_bots(store)?;
+        if !devs.bots.iter().any(|b| b.id == bot) {
+            return if assigning_issue {
+                Err(omabot_store::StoreError::Rejected(
+                    "el bot elegido ya no tiene la capacidad dev".into(),
+                ))
+            } else {
+                Ok(())
+            };
+        }
+        if assigning_issue && devs.busy.contains(&bot) {
+            return Err(omabot_store::StoreError::Rejected(
+                "el bot elegido ya tiene otra tarea en curso".into(),
+            ));
+        }
+        if let Some(title) = devs.working.get(&bot) {
+            return Err(omabot_store::StoreError::Rejected(format!(
+                "el bot tiene otra tarea en curso o asignada («{title}»): espera a que acabe o \
+                 pide al Coordinador que la pare, la cancele o la reasigne"
+            )));
+        }
+        // El cupo del reparto de issues no limita la reanudación de otros encargos. Un bot que
+        // ya ocupa plaza (con cambios pedidos en otro PR) no necesita otra.
+        if task.issue_number.is_some() && !devs.busy.contains(&bot) {
+            devs.check_limit(crate::config::max_dev_bots())
+                .map_err(omabot_store::StoreError::Rejected)?;
+        }
+        Ok(())
+    }
+
+    fn create_task_inner(&self, mut task: Task, require_free: bool) -> Result<Task, Failure> {
         task.title = task.title.trim().to_owned();
         if task.title.is_empty() {
             return Err(bad("la tarea necesita título"));
@@ -6337,7 +6614,7 @@ impl Hub {
             self.dbx(|s| s.get_bot(b))?
                 .ok_or_else(|| not_found(format!("no existe el bot {b}")))?;
         }
-        task.id = Uuid::now_v7();
+        task.id = omabot_store::new_id();
         task.state = if task.assigned_bot_id.is_some() {
             TaskState::Assigned
         } else {
@@ -6345,7 +6622,12 @@ impl Hub {
         };
         task.created_at_ms = now_ms();
         task.updated_at_ms = task.created_at_ms;
-        self.dbx(|s| s.insert_task(&task))?;
+        self.dbx(|s| {
+            if require_free {
+                Self::require_free_bot(s, &task, true)?;
+            }
+            s.insert_task(&task)
+        })?;
         tracing::info!(task = %task.id, "tarea creada");
         self.emit(Event::TaskCreated { task: task.clone() });
         self.record_task(&task, None);
@@ -6353,7 +6635,8 @@ impl Hub {
     }
 
     /// Aplica `change` a la tarea `id`. Si cambia el estado, la transición se valida con
-    /// [`TaskState::check_transition`]. Emite `task_updated`.
+    /// [`TaskState::check_transition`]. Emite `task_updated`. Si otra operación le cambia
+    /// antes el estado o el bot, da `conflict` y no guarda nada.
     pub(crate) fn update_task(
         &self,
         id: TaskId,
@@ -6397,6 +6680,21 @@ impl Hub {
         task.updated_at_ms = now_ms();
         let revoked = self.dbx(|s| {
             let previous = s.get_task(id)?;
+            // Lo validado arriba tiene que seguir siendo cierto al guardar: con el mismo
+            // cerrojo, una copia antigua no reactiva una tarea que ya se cerró o se reasignó.
+            if previous.as_ref().is_some_and(|now| {
+                now.state != current.state || now.assigned_bot_id != current.assigned_bot_id
+            }) {
+                return Err(omabot_store::StoreError::Rejected(
+                    "la tarea ha cambiado mientras se guardaba: vuelve a consultarla".into(),
+                ));
+            }
+            // Parada o fallida dejó libre a su bot: para volver a ocuparlo hace falta sitio.
+            if matches!(current.state, TaskState::Stopped | TaskState::Failed)
+                && crate::assign::is_busy(task.state)
+            {
+                Self::require_free_bot(s, &task, false)?;
+            }
             if let Some((key, value)) = setting {
                 s.update_task_with_setting(&task, &key, &value)?;
             } else {
@@ -6436,6 +6734,9 @@ impl Hub {
             }
             if task.state.is_terminal() {
                 self.purge_task_checkpoints(task.id);
+                if let Err(e) = self.db(|s| s.forget_task_sessions(task.id)) {
+                    tracing::warn!(task = %task.id, "no se pudieron olvidar sus sesiones: {e}");
+                }
             }
             self.routine_task_state(task, from);
             self.dispatches_after_task_change(task, from);
@@ -6541,16 +6842,37 @@ impl Hub {
     }
 
     fn open_assignments(&self, bot: BotId) -> Option<impl Iterator<Item = Task>> {
-        let tasks = self.db(|s| s.list_tasks(None, Some(bot))).ok()?;
-        Some(tasks.into_iter().filter(|t| {
-            !t.state.is_terminal() && !matches!(t.state, TaskState::Failed | TaskState::Stopped)
-        }))
+        let open = |state: TaskState| {
+            !state.is_terminal() && !matches!(state, TaskState::Failed | TaskState::Stopped)
+        };
+        let tasks = self.db(|s| s.tasks_in(Some(bot), open)).ok()?;
+        Some(tasks.into_iter())
     }
 
+    /// La única tarea abierta del bot. Las que solo esperan fusión no cuentan si hay otra; una
+    /// asignada sin empezar sí, porque el turno puede ser suyo.
     fn unique_open_assignment(&self, bot: BotId) -> Option<Task> {
-        let mut open = self.open_assignments(bot)?;
-        let task = open.next()?;
-        open.next().is_none().then_some(task)
+        let tasks: Vec<_> = self.open_assignments(bot)?.collect();
+        let active: Vec<_> = tasks
+            .iter()
+            .filter(|task| task.state != TaskState::AwaitingMerge)
+            .collect();
+        match (active.as_slice(), tasks.as_slice()) {
+            ([task], _) => Some((*task).clone()),
+            ([], [task]) => Some(task.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn open_assignment_summary(&self, bot: BotId) -> Option<String> {
+        let tasks: Vec<_> = self.open_assignments(bot)?.collect();
+        (!tasks.is_empty()).then(|| {
+            tasks
+                .iter()
+                .map(|task| format!("«{}» ({}, {})", task.title, task.id, task.state.label()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
     }
 
     pub(crate) fn task_for_dev_tool(&self, bot: BotId) -> Option<Task> {
@@ -6732,10 +7054,12 @@ impl Hub {
         let measurement = opening.or_else(|| {
             approval
                 .as_ref()
-                .map(|_| self.approval_opening(Uuid::now_v7(), now))
+                .map(|_| self.approval_opening(omabot_store::new_id(), now))
         });
         let mut q = Question {
-            id: measurement.as_ref().map_or_else(Uuid::now_v7, |m| m.id),
+            id: measurement
+                .as_ref()
+                .map_or_else(omabot_store::new_id, |m| m.id),
             bot_id: bot.id,
             channel_id: bot.channel_id,
             question,
@@ -6880,12 +7204,13 @@ impl Hub {
             let text = text.replace("{question_id}", &q.id.to_string());
             // Con turno (el aviso pide una respuesta y la pregunta caduca), salvo que quien
             // lo recibe ya esté esperando a este bot (`announce_quiet`).
-            if let Err(e) = self.post_notice_after(
+            if let Err(e) = self.post_task_notice_after(
                 &to,
                 text,
                 !opts.announce_quiet,
                 omabot_proto::TurnOrigin::System,
                 self.turn_of(bot.id).0,
+                Some(None),
             ) {
                 tracing::warn!(bot = %to.id, question = %q.id, "no se pudo avisar: {e}");
             }
@@ -7453,13 +7778,14 @@ impl Hub {
             return Ok(After::Nothing);
         };
         let prompt = Message {
-            id: Uuid::now_v7(),
+            id: omabot_store::new_id(),
             channel_id: channel.id,
             author,
             text,
             client_id: None,
             recipient_bot_id: None,
             in_reply_to: None,
+            replies_to: None,
             created_at_ms: now_ms(),
             attachments: vec![],
         };
@@ -7652,6 +7978,11 @@ fn session_scope(cwd: Option<&Path>, task: Option<TaskId>, write: bool) -> Strin
     )
 }
 
+/// Tarea de un ámbito de [`session_scope`].
+fn scope_task(scope: &str) -> Option<TaskId> {
+    Uuid::parse_str(scope.split(':').next()?).ok()
+}
+
 fn session_scope_key(bot: BotId, channel: ChannelId, engine: &str) -> String {
     format!("engine-session-scope:{bot}:{channel}:{engine}")
 }
@@ -7664,13 +7995,16 @@ fn scoped_session(
     scope: &str,
 ) -> omabot_store::Result<(Option<String>, bool)> {
     let id = s.engine_session(bot.id, channel, engine)?;
-    let Some(id) = id else {
-        return Ok((None, false));
-    };
-    let marker = s.get_setting(&session_scope_key(bot.id, channel, engine))?;
-    let expected = format!("{scope}:{id}");
-    let allowed = marker.as_deref() == Some(expected.as_str());
-    Ok((allowed.then_some(id), !allowed))
+    if let Some(id) = &id {
+        let marker = s.get_setting(&session_scope_key(bot.id, channel, engine))?;
+        if marker.as_deref() == Some(format!("{scope}:{id}").as_str()) {
+            return Ok((Some(id.clone()), false));
+        }
+    }
+    // La última sesión es de otra tarea: vale la que esta dejó, si tenía la misma raíz (#1643).
+    let own = s.task_session(bot.id, channel, engine, scope_task(scope), scope)?;
+    let rotated = id.is_some() && own.is_none();
+    Ok((own, rotated))
 }
 
 fn save_scoped_session(
@@ -7682,6 +8016,15 @@ fn save_scoped_session(
     scope: &str,
 ) -> omabot_store::Result<()> {
     s.set_engine_session(bot, channel, engine, id)?;
+    // Un turno que acaba con su tarea ya cerrada no deja una sesión que nadie va a retomar.
+    let task = scope_task(scope);
+    let closed = match task {
+        Some(id) => s.get_task(id)?.is_none_or(|t| t.state.is_terminal()),
+        None => false,
+    };
+    if !closed {
+        s.set_task_session(bot, channel, engine, task, scope, id)?;
+    }
     s.put_setting(
         &session_scope_key(bot, channel, engine),
         &format!("{scope}:{id}"),
@@ -7916,9 +8259,38 @@ fn expand_home(path: String) -> Result<String, Failure> {
         ));
     }
     if !p.is_dir() {
-        return Err(bad(format!("no existe el directorio {}", p.display())));
+        return Err(bad(crate::service_view::private_tmp_problem(&p)
+            .unwrap_or_else(|| {
+                format!("no existe el directorio {}", p.display())
+            })));
     }
     Ok(p.to_string_lossy().into_owned())
+}
+
+/// Una carpeta recién elegida tiene que verse desde el servicio y, si `writes`, admitir escritura. La
+/// que ya estaba no impide guardar otros cambios.
+fn check_chosen_folder(
+    chosen: Option<&str>,
+    current: Option<&str>,
+    writes: bool,
+) -> Result<(), Failure> {
+    use crate::service_view::{private_tmp_problem, read_only_problem};
+    let Some(chosen) = chosen
+        .filter(|chosen| Some(*chosen) != current)
+        .map(Path::new)
+    else {
+        return Ok(());
+    };
+    private_tmp_problem(chosen)
+        .or_else(|| writes.then(|| read_only_problem(chosen)).flatten())
+        .map_or(Ok(()), |why| Err(bad(why)))
+}
+
+/// ¿Trabaja el bot sobre los ficheros de su carpeta? Los demás pueden usar una de solo lectura.
+fn writes_in_folder(capabilities: &[String]) -> bool {
+    capabilities
+        .iter()
+        .any(|cap| cap == omabot_proto::CAP_DEV || cap == omabot_proto::CAP_WORKER)
 }
 
 fn bad(m: impl Into<String>) -> Failure {
@@ -7951,6 +8323,7 @@ fn with_store<T>(
 fn store_failure(e: omabot_store::StoreError) -> Failure {
     match e {
         omabot_store::StoreError::Conflict(m) => (ErrorCode::Conflict, format!("ya existe: {m}")),
+        omabot_store::StoreError::Rejected(m) => (ErrorCode::Conflict, m),
         e => {
             tracing::error!("store: {e}");
             (ErrorCode::Internal, e.to_string())
@@ -7985,6 +8358,10 @@ impl Hub {
         let hub = Self::for_tests_in_with(dir.path().to_path_buf(), store, tweak);
         hub.keep_test_dir(dir);
         hub
+    }
+
+    pub(crate) fn fake_op_path(&self) -> PathBuf {
+        self.config.data_dir.join("fake-op")
     }
 
     /// Directorio temporal de test con `prefix`, que se borra al soltarlo.
@@ -8126,13 +8503,14 @@ impl Hub {
     /// Guarda un mensaje de la persona en `channel` (como si lo hubiera escrito).
     pub(crate) fn test_message(&self, channel: omabot_proto::ChannelId, text: &str) -> MessageId {
         let m = Message {
-            id: Uuid::now_v7(),
+            id: omabot_store::new_id(),
             channel_id: channel,
             author: Author::Human,
             text: text.into(),
             client_id: None,
             recipient_bot_id: None,
             in_reply_to: None,
+            replies_to: None,
             created_at_ms: now_ms(),
             attachments: Vec::new(),
         };
@@ -8630,6 +9008,7 @@ mod tests {
             client_id: None,
             recipient_bot_id: None,
             in_reply_to: None,
+            replies_to: None,
             created_at_ms: 0,
             attachments: vec![],
         };
@@ -9050,6 +9429,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -9061,6 +9441,7 @@ mod tests {
                 "¿y aquí?".into(),
                 vec![],
                 Default::default(),
+                None,
                 None,
                 None,
                 None,
@@ -9429,6 +9810,7 @@ mod tests {
                     client_id: None,
                     recipient_bot_id: None,
                     in_reply_to: None,
+                    replies_to: None,
                     created_at_ms: 0,
                     attachments: vec![],
                 })

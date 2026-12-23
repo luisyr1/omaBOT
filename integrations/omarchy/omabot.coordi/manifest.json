@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "omabot.coordi",
+  "name": "omaBOT",
+  "version": "0.2.0",
+  "author": "omaBOT",
+  "description": "Tu bot principal en la barra: su estado, lo que te espera y un panel para escribirle",
+  "kinds": ["service", "bar-widget"],
+  "entryPoints": { "service": "Service.qml", "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "omaBOT",
+    "description": "Tu bot principal, su estado y lo que te espera",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

@@ -56,6 +56,9 @@ mod memory;
 pub mod microsoft_todo;
 pub mod morning;
 mod ntfy;
+#[cfg(target_os = "linux")]
+mod outside_run;
+mod password_manager;
 mod peer_process;
 pub mod pipedrive;
 mod plugins;
@@ -72,6 +75,9 @@ mod safegit;
 mod schema;
 mod secrets;
 mod server;
+#[cfg(all(test, target_os = "linux"))]
+mod service_test;
+mod service_view;
 pub mod shopify;
 pub mod signal;
 mod silence;
@@ -100,6 +106,12 @@ pub use config::{Config, DEFAULT_REPLAY_LIMIT, InterruptedTasks, NoticeTurns, Se
 pub use hub::DAEMON_VERSION;
 #[cfg(target_os = "linux")]
 pub use hub::engine_landlock_enabled;
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use outside_run::serve_outside_run;
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use peer_process::serve_peer_images;
 pub use plugins::ForgeFactory;
 #[doc(hidden)]
 pub use secrets::MemoryStore;

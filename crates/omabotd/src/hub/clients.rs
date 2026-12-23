@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use omabot_proto::{BotId, ClientInfo, ErrorCode, MAX_CLIENT_FIELD_CHARS, Reply, now_ms};
 
-use crate::peer_process::{Denial, PeerProcess, ProcessReader};
+use crate::peer_process::{Capture, Denial, PeerProcess, ProcessReader, View, deadline};
 
 use super::{Hub, lock};
 
@@ -24,7 +24,17 @@ pub(crate) struct Clients {
 
 struct ClientRecord {
     info: ClientInfo,
-    process: Option<PeerProcess>,
+    process: Capture,
+}
+
+impl ClientRecord {
+    fn set_process(&mut self, process: Capture) {
+        if let Capture::Ready(process) = &process {
+            self.info.process_start_ticks = Some(process.image.start_ticks);
+            self.info.process_executable = Some(clean(&process.image.exe.to_string_lossy()));
+        }
+        self.process = process;
+    }
 }
 
 /// Da de baja la conexión al soltarse.
@@ -73,7 +83,6 @@ impl Hub {
         }
         let checked = self
             .client_process(conn_id)
-            .ok_or(Denial::Unreadable)
             .and_then(|process| process.verify(reader));
         if let Err(reason) = checked
             && reason != Denial::WritableExecutable
@@ -94,26 +103,23 @@ impl Hub {
     pub(crate) fn connect_client(
         self: &Arc<Self>,
         pid: Option<i32>,
-        process: Option<PeerProcess>,
+        process: impl Into<Capture>,
     ) -> ClientGuard {
         let conn_id = self.clients.next.fetch_add(1, Ordering::Relaxed) + 1;
-        lock(&self.clients.open).insert(
-            conn_id,
-            ClientRecord {
-                info: ClientInfo {
-                    conn_id,
-                    client: String::new(),
-                    client_version: None,
-                    pid,
-                    process_start_ticks: process.as_ref().map(|p| p.image.start_ticks),
-                    process_executable: process
-                        .as_ref()
-                        .map(|p| clean(&p.image.exe.to_string_lossy())),
-                    connected_at_ms: now_ms(),
-                },
-                process,
+        let mut record = ClientRecord {
+            info: ClientInfo {
+                conn_id,
+                client: String::new(),
+                client_version: None,
+                pid,
+                process_start_ticks: None,
+                process_executable: None,
+                connected_at_ms: now_ms(),
             },
-        );
+            process: Capture::Failed(Denial::Unreadable),
+        };
+        record.set_process(process.into());
+        lock(&self.clients.open).insert(conn_id, record);
         ClientGuard {
             hub: self.clone(),
             conn_id,
@@ -136,8 +142,37 @@ impl Hub {
             .map(|r| r.info.clone())
     }
 
-    pub(crate) fn client_process(&self, conn_id: u64) -> Option<PeerProcess> {
-        lock(&self.clients.open).get(&conn_id)?.process.clone()
+    /// Proceso atado a la conexión. Mientras no se sepa cuál es, no hay ninguno.
+    pub(crate) fn client_process(&self, conn_id: u64) -> Result<PeerProcess, Denial> {
+        match lock(&self.clients.open).get(&conn_id).map(|r| &r.process) {
+            Some(Capture::Ready(process)) => Ok(process.clone()),
+            Some(Capture::Failed(reason)) => Err(*reason),
+            Some(Capture::Pending(_)) | None => Err(Denial::Unreadable),
+        }
+    }
+
+    /// Lo que se ve ahora del proceso de la conexión, para comprobarlo al servir una petición.
+    /// Antes espera a que termine de identificarse, si se preguntó al aceptarla. Solo hace
+    /// esperar a esa conexión, con un único plazo para las dos preguntas.
+    pub(crate) async fn observe_client<'a, R: ProcessReader>(
+        &self,
+        conn_id: u64,
+        direct: &'a R,
+    ) -> View<'a, R> {
+        let until = deadline();
+        let pending = match lock(&self.clients.open).get_mut(&conn_id) {
+            Some(record) if matches!(record.process, Capture::Pending(_)) => {
+                std::mem::replace(&mut record.process, Capture::Failed(Denial::Unattested))
+            }
+            _ => Capture::Failed(Denial::Unattested),
+        };
+        if let Capture::Pending(pending) = pending {
+            let settled = pending.settle(until).await;
+            if let Some(record) = lock(&self.clients.open).get_mut(&conn_id) {
+                record.set_process(settled);
+            }
+        }
+        View::of(self.client_process(conn_id).ok(), direct, until).await
     }
 
     /// Conexiones abiertas, por orden de llegada.
@@ -183,6 +218,33 @@ mod tests {
         let list = hub.list_clients();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].conn_id, b.conn_id);
+    }
+
+    /// La identidad y la comprobación de una petición comparten plazo.
+    #[tokio::test(start_paused = true)]
+    async fn both_questions_of_a_request_share_one_deadline() {
+        use crate::peer_process::fixture::{FakeOutside, FakeProcess};
+        use std::time::Duration;
+        let hub = Hub::for_tests();
+        let inside = FakeProcess {
+            image: None,
+            ..FakeProcess::app()
+        };
+        let outside = FakeOutside::new(FakeProcess::app());
+        outside.hang();
+        let capture = PeerProcess::capture_fake_outside(41, &inside, Some(outside.clone()));
+        let conn = hub.connect_client(Some(41), capture);
+        let started = tokio::time::Instant::now();
+        let release = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            outside.release();
+            outside.hang();
+        };
+        let (seen, ()) = tokio::join!(hub.observe_client(conn.conn_id, &inside), release);
+        assert_eq!(outside.asked(), 2);
+        assert_eq!(started.elapsed().as_secs(), 4);
+        let process = hub.client_process(conn.conn_id).unwrap();
+        assert_eq!(process.verify(&seen), Err(Denial::Unattested));
     }
 
     #[test]

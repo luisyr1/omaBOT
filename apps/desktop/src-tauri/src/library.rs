@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use base64::Engine as _;
-use omabot_proto::{BotId, LibraryFileRef, MAX_DOWNLOAD_CHUNK, Reply, Request};
+use omabot_proto::{AttachmentId, BotId, LibraryFileRef, MAX_DOWNLOAD_CHUNK, Reply, Request};
 use tauri::{State, ipc::Response};
 
 use crate::{BridgeState, bridge::Bridge, unexpected};
@@ -32,8 +32,7 @@ impl LibraryExports {
             .map_err(|_| "la carpeta temporal no está disponible")?;
         if dir.is_none() {
             *dir = Some(
-                tempfile::Builder::new()
-                    .prefix("omabot-ficheros-")
+                private_dir("omabot-ficheros-")
                     .tempdir()
                     .map_err(|e| format!("no se pudo crear la carpeta temporal: {e}"))?,
             );
@@ -43,7 +42,9 @@ impl LibraryExports {
             .ok_or("la carpeta temporal no está disponible")?;
         // Una subcarpeta nueva por apertura: se conserva el nombre sin sobreescribir
         // una copia anterior que todavía pueda estar usando el visor.
-        let copy = tempfile::tempdir_in(root.path()).map_err(|e| e.to_string())?;
+        let copy = private_dir("copia-")
+            .tempdir_in(root.path())
+            .map_err(|e| e.to_string())?;
         let path = copy
             .path()
             .join(omabot_proto::attachments::sanitize_file_name(name));
@@ -57,13 +58,26 @@ impl LibraryExports {
     }
 }
 
+/// Carpeta temporal que solo puede leer la persona, diga lo que diga su `umask`.
+fn private_dir(prefix: &str) -> tempfile::Builder<'_, '_> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder
+}
+
 fn extension(name: &str) -> String {
     name.rsplit_once('.')
         .map(|(_, ext)| ext.to_ascii_lowercase())
         .unwrap_or_default()
 }
 
-fn allow_open(name: &str, data: &[u8]) -> bool {
+/// Por qué no se abre fuera de omaBOT, si no se abre: al pulsarlo ejecutaría algo.
+fn refuse_open(name: &str, data: &[u8]) -> Option<&'static str> {
     let ext = extension(&omabot_proto::attachments::sanitize_file_name(name));
     let launcher = data.split(|b| *b == b'\n').any(|line| {
         let line = line
@@ -73,7 +87,32 @@ fn allow_open(name: &str, data: &[u8]) -> bool {
         line.eq_ignore_ascii_case(b"[Desktop Entry]")
             || line.eq_ignore_ascii_case(b"[InternetShortcut]")
     });
-    !matches!(
+    let head = &data[..data.len().min(512)];
+    let start = head
+        .strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(head)
+        .trim_ascii_start()
+        .to_ascii_lowercase();
+    // Sin extensión, el sistema mira el contenido.
+    let sniffed = |marks: &[&[u8]]| ext.is_empty() && marks.iter().any(|m| start.starts_with(m));
+    if matches!(
+        ext.as_str(),
+        "html" | "htm" | "xhtml" | "xht" | "shtml" | "mht" | "mhtml"
+    ) || sniffed(&[b"<!doctype html", b"<html"])
+    {
+        return Some(
+            "las páginas web no se abren desde aquí, porque el navegador ejecutaría lo que lleven dentro",
+        );
+    }
+    // También pueden llevar scripts, y un navegador los ejecuta al abrirlos como fichero.
+    if matches!(ext.as_str(), "svg" | "svgz" | "xml" | "xsl" | "xslt")
+        || sniffed(&[b"<?xml", b"<svg"])
+    {
+        return Some(
+            "los SVG y los XML no se abren desde aquí, porque pueden llevar código que un navegador ejecutaría",
+        );
+    }
+    let runs = matches!(
         ext.as_str(),
         "desktop"
             | "directory"
@@ -93,9 +132,18 @@ fn allow_open(name: &str, data: &[u8]) -> bool {
             | "reg"
             | "scf"
             | "ps1"
-    ) && !launcher
-        && !data.starts_with(b"\x7fELF")
-        && !data.starts_with(b"MZ")
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "run"
+            | "jar"
+            | "jnlp"
+    ) || launcher
+        || sniffed(&[b"#!"])
+        || data.starts_with(b"\x7fELF")
+        || data.starts_with(b"MZ");
+    runs.then_some("no se abren programas, scripts ni lanzadores")
 }
 
 async fn download(
@@ -180,10 +228,33 @@ pub async fn open_bot_library_file(
     file: LibraryFileRef,
 ) -> Result<(), String> {
     let (name, bytes) = download(&bridge, bot_id, file, false).await?;
-    if !allow_open(&name, &bytes) {
-        return Err("no se abren lanzadores ni ejecutables desde la biblioteca".into());
+    open_copy(&exports, &name, &bytes).await
+}
+
+/// Abre un adjunto de la conversación (#1668), también los de la persona: solo por el
+/// identificador con el que lo guarda omabotd, con los mismos límites que la biblioteca.
+#[tauri::command]
+pub async fn open_attachment(
+    bridge: BridgeState<'_>,
+    exports: State<'_, LibraryExports>,
+    id: AttachmentId,
+) -> Result<(), String> {
+    let (name, bytes) = crate::files::read_attachment(
+        |req| bridge.request(req),
+        id,
+        MAX_EXPORT,
+        "supera los 50 MiB admitidos para abrir una copia",
+    )
+    .await?;
+    open_copy(&exports, &name, &bytes).await
+}
+
+/// Abre fuera de omaBOT una copia privada, si no es un lanzador ni un ejecutable.
+async fn open_copy(exports: &LibraryExports, name: &str, bytes: &[u8]) -> Result<(), String> {
+    if let Some(why) = refuse_open(name, bytes) {
+        return Err(why.into());
     }
-    let path = exports.save(&name, &bytes)?;
+    let path = exports.save(name, bytes)?;
     let opener = if cfg!(target_os = "macos") {
         "open"
     } else {
@@ -211,6 +282,10 @@ pub async fn open_bot_library_file(
 mod tests {
     use super::*;
 
+    fn allow_open(name: &str, data: &[u8]) -> bool {
+        refuse_open(name, data).is_none()
+    }
+
     #[test]
     fn refuses_launchers_and_keeps_private_copy() {
         use std::os::unix::fs::PermissionsExt;
@@ -224,8 +299,29 @@ mod tests {
             b"\n[Desktop Entry]\nType=Application"
         ));
         assert!(!allow_open("programa", b"\x7fELF"));
-        assert!(allow_open("informe.html", b"<h1>Informe</h1>"));
+        for name in ["instalar.sh", "juego.JAR", "arreglo.run"] {
+            assert!(!allow_open(name, b"texto"), "{name}");
+        }
+        assert!(!allow_open("instalar", b"#!/bin/sh\n"));
+        // Una página ejecuta su JavaScript en el navegador, y se dice así.
+        for (name, data) in [
+            ("informe.html", "<h1>Informe</h1>"),
+            ("informe", "\n<!DOCTYPE html><p>"),
+            ("logo.svg", "<svg/>"),
+            ("logo.SVGZ", "comprimido"),
+            ("datos.xml", "<a/>"),
+            ("hoja.xsl", "<a/>"),
+            ("datos", "\u{feff}<?xml version=\"1.0\"?>"),
+            ("logo", " <svg onload=\"x()\">"),
+        ] {
+            let why = refuse_open(name, data.as_bytes()).unwrap();
+            assert!(why.contains("navegador ejecutaría"), "{name}: {why}");
+        }
+        assert!(allow_open("nota.txt", b"<html> es una etiqueta"));
+        assert!(allow_open("contrato.pdf", b"%PDF-1.7"));
 
+        let allowed =
+            |path: &std::path::Path| path.metadata().unwrap().permissions().mode() & 0o777;
         let exports = LibraryExports::default();
         let a = exports.save("../informe.txt", b"primera").unwrap();
         let b = exports.save("../informe.txt", b"segunda").unwrap();
@@ -233,6 +329,9 @@ mod tests {
         assert!(a.ends_with("informe.txt"));
         assert_eq!(std::fs::read(&a).unwrap(), b"primera");
         assert_eq!(a.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        let copy = a.parent().unwrap();
+        assert_eq!(allowed(copy), 0o700);
+        assert_eq!(allowed(copy.parent().unwrap()), 0o700);
         exports.clean();
         assert!(!a.exists());
         assert!(!b.exists());

@@ -135,8 +135,8 @@ test('un error largo y un fallo reintentable se muestran completos sin desplegar
 });
 
 test('un delta sigue el final solo cuando no se está leyendo arriba o saltando a un mensaje', () => {
-  assert.equal(shouldFollowChatEnd(followsChatEnd(741, 200, 1000), false), true);
-  assert.equal(shouldFollowChatEnd(followsChatEnd(720, 200, 1000), false), false);
+  assert.equal(shouldFollowChatEnd(followsChatEnd(799, 200, 1000), false), true);
+  assert.equal(shouldFollowChatEnd(followsChatEnd(780, 200, 1000), false), false);
   assert.equal(shouldFollowChatEnd(followsChatEnd(800, 200, 1000), true), false);
 });
 

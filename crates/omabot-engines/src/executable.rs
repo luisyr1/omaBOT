@@ -10,6 +10,8 @@ use std::{
 
 #[cfg(target_os = "linux")]
 mod attest;
+#[cfg(target_os = "linux")]
+pub use attest::{outside_is_hidden, user_manager_run, user_manager_start};
 
 static DAEMON_DATA: OnceLock<PathBuf> = OnceLock::new();
 
@@ -34,6 +36,7 @@ const HOME_BINS: &[&str] = &[
     ".local/share/pnpm/bin",
     ".local/share/pnpm",
     ".bun/bin",
+    ".opencode/bin",
 ];
 
 const OTHERS_WRITABLE: &str = "permite escritura a otros usuarios";
@@ -77,7 +80,7 @@ impl LookupError {
             }
             Self::Dangling => "Se encontró el enlace del motor, pero su destino no existe.",
             Self::Shim => {
-                "Solo se encontró un shim de mise, sin una instalación directa utilizable."
+                "Solo se encontró un shim de mise o Volta, sin una instalación directa utilizable."
             }
         }
         .into()
@@ -347,7 +350,9 @@ impl Search {
         }
         let mut shims = Vec::new();
         let mut mise_rejection = None;
-        if let Some(mise) = absolute("MISE_DATA_DIR").or_else(|| data.map(|p| p.join("mise"))) {
+        if let Some(mise) =
+            absolute("MISE_DATA_DIR").or_else(|| data.as_ref().map(|p| p.join("mise")))
+        {
             shims.push(mise.join("shims"));
             // No se carga la configuración de mise del proyecto ni se invoca mise.
             for tool in children(
@@ -367,6 +372,38 @@ impl Search {
                     dirs.push(version);
                 }
             }
+        }
+        // Detrás de mise: no cambian lo que ya se encontraba.
+        let config = absolute("XDG_CONFIG_HOME").or_else(|| home.map(|h| h.join(".config")));
+        let in_home = |dir: &str| home.map(|h| h.join(dir));
+        for nvm in [
+            absolute("NVM_DIR"),
+            in_home(".nvm"),
+            config.map(|p| p.join("nvm")),
+        ] {
+            dirs.extend(versions(nvm, "versions/node", "bin"));
+        }
+        for fnm in [
+            absolute("FNM_DIR"),
+            data.as_ref().map(|p| p.join("fnm")),
+            in_home(".fnm"),
+        ] {
+            dirs.extend(versions(fnm, "node-versions", "installation/bin"));
+        }
+        // Los de `~/.volta/bin` son shims: eligen versión, y hasta programa, según el proyecto.
+        if let Some(volta) = absolute("VOLTA_HOME").or_else(|| in_home(".volta")) {
+            let image = Some(volta.join("tools/image"));
+            dirs.extend(versions(image.clone(), "node", "bin"));
+            dirs.extend(versions(image.clone(), "packages", "bin"));
+            for scope in entries(&volta.join("tools/image/packages")) {
+                if scope
+                    .file_name()
+                    .is_some_and(|name| name.as_encoded_bytes()[0] == b'@')
+                {
+                    dirs.extend(entries(&scope).into_iter().map(|tool| tool.join("bin")));
+                }
+            }
+            shims.push(volta.join("bin"));
         }
         dirs.extend(shims.iter().cloned());
         dirs.retain(|p| p.is_absolute());
@@ -400,6 +437,21 @@ impl Search {
             .ok()
             .filter(|path| !path.is_empty())
             .unwrap_or_else(|| "/dev/null".into())
+    }
+
+    /// Carpetas que existen pero se descartan porque otros pueden escribir en ellas o en una de las
+    /// que las contienen. Da el componente que hay que corregir, una vez.
+    pub(crate) fn writable_by_others(&self) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for dir in &self.dirs {
+            if let Err(error) = checked(dir, false, 32, &self.excluded, self.home.as_deref())
+                && let Some(component) = error.writable_component()
+                && !found.iter().any(|known| known == component)
+            {
+                found.push(component.to_owned());
+            }
+        }
+        found
     }
 
     pub(crate) fn resolve(&self, program: &Path) -> Result<PathBuf, LookupError> {
@@ -485,6 +537,42 @@ impl Search {
     }
 }
 
+/// Carpetas de programas de cada versión, de mayor a menor. Solo las enumera: al buscar o al
+/// componer el PATH se comprueba cada una, así que una insegura se rechaza y se explica.
+fn versions(root: Option<PathBuf>, installs: &str, bin: &str) -> Vec<PathBuf> {
+    root.map(|root| entries(&root.join(installs)))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|version| version.join(bin))
+        .collect()
+}
+
+fn entries(dir: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<_> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .collect();
+    newest_first(&mut found);
+    found
+}
+
+fn newest_first(paths: &mut [PathBuf]) {
+    paths.sort_unstable_by(|a, b| {
+        let version = |path: &Path| -> Vec<u64> {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                // nvm y fnm las llaman «v22.1.0».
+                .trim_start_matches('v')
+                .split('.')
+                .map_while(|part| part.parse().ok())
+                .collect()
+        };
+        version(b).cmp(&version(a)).then_with(|| b.cmp(a))
+    });
+}
+
 fn children(dir: &Path, home: Option<&Path>, rejection: &mut Option<LookupError>) -> Vec<PathBuf> {
     fn validate(
         path: &Path,
@@ -528,17 +616,7 @@ fn children(dir: &Path, home: Option<&Path>, rejection: &mut Option<LookupError>
             }
         }
     }
-    children.sort_unstable_by(|a, b| {
-        let version = |path: &Path| -> Vec<u64> {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or_default()
-                .split('.')
-                .map_while(|part| part.parse().ok())
-                .collect()
-        };
-        version(b).cmp(&version(a)).then_with(|| b.cmp(a))
-    });
+    newest_first(&mut children);
     children
 }
 
@@ -778,6 +856,60 @@ mod tests {
             Err(LookupError::Dangling)
         ));
         assert_eq!(env::split_paths(&search.path()).collect::<Vec<_>>(), [bin]);
+    }
+
+    #[test]
+    fn finds_engines_installed_with_node_managers_and_opencode() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let install = |bin: &str, name: &str| {
+            let bin = home.join(bin);
+            fs::create_dir_all(&bin).unwrap();
+            crate::process::tests::write_script(&bin.join(name), "#!/bin/sh\nexit 0\n");
+            bin.join(name)
+        };
+        let search = || Search::new(Some(home), None, |_| None);
+        for bin in [
+            ".opencode/bin",
+            ".nvm/versions/node/v22.1.0/bin",
+            ".config/nvm/versions/node/v22.1.0/bin",
+            ".local/share/fnm/node-versions/v22.1.0/installation/bin",
+            ".fnm/node-versions/v22.1.0/installation/bin",
+            ".volta/tools/image/node/22.1.0/bin",
+            ".volta/tools/image/packages/motor/bin",
+            ".volta/tools/image/packages/@casa/motor/bin",
+        ] {
+            let program = install(bin, "doble");
+            assert_eq!(search().resolve(Path::new("doble")).unwrap(), program);
+            assert!(env::split_paths(&search().path()).any(|dir| dir == home.join(bin)));
+            fs::remove_file(program).unwrap();
+        }
+
+        // La versión más nueva va delante, también con «v» y con dos cifras.
+        install(".nvm/versions/node/v9.9.0/bin", "doble");
+        let newest = install(".nvm/versions/node/v22.1.0/bin", "doble");
+        assert_eq!(search().resolve(Path::new("doble")).unwrap(), newest);
+
+        // Un shim de Volta no se usa, y otra persona no puede colar un programa.
+        install(".volta/bin", "solo-shim");
+        assert!(matches!(
+            search().resolve(Path::new("solo-shim")),
+            Err(LookupError::Shim)
+        ));
+        let shared = home.join(".nvm/versions/node/v24.0.0");
+        install(".nvm/versions/node/v24.0.0/bin", "solo-compartido");
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(matches!(
+            search().resolve(Path::new("solo-compartido")),
+            Err(LookupError::Rejected(path, _)) if path == shared
+        ));
+        assert!(!env::split_paths(&search().path()).any(|dir| dir.starts_with(&shared)));
+        // Se nombra la carpeta que hay que corregir, no las que cuelgan de ella.
+        assert_eq!(search().writable_by_others(), [shared]);
+        assert!(matches!(
+            search().resolve(Path::new("no-instalado")),
+            Err(LookupError::Missing)
+        ));
     }
 
     #[test]

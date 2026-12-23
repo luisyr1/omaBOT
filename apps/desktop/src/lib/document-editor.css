@@ -1,0 +1,107 @@
+/* Documento con formato: mientras se escribe (`.doc.write`) y al leerlo (`.doc.read`). Las líneas las
+   crea document-editor.ts, así que estos estilos no pueden ir dentro del componente. */
+.doc {
+  font: 500 16px/1.7 var(--sans);
+  letter-spacing: normal;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.doc:is(.write, .read) :is(.h1, .h2, .h3, .h4, .h5, .h6, h1, h2, h3, h4, h5, h6) {
+  color: var(--text-strong);
+  font-family: var(--heading);
+  font-weight: 800;
+  line-height: 1.3;
+}
+.doc :is(.h1, h1) { font-size: 1.95em; letter-spacing: -0.015em; }
+.doc :is(.h2, h2) { font-size: 1.45em; letter-spacing: -0.01em; }
+.doc :is(.h3, h3) { font-size: 1.2em; }
+.doc :is(.h4, .h5, .h6, h4, h5, h6) { font-size: 1em; }
+.doc :is(.strong, strong) { color: var(--text-strong); font-weight: 800; }
+.doc :is(.em, em) { font-style: italic; }
+.doc .link { color: var(--blue); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--blue) 45%, transparent); text-underline-offset: 3px; }
+.doc :is(span.code, :not(pre) > code) {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--neutral-tint);
+  font-family: var(--mono);
+  font-size: 0.87em;
+}
+
+/* --- Escribir --- */
+.doc.write {
+  position: relative;
+  min-height: inherit;
+  white-space: pre-wrap;
+  tab-size: 4;
+  outline: none;
+  caret-color: var(--blue);
+  cursor: text;
+}
+.doc.write.empty::before { content: attr(data-placeholder); position: absolute; color: var(--muted); pointer-events: none; }
+.doc .line { min-height: 1.7em; }
+.doc .line.blank { line-height: 1.25; min-height: 1.25em; }
+.doc .line:is(.h1, .h2) { padding-top: 0.25em; }
+/* Los signos solo se ven donde se escribe: están siempre en el texto, nunca se quitan. */
+.doc .mark { display: none; }
+.doc .on .mark { display: inline; color: var(--muted); font-weight: 400; font-style: normal; text-decoration: none; opacity: 0.85; }
+.doc .on.line:is(.h1, .h2, .h3) > .mark { font-size: 0.75em; }
+
+.doc :is(.ul, .ol) {
+  --hang: calc(var(--cols, 0) * 0.6rem + 1.6rem);
+  padding-inline-start: var(--hang);
+  text-indent: calc(-1 * var(--hang));
+}
+.doc .lead { font-family: var(--mono); font-size: 1rem; tab-size: 4; }
+.doc .bullet { display: inline-block; min-width: 1.6rem; text-indent: 0; color: var(--blue); font-weight: 700; }
+.doc .ul:not(.on) .bullet { width: 1.6rem; font-size: 0; }
+.doc .ul:not(.on) .bullet::before { content: '•'; font-size: 16px; }
+
+.doc .quote { padding-inline-start: 16px; border-inline-start: 3px solid var(--control-line); color: var(--soft); font-style: italic; }
+.doc .rule { position: relative; }
+.doc .rule:not(.on)::after { content: ''; position: absolute; inset: 50% 0 auto; border-top: 1px solid var(--control-line); }
+
+.doc .line:is(.fence, .code) { padding-inline: 14px; background: var(--bg-dark); font-family: var(--mono); font-size: 13.5px; line-height: 1.6; min-height: 1.6em; font-variant-ligatures: none; }
+.doc .fence:has(+ .code) { border-radius: 10px 10px 0 0; }
+.doc .code + .fence { border-radius: 0 0 10px 10px; }
+.doc .fence:not(.on) { font-size: 8px; }
+
+.doc .line:is(.thead, .trow, .tsep) { display: table-row; font-size: 0.94em; }
+.doc .tsep:not(.on) { display: none; }
+.doc .on.tsep { font-family: var(--mono); font-size: 10px; line-height: 1.2; }
+.doc .cell { display: table-cell; padding: 6px 18px 6px 2px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.doc .thead .cell { border-bottom-color: var(--control-line); color: var(--text-strong); font-weight: 700; }
+.doc .tsep .cell { padding-block: 0; border: 0; }
+
+/* Marcas: comentario, cambio pendiente del bot, lo recién incorporado, lo elegido y lo buscado. */
+.doc mark { padding: 0; border-radius: 3px; color: inherit; background: none; transition: background-color var(--t-2); }
+.doc mark.comment { background: color-mix(in srgb, var(--yellow) 20%, transparent); box-shadow: 0 2px 0 var(--yellow); }
+.doc mark.change { background: color-mix(in srgb, var(--red) 15%, transparent); text-decoration: line-through 1.5px var(--red); }
+.doc mark.ask { box-shadow: 0 2px 0 color-mix(in srgb, var(--purple) 70%, transparent); }
+.doc mark.active { background: color-mix(in srgb, var(--yellow) 42%, transparent); }
+.doc mark.fresh { background: color-mix(in srgb, var(--green) 30%, transparent); box-shadow: 0 2px 0 var(--green); }
+.doc mark.found { background: var(--warning-tint); }
+.doc mark.held { background: var(--selection); color: var(--text-strong); }
+.doc mark.now { background: var(--yellow); color: var(--on-accent); }
+
+/* Propuestas del bot: su contenido vive en el «shadow DOM» de estos elementos. */
+.doc .extra { user-select: none; -webkit-user-select: none; cursor: default; }
+.doc .extra:is(.before, .after) { display: block; text-indent: 0; }
+.doc :is(.ul, .ol) > .extra:is(.before, .after) { margin-inline-start: calc(-1 * var(--hang)); }
+
+/* --- Leer --- */
+.wv .doc.write:focus-visible { outline: none; }
+.doc.read { max-width: 66ch; margin-inline: auto; font-size: 17px; line-height: 1.75; }
+.doc.read > * { margin-block: 0 0.9em; }
+.doc.read > :is(h1, h2, h3, h4, h5, h6) { margin-block: 1.3em 0.45em; }
+.doc.read > :first-child { margin-top: 0; }
+.doc.read :is(ul, ol) { padding-inline-start: 1.5em; }
+.doc.read li { margin-block: 0.25em; }
+.doc.read li::marker { color: var(--blue); }
+.doc.read blockquote { margin-inline: 0; padding-inline-start: 18px; border-inline-start: 3px solid var(--control-line); color: var(--soft); font-style: italic; }
+.doc.read blockquote p { margin: 0; }
+.doc.read pre { padding: 14px 16px; border-radius: 10px; background: var(--bg-dark); font: 500 13.5px/1.6 var(--mono); overflow-x: auto; overflow-wrap: normal; font-variant-ligatures: none; }
+.doc.read hr { border: 0; border-top: 1px solid var(--control-line); margin-block: 2em; }
+.doc.read .table { overflow-x: auto; }
+.doc.read table { border-collapse: collapse; font-size: 0.93em; }
+.doc.read :is(th, td) { padding: 7px 20px 7px 2px; border-bottom: 1px solid var(--line); text-align: start; vertical-align: top; }
+.doc.read th { border-bottom-color: var(--control-line); color: var(--text-strong); font-weight: 700; }

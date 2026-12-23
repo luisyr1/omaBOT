@@ -48,6 +48,8 @@ export interface VaultEntry {
   command: VaultCommand;
   grants: string[];
 }
+/** Escribir por su cuenta en los canales donde está (`channel_post`). */
+export const CAP_CHANNEL_POST = 'channel_post';
 /** Lanzar órdenes largas en segundo plano y despertar al acabar (`command_background`, #353). */
 export const CAP_BACKGROUND = 'background';
 export const CAP_WEB = 'web';
@@ -479,7 +481,7 @@ export interface MascotLook {
   /** Estilo: trazo, solido o mixto. */
   style?: string;
   color: string;
-  /** Heredado de #117; ya no se pinta. */
+  /** Lo que lleva puesto; `none` es el rasgo de su forma. */
   accessory?: string;
   eyes?: string;
   gaze?: string;
@@ -604,6 +606,8 @@ export interface EngineEntry {
   status: EngineStatus;
   /** Ready y needs_login describen la sesión personal de la CLI base, no la de un bot. */
   personal_session_only?: boolean;
+  /** Tarda en contestar y omabotd lo sigue comprobando: `status` aún puede cambiar. */
+  checking?: boolean;
   version?: string;
   models: ModelEntry[];
   detail?: string;
@@ -1124,6 +1128,17 @@ export interface Dispatch {
   result?: unknown;
   /** Errores del resultado frente al esquema. */
   schema_errors?: string[];
+}
+
+/** Dónde está ahora el bot de una tarea abierta (`list_task_bots`). */
+export interface TaskBot {
+  task_id: string;
+  bot_id: string;
+  place: 'here' | 'asking' | 'queued' | 'elsewhere' | 'stopped' | 'idle' | 'other';
+  since_ms?: number;
+  /** Carpeta del turno en marcha o, sin él, la de la tarea. */
+  folder?: string;
+  other_task_id?: string;
 }
 
 /** Lado del diff de una línea: el nuevo (el worktree) o el viejo (la base). */
@@ -1851,6 +1866,8 @@ export interface DiskStatus {
   freeable_bytes?: number;
   checked_at_ms: number;
   error?: string;
+  /** Copia diaria de la base (#1650); falta si está apagada o el daemon es anterior. */
+  backup?: { last_at_ms?: number; count: number; total_bytes: number; error?: string };
 }
 
 /** Una ruta que «liberar espacio» borra o borraría. */
@@ -1954,4 +1971,34 @@ export interface UtilityModelTest {
   text: string;
   elapsed_ms: number;
   warning: string | null;
+}
+
+/** Permiso que haría falta para lo que pide la persona. Nunca viene concedido (#1605). */
+export interface BotDraftPermission {
+  capability: string;
+  reason: string;
+}
+
+/** Un bot propuesto a partir de una frase: el daemon ha validado cada id. */
+export interface BotDraft {
+  name: string;
+  mascot: MascotLook;
+  soul: string;
+  instructions: string;
+  engine: string;
+  skills: string[];
+  permissions: BotDraftPermission[];
+}
+
+/** Los pone la app: `lost`, la respuesta no llegó; `rejected`, el daemon no admitió la petición. */
+export type BotDraftFailure = 'no_engine' | 'engine_changed' | 'engine_unavailable' | 'quota' | 'timeout' | 'malformed' | 'cancelled' | 'failed' | 'lost' | 'rejected';
+export type BotDraftOutcome =
+  | { kind: 'ready'; draft: BotDraft; discarded?: number }
+  | { kind: 'failed'; reason: BotDraftFailure; detail?: string };
+export interface BotDraftRequest {
+  phrase: string;
+  /** Motor auxiliar que se le ha enseñado a la persona. */
+  expected_engine?: string;
+  current?: BotDraft;
+  change?: string;
 }

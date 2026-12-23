@@ -18,6 +18,9 @@ use crate::{
 
 const OLLAMA_URL: &str = "http://127.0.0.1:11434";
 const PROBE_TIMEOUT: Duration = Duration::from_millis(750);
+/// Segunda oportunidad, en segundo plano, de la CLI que no contestó en [`PROBE_TIMEOUT`] (#1668).
+const PATIENT_TIMEOUT: Duration = Duration::from_secs(10);
+const TIMED_OUT: &str = "El motor no respondió a tiempo.";
 const MAX_PROBE_OUTPUT: u64 = 16 * 1024;
 static PROBE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 const HOSTED_APIS: [(&str, &str, &str); 3] = [
@@ -208,13 +211,23 @@ pub async fn detect_engines(claude_program: &Path, acp: Option<&AcpConfig>) -> V
     let hermes_program = AcpConfig::hermes().program;
     let opencode_program = AcpConfig::opencode(None).program;
     let (claude, codex, grok, ollama, lm_studio, hermes, opencode, acp) = tokio::join!(
-        probe_cli_with_hint(ENGINE_CLAUDE, "Claude Code", claude_program),
-        probe_cli_with_hint(ENGINE_CODEX, "Codex", Path::new("codex")),
-        probe_cli_with_hint(ENGINE_GROK, "Grok Build", Path::new("grok")),
+        probe_cli_with_hint(ENGINE_CLAUDE, "Claude Code", claude_program, PROBE_TIMEOUT),
+        probe_cli_with_hint(ENGINE_CODEX, "Codex", Path::new("codex"), PROBE_TIMEOUT),
+        probe_cli_with_hint(ENGINE_GROK, "Grok Build", Path::new("grok"), PROBE_TIMEOUT),
         probe_ollama(OLLAMA_URL),
         probe_lm_studio("http://localhost:1234/v1"),
-        probe_cli_with_hint(ENGINE_HERMES, "Hermes (ACP)", &hermes_program),
-        probe_cli_with_hint(ENGINE_OPENCODE, "opencode (ACP)", &opencode_program),
+        probe_cli_with_hint(
+            ENGINE_HERMES,
+            "Hermes (ACP)",
+            &hermes_program,
+            PROBE_TIMEOUT
+        ),
+        probe_cli_with_hint(
+            ENGINE_OPENCODE,
+            "opencode (ACP)",
+            &opencode_program,
+            PROBE_TIMEOUT
+        ),
         async {
             match acp {
                 Some(acp) => Some(probe_acp(acp).await),
@@ -239,6 +252,29 @@ pub async fn detect_engines(claude_program: &Path, acp: Option<&AcpConfig>) -> V
         EngineStatus::Ready,
     ));
     engines
+}
+
+impl EngineInfo {
+    /// Está instalado, pero no contestó dentro del plazo de la detección.
+    pub fn timed_out(&self) -> bool {
+        self.id != ENGINE_CODEX_APP && self.detail.as_deref() == Some(TIMED_OUT)
+    }
+}
+
+/// Vuelve a sondear, con un plazo largo, una CLI que no contestó a tiempo. Devuelve su ficha y, con
+/// Codex, también la de `codex-app`.
+pub async fn probe_slow_engine(slow: &EngineInfo, claude_program: &Path) -> Vec<EngineInfo> {
+    let program = match slow.id.as_str() {
+        ENGINE_CLAUDE => claude_program.to_owned(),
+        ENGINE_CODEX => "codex".into(),
+        ENGINE_GROK => "grok".into(),
+        ENGINE_HERMES => AcpConfig::hermes().program,
+        ENGINE_OPENCODE => AcpConfig::opencode(None).program,
+        _ => return Vec::new(),
+    };
+    let info = probe_cli_with_hint(&slow.id, &slow.display_name, &program, PATIENT_TIMEOUT).await;
+    let app = (info.id == ENGINE_CODEX).then(|| codex_app_info(&info));
+    std::iter::once(info).chain(app).collect()
 }
 
 /// `codex-app` usa la misma CLI que `codex`: hereda su estado, versión y login.
@@ -425,9 +461,14 @@ async fn probe_pipe(pipe: impl tokio::io::AsyncRead + Unpin) -> io::Result<Vec<u
     }
     Ok(bytes)
 }
-/// [`probe_cli`] más el comando sugerido para instalarla o actualizarla (#230).
-async fn probe_cli_with_hint(id: &str, name: &str, program: &Path) -> EngineInfo {
-    let mut info = probe_cli(id, name, program).await;
+/// [`probe_cli_in`] más el comando sugerido para instalarla o actualizarla (#230).
+async fn probe_cli_with_hint(
+    id: &str,
+    name: &str,
+    program: &Path,
+    probe_timeout: Duration,
+) -> EngineInfo {
+    let mut info = probe_cli_in(&Search::for_user(), id, name, program, probe_timeout).await;
     let installed = info.status != EngineStatus::NotInstalled;
     let (hint, manual) = crate::install::install_hint(id, program, installed).await;
     info.install = hint;
@@ -454,16 +495,12 @@ async fn probe_cli_with_hint(id: &str, name: &str, program: &Path) -> EngineInfo
     info
 }
 
-async fn probe_cli(id: &str, name: &str, program: &Path) -> EngineInfo {
-    probe_cli_in(&Search::for_user(), id, name, program, PROBE_TIMEOUT).await
-}
-
 fn cli_timed_out(id: &str, name: &str, version: Option<String>) -> EngineInfo {
     let mut info = cli_info(
         id,
         name,
         EngineStatus::Unchecked,
-        "El motor no respondió a tiempo.",
+        TIMED_OUT,
         "Puedes volver a comprobarlo.",
     );
     // Un plazo agotado no equivale a una CLI verificada sin sonda de sesión.

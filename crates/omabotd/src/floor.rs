@@ -2782,10 +2782,17 @@ fn check_cmd(
                     "omabot service con una orden que no se puede leer (podría parar omabotd)"
                         .into(),
                 ),
-                Some(w) if matches!(w.text.as_str(), "install" | "enable" | "uninstall") => deny(
-                    "cambiaría el servicio de omabotd, el daemon que te ejecuta: solo lo hace \
+                Some(w)
+                    if matches!(
+                        w.text.as_str(),
+                        "install" | "renovar" | "enable" | "uninstall"
+                    ) =>
+                {
+                    deny(
+                        "cambiaría el servicio de omabotd, el daemon que te ejecuta: solo lo hace \
                      la persona",
-                ),
+                    )
+                }
                 _ => Floor::Pass,
             }
         }
@@ -3403,6 +3410,7 @@ mod tests {
             ("omabot service uninstall --parar", Deny),
             ("/home/ana/.cargo/bin/omabot service enable --ahora", Deny),
             ("omabot service install --forzar", Deny),
+            ("omabot service renovar", Deny),
             ("XDG_CONFIG_HOME=/tmp/c omabot service install", Deny),
             ("env FOO=1 omabot service uninstall --parar", Deny),
             ("bash -c 'omabot service enable --ahora'", Deny),

@@ -72,6 +72,8 @@ fn dispatch_context(task: &Task, prompt: String) -> String {
     }
     format!("{prompt}\n\n---\n{context}\n---")
 }
+/// Comienzo del recordatorio de un turno que acaba sin cerrar su intento.
+pub(super) const REMINDER_PREFIX: &str = "Has terminado el turno sin cerrar tu intento";
 /// Herramienta con la que se informa (para comprobar que el trabajador puede usarla).
 pub(crate) const REPORT_TOOL: &str = "task_report";
 
@@ -90,6 +92,8 @@ pub(crate) enum WorkerTurnEnd {
 
 /// Estado del despacho en memoria.
 pub(super) type ReviewHead = (String, String, Option<String>);
+/// Bot, complemento, repositorio y número de un PR leído.
+pub(super) type ReviewRead = (BotId, String, String, u64);
 
 pub(crate) struct DispatchSettings {
     max_attempts: AtomicU32,
@@ -102,10 +106,14 @@ pub(crate) struct DispatchSettings {
     assigning: Mutex<()>,
     /// Intentos abiertos cuyo bot no tiene ningún turno ahora mismo.
     idle: Mutex<HashMap<Uuid, IdleDispatch>>,
+    /// Tareas paradas y desde cuándo, según el último vistazo ([`Hub::stopped_tick`]).
+    pub(super) stopped: Mutex<Vec<(TaskId, i64)>>,
     /// Origen fijado al encargar la revisión. Sin él se omite el historial.
     pub(super) review_origins: Mutex<HashMap<Uuid, ReviewOrigin>>,
     /// Cabecera, rama de destino y merge-base mostrados en el último `pr_diff` de cada encargo.
     pub(super) review_heads: Mutex<HashMap<Uuid, ReviewHead>>,
+    /// Cabecera y rama de destino del último `pr_diff` de cada bot y PR, con encargo o sin él.
+    pub(super) review_reads: Mutex<HashMap<ReviewRead, ReviewHead>>,
     /// Se avisa cada vez que un bot pregunta al Coordinador (`bot_await_turn` vuelve antes).
     pub(crate) asks: Notify,
     /// Despierta las esperas que pueden haber cambiado de plazo tras un escalado.
@@ -130,8 +138,10 @@ impl DispatchSettings {
             reminders: Mutex::new(HashMap::new()),
             assigning: Mutex::new(()),
             idle: Mutex::new(HashMap::new()),
+            stopped: Mutex::new(Vec::new()),
             review_origins: Mutex::new(HashMap::new()),
             review_heads: Mutex::new(HashMap::new()),
+            review_reads: Mutex::new(HashMap::new()),
             asks: Notify::new(),
             deadline_changed: Notify::new(),
         }
@@ -207,6 +217,7 @@ impl Hub {
                 if let Err(e) = hub.idle_dispatch_tick(now_ms()) {
                     tracing::warn!("no se pudieron revisar intentos sin turno: {e}");
                 }
+                hub.stopped_tick(now_ms());
             }
         })
     }
@@ -264,7 +275,9 @@ impl Hub {
             );
             let wake = self.config.notice_turns != NoticeTurns::None
                 && (to.is_front || to.capabilities.iter().any(|c| c == CAP_COORDINATION));
-            if let Err(e) = self.post_notice(&to, text, wake) {
+            let scope = self.notice_scope(to.id, dispatch.task_id);
+            let origin = omabot_proto::TurnOrigin::System;
+            if let Err(e) = self.post_task_notice_after(&to, text, wake, origin, None, scope) {
                 tracing::warn!(dispatch = %dispatch.id, bot = %to.id,
                     "no se pudo avisar del intento sin turno: {e}");
                 continue;
@@ -563,7 +576,7 @@ impl Hub {
         let mut opened = None;
         let turn = self.send_from_bot_then(from, target.id, prompt, |turn, message| {
             let d = Dispatch {
-                id: Uuid::now_v7(),
+                id: omabot_store::new_id(),
                 task_id: task.id,
                 bot_id: target.id,
                 dispatched_by: Some(from.id),
@@ -583,7 +596,12 @@ impl Hub {
             // Otro intento abierto a la vez (índice único por bot): conflicto.
             let why = format!("La tarea se ha encargado a {}.", target.name);
             let opening = self
-                .dbx(|s| s.insert_dispatch_with_message(&d, message, &task, resume, &why))
+                .dbx(|s| {
+                    if resume && task.state == TaskState::Stopped {
+                        Self::require_free_bot(s, &task, false)?;
+                    }
+                    s.insert_dispatch_with_message(&d, message, &task, resume, &why)
+                })
                 .map_err(|(_, e)| {
                     (
                         ErrorCode::Conflict,
@@ -911,15 +929,16 @@ impl Hub {
             && self.config.notice_turns != NoticeTurns::None
             && !(suppress_if_awaited && in_turn.is_some_and(|t| self.dispatch.is_awaited(t)))
             && (to.is_front || to.capabilities.iter().any(|c| c == CAP_COORDINATION));
-        if let Err(e) =
-            self.post_notice_after(&to, text, wake, omabot_proto::TurnOrigin::System, in_turn)
-        {
+        // Habla del trabajo de otro: no se atiende en una tarea propia de quien lo recibe.
+        let scope = self.notice_scope(to.id, d.task_id);
+        let origin = omabot_proto::TurnOrigin::System;
+        if let Err(e) = self.post_task_notice_after(&to, text, wake, origin, in_turn, scope) {
             tracing::warn!(bot = %to.id, "no se pudo avisar del intento: {e}");
         }
     }
 
     /// Quien encargó el intento (si sigue y no es el propio trabajador) o el bot principal.
-    fn dispatcher_of(&self, d: &Dispatch) -> Option<Bot> {
+    pub(super) fn dispatcher_of(&self, d: &Dispatch) -> Option<Bot> {
         let by = d
             .dispatched_by
             .and_then(|b| self.db(|s| s.get_bot(b)).ok().flatten());
@@ -1111,7 +1130,7 @@ impl Hub {
             .unwrap_or_default();
         let mut text = if d.schema_errors.is_empty() {
             format!(
-                "Has terminado el turno sin cerrar tu intento {} de la tarea «{title}» ({}). \
+                "{REMINDER_PREFIX} {} de la tarea «{title}» ({}). \
                  Llama ahora a task_report con status done (terminado), blocked (te falta una \
                  decisión) o failed (no puedes terminarlo) y un resumen. Si tampoco informas en \
                  este turno, el intento quedará «sin informe» y se avisará al Coordinador.",

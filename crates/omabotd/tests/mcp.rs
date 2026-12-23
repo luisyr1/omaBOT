@@ -520,6 +520,21 @@ async fn tools_socket_rejects_the_orders_of_the_person() {
         rules: vec![PermissionRule::parse(PermissionEffect::Allow, "Bash(*)").unwrap()],
     };
     let mut t = Client::connect_tools(&d.cfg).await;
+    for req in [
+        json!({"type":"manager_list"}),
+        json!({"type":"manager_select","site":"portal.example"}),
+        json!({"type":"manager_link","choice":"x","alias":"Casa"}),
+        json!({"type":"manager_unlink","id":"x"}),
+        json!({"type":"manager_cancel"}),
+    ] {
+        assert!(matches!(
+            t.request_raw(req).await,
+            Reply::Error {
+                code: ErrorCode::BadRequest,
+                ..
+            }
+        ));
+    }
     let initial_team = Request::CreateInitialTeam {
         request_id: uuid::Uuid::now_v7(),
         members: vec![omabot_proto::InitialTeamMember {

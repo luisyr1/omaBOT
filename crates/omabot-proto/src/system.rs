@@ -128,6 +128,24 @@ pub struct DiskStatus {
     /// No se pudo medir (sin `df`, ruta inaccesible…).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Copia diaria de la base. Falta si está apagada o si el daemon es anterior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<BackupStatus>,
+}
+
+/// Cómo va la copia diaria de la base (#1650).
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupStatus {
+    /// Cuándo se hizo la última copia comprobada.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_at_ms: Option<i64>,
+    /// Copias diarias y semanales guardadas, y lo que ocupan.
+    pub count: u32,
+    pub total_bytes: u64,
+    /// Por qué falló el último intento.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Qué borra «liberar espacio».

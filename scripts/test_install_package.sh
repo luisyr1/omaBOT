@@ -300,8 +300,22 @@ case "$*" in
       kill -KILL "$PPID"
     fi
     ;;
+  'service renovar --salida '*|'service renovar --simular')
+    # Como la CLI real: conserva el programa y la identidad, y no pisa la que lleva cambios.
+    if grep -q '^Nice=' "$SIM_UNIT"; then
+      printf 'Le faltan estas líneas de la de omaBOT:\n  %s\n' "${SIM_UNIT_LINE:-PrivateTmp=yes}" >&2
+      printf 'mv -n -- %q %q && "$HOME/.local/bin/omabot" service install --bin "$HOME/.local/bin/omabotd" --perfil-nuevo %s && systemctl --user daemon-reload\n' \
+        "$SIM_UNIT" "$SIM_UNIT.mia" "$(sed -n 's/^Environment=OMABOT_INSTALLATION_ID=//p' "$SIM_UNIT")" >&2
+      exit 1
+    fi
+    if [[ ${3:-} == --salida && -n ${SIM_UNIT_LINE:-} ]] && ! grep -Fxq "$SIM_UNIT_LINE" "$SIM_UNIT"; then
+      { grep -E '^(ExecStart|Environment)=' "$SIM_UNIT"; echo "$SIM_UNIT_LINE"; } > "$4"
+    fi
+    ;;
   'service status')
-    if [[ -e "$SIM_UNIT" ]]; then
+    if [[ -e "$SIM_UNIT" ]] && grep -q '^Nice=' "$SIM_UNIT"; then
+      printf 'Unidad:   %s (con cambios tuyos)\n' "$SIM_UNIT"
+    elif [[ -e "$SIM_UNIT" ]]; then
       printf 'Unidad:   %s (la de omaBOT)\n' "$SIM_UNIT"
     else
       echo 'Unidad:   no instalada (omabot service install)'
@@ -327,6 +341,12 @@ if [[ "$failure" == corte-previo && ${!#} == "$HOME/.local/bin/omabotd" ||
       "$failure" == corte-actualizando && ${!#} == "$HOME/.local/bin/omabot" ]]; then
   kill -KILL "$PPID"
   exit 1
+fi
+if [[ "$failure" == corte-unidad && ${!#} == "$SIM_UNIT" && "$*" == *.nueva* ]]; then
+  # Justo al publicar la unidad, antes de que el instalador pueda anotar nada más.
+  "$SIM_REAL_MV" "$@"
+  kill -TERM "$PPID"
+  exit 0
 fi
 exec "$SIM_REAL_MV" "$@"
 EOF
@@ -691,7 +711,7 @@ EOF
 chmod +x "$tmp/tools/sleep"
 # Dos partes independientes, cada una con su paquete y su perfil. Sin argumento van seguidas.
 part=${1:-todo}
-case "$part" in todo|instalacion|recuperacion) ;; *) exit 2 ;; esac
+case "$part" in todo|instalacion|recuperacion|directorio) ;; *) exit 2 ;; esac
 data="$XDG_DATA_HOME/omabot"
 launcher="$XDG_DATA_HOME/applications/omabot.desktop"
 sha=0123456789abcdef0123456789abcdef01234567
@@ -729,6 +749,33 @@ resume_published() {
   [[ $(stat -c '%d:%i' "$HOME/.local/bin/omabotd") == "$published" && -e "$SIM_ENABLED" ]]
   [[ -e "$XDG_DATA_HOME/applications/omabot.desktop" ]]
 }
+
+# Parte «directorio» (#1631): programas copiados y servicio añadido a mano. No se puede actualizar,
+# y retirar solo el servicio permite pasar a la instalación completa sin perder datos ni identidad.
+if [[ $part == directorio ]]; then
+  phase directorio
+  "${installer[@]}" "${installer[0]%/*}" > "$tmp/directorio.log" 2>&1
+  grep -Fq 'no se podrá actualizar después' "$tmp/directorio.log"
+  mkdir -p -- "${SIM_UNIT%/*}" "$data"
+  chmod 700 "$data"
+  printf 'ExecStart=%s\n' "$HOME/.local/bin/omabotd" > "$SIM_UNIT"
+  identity=0123456789abcdef0123456789abcdef
+  printf '%s\n' "$identity" > "$data/.sim-installation"
+  python3 -c 'import sqlite3,sys; sqlite3.connect(sys.argv[1]).execute("PRAGMA user_version=51")' "$data/omabot.sqlite"
+  echo 'nota de prueba' > "$data/nota.txt"
+  sha256sum "$data"/{omabot.sqlite,nota.txt,.sim-installation} > "$tmp/directorio.datos"
+  sha256sum "$HOME"/.local/bin/omabot* "$SIM_UNIT" > "$tmp/directorio.programas"
+  if "${installer[@]}" --yes > "$tmp/directorio.log" 2>&1; then exit 1; fi
+  grep -Fq 'su configuración de arranque no coincide con la original' "$tmp/directorio.log"
+  sha256sum --quiet -c "$tmp/directorio.programas"
+  "$HOME/.local/bin/omabot" uninstall
+  "${installer[@]}" --yes
+  [[ -s "$SIM_STATE" && -e "$SIM_ENABLED" ]]
+  grep -Fxq "Environment=OMABOT_INSTALLATION_ID=$identity" "$SIM_UNIT"
+  sha256sum --quiet -c "$tmp/directorio.datos"
+  echo "OK una copia sin identidad pasa a la instalación completa y conserva sus datos"
+  exit 0
+fi
 
 # Parte «instalacion»: versiones, instalación, actualización, retirada y copia previa.
 if [[ $part != recuperacion ]]; then
@@ -897,6 +944,41 @@ for foreign in "${foreign_dropins[@]}"; do
   check_rejected_dropin "$foreign" "$tmp/ajuste-ajeno.log"
   [[ $(installed_state) == "$state_before" ]]
 done
+# El que solo añade carpetas, que es la salida para un proyecto fuera de la personal, sí se admite.
+# Con una línea más, un enlace o una lista vacía, no.
+folders_dropin="$SIM_UNIT.d/override.conf"
+mkdir -p -- "${folders_dropin%/*}"
+printf '%s\n' "$folders_dropin" > "$SIM_DROPINS"
+for bad in 'Environment=LD_PRELOAD=/x' 'ReadWritePaths=' 'ReadWritePaths=%h/x' 'ExecStart=/x' \
+  'ReadWritePaths=/' 'ReadWritePaths=-/usr' 'ReadWritePaths="/etc/x"' 'ReadWritePaths=/mnt/../etc' \
+  'ReadWritePaths=//etc' 'ReadWritePaths=/mnt/x /etc'; do
+  printf '[Service]\nReadWritePaths=/mnt/datos\n%s\n' "$bad" > "$folders_dropin"
+  if "${other[@]}" --yes > "$tmp/ajuste-carpetas.log" 2>&1; then exit 1; fi
+  check_rejected_dropin "$folders_dropin" "$tmp/ajuste-carpetas.log"
+  [[ $(installed_state) == "$state_before" ]]
+done
+printf '# mío\n\n[Service]\nReadWritePaths=-/mnt/datos\nReadWritePaths="-/mnt/mis datos"\n' > "$folders_dropin"
+reject_install "${other[@]}" > "$tmp/ajuste-carpetas.log" 2>&1 || { cat "$tmp/ajuste-carpetas.log"; exit 1; }
+[[ $(installed_state) == "$state_before" ]]
+mv -- "$folders_dropin" "$tmp/carpetas.conf"
+ln -s -- "$tmp/carpetas.conf" "$folders_dropin"
+if "${other[@]}" --yes > "$tmp/ajuste-carpetas.log" 2>&1; then exit 1; fi
+check_rejected_dropin "$folders_dropin" "$tmp/ajuste-carpetas.log"
+rm -- "$folders_dropin"
+phase unidad-editada
+# Con cambios de la persona no se actualiza ni se toca, y se dice qué le falta.
+echo 'Nice=5' >> "$SIM_UNIT"
+edited=$(sha256sum "$SIM_UNIT")
+printf '%s\n' "$general_dropin" > "$SIM_DROPINS"
+if SIM_UNIT_LINE=NoNewPrivileges=yes "${other[@]}" --yes > "$tmp/unidad-editada.log" 2>&1; then exit 1; fi
+grep -Fxq '  NoNewPrivileges=yes' "$tmp/unidad-editada.log"
+grep -q 'no coincide con la original' "$tmp/unidad-editada.log"
+[[ $(sha256sum "$SIM_UNIT") == "$edited" && $(cat "$SIM_STATE") == "$pid" ]]
+# Tras la orden sugerida, el instalador ya ofrece actualizar.
+bash -c "$(grep '^mv -n -- ' "$tmp/unidad-editada.log")"
+rm -- "$SIM_UNIT.mia"
+reject_install "${other[@]}" > "$tmp/unidad-repuesta.log" 2>&1 || { cat "$tmp/unidad-repuesta.log"; exit 1; }
+[[ $(installed_state) == "$state_before" ]]
 phase bloqueo-anulado
 # El bloqueo figura en DropInPaths, pero un ajuste general lo anula: no se para ni se cambia nada.
 resetting_dropin=/usr/lib/systemd/user/service.d/zz-sin-condiciones.conf
@@ -1248,6 +1330,23 @@ for name in omabot omabotd omabot-desktop; do
 done
 rm -- "$SIM_FAILURE"
 
+phase reversion-unidad
+# Lo mismo con una unidad renovada, y también si se interrumpe al publicarla: vuelve el mismo
+# fichero de antes, y no quedan copias.
+unit_inode=$(stat -c '%d:%i' "$SIM_UNIT")
+for failure in antes-de-migrar corte-unidad; do
+  pid=$(cat "$SIM_STATE")
+  printf '%s\n' "$failure" > "$SIM_FAILURE"
+  if SIM_UNIT_LINE=PrivateTmp=yes "${b[@]}" --yes > "$tmp/$failure.log" 2>&1; then exit 1; fi
+  grep -q 'La versión anterior de omaBOT vuelve a estar en marcha' "$tmp/$failure.log" || { cat "$tmp/$failure.log"; exit 1; }
+  [[ $(stat -c '%d:%i' "$SIM_UNIT") == "$unit_inode" && $(sha256sum "$SIM_UNIT") == "$unit_before" ]]
+  [[ $(cat "$SIM_STATE") != "$pid" && ! -e "$start_block" && -e "$SIM_ENABLED" ]]
+  leftovers=("${SIM_UNIT%/*}"/.omabotd.service.*)
+  [[ ! -e "${leftovers[0]}" ]]
+done
+grep -q 'Se ha renovado la configuración de arranque' "$tmp/antes-de-migrar.log"
+rm -- "$SIM_FAILURE"
+
 phase corte-actualizando
 # Corte entre dos reemplazos. Se conserva el registro y no se arranca una mezcla.
 printf 'corte-actualizando\n' > "$SIM_FAILURE"
@@ -1277,7 +1376,7 @@ phase espera-bots
 # Si terminan los bots, la espera continúa hasta completar B.
 systemctl --user disable omabotd.service
 printf 'listening\n' > "$SIM_BUSY"
-"${b[@]}" --yes > "$tmp/actualizada.log" 2>&1 &
+SIM_UNIT_LINE=PrivateTmp=yes "${b[@]}" --yes > "$tmp/actualizada.log" 2>&1 &
 install_pid=$!
 for ((i = 0; i < 100; i++)); do
   if grep -q 'Hay bots trabajando' "$tmp/actualizada.log"; then break; fi
@@ -1288,7 +1387,11 @@ grep -q 'Hay bots trabajando' "$tmp/actualizada.log"
 rm -- "$SIM_BUSY"
 wait "$install_pid" || { cat "$tmp/actualizada.log"; exit 1; }
 grep -q '1.0.0 a 1.1.0' "$tmp/actualizada.log"
-[[ $(sha256sum "$SIM_UNIT") == "$unit_before" && ! -e "$SIM_ENABLED" && ! -e "$start_block" ]]
+# La unidad intacta se renueva con la misma identidad, sin activar un arranque que no lo estaba.
+[[ $(sha256sum "$SIM_UNIT") != "$unit_before" && ! -e "$SIM_ENABLED" && ! -e "$start_block" ]]
+grep -Fxq 'PrivateTmp=yes' "$SIM_UNIT"
+[[ $(grep -E '^(ExecStart|Environment)=' "$SIM_UNIT" | sha256sum) == "${unit_before%% *}  -" ]]
+[[ ! -e "${leftovers[0]}" ]]
 [[ $(sha256sum "$data/omabot.sqlite") == "$db_before" ]]
 
 phase sin-servicio
@@ -1313,6 +1416,12 @@ grep -Fq "Registro y programas anteriores: ${operation[0]%/}" "$tmp/tras-migrar.
 [[ -f "${operation[0]}old-omabot" && -f "${operation[0]}old-omabotd" ]]
 [[ ! -e "$SIM_STATE" && $("$HOME/.local/bin/omabot" --version) == 'omabot 1.2.0 (revisión desconocida)' ]]
 migration_backup=$(sed -n 's/^Copia verificada antes de migrar: //p' "$tmp/tras-migrar.log")
+grep -Fxq "Copia previa verificada (esquema 51): $migration_backup" "$tmp/tras-migrar.log"
+grep -Fxq '  systemctl --user stop omabotd.service' "$tmp/tras-migrar.log"
+printf -v restore_cmd '  python3 %q recuperar --datos %q --socket %q --copia %q' \
+  "${c[0]%/*}/scripts/base-datos.py" "$data" "$XDG_RUNTIME_DIR/omabot/omabotd.sock" "$migration_backup"
+grep -Fxq "$restore_cmd" "$tmp/tras-migrar.log"
+grep -Fq 'programas compatibles con el esquema 51' "$tmp/tras-migrar.log"
 python3 - "$data/omabot.sqlite" "$migration_backup/omabot.sqlite" <<'PY'
 import sqlite3
 import sys
@@ -1365,11 +1474,11 @@ for migration in migrations[:-1]:
     db.executescript(migration.read_text(encoding="utf-8"))
     db.execute(f"PRAGMA user_version={int(migration.name.split('_', 1)[0])}")
 db.execute(
-    "INSERT INTO channels (id, name, created_at_ms) VALUES ('canal-real', 'Prueba', 1)"
+    "INSERT INTO channels (id, name, created_at_ms) VALUES ('00000000-0000-4000-8000-000000000001', 'Prueba', 1)"
 )
 db.execute(
     "INSERT INTO messages (id, channel_id, author_kind, text, created_at_ms) "
-    "VALUES ('mensaje-real', 'canal-real', 'human', 'conservar', 1)"
+    "VALUES ('00000000-0000-4000-8000-000000000002', '00000000-0000-4000-8000-000000000001', 'human', 'conservar', 1)"
 )
 db.commit()
 db.close()
@@ -1386,12 +1495,15 @@ read -r guard_state guard_identity <&"${REAL_GUARD[0]}"
 IFS= read -r -d '' migration_backup <&"${REAL_GUARD[0]}"
 IFS= read -r -d '' backup_schema <&"${REAL_GUARD[0]}"
 [[ -n "$migration_backup" && "$backup_schema" == "$previous_schema" ]]
+[[ "$migration_backup" == "$real_data".copia-reinstalacion-* && -f "$migration_backup/manifiesto.json" ]]
+grep -Fxq "Copia verificada antes de migrar: $migration_backup" "$tmp/fallo-real-tras-migrar.log"
 printf 'arrancar %s\n' "$real_identity" >&"${REAL_GUARD[1]}"
 wait "$REAL_GUARD_PID"
 (
   cd -- "$tmp"
   OMABOT_DATA_DIR="$real_data" OMABOT_SOCKET="$real_socket" \
-    OMABOT_ENGINE=fake OMABOT_INSTALLATION_ID="$real_identity" \
+    OMABOT_ENGINE=fake OMABOT_LOG_SINK=stderr OMABOT_SECRETS=memory RUST_LOG=info \
+    OMABOT_INSTALLATION_ID="$real_identity" \
     XDG_CONFIG_HOME="$tmp/real-config" XDG_RUNTIME_DIR="$tmp/real-run" \
     XDG_STATE_HOME="$tmp/real-state" "$real_daemon"
 ) >"$tmp/daemon-real.log" 2>&1 &
@@ -1420,13 +1532,17 @@ import sys
 for path, schema in zip(sys.argv[1:3], map(int, sys.argv[3:]), strict=True):
     with sqlite3.connect(path) as db:
         assert db.execute("PRAGMA user_version").fetchone() == (schema,)
-        assert db.execute("SELECT text FROM messages WHERE id='mensaje-real'").fetchone() == ("conservar",)
+        assert db.execute("SELECT text FROM messages WHERE id='00000000-0000-4000-8000-000000000002'").fetchone() == ("conservar",)
 PY
 rm -f -- "$real_socket" "$real_socket.mcp"
 python3 - "$repo/scripts/base-datos.py" "$real_data" "$real_socket" \
-  "$migration_backup" "$tmp/recuperacion-real.log" <<'PY'
+  "$migration_backup" "$tmp/recuperacion-real.log" "$real_daemon" <<'PY'
+import errno
 import os
 import pty
+import select
+import signal
+import subprocess
 import sys
 
 pid, terminal = pty.fork()
@@ -1436,18 +1552,48 @@ if pid == 0:
         [sys.executable, "-B", sys.argv[1], "recuperar", "--datos", sys.argv[2],
          "--socket", sys.argv[3], "--copia", sys.argv[4]],
     )
-os.write(terminal, "sí\n".encode())
-with open(sys.argv[5], "wb") as output:
-    while True:
-        try:
-            chunk = os.read(terminal, 4096)
-        except OSError:
-            break
-        if not chunk:
-            break
-        output.write(chunk)
-_, status = os.waitpid(pid, 0)
-if status != 0:
+try:
+    with open(sys.argv[5], "wb") as output:
+        plan = bytearray()
+        confirmed = False
+        while True:
+            if not select.select([terminal], [], [], 20)[0]:
+                raise TimeoutError("La recuperación dejó de responder")
+            try:
+                chunk = os.read(terminal, 4096)
+            except OSError as error:
+                if error.errno == errno.EIO:
+                    break
+                raise
+            if not chunk:
+                break
+            output.write(chunk)
+            if confirmed:
+                continue
+            plan.extend(chunk)
+            if "Escribe sí para continuar: ".encode() not in plan:
+                continue
+            # Mientras se lee el plan, ni un segundo socket permite abrir la misma base.
+            root = os.path.dirname(sys.argv[2])
+            env = dict(os.environ, OMABOT_ENGINE="fake", OMABOT_SECRETS="memory",
+                       OMABOT_LOG_SINK="stderr", OMABOT_DATA_DIR=sys.argv[2],
+                       OMABOT_SOCKET=root + "/rival.sock", XDG_CONFIG_HOME=root + "/rival-config",
+                       XDG_RUNTIME_DIR=root + "/rival-run", XDG_STATE_HOME=root + "/rival-state")
+            env.pop("OMABOT_INSTALLATION_ID", None)
+            rival = subprocess.run([sys.argv[6]], cwd=root, env=env, input=b"",
+                                   capture_output=True, timeout=10)
+            assert rival.returncode == 1, rival.stderr
+            assert "otro proceso está usando el perfil".encode() in rival.stderr, rival.stderr
+            assert not os.path.exists(env["OMABOT_SOCKET"])
+            os.write(terminal, "sí\n".encode())
+            confirmed = True
+except BaseException:
+    os.kill(pid, signal.SIGKILL)
+    raise
+finally:
+    os.close(terminal)
+    _, status = os.waitpid(pid, 0)
+if status != 0 or not confirmed:
     raise SystemExit(open(sys.argv[5], encoding="utf-8").read())
 PY
 grep -Fq "Se pondrá: versión $previous_schema" "$tmp/recuperacion-real.log"
@@ -1458,5 +1604,5 @@ import sys
 
 with sqlite3.connect(sys.argv[1]) as db:
     assert db.execute("PRAGMA user_version").fetchone() == (int(sys.argv[2]),)
-    assert db.execute("SELECT text FROM messages WHERE id='mensaje-real'").fetchone() == ("conservar",)
+    assert db.execute("SELECT text FROM messages WHERE id='00000000-0000-4000-8000-000000000002'").fetchone() == ("conservar",)
 PY

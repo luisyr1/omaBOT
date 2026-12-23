@@ -127,6 +127,11 @@ fn clean_idle_target(root: &Path, id: TaskId, wt: &Path, proc_root: &Path) -> Re
     Ok(is_idle && unlocked)
 }
 
+/// La tarea de una carpeta de trabajo: su nombre es el id.
+fn task_of(path: &Path) -> Option<TaskId> {
+    path.file_name()?.to_str()?.parse().ok()
+}
+
 /// Qué hacer con un worktree según la política (ver la documentación del módulo).
 ///
 /// - Tarea activa (ni cerrada ni fallida) o no es un worktree de git: se conserva.
@@ -243,6 +248,10 @@ impl Hub {
             ));
         }
         let repo = PathBuf::from(expand_home(repo_path)?);
+        // Crear el worktree escribe en el `.git` del repositorio.
+        if let Some(why) = crate::service_view::read_only_problem(&repo) {
+            return Err(bad(why));
+        }
         // La configuración sale de la copia principal, no de la rama del bot.
         let (top, cfg) = tokio::task::spawn_blocking(move || {
             let top = worktrees::toplevel(&repo)?;
@@ -307,7 +316,7 @@ impl Hub {
                     task.title,
                 );
                 self.record_error(task.assigned_bot_id, None, Some(id), &message);
-                self.notify_front_unless(asker, &message);
+                self.notify_front_unless(asker, id, &message);
                 return Err(bad(message));
             }
         }
@@ -338,10 +347,17 @@ impl Hub {
     }
 
     /// Avisa al bot principal salvo que sea `asker` (que ya lo ve en su resultado).
-    fn notify_front_unless(self: &Arc<Self>, asker: Option<&Bot>, text: &str) {
+    fn notify_front_unless(self: &Arc<Self>, asker: Option<&Bot>, task: TaskId, text: &str) {
         let front = self.db(|s| s.front_bot()).ok().flatten();
         if let Some(front) = front.filter(|f| asker.is_none_or(|a| a.id != f.id))
-            && let Err(e) = self.notify_bot(&front, text.to_owned())
+            && let Err(e) = self.post_task_notice(
+                &front,
+                text.to_owned(),
+                false,
+                omabot_proto::TurnOrigin::System,
+                None,
+                self.notice_scope(front.id, task),
+            )
         {
             tracing::warn!(bot = %front.id, "no se pudo avisar al Coordinador: {e}");
         }
@@ -610,40 +626,47 @@ impl Hub {
         &self,
         policy: Policy,
     ) -> Result<Vec<(WorktreeInfo, Option<Task>)>, Failure> {
-        let tasks: HashMap<TaskId, Task> = self
-            .list_tasks(None, None)?
-            .into_iter()
-            .map(|t| (t.id, t))
-            .collect();
         let root = self.worktrees_root();
+        let failed = |e: tokio::task::JoinError| (omabot_proto::ErrorCode::Internal, e.to_string());
         let dirs = tokio::task::spawn_blocking(move || {
-            let mut out = Vec::new();
             let Ok(entries) = std::fs::read_dir(&root) else {
-                return out;
+                return Vec::new();
             };
-            for e in entries.flatten() {
-                if e.file_name() != crate::checkpoints::DIR
-                    && e.file_type().is_ok_and(|t| t.is_dir())
-                {
-                    let path = e.path();
-                    let insp = worktrees::inspect(&path);
-                    out.push((path, insp));
-                }
-            }
-            out
+            entries
+                .flatten()
+                .filter(|e| {
+                    e.file_name() != crate::checkpoints::DIR
+                        && e.file_type().is_ok_and(|t| t.is_dir())
+                })
+                .map(|e| e.path())
+                .collect()
         })
         .await
-        .map_err(|e| (omabot_proto::ErrorCode::Internal, e.to_string()))?;
+        .map_err(failed)?;
+        // Las tareas, antes de inspeccionar: si una se cierra mientras tanto, se decide con el
+        // estado anterior y su carpeta espera a la vuelta siguiente.
+        let mut tasks: HashMap<TaskId, Task> = HashMap::new();
+        for id in dirs.iter().filter_map(|path| task_of(path)) {
+            if let Some(mut task) = self.dbx(|s| s.get_task(id))? {
+                self.check_queue.annotate(&mut task);
+                tasks.insert(id, task);
+            }
+        }
+        let dirs = tokio::task::spawn_blocking(move || {
+            dirs.into_iter()
+                .map(|path| {
+                    let insp = worktrees::inspect(&path);
+                    (path, insp)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(failed)?;
         let now = now_ms();
         let mut out: Vec<_> = dirs
             .into_iter()
             .map(|(path, insp)| {
-                let task = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .and_then(|n| n.parse::<TaskId>().ok())
-                    .and_then(|id| tasks.get(&id))
-                    .cloned();
+                let task = task_of(&path).and_then(|id| tasks.get(&id)).cloned();
                 let (prune, prune_reason, last) = decide(task.as_ref(), &insp, policy, now);
                 let info = WorktreeInfo {
                     path: path.to_string_lossy().into_owned(),

@@ -16,17 +16,23 @@
   import BotMention from './BotMention.svelte';
   import ChannelPages from './ChannelPages.svelte';
   import ChannelCluster from './ChannelCluster.svelte';
+  import ChatActivity from './ChatActivity.svelte';
+  import ChatDispatch from './ChatDispatch.svelte';
+  import { ChatFollow, EASE_OUT, canMove } from './chat-follow';
+  import ChatSettled from './ChatSettled.svelte';
   import Mascot from './Mascot.svelte';
   import QuestionCard from './QuestionCard.svelte';
   import BriefCard from './BriefCard.svelte';
   import { lookFor, nameOf } from './look';
-  import { accentOutline } from './pet';
   import { filePathLinks } from './library-view';
   import { linkParts, renderMarkdown } from './markdown';
-  import { activeDispatchId, channelWaiting, chatDispatches, chatRows, directRecipient, followsChatEnd, isAwaitingBot, mentionParts, orientAction, presentSystemNotice, questionRoute, shouldFollowChatEnd } from './chat-layout';
-  import { replaceSuggestionText, requestSuggestion } from './chat-suggestions';
+  import { activeDispatchId, channelWaiting, chatDispatches, chatRows, countBelow, dayLabel, directRecipient, isAwaitingBot, mentionParts, mentionQuery, orientAction, plainExcerpt, presentSystemNotice, questionRoute, rowRhythm, settledText, type SettledQuestion } from './chat-layout';
+  import { language, t } from './i18n';
+  import { failureParts, openNamedFile } from './chat';
+  import { usageWaitTime } from './usage-wait';
+  import { replaceSuggestionText, requestSuggestion, suggestionsFor } from './chat-suggestions';
+  import { decisionGuard, guardDecisions } from './decision-guard';
   import { STATE_LABELS } from './mascot';
-  import { when } from './tasks';
   import { DOUBLE_ESC_MS, secondEsc } from './stop';
   import { humanSize, store } from './store.svelte';
   import { botLabel } from './templates.svelte';
@@ -36,11 +42,12 @@
     EFFORT_LEVELS,
     isGroupMode,
     type Bot,
+    type Question,
     type QueuedMessage,
     type SendMode,
   } from './types';
   import { cacheExpiry, contextMeter, countdown, fmtTokens } from './usage';
-  import { QUICK_REACTIONS, compactionNotice, excerpt, insertQuote, isConversationSeparator, messageTime, messageTimeFull, segments, snoozeLabel, snoozeOptions } from './chat';
+  import { QUICK_REACTIONS, compactionNotice, insertQuote, isConversationSeparator, messageTime, messageTimeFull, segments, snoozeLabel, snoozeOptions } from './chat';
   import type { PendingSend } from './chat';
   import { retryOffered } from './turn-retry';
   import type { UiMessage } from './store.svelte';
@@ -111,6 +118,7 @@
   }
   const dispatches = $derived(chatDispatches(store.chatDispatches, store.channel?.bot_id, store.front?.id, store.current === 'general'));
   const rows = $derived(chatRows(store.thread, dispatches));
+  const rhythm = $derived(rowRhythm(rows));
   let packTrialCard = $state<HTMLElement>();
   $effect(() => {
     const trial = store.packTrial;
@@ -122,10 +130,6 @@
       }
     });
   });
-  const dispatchStatus = {
-    running: 'En curso', done: 'Terminado', blocked: 'Bloqueado', failed: 'Fallido',
-    missing: 'Sin informe', cancelled: 'Cancelado',
-  };
   /** Mantiene una sola mascota animada por bot aunque haya varios encargos visibles. */
   function dispatchMascot(d: (typeof dispatches)[number], botId: string | undefined) {
     if (!botId || d.state !== 'running') return { state: 'idle' as const, animated: false };
@@ -144,9 +148,6 @@
     if (!senderBot || !recipientBot) return undefined;
     // El tipo de encargo pertenece a la fila del intento, no a mensajes cercanos.
     return { senderBot, recipientBot };
-  }
-  function dispatchName(bot: Bot | undefined, missing: string) {
-    return bot?.name || missing;
   }
   /** Quién responde sin mención, según el modo del canal. */
   const whoAnswers = $derived.by(() => {
@@ -224,9 +225,12 @@
   );
 
   function openMessagePath(message: UiMessage, path: string) {
-    if (!message.bot_id) return;
-    void api.openBotLibraryFile(message.bot_id, { source: 'message_path', message_id: message.id, path })
-      .catch((err) => (store.notice = `No se pudo abrir el fichero: ${err}`));
+    const { id, bot_id: botId } = message;
+    if (!botId) return;
+    void openNamedFile(path, store.thread, {
+      own: () => api.openBotLibraryFile(botId, { source: 'message_path', message_id: id, path }),
+      attachment: api.openAttachment,
+    }).then((why) => { if (why) store.notice = t(why.key, why.params, $language); });
   }
 
   /** Nueva conversación con el bot de esta vista (#378): olvida la sesión de su motor aquí;
@@ -300,7 +304,12 @@
     });
   });
 
-  // Un mensaje preparado desde fuera (p. ej. «Pedírselo a Coordi» en «Te necesita», #760) para el
+  // Al volver de «Páginas» el compositor se monta de nuevo: recupera el alto de lo que lleva escrito.
+  $effect(() => {
+    if (input) untrack(autosize);
+  });
+
+  // Un mensaje preparado desde fuera (p. ej. «Pedírselo a …» en «Te necesita», #760) para el
   // chat ya abierto: llega al compositor solo si está vacío; lo escrito por la persona no se pisa.
   $effect(() => {
     const d = store.draftOf(store.channel?.id);
@@ -587,37 +596,52 @@
   }
   let scroller: HTMLDivElement | undefined = $state();
   let input: HTMLTextAreaElement | undefined = $state();
-  let stick = true;
+  let follow: ChatFollow | undefined;
+  /** Fila hasta la que se había llegado al subir a leer; `null`: abajo, siguiendo el final. */
+  let readUpTo = $state<string | null>(null);
+  const below = $derived(countBelow(rows, readUpTo));
 
-  function onScroll() {
-    if (!scroller) return;
-    stick = followsChatEnd(scroller.scrollTop, scroller.clientHeight, scroller.scrollHeight);
+  /** Sigue el final mientras llega texto; si se ha subido a leer, no mueve lo que se mira. */
+  function followThread(content: HTMLElement) {
+    const view = content.parentElement;
+    const list = content.querySelector<HTMLElement>('.inner');
+    if (!view || !list) return;
+    const mine = new ChatFollow(view, content, list, (following) => {
+      readUpTo = following ? null : untrack(() => rows.at(-1)?.key ?? '');
+    }, () => !!store.focusMessage);
+    follow = mine;
+    if (!store.focusMessage) mine.toEnd(true);
+    return { destroy() { mine.destroy(); if (follow === mine) follow = undefined; readUpTo = null; } };
   }
 
-  // Seguir el final mientras llegan mensajes y deltas (si no se ha subido a leer).
-  $effect(() => {
-    const last = store.thread[store.thread.length - 1];
-    void store.thread.length;
-    void last?.text;
-    void last?.tool;
-    void store.channelQuestions.length;
-    void rows.length;
-    void waiting.visible;
-    const viewport = scroller;
-    if (viewport && shouldFollowChatEnd(stick, !!store.focusMessage)) {
-      void tick().then(() => {
-        if (viewport === scroller && shouldFollowChatEnd(stick, !!store.focusMessage)) {
-          viewport.scrollTo({ top: viewport.scrollHeight });
-        }
-      });
-    }
+  function goToEnd() {
+    follow?.toEnd(true);
+    input?.focus();
+  }
+
+  /** Cuándo se abrió esta conversación: solo entra con movimiento lo que llega después. */
+  let openedAt = Date.now();
+  $effect.pre(() => {
+    void store.current;
+    openedAt = Date.now();
   });
+
+  /** Entrada de una fila recién llegada. `sent`: ya se vio al enviarla y solo se asienta. */
+  function arrive(node: HTMLElement, { at, from = 'bot' }: { at: number; from?: 'bot' | 'me' | 'sent' }) {
+    if (at < openedAt || readUpTo !== null || !canMove()) return;
+    node.animate(
+      from === 'sent' ? [{ opacity: 0.6 }, { opacity: 1 }]
+        : [{ opacity: 0, transform: from === 'me' ? 'translateY(14px)' : 'translateY(8px)' }, { opacity: 1, transform: 'none' }],
+      { duration: from === 'sent' ? 200 : 300, easing: EASE_OUT },
+    );
+  }
 
   $effect(() => {
     void store.current;
-    stick = true;
     orientHint = false;
     input?.focus();
+    // Los mensajes del chat nuevo ya están puestos; lo que falte lo sigue `ChatFollow`.
+    if (!untrack(() => store.focusMessage)) follow?.toEnd(true);
   });
 
   // Saltar a un mensaje (resultado de búsqueda, #129): va después de los efectos de arriba
@@ -628,7 +652,7 @@
     const id = store.focusMessage;
     void store.thread.length;
     if (!id || !store.thread.some((m) => m.id === id)) return;
-    stick = false;
+    follow?.release();
     void tick().then(() =>
       requestAnimationFrame(() => {
         const el = scroller?.querySelector(`[data-msg="${CSS.escape(id)}"]`);
@@ -642,11 +666,7 @@
     );
   });
 
-  const SUGGESTIONS = $derived(
-    isFront
-      ? ['Explícame omaBOT con un ejemplo', 'Investiga una forma sencilla de organizar la semana', 'Redacta un mensaje breve para mi equipo']
-      : ['Preséntate en una frase', '¿Qué sabes hacer?', '¿Cuáles son tus reglas de trabajo?'],
-  );
+  const SUGGESTIONS = $derived(suggestionsFor(isFront, coord?.template));
 
   async function retryConnection() {
     if (connectionBusy) return;
@@ -690,6 +710,56 @@
     const card = document.activeElement?.closest<HTMLElement>('[data-question]');
     if (card?.dataset.question && !ids.includes(card.dataset.question)) input?.focus();
   });
+
+  /** Preguntas resueltas con este chat abierto: su tarjeta se pliega a una línea en su sitio. */
+  let settled = $state<SettledQuestion[]>([]);
+  /** Lo aceptado por omabotd cuyo acuse llega antes de retirar la tarjeta. Nunca lo de un secreto. */
+  const givenAnswers = new Map<string, string>();
+  function answered(q: Question, answer: string) {
+    // Lo normal es que la tarjeta ya se haya plegado al llegar el acuse: se completa su línea.
+    if (settled.some((line) => line.id === q.id)) {
+      settled = settled.map((line) => line.id === q.id ? { ...line, ...settledText(q, answer) } : line);
+    } else if (store.questions.some((other) => other.id === q.id)) givenAnswers.set(q.id, answer);
+  }
+  let shownQuestions: { channel: string | undefined; list: typeof store.channelQuestions } = { channel: undefined, list: [] };
+  $effect.pre(() => {
+    const channel = store.channel?.id;
+    const list = store.channelQuestions;
+    const still = new Set(store.questions.map((q) => q.id));
+    untrack(() => {
+      const before = shownQuestions;
+      shownQuestions = { channel, list };
+      if (before.channel !== channel) {
+        settled = [];
+        givenAnswers.clear();
+        return;
+      }
+      if (!store.connected) return;
+      const gone = before.list.filter((q) => q.state === 'pending' && !still.has(q.id));
+      if (!gone.length) return;
+      decisionGuard.replaced();
+      const after = rows.at(-1)?.key;
+      settled = [...settled, ...gone.map((q) => ({
+        id: q.id, botId: q.bot_id, after, ...settledText(q, givenAnswers.get(q.id)),
+        height: scroller?.querySelector<HTMLElement>(`[data-question="${CSS.escape(q.id)}"]`)?.offsetHeight ?? 0,
+      }))].slice(-20);
+      for (const q of gone) givenAnswers.delete(q.id);
+    });
+  });
+
+  // ── Copiar un mensaje ──
+  let copied = $state<string | null>(null);
+  let copiedTimer: ReturnType<typeof setTimeout> | undefined;
+  async function copyMessage(m: UiMessage) {
+    try {
+      await navigator.clipboard.writeText(m.text);
+      copied = m.id;
+      clearTimeout(copiedTimer);
+      copiedTimer = setTimeout(() => (copied = null), 1800);
+    } catch {
+      store.notice = 'No se pudo copiar el mensaje. Selecciona el texto y pulsa Ctrl+C.';
+    }
+  }
 
   $effect.pre(() => {
     if (store.connected || !pendingSuggestion) return;
@@ -856,7 +926,7 @@
     }
     if (!canSend) return;
     sendingMessage = true;
-    stick = true;
+    follow?.toEnd(true);
     if (await store.send(t, mode, replyTo, effort)) {
       text = '';
       replyTo = undefined;
@@ -898,11 +968,14 @@
   });
   const activeMentionOption = $derived(mentionOptions[Math.min(mentionIndex, mentionOptions.length - 1)]);
 
+  /** A quién nombra el borrador: se enseña antes de enviar. */
+  const addressed = $derived([...new Set(mentionParts(text, mentionNames).filter((p) => p.mention)
+    .map((p) => p.text.slice(1).toLowerCase()))].map((name) => ({ name, bot: mentionedBot(name) })));
+
   function updateMention() {
     if (!input) return;
     const caret = input.selectionStart ?? text.length;
-    const m = /(^|[^\p{L}\p{N}])@([\p{L}\p{N}_-]*)$/u.exec(text.slice(0, caret));
-    const next = m ? { start: caret - m[2].length - 1, query: m[2] } : null;
+    const next = mentionQuery(text.slice(0, caret), members.map((bot) => bot.name));
     if (next?.start !== mention?.start || next?.query !== mention?.query) mentionIndex = 0;
     mention = next;
   }
@@ -954,6 +1027,8 @@
       e.preventDefault();
       // Al volver de la confirmación, Intro puede seguir pulsado.
       if (e.repeat) return;
+      // El segundo Intro de una decisión recién tomada no manda lo que hubiera a medias aquí.
+      if (decisionGuard.justDecidedByKey(e.timeStamp)) return;
       // Ctrl+Enter con el bot ocupado: meterlo en el turno en curso (#357).
       void submit(undefined, chooseMode && (e.ctrlKey || e.metaKey) ? 'steer' : 'queue');
     }
@@ -961,10 +1036,25 @@
 
   function autosize() {
     if (!input) return;
+    const box = input.closest<HTMLElement>('.composer');
+    const before = box?.offsetHeight ?? 0;
     input.style.height = 'auto';
     input.style.height = Math.min(input.scrollHeight, 200) + 'px';
+    const after = box?.offsetHeight ?? 0;
+    // El marco crece desde abajo; el texto no se mueve ni se deforma.
+    if (before && after && before !== after && canMove()) {
+      box?.querySelector('.shell')?.animate([{ transform: `scaleY(${before / after})` }, { transform: 'none' }],
+        { duration: 160, easing: EASE_OUT });
+    }
   }
 </script>
+
+{#snippet originalError(text: string)}
+  <details class="original-error">
+    <summary>{t('failure.original', {}, $language)}</summary>
+    <p>{text}</p>
+  </details>
+{/snippet}
 
 {#snippet msgActions(m: UiMessage)}
   {@const rs = store.reactions[m.id] ?? []}
@@ -983,11 +1073,17 @@
           >{messageTime(m.created_at_ms)}</time
         >
       {/if}
-      <button class="act" title="Responder a este mensaje" onclick={() => replyToMsg(m)}>
-        Responder
+      <button class="act icon" title="Responder a este mensaje" aria-label="Responder" onclick={() => replyToMsg(m)}>
+        {@render icon('M9 7l-5 5 5 5M4 12h10a6 6 0 0 1 6 6', 17)}
       </button>
+      {#if m.text}
+        <button class="act icon" class:copied={copied === m.id} title={copied === m.id ? 'Copiado' : 'Copiar el mensaje'} aria-label="Copiar el mensaje"
+          onclick={() => void copyMessage(m)}>
+          {#if copied === m.id}{@render icon('M5 12.5l4.5 4.5L19 7.5', 17)}{:else}{@render icon('M9 9h11v11H9zM5 15H4V4h11v1', 17)}{/if}
+        </button>
+      {/if}
       <button
-        class="act"
+        class="act icon"
         title="Reaccionar"
         aria-label="Reaccionar"
         aria-expanded={picking === m.id}
@@ -995,7 +1091,7 @@
         onclick={(e) => {
           e.stopPropagation();
           picking = picking === m.id ? null : m.id;
-        }}>☺+</button
+        }}>{@render icon('M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM8.5 14.5a4.5 4.5 0 0 0 7 0M9 9.5v.5M15 9.5v.5', 17)}</button
       >
       {#if m.bot_id && m.completedReply && m.text.trim() && !m.error && !m.streaming}
         <button
@@ -1026,8 +1122,8 @@
 {#snippet tip(name: string, what: string)}
   <span class="tip" aria-hidden="true"><strong>{name}</strong>{what}</span>
 {/snippet}
-{#snippet icon(d: string)}
-  <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path {d} /></svg>
+{#snippet icon(d: string, size = 20)}
+  <svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path {d} /></svg>
 {/snippet}
 
 {#snippet snoozeMenu()}
@@ -1108,12 +1204,14 @@
   {/snippet}
   <header>
     {#if isCoordView}
-      <Mascot {...lookFor(coord)} state={coordState} size={60} pad={4} />
+      <!-- Con el panel abierto o el chat por estrenar ya hay otra viva. Dos a la vez hacen que WebKitGTK repinte todo lo que
+           hay entre ambas en cada fotograma. -->
+      <Mascot {...lookFor(coord)} state={coordState} size={60} pad={4} still={panelOpen || !store.thread.length} />
       {#if !isDm && store.channel}
         {#key store.channel.id}{@render channelMembers()}{/key}
       {/if}
       <div class="title">
-        <h1>{nameOf(coord)}</h1>
+        <h1>{coord ? nameOf(coord) : 'Tu asistente'}</h1>
         <span title={subtitle}>{subtitle}</span>
       </div>
       {#if context || thresholdLoaded}
@@ -1161,6 +1259,8 @@
       </div>
     {/if}
     <div class="header-actions">
+      <!-- Con la conversación a la vista, «Parar» está en la caja y «Cancelar este turno» en su mensaje. -->
+      {#if showingPages}
       {#if isCoordView && coord && isBusy(coord) && activeTurn}
         <!-- Cancela solo el turno en curso, sin tocar la cola de la persona (#86); «Parar» es la cascada. -->
         <button
@@ -1168,16 +1268,17 @@
           type="button"
           disabled={!store.connected}
           aria-disabled={cancellingBot ? 'true' : undefined}
-          aria-label="Cancelar el turno de {nameOf(coord)}"
+          aria-label="Cancelar este turno de {nameOf(coord)}"
           title="Cancela el turno en curso de {nameOf(coord)}; los mensajes que tenga en cola siguen."
           onclick={() => void cancelBotTurn()}
         >
-          {cancellingBot ? 'Cancelando…' : 'Cancelar'}
+          {cancellingBot ? 'Cancelando…' : 'Cancelar este turno'}
         </button>
       {/if}
-      {#if busy && showingPages}
+      {#if busy}
         <!-- Con las páginas abiertas no hay compositor, que es donde está «Parar». -->
-        <button class="btn halt" type="button" onclick={stopBusy}>Parar</button>
+        <button class="btn halt" type="button" title="Para también lo que haya encargado" onclick={stopBusy}>Parar</button>
+      {/if}
       {/if}
       {#if isCoordView && coord}
         {#key store.channel?.id}
@@ -1243,50 +1344,26 @@
     class="thread"
     bind:this={scroller}
     onscroll={() => {
-      onScroll();
+      follow?.scrolled();
       quoteSel = null;
     }}
     onmouseup={() => setTimeout(onSelect, 0)}
     onkeyup={(e) => e.shiftKey && onSelect()}
   >
+    <div class="roll" use:followThread>
     <div class="inner">
-      {#each rows as row (row.key)}
+      {#each rows as row, at (row.key)}
+        {@const beat = rhythm[at]}
+        <div class="row" class:joined={beat.joined} class:followed={beat.followed}
+          class:event={'dispatch' in row || row.message.system}
+          use:arrive={'dispatch' in row ? { at: row.dispatch.started_at_ms }
+            : { at: row.message.created_at_ms, from: row.message.bot_id === null && !row.message.system ? 'sent' : 'bot' }}>
+        {#if beat.newDay}
+          <div class="day"><span>{dayLabel('dispatch' in row ? row.dispatch.started_at_ms : row.message.created_at_ms)}</span></div>
+        {/if}
         {#if 'dispatch' in row}
           {@const d = row.dispatch}
-          {@const from = store.botById(d.dispatched_by)}
-          {@const to = store.botById(d.bot_id)}
-          {@const pet = dispatchMascot(d, to?.id)}
-          {@const task = store.tasks.find((candidate) => candidate.id === d.task_id)}
-          {@const fromName = dispatchName(from, 'Origen desconocido')}
-          {@const toName = dispatchName(to, 'Bot desconocido')}
-          {@const taskName = task?.title ?? 'Tarea sin título'}
-          {@const stateId = `dispatch-state-${d.id}`}
-          <div class="system-msg dispatch-msg">
-            <button
-              class="dispatch-badge"
-              type="button"
-              aria-describedby={stateId}
-              aria-label="{fromName} encarga {d.kind === 'review' ? 'la revisión' : 'la tarea'} a {toName}: {taskName}. Abrir la actividad de la tarea."
-              onclick={() => store.openTasks({ taskId: d.task_id, botId: d.bot_id })}
-            >
-              <span class="dispatch-kind" aria-hidden="true">{d.kind === 'review' ? 'Revisión' : 'Encargo'}</span>
-              <span class="bot-pill" style:--bot-accent={lookFor(from).color}>
-                {#if from}<span aria-hidden="true"><Mascot {...lookFor(from)} state="idle" size={18} pad={0} still /></span>{/if}
-                {fromName}
-              </span>
-              <span aria-hidden="true">→</span>
-              <!-- Una sola línea: quién, qué y estado («Redactor · Resumir… · Terminado · 01:06»). -->
-              <span class="dispatch-state" id={stateId} aria-live="polite" aria-atomic="true"><span class="bot-pill" style:--bot-accent={lookFor(to).color}>{#if to}<span aria-hidden="true"><Mascot {...lookFor(to)} state={pet.state} size={18} pad={0} still={!pet.animated} /></span> {/if}{toName}</span> · {taskName}{task?.issue_number ? ` #${task.issue_number}` : ''} · {dispatchStatus[d.state]}{d.ended_at_ms ? ` · ${when(d.ended_at_ms)}` : ''}</span>
-            </button>
-            <details class="sys-more">
-              <summary>Detalles del encargo <span class="sys-toggle" aria-hidden="true"></span></summary>
-              <div class="sys-body">
-                <strong>Intento {d.attempt}</strong>
-                {#if d.summary}<p>{@render eventText(d.summary)}</p>{/if}
-                {#if d.next}<p>Siguiente paso: {@render eventText(d.next)}</p>{/if}
-              </div>
-            </details>
-          </div>
+          <ChatDispatch dispatch={d} pet={dispatchMascot(d, d.bot_id)} />
         {:else}
         {@const m = row.message}
         {@const index = row.index}
@@ -1347,9 +1424,15 @@
               </button>
             {/if}
             {:else}
+              {@const failure = m.retryable ? failureParts(m.text) : null}
               <div class="system-visible">
+                {#if failure?.original}
+                  {failure.what}
+                  {@render originalError(failure.original)}
+                {:else}
                 {@render eventText(notice.head)}
                 {#if notice.body}<p>{@render eventText(notice.body)}</p>{/if}
+                {/if}
               </div>
             {/if}
             {#if retryOffered(m.retryable, store.turnRetries[m.id])}
@@ -1361,7 +1444,7 @@
             {#if m.in_reply_to}
               {@const to = msgById(m.in_reply_to)}
               <button class="replied" title="Ir al mensaje" onclick={() => m.in_reply_to && jumpTo(m.in_reply_to)}>
-                ↪ {authorOf(to)}{to ? `: ${excerpt(to.text, 70)}` : ''}
+                ↪ {authorOf(to)}{to ? `: ${plainExcerpt(to.text, 70)}` : ''}
               </button>
             {/if}
             {#if m.attachments.length}
@@ -1381,14 +1464,14 @@
           {@const route = botRoute(m)}
           {@const accent = lookFor(bot).color}
           <div class="bot-msg" data-msg={m.id} class:flash={flash === m.id}>
-            {#if !isCoordView || (bot && bot.id !== coord?.id)}
+            {#if !beat.joined && (!isCoordView || (bot && bot.id !== coord?.id))}
               <span class="author">
                 <!-- Quieta salvo mientras responde: en un hilo largo habría muchas animándose. -->
                 <Mascot
                   {...lookFor(bot)}
                   state={m.streaming && bot ? store.stateOf(bot.id) : 'idle'}
                   still={!m.streaming}
-                  size={28}
+                  size={30}
                   pad={1}
                 />
                 {bot ? nameOf(bot) : 'bot'}
@@ -1418,39 +1501,31 @@
               class:streaming={m.streaming}
               class:failed={!!m.error}
               style:--bot-accent={accent}
-              style:--bot-accent-outline={accentOutline(accent)}
             >
               {#if m.text}
                 <div class="md" use:filePathLinks={(path) => openMessagePath(m, path)} use:upgradeMentions={members}>
                   {@html renderMarkdown(m.text, { filePaths: !m.streaming, diagrams: !m.streaming, mentions: mentionNames, tables: true, chatCode: m.streaming ? 'streaming' : 'complete' })}
                 </div>
+              {:else if m.streaming && store.usageWaits[m.id]}
+                {@const wait = store.usageWaits[m.id]}
+                <div class="usage-wait" role="status">
+                  <strong>{t('usageWait.title', {}, $language)}</strong>
+                  <p>{t('usageWait.until', { bot: bot ? nameOf(bot) : 'bot', time: usageWaitTime(wait.until, $language) }, $language)}</p>
+                </div>
               {:else if m.streaming}
-                <span class="typing" aria-label="pensando"><i></i><i></i><i></i></span>
+                <ChatActivity name="pensando" label={m.tool ?? 'Pensando…'} />
               {/if}
               {#if m.error}
+                {@const failure = failureParts(m.error)}
                 <div class="err">
-                  No ha podido responder: {m.error}
+                  No ha podido responder: {failure.what}
+                  {#if failure.original}{@render originalError(failure.original)}{/if}
                   {#if retryOffered(m.retryable, store.turnRetries[m.id])}
                     {@render retryButton(m.id)}
                   {/if}
                 </div>
               {/if}
             </div>
-            {#if m.streaming && bot}
-              <!-- Cancela el turno de este mensaje (#86): su id es el del turno. -->
-              {@const inFlight = cancelling[m.id]}
-              <button
-                class="cancel-turn"
-                type="button"
-                disabled={!store.connected}
-                aria-disabled={inFlight ? 'true' : undefined}
-                aria-label="Cancelar el turno de {bot.name}"
-                title="Cancela el turno en curso de {bot.name}; el mensaje queda marcado como cancelado."
-                onclick={() => void cancelMessageTurn(m)}
-              >
-                {inFlight ? 'Cancelando…' : 'Cancelar'}
-              </button>
-            {/if}
             {#if m.attachments.length}
               <Attachments items={m.attachments} botId={m.bot_id} />
             {/if}
@@ -1473,22 +1548,43 @@
                 </ol>
               </details>
             {/if}
-            {#if m.streaming && m.tool}
-              <span class="tool">{m.tool}</span>
+            {#if m.streaming}
+            <!-- Ocupa lo mismo que las acciones: al terminar, nada salta. -->
+            <div class="live-foot" style:--bot-accent={accent}>
+            {#if m.text && store.usageWaits[m.id]}
+              <p class="usage-wait" role="status">{t('usageWait.title', {}, $language)} {t('usageWait.until', { bot: bot ? nameOf(bot) : 'bot', time: usageWaitTime(store.usageWaits[m.id].until, $language) }, $language)}</p>
+            {:else if m.text && m.tool}<ChatActivity label={m.tool} />{/if}
+            {#if m.streaming && bot}
+              <!-- Cancela el turno de este mensaje (#86): su id es el del turno. -->
+              {@const inFlight = cancelling[m.id]}
+              <button
+                class="cancel-turn"
+                type="button"
+                disabled={!store.connected}
+                aria-disabled={inFlight ? 'true' : undefined}
+                aria-label="Cancelar este turno de {bot.name}"
+                title="Cancela el turno en curso de {bot.name}; el mensaje queda marcado como cancelado."
+                onclick={() => void cancelMessageTurn(m)}
+              >
+                {inFlight ? 'Cancelando…' : 'Cancelar este turno'}
+              </button>
             {/if}
-            {#if !m.streaming}
+            </div>
+            {:else}
               {@render msgActions(m)}
             {/if}
           </div>
         {/if}
         {/if}
+        </div>
+        {#each settled.filter((q) => q.after === row.key) as q (q.id)}<div class="row event"><ChatSettled item={q} /></div>{/each}
       {:else}
-        {#if store.channelQuestions.length === 0}
+        {#if store.channelQuestions.length === 0 && settled.length === 0}
           <div class="welcome">
             {#if store.connected}
               {@const compactPet = (innerWidth.current ?? 1280) <= 560}
               <Mascot {...lookFor(coord)} state={sending ? 'listening' : coordState}
-                size={compactPet ? 80 : 140} pad={compactPet ? 8 : 20} />
+                size={compactPet ? 80 : 140} pad={compactPet ? 8 : 20} still={panelOpen} />
               <p class="hi">¡Hola! Soy {nameOf(coord)}.</p>
               {#if isDm}
                 <p>{botLabel(coord)} del equipo. Este es nuestro chat directo: ¿en qué trabajamos?</p>
@@ -1499,7 +1595,7 @@
               {/if}
               <div class="chips">
                 {#each SUGGESTIONS as s (s)}
-                  <button type="button" class="chip" disabled={sending || pendingSuggestion !== null} onclick={(event) => suggest(s, event)}>{s}</button>
+                  <button type="button" class="chip" disabled={sending || pendingSuggestion !== null} onclick={(event) => suggest(s, event)}>{s}{@render icon('M7 17L17 7M9 7h8v8', 16)}</button>
                 {/each}
               </div>
               {#if pendingSuggestion}
@@ -1537,6 +1633,7 @@
       {/each}
       {#each store.channelOutbox as p (p.client_id)}
         <!-- Envío que omabotd aún no ha confirmado o que falló (#384). -->
+        <div class="row" use:arrive={{ at: p.created_at_ms, from: 'me' }}>
         <div class="user-msg pending" class:failed={p.status !== 'sending'}>
           <div class="bubble user">
             {#each segments(p.text) as seg, i (i)}
@@ -1564,6 +1661,7 @@
             </span>
           {/if}
         </div>
+        </div>
       {/each}
       {#if store.packTrial && store.packTrial.channel_id === store.channel?.id}
         <article class="pack-trial-result" aria-label="Ejemplo fijo · datos simulados" tabindex="-1" bind:this={packTrialCard}>
@@ -1575,11 +1673,24 @@
           <button type="button" class="qlink" onclick={() => (store.packTrial = null)}>Cerrar resultado</button>
         </article>
       {/if}
+      {#each settled.filter((q) => !rows.some((row) => row.key === q.after)) as q (q.id)}<div class="row event"><ChatSettled item={q} /></div>{/each}
       {#each store.channelQuestions as q (q.id)}
-        <QuestionCard question={q} />
+        <div class="row ask" use:arrive={{ at: q.created_at_ms }} use:guardDecisions>
+          <QuestionCard question={q} onanswer={answered} />
+        </div>
       {/each}
     </div>
+    </div>
   </div>
+  {#if readUpTo !== null}
+    <div class="to-end">
+      <button type="button" class:news={below > 0} onclick={goToEnd}
+        aria-label={below ? `Bajar al final: ${below} ${below === 1 ? 'mensaje nuevo' : 'mensajes nuevos'}` : 'Bajar al final'}>
+        {@render icon('M12 5v14M6 13l6 6 6-6', 17)}
+        {#if below}<span>{below} {below === 1 ? 'nuevo' : 'nuevos'}</span>{/if}
+      </button>
+    </div>
+  {/if}
 
   {#if quoteSel}
     <button
@@ -1596,6 +1707,7 @@
   <div class="sr" role="status" aria-live="polite" aria-atomic="true" data-turn-failure>
     {store.turnFailure && store.turnFailure.channel_id === store.channel?.id ? store.turnFailure.text : ''}
   </div>
+  <div class="sr" role="status" aria-live="polite">{copied ? 'Mensaje copiado' : ''}</div>
   {#if store.notice}
     <div class="notice" role="status">
       {store.notice}
@@ -1661,7 +1773,7 @@
           {#if d.kind === 'image' && (d.preview || (d.attachment && store.thumbs[d.attachment.id]))}
             <img src={d.preview ?? store.thumbs[d.attachment!.id]} alt={d.name} />
           {:else}
-            <span class="dext">{d.name.includes('.') ? d.name.split('.').pop()?.slice(0, 4).toUpperCase() : 'FICH'}</span>
+            <span class="dext" class:busy={d.status === 'uploading'}>{d.name.includes('.') ? d.name.split('.').pop()?.slice(0, 4).toUpperCase() : 'FICH'}</span>
           {/if}
           <span class="dmeta">
             <span class="dname">{d.name}</span>
@@ -1681,7 +1793,7 @@
   {#if replyTo}
     <div class="replying" role="status">
       <span>
-        Respondiendo a <strong>{authorOf(replyMsg)}</strong>{replyMsg ? `: ${excerpt(replyMsg.text)}` : ''}
+        Respondiendo a <strong>{authorOf(replyMsg)}</strong>{replyMsg ? `: ${plainExcerpt(replyMsg.text)}` : ''}
       </span>
       <button type="button" class="x" aria-label="No responder a ese mensaje" title="Quitar (Esc)" onclick={cancelReply}>×</button>
     </div>
@@ -1702,7 +1814,7 @@
           {:else if q.error}
             <p class="err">No ha podido responder: {q.error}</p>
           {:else}
-            <span class="typing" aria-label="pensando"><i></i><i></i><i></i></span>
+            <ChatActivity name="pensando" label="Pensando…" />
           {/if}
         </div>
       {/each}
@@ -1733,6 +1845,7 @@
     </div>
   {/if}
   <form class="composer" onsubmit={submit}>
+    <span class="shell" aria-hidden="true"></span>
     <input bind:this={picker} type="file" multiple hidden onchange={onPick} />
     <label for="msg" class="sr">Mensaje para {nameOf(coord)}</label>
     <textarea
@@ -1772,8 +1885,8 @@
               }}
             >
               {#if o.bot}
-                <Mascot {...lookFor(o.bot)} state="idle" still size={26} pad={1} />
-                <span>{nameOf(o.bot)}</span>
+                <Mascot {...lookFor(o.bot)} state="idle" still size={28} pad={1} />
+                <span>{nameOf(o.bot)} <small>· {botLabel(o.bot)}</small></span>
               {:else if o.skill !== undefined}
                 <span class="all">✦</span>
                 <span>{o.label} <small>· skill: {o.skill.length > 60 ? `${o.skill.slice(0, 59)}…` : o.skill}</small></span>
@@ -1811,7 +1924,16 @@
           <option value={level}>{EFFORT_LABELS[level]}</option>
         {/each}
       </select>
-      <span class="gap"></span>
+      <span class="gap">
+        {#if addressed.length}
+          <span class="addressed" title="Mencionas a {addressed.map((a) => a.bot?.name ?? a.name).join(', ')}">
+            <span class="sr">Mencionas a</span>
+            {#each addressed.slice(0, 4) as a (a.name)}
+              <span class="to">{#if a.bot}<Mascot {...lookFor(a.bot)} state="idle" still size={20} pad={0} />{/if}<span>{a.bot?.name ?? a.name}</span></span>
+            {/each}
+          </span>
+        {/if}
+      </span>
       {#if busy}
         {@const who = busyBots.map((b) => nameOf(b)).join(', ')}
         <button
@@ -1827,7 +1949,7 @@
       <button type="submit" aria-label={chooseMode ? 'Encolar' : 'Enviar'}
         title={chooseMode ? 'Espera a que acabe el turno (Enter). En la cola puedes enviarlo ahora.' : 'Enviar (Enter)'}
         disabled={!canSend}>
-        <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="var(--on-accent)" style="stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round"><path d="M5 12h13"></path><path d="M13 6l6 6-6 6"></path></svg>
+        <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="var(--on-accent)" style="stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round"><path d="M12 19V6"></path><path d="M6 11.5L12 5.5l6 6"></path></svg>
       </button>
     </div>
   </form>
@@ -1836,8 +1958,8 @@
 
 <style>
   main {
-    --chat-width: 640px;
-    --chat-gutter: clamp(10px, 3%, 24px);
+    --chat-width: 660px;
+    --chat-gutter: clamp(12px, 3%, 28px);
     position: relative;
     min-width: 0;
     min-height: 0;
@@ -1851,8 +1973,8 @@
     align-items: center;
     gap: 6px;
     padding: 4px 16px 4px 8px;
-    min-height: 72px;
-    border-bottom: 1px solid var(--line);
+    min-height: 68px;
+    border-bottom: 1px solid color-mix(in srgb, var(--line) 60%, transparent);
     flex: none;
   }
   .channel-members {
@@ -1934,6 +2056,10 @@
     background: none;
     color: var(--muted);
     cursor: pointer;
+    transition: background var(--t-1), color var(--t-1), transform var(--t-2) var(--ease-spring);
+  }
+  .hicon:active:not(:disabled) {
+    transform: scale(0.92);
   }
   .panel-toggle {
     min-width: 44px;
@@ -1989,7 +2115,15 @@
   :is(.hicon, .context):is(:hover, :focus-visible) > .tip {
     visibility: visible;
     opacity: 1;
-    transition: opacity 0.12s 0.25s, visibility 0s 0.25s;
+    transition: opacity var(--t-1) 0.25s, visibility 0s 0.25s;
+  }
+  .header-menu[open] .header-panel,
+  .channel-members[open] .member-scroll,
+  .snooze-menu {
+    animation: drop var(--t-2) var(--ease-out);
+  }
+  @keyframes drop {
+    from { opacity: 0; transform: translateY(-6px); }
   }
   .header-menu[open] .tip {
     display: none;
@@ -2021,8 +2155,9 @@
   }
   /* En estrecho, el nombre de quien habla manda: los iconos bajan a otra fila antes de cortarlo. */
   @media (max-width: 560px) {
-    header { flex-wrap: wrap; }
-    .title { flex-basis: calc(100% - 80px); }
+    header { flex-wrap: wrap; row-gap: 0; }
+    .title { flex-basis: 40%; }
+    .header-actions { flex: 1 0 100%; justify-content: flex-end; }
   }
   .header-menu {
     position: relative;
@@ -2076,6 +2211,7 @@
   .context .fill {
     position: absolute;
     inset: 0 auto 0 0;
+    border-radius: inherit;
     background: var(--cyan);
   }
   .context.full .fill {
@@ -2088,25 +2224,31 @@
     height: 36px;
     max-width: 130px;
     padding: 0 8px;
-    border-radius: 10px;
+    border-radius: var(--r-1);
     border: 1px solid transparent;
-    background: var(--bg-dark);
-    color: var(--soft);
+    background: transparent;
+    color: var(--muted);
     font-size: 13px;
     flex: none;
     cursor: pointer;
+    transition: background var(--t-1), color var(--t-1);
+  }
+  select.effort option {
+    background: var(--surface);
+    color: var(--text);
   }
   select.effort:hover {
-    border-color: var(--control-line);
+    background: var(--surface);
+    color: var(--text);
   }
   h1 {
     margin: 0;
-    font-size: 22px;
-    font-weight: 900;
+    font-size: 19px;
+    font-weight: 800;
     color: var(--text-strong);
   }
   .title span {
-    font-size: 14px;
+    font-size: 13px;
     color: var(--muted);
   }
   .thread {
@@ -2115,14 +2257,55 @@
     scrollbar-gutter: stable both-edges;
     overflow-x: hidden;
     min-height: 0;
+    /* Lo que se está leyendo lo sujeta `ChatFollow`, igual en todos los motores. */
+    overflow-anchor: none;
+  }
+  /* Se desliza al llegar texto: recorta para que ese recorrido no cuente como altura. */
+  .roll {
+    overflow: clip;
   }
   .inner {
-    padding: 24px var(--chat-gutter);
+    position: relative;
+    /* 10 px son el hueco de la barra: así el texto y la caja de escritura quedan alineados. */
+    padding: 20px calc(var(--chat-gutter) - 10px) 28px;
     display: flex;
     flex-direction: column;
-    gap: 22px;
-    max-width: calc(var(--chat-width) + 2 * var(--chat-gutter));
+    max-width: calc(var(--chat-width) + 2 * (var(--chat-gutter) - 10px));
     margin: 0 auto;
+  }
+
+  /* Ritmo: mucho aire entre personas, poco entre mensajes seguidos de la misma. */
+  .row {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    margin-top: 16px;
+  }
+  .row:first-child {
+    margin-top: 0;
+  }
+  .row.joined {
+    margin-top: 6px;
+  }
+  .row.event {
+    margin: 10px 0 4px;
+  }
+  .row.event + .row.event {
+    margin-top: 0;
+  }
+  .row.ask {
+    margin-top: 22px;
+  }
+  .day {
+    display: flex;
+    justify-content: center;
+    margin: 12px 0 20px;
+    color: var(--muted);
+    font-size: 12.5px;
+    font-weight: 700;
+  }
+  .row:first-child .day {
+    margin-top: 0;
   }
 
   .pack-trial-result {
@@ -2142,9 +2325,11 @@
   .bubble {
     min-width: 0;
     max-width: 100%;
-    padding: 14px 18px;
+    padding: 11px 16px;
     font-size: 16px;
-    line-height: 1.45;
+    /* Nunito no tiene un peso menor que 600; Inter sí, y así se lee más ligera. */
+    font-weight: 450;
+    line-height: 1.6;
     overflow-wrap: anywhere;
   }
   .user {
@@ -2153,6 +2338,7 @@
     background: var(--user);
     color: var(--on-user);
     border-radius: 20px 20px 6px 20px;
+    line-height: 1.5;
     white-space: pre-wrap;
   }
   .compact-notice {
@@ -2161,9 +2347,9 @@
     grid-template-columns: auto 1fr auto;
     align-items: center;
     gap: 4px 14px;
-    padding: 10px 12px;
-    border: 1px dashed var(--line);
-    border-radius: 12px;
+    padding: 12px 16px;
+    border-radius: var(--r-2);
+    background: var(--bg-dark);
     color: var(--muted);
     font-size: 13px;
   }
@@ -2179,7 +2365,7 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    margin: 8px 0;
+    margin: 12px 0;
     font-size: 13px;
     font-weight: 700;
     color: var(--muted);
@@ -2189,7 +2375,7 @@
   .new-convo::after {
     content: '';
     flex: 1;
-    border-top: 2px dashed var(--line);
+    border-top: 1px solid var(--line);
   }
   .new-convo span {
     max-width: 70%;
@@ -2210,8 +2396,8 @@
     overflow-wrap: anywhere;
   }
   .sys-more summary {
-    border-radius: 6px;
-    padding: 3px 6px;
+    border-radius: 999px;
+    padding: 5px 12px;
     cursor: pointer;
     list-style: none;
   }
@@ -2223,18 +2409,30 @@
     font-weight: 700;
     white-space: nowrap;
   }
+  .sys-more summary {
+    transition: background var(--t-1), color var(--t-1);
+  }
+  .sys-more summary:hover {
+    background: var(--surface);
+    color: var(--text);
+  }
   .sys-toggle::after {
-    content: '⌄';
+    content: '⌄' / '';
+    display: inline-block;
+    transition: transform var(--t-2) var(--ease-out);
   }
   .sys-more[open] .sys-toggle::after {
-    content: '⌃';
+    transform: rotate(180deg);
   }
   .sys-body {
-    margin-top: 8px;
-    padding: 10px 12px;
-    border-left: 2px solid var(--line);
+    margin-top: 6px;
+    padding: 12px 16px;
+    border-radius: var(--r-2);
+    background: var(--bg-dark);
+    color: var(--soft);
     text-align: left;
     white-space: pre-wrap;
+    animation: drop var(--t-2) var(--ease-out);
   }
   .sys-body p, .system-visible p {
     margin: 6px 0;
@@ -2255,72 +2453,24 @@
     display: inline-block;
     vertical-align: middle;
   }
-  .dispatch-msg {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 4px 8px;
-  }
-  .dispatch-badge {
-    display: inline-flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 4px;
-    border: 0;
-    padding: 0;
-    background: transparent;
-    color: var(--text-strong);
-    font: inherit;
-    cursor: pointer;
-    text-align: left;
-  }
-  .dispatch-badge:focus-visible {
-    outline: 2px solid var(--focus);
-    outline-offset: 3px;
-    border-radius: 4px;
-  }
-  /* La línea de quién, qué y estado se parte en estrecho en vez de salirse. */
-  .dispatch-state {
-    flex: 1 1 auto;
-    min-width: 0;
-    color: var(--text-strong);
-    overflow-wrap: anywhere;
-  }
-  .dispatch-kind {
-    font-size: 0.72rem;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--muted);
-  }
-  .dispatch-msg .sys-more {
-    flex-basis: 100%;
-  }
-  .dispatch-msg .sys-more > summary {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-  }
   .message-route,
   .reviewer-link {
     align-self: flex-start;
     border: 0;
-    padding: 2px 6px;
+    padding: 5px 10px;
     border-radius: 999px;
     background: var(--surface);
-    color: var(--text-strong);
+    color: var(--text);
     font: inherit;
-    font-size: 12px;
+    font-size: 12.5px;
     cursor: pointer;
   }
   .message-route-label {
     display: inline-flex;
     align-self: flex-start;
-    padding: 2px 6px;
-    border-radius: 999px;
-    background: var(--surface);
-    color: var(--text-strong);
-    font-size: 12px;
+    color: var(--muted);
+    font-size: 12.5px;
+    font-weight: 700;
   }
   .message-route:focus-visible,
   .reviewer-link:focus-visible {
@@ -2332,17 +2482,18 @@
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 6px 12px;
-    width: calc(100% - 2 * var(--chat-gutter));
-    max-width: var(--chat-width);
-    margin: 8px auto 0;
-    padding: 6px 10px;
-    border-radius: 10px;
-    border: 1px solid var(--control-line);
+    gap: 4px 12px;
+    width: calc(100% - 2 * var(--chat-gutter) - 28px);
+    max-width: calc(var(--chat-width) - 28px);
+    margin: 8px auto -10px;
+    padding: 6px 8px 5px 14px;
+    min-height: 40px;
+    border-radius: var(--r-3) var(--r-3) 0 0;
     background: var(--surface);
     color: var(--muted);
     font-size: 13px;
     overflow-wrap: anywhere;
+    animation: rise var(--t-3) var(--ease-out);
   }
   .waiting-bar > div, .waiting-phase {
     display: flex;
@@ -2354,12 +2505,16 @@
   .waiting-bar strong {
     color: var(--text-strong);
   }
+  /* Asoma desde detrás de la caja de escritura. */
+  @keyframes rise {
+    from { opacity: 0; transform: translateY(12px); }
+  }
   .waiting-bar button {
     font: inherit;
     font-weight: 800;
-    padding: 3px 9px;
-    border: 1px solid var(--control-line);
-    border-radius: 8px;
+    padding: 4px 12px;
+    border: 0;
+    border-radius: 999px;
     background: var(--bg-dark);
     color: var(--blue);
     cursor: pointer;
@@ -2378,7 +2533,13 @@
     display: flex;
     flex-direction: column;
     align-items: flex-end;
-    gap: 8px;
+    gap: 4px;
+  }
+  .joined .user-msg .user {
+    border-top-right-radius: 8px;
+  }
+  .followed .user-msg .user {
+    border-bottom-right-radius: 8px;
   }
   .user-msg .user {
     max-width: 100%;
@@ -2386,10 +2547,10 @@
   /* Citas (#382): el pasaje citado, aparte, y a qué responde el mensaje. */
   .bubble blockquote {
     margin: 0 0 8px;
-    padding: 2px 0 2px 10px;
-    border-left: 3px solid var(--quote-line);
-    opacity: 0.85;
-    font-size: 14px;
+    padding: 1px 0 1px 12px;
+    border-left: 2px solid var(--quote-line);
+    color: var(--on-user);
+    font-size: 14.5px;
     white-space: pre-wrap;
   }
   .bubble blockquote:last-child {
@@ -2411,18 +2572,19 @@
     color: var(--text);
   }
   .replying {
-    margin: 0 auto 6px;
-    width: calc(100% - 2 * var(--chat-gutter));
-    max-width: var(--chat-width);
+    position: relative;
+    margin: 0 auto -4px;
+    width: calc(100% - 2 * var(--chat-gutter) - 16px);
+    max-width: calc(var(--chat-width) - 16px);
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 6px 10px;
-    border-left: 3px solid var(--blue);
-    border-radius: 8px;
+    padding: 8px 8px 8px 14px;
+    border-radius: var(--r-2);
     background: var(--surface-2);
     font-size: 13px;
     color: var(--muted);
+    animation: rise var(--t-2) var(--ease-out);
   }
   .replying span {
     flex: 1;
@@ -2435,23 +2597,67 @@
     position: absolute;
     transform: translate(-50%, -115%);
     z-index: 5;
-    padding: 4px 12px;
+    padding: 7px 14px;
     border-radius: 999px;
     border: 0;
     background: var(--blue);
-    color: var(--bg);
+    color: var(--on-accent);
     font-weight: 800;
     font-size: 13px;
     cursor: pointer;
-    box-shadow: 0 4px 14px var(--shadow);
+    box-shadow: var(--lift-3);
+    animation: appear var(--t-1) var(--ease-out);
   }
   /* Reacciones y acciones bajo cada mensaje (#379). */
   .msg-foot {
+    position: relative;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 4px;
-    min-height: 22px;
+    min-height: 32px;
+    margin-bottom: -8px;
+  }
+  .row:has(+ .row.event) .msg-foot {
+    margin-bottom: -16px;
+  }
+  .live-foot {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 32px;
+    max-width: 100%;
+    margin-bottom: -8px;
+  }
+  /* Entre mensajes seguidos las acciones flotan: no abren hueco. */
+  .followed .msg-foot:not(:has(.reaction)) {
+    position: absolute;
+    z-index: 3;
+    top: -30px;
+    right: 0;
+    min-height: 0;
+  }
+  .followed .bot-msg .msg-foot:not(:has(.reaction)) {
+    top: -4px;
+  }
+  .followed .user-msg,
+  .followed .bot-msg {
+    position: relative;
+  }
+  .followed .msg-foot:not(:has(.reaction)) .actions {
+    padding: 2px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-2);
+    background: var(--surface);
+    box-shadow: var(--lift-2);
+  }
+  /* Invisibles no deben tapar el mensaje de arriba. */
+  .followed .msg-foot:not(:has(.reaction)) .actions:not(:hover, :focus-within) {
+    pointer-events: none;
+  }
+  :is(.user-msg, .bot-msg):hover .msg-foot .actions,
+  .msg-foot.open .actions {
+    pointer-events: auto !important;
   }
   .user-msg .msg-foot {
     justify-content: flex-end;
@@ -2460,9 +2666,10 @@
     border: 1px solid var(--line);
     background: var(--surface-2);
     border-radius: 999px;
-    padding: 1px 8px;
+    padding: 3px 10px;
     font-size: 14px;
     cursor: pointer;
+    animation: pop var(--t-3) var(--ease-spring);
   }
   .reaction:hover:not(:disabled) {
     border-color: var(--blue);
@@ -2472,7 +2679,7 @@
     display: inline-flex;
     gap: 2px;
     opacity: 0;
-    transition: opacity 0.12s;
+    transition: opacity var(--t-1);
   }
   .user-msg:hover .actions,
   .bot-msg:hover .actions,
@@ -2489,14 +2696,35 @@
     font-variant-numeric: tabular-nums;
   }
   .act {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 32px;
+    min-width: 32px;
     background: none;
     border: 0;
     color: var(--muted);
     font-size: 12px;
     font-weight: 700;
-    padding: 2px 6px;
-    border-radius: 8px;
+    padding: 2px 8px;
+    border-radius: var(--r-1);
     cursor: pointer;
+    transition: background var(--t-1), color var(--t-1);
+  }
+  .act.icon {
+    padding: 0;
+  }
+  .act.copied {
+    color: var(--green);
+  }
+  .act.copied :global(svg) {
+    animation: pop var(--t-3) var(--ease-spring);
+  }
+  @keyframes pop {
+    from { opacity: 0; transform: scale(0.5); }
+  }
+  @keyframes appear {
+    from { opacity: 0; }
   }
   .act:hover:not(:disabled) {
     color: var(--text);
@@ -2513,19 +2741,28 @@
     border-radius: 999px;
     background: var(--surface);
     border: 1px solid var(--line);
-    box-shadow: 0 4px 14px var(--shadow-light);
+    box-shadow: var(--lift-3);
+    transform-origin: bottom left;
+    animation: pop var(--t-2) var(--ease-spring);
   }
   .user-msg .picker {
     left: auto;
     right: 0;
+    transform-origin: bottom right;
   }
   .pick {
     background: none;
     border: 0;
     font-size: 18px;
-    padding: 2px 4px;
-    border-radius: 8px;
+    min-width: 34px;
+    min-height: 34px;
+    padding: 0;
+    border-radius: 50%;
     cursor: pointer;
+    transition: transform var(--t-2) var(--ease-spring), background var(--t-1);
+  }
+  .pick:hover {
+    transform: scale(1.18);
   }
   .pick:hover,
   .pick.on {
@@ -2534,6 +2771,7 @@
   /* Envíos sin confirmar o fallidos (#384). */
   .user-msg.pending .user {
     opacity: 0.6;
+    transition: opacity var(--t-2);
   }
   .user-msg.failed .user {
     opacity: 1;
@@ -2547,6 +2785,7 @@
     gap: 6px;
     align-items: center;
     justify-content: flex-end;
+    min-height: 32px;
   }
   .sendstate.err {
     color: var(--red);
@@ -2613,43 +2852,43 @@
       animation: none;
       box-shadow: 0 0 0 3px var(--yellow);
     }
-    .typing i, .streaming .md :global(> :last-child)::after {
-      animation: none;
-    }
-    .actions, .chip {
-      transition: none;
+    .streaming .md, .streaming .md :global(*)::after, .sys-body, .waiting-bar, .replying, .quote-btn,
+    .qitem, .header-menu[open] .header-panel, .channel-members[open] .member-scroll, .snooze-menu, .reaction, .picker,
+    .act.copied :global(svg), .to-end button, .draft, .dext.busy, .mentions, .to, .stop, .welcome > :global(*), .chip {
+      animation: none !important;
     }
   }
   .bot-msg {
     display: flex;
     flex-direction: column;
     gap: 6px;
-    max-width: 88%;
+    width: 100%;
     min-width: 0;
     align-items: flex-start;
   }
   .author {
-    font-size: 13px;
+    font-size: 14px;
     font-weight: 800;
     color: var(--muted);
-    padding-left: 2px;
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 7px;
   }
   .mentions {
     position: absolute;
     inset-inline-start: 0;
-    bottom: calc(100% + 6px);
+    bottom: calc(100% + 8px);
     z-index: 30;
     list-style: none;
     margin: 0;
     padding: 6px;
-    width: min(360px, 100%);
+    width: min(380px, 100%);
     background: var(--surface-2);
-    border: 2px solid var(--line);
-    border-radius: 14px;
-    box-shadow: 0 10px 30px var(--shadow);
+    border: 1px solid var(--line);
+    border-radius: var(--r-3);
+    box-shadow: var(--lift-3);
+    transform-origin: bottom left;
+    animation: rise var(--t-2) var(--ease-out);
   }
   form .mentions button {
     width: 100%;
@@ -2657,9 +2896,10 @@
     display: flex;
     align-items: center;
     justify-content: flex-start;
-    gap: 8px;
-    padding: 4px 10px 4px 4px;
-    border-radius: 10px;
+    gap: 10px;
+    min-height: 40px;
+    padding: 4px 12px 4px 8px;
+    border-radius: var(--r-2);
     background: none;
     color: var(--text);
     font-weight: 800;
@@ -2668,7 +2908,10 @@
   }
   form .mentions button.sel,
   form .mentions button:hover {
-    background: var(--surface);
+    background: var(--selection);
+    color: var(--text-strong);
+  }
+  form .mentions button.sel small {
     color: var(--text-strong);
   }
   .mentions small {
@@ -2683,26 +2926,28 @@
   }
   .bot {
     position: relative;
-    background: var(--surface);
-    border-radius: 20px 20px 20px 6px;
+    /* Sin caja: lo que dice un bot es la página; la burbuja distingue a la persona. */
+    align-self: stretch;
+    background: var(--bg);
+    padding: 2px 0;
     color: var(--text);
   }
-  /* El acento no tiñe el fondo del texto. El contorno separa incluso un relleno del
-     mismo color que la superficie en un tema claro u oscuro. */
-  .bot::before {
-    content: '';
-    position: absolute;
-    inset-block: 9px;
-    inset-inline-start: 5px;
-    width: 5px;
-    border-radius: 999px;
-    background: var(--bot-accent);
-    box-shadow: 0 0 0 1px var(--bot-accent-outline);
-    pointer-events: none;
+  .bubble :global(.bot-mention) {
+    padding: 0 8px 0 5px;
+    font-size: 0.94em;
+    vertical-align: -0.28em;
   }
   .bot.failed {
+    padding: 12px 16px;
     border: 1px solid var(--error-line);
+    border-radius: var(--r-3);
   }
+  .original-error { margin-top: 4px; font-size: 13px; text-align: left; }
+  .original-error summary { width: fit-content; cursor: pointer; color: var(--muted); }
+  .system-msg .original-error summary { margin: 0 auto; }
+  .original-error p { margin: 4px 0 0; overflow-wrap: anywhere; font-family: var(--mono); font-size: 12px; }
+  .usage-wait strong { color: var(--text-strong); }
+  .usage-wait p, p.usage-wait { margin: 4px 0 0; }
   .err {
     color: var(--red);
     font-size: 14px;
@@ -2732,17 +2977,24 @@
   /* Cancela el turno de un mensaje que sigue llegando (#86). */
   .cancel-turn {
     flex: none;
-    border: 1px solid var(--line);
-    background: var(--surface);
-    color: var(--text);
+    min-height: 32px;
+    border: 0;
+    background: none;
+    color: var(--muted);
     border-radius: 999px;
-    padding: 2px 10px;
-    font-size: 12px;
+    padding: 2px 12px;
+    margin-left: -12px;
+    font-size: 12.5px;
     font-weight: 700;
     cursor: pointer;
+    transition: background var(--t-1), color var(--t-1);
+  }
+  .cancel-turn:not(:first-child) {
+    margin-left: 0;
   }
   .cancel-turn:hover:not(:disabled) {
-    border-color: var(--blue);
+    background: var(--surface);
+    color: var(--text);
   }
   .cancel-turn:disabled,
   .cancel-turn[aria-disabled='true'] {
@@ -2751,8 +3003,11 @@
   }
   /* Plan vivo del turno (#363). */
   .plan {
-    margin: 4px 0 0 6px;
-    font-size: 13px;
+    margin: 4px 0 0;
+    padding: 10px 14px;
+    border-radius: var(--r-2);
+    background: var(--bg-dark);
+    font-size: 14px;
     color: var(--soft);
     max-width: 100%;
   }
@@ -2803,10 +3058,10 @@
     overflow-y: auto;
   }
   .aside {
-    border: 1px dashed var(--line);
-    border-radius: 10px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-3);
     background: var(--surface-2);
-    padding: 6px 10px;
+    padding: 10px 10px 12px 16px;
     font-size: 14px;
   }
   .aside-head {
@@ -2815,11 +3070,9 @@
     gap: 6px;
   }
   .aside-head .kicker {
-    font-size: 11px;
+    font-size: 12.5px;
     font-weight: 800;
     color: var(--muted);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
   }
   .aside-head .x {
     margin-left: auto;
@@ -2839,131 +3092,193 @@
     margin: 0;
     color: var(--red);
   }
-  .tool {
-    font-family: var(--mono);
-    font-size: 12px;
-    color: var(--muted);
-    padding-left: 6px;
-    max-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
   .md :global(p) {
-    margin: 0 0 0.6em;
+    margin: 0 0 0.8em;
   }
-  .md :global(p:last-child),
-  .md :global(ul:last-child),
-  .md :global(ol:last-child),
-  .md :global(pre:last-child) {
+  .md :global(> :last-child) {
     margin-bottom: 0;
   }
   .md :global(.h) {
-    font-weight: 900;
+    margin: 1.3em 0 0.4em;
+    font-family: var(--heading);
+    font-size: 1.1em;
+    font-weight: 800;
+    line-height: 1.35;
     color: var(--text-strong);
   }
+  .md :global(.h:first-child) {
+    margin-top: 0;
+  }
   .md :global(strong) {
-    font-weight: 900;
+    font-weight: 800;
     color: var(--text-strong);
   }
   .md :global(ul),
   .md :global(ol) {
-    margin: 0 0 0.6em;
-    padding-left: 1.3em;
+    margin: 0 0 0.8em;
+    padding-left: 1.5em;
+  }
+  .md :global(li) {
+    padding-left: 0.2em;
+  }
+  .md :global(li + li) {
+    margin-top: 0.3em;
+  }
+  .md :global(li > :is(ul, ol)) {
+    margin: 0.3em 0 0;
+  }
+  .md :global(li::marker) {
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .md :global(blockquote) {
+    margin: 0 0 0.8em;
+    padding: 0.1em 0 0.1em 1em;
+    border-left: 3px solid var(--line);
+    color: var(--soft);
+  }
+  .md :global(blockquote > :last-child) {
+    margin-bottom: 0;
+  }
+  .md :global(hr) {
+    margin: 1.4em 0;
+    border: 0;
+    border-top: 1px solid var(--line);
   }
   .md :global(.md-file) {
     display: inline;
-    padding: 0 4px;
+    padding: 1px 6px;
     background: var(--bg-dark);
     border: 0;
-    border-radius: 4px;
+    border-radius: 6px;
     color: var(--blue);
     font: inherit;
     font-family: var(--mono);
+    font-size: 0.86em;
     text-align: left;
     text-decoration: underline;
+    text-decoration-color: color-mix(in srgb, var(--blue) 40%, transparent);
+    text-underline-offset: 3px;
     overflow-wrap: anywhere;
     cursor: pointer;
   }
+  .md :global(.md-file:hover) {
+    text-decoration-color: currentColor;
+  }
   .md :global(.md-diagram) {
     overflow: auto;
+    margin: 0 0 0.8em;
   }
+  /* «Copiar» flota sobre el código en vez de abrir una fila. */
   .md :global(.md-code-block) {
+    position: relative;
     display: flow-root;
     max-width: 100%;
+    margin: 0 0 0.8em;
+  }
+  .md :global(.md-code-block pre) {
+    margin: 0;
+    padding-top: 42px;
+  }
+  .md :global(.md-code-tools) {
+    position: absolute;
+    z-index: 1;
+    top: 6px;
+    right: 6px;
+    left: 14px;
+    flex-direction: row-reverse;
+    justify-content: flex-start;
+    margin: 0;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  .md :global(.md-copy) {
+    min-height: 32px;
+    padding: 0 12px;
+    border-color: transparent;
+    border-radius: var(--r-1);
+    color: var(--soft);
+    transition: background var(--t-1), color var(--t-1);
+  }
+  .md :global(.md-copy:hover) {
+    background: var(--surface);
+    color: var(--text-strong);
   }
   .md :global(.md-table) {
     max-width: 100%;
     overflow-x: auto;
-    margin: 0 0 0.6em;
+    margin: 0 0 0.8em;
+    border: 1px solid var(--line);
+    border-radius: var(--r-2);
   }
   .md :global(table) {
+    width: 100%;
     border-collapse: collapse;
+    font-size: 15px;
+    font-variant-numeric: tabular-nums;
   }
   .md :global(th), .md :global(td) {
-    border: 1px solid var(--line);
-    padding: 5px 8px;
+    padding: 9px 14px;
     text-align: start;
+    overflow-wrap: normal;
+  }
+  .md :global(th) {
+    background: var(--bg-dark);
+    color: var(--soft);
+    font-size: 13px;
+    font-weight: 700;
+  }
+  .md :global(tbody tr) {
+    border-top: 1px solid var(--line);
   }
   .md :global(code) {
     font-family: var(--mono);
     font-size: 0.86em;
     background: var(--bg-dark);
     border-radius: 6px;
-    padding: 1px 5px;
+    padding: 2px 6px;
   }
   .md :global(pre) {
     box-sizing: border-box;
     max-width: 100%;
     background: var(--bg-dark);
     border: 1px solid var(--line);
-    border-radius: 12px;
-    padding: 12px 14px;
+    border-radius: var(--r-2);
+    padding: 14px 16px;
     overflow-x: auto;
-    margin: 0 0 0.6em;
+    margin: 0 0 0.8em;
+    line-height: 1.6;
   }
   .md :global(pre code) {
     background: none;
     padding: 0;
-    font-size: 13px;
+    font-size: 13.5px;
   }
-  .streaming .md :global(> :last-child)::after {
-    content: '▍';
-    color: var(--cyan);
-    animation: blink 1s steps(2) infinite;
-    margin-left: 1px;
+  /* Del «pensando» a la respuesta, sin corte. */
+  .streaming .md {
+    animation: appear var(--t-2) var(--ease-out);
   }
-  .typing {
-    display: inline-flex;
-    gap: 5px;
-    padding: 4px 0;
+  /* Cursor al final de la última palabra, también en listas y código. Se queda fijo mientras
+     llega texto (el HTML se repone) y late cuando el bot hace una pausa. */
+  .streaming .md :global(> :last-child:not(ul, ol, pre, blockquote, .md-table)::after),
+  .streaming .md :global(> blockquote:last-child > :last-child:not(ul, ol, pre, blockquote)::after),
+  .streaming .md :global(> :is(ul, ol):last-child > li:last-child:not(:has(ul, ol, pre))::after),
+  .streaming .md :global(> :is(ul, ol):last-child > li:last-child > :is(ul, ol):last-child > li:last-child:not(:has(ul, ol, pre))::after),
+  .streaming .md :global(> :is(ul, ol):last-child > li:last-child > :is(ul, ol):last-child > li:last-child > :is(ul, ol):last-child > li:last-child:not(:has(ul, ol, pre))::after),
+  .streaming .md :global(> pre:last-child code::after) {
+    content: '' / '';
+    display: inline-block;
+    width: 0.5em;
+    height: 1.05em;
+    margin-left: 3px;
+    border-radius: 3px;
+    background: var(--bot-accent, var(--cyan));
+    vertical-align: -0.17em;
+    animation: rest 1.4s steps(7) infinite alternate;
   }
-  .typing i {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--muted);
-    animation: pulse 1.2s infinite;
-  }
-  .typing i:nth-child(2) {
-    animation-delay: 0.2s;
-  }
-  .typing i:nth-child(3) {
-    animation-delay: 0.4s;
-  }
-  @keyframes pulse {
-    0%,
-    100% {
-      opacity: 0.25;
-    }
-    50% {
-      opacity: 1;
-    }
-  }
-  @keyframes blink {
-    to {
-      visibility: hidden;
-    }
+  @keyframes rest {
+    0%, 35% { opacity: 0.9; }
+    100% { opacity: 0.2; }
   }
   .welcome {
     display: flex;
@@ -2971,42 +3286,74 @@
     align-items: center;
     text-align: center;
     color: var(--soft);
-    margin-top: 8vh;
-    gap: 4px;
+    margin-top: 7vh;
+    gap: 6px;
   }
   .welcome p {
     margin: 0;
-    font-size: 17px;
+    font-size: 16px;
     max-width: 460px;
+    text-wrap: balance;
     overflow-wrap: anywhere;
     line-height: 1.5;
   }
   .welcome .hi {
-    font-size: 24px;
-    font-weight: 900;
+    font-family: var(--heading);
+    font-size: 28px;
+    font-weight: 800;
+    letter-spacing: -0.01em;
     color: var(--text-strong);
   }
   .chips {
     display: flex;
-    flex-wrap: wrap;
-    justify-content: center;
-    gap: 10px;
-    margin-top: 22px;
+    flex-direction: column;
+    gap: 8px;
+    width: min(100%, 440px);
+    margin-top: 26px;
   }
   .chip {
-    border: 2px solid var(--line);
-    background: var(--surface-2);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    min-height: 48px;
+    padding: 10px 16px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-2);
+    background: transparent;
     color: var(--text);
-    border-radius: 999px;
-    padding: 10px 18px;
-    font-weight: 800;
+    font-weight: 700;
     font-size: 15px;
+    text-align: left;
     cursor: pointer;
-    transition: border-color 0.15s, background 0.15s;
+    transition: border-color var(--t-1), background var(--t-1), transform var(--t-2) var(--ease-spring);
+    animation: climb var(--t-3) var(--ease-out) backwards;
+  }
+  /* Sin transparencia: se lee desde el primer fotograma. */
+  @keyframes climb {
+    from { transform: translateY(12px); }
+  }
+  .chip:nth-child(2) { animation-delay: 50ms; }
+  .chip:nth-child(3) { animation-delay: 100ms; }
+  .chip :global(svg) {
+    flex: none;
+    color: var(--muted);
+    transition: transform var(--t-2) var(--ease-spring), color var(--t-1);
   }
   .chip:hover:not(:disabled) {
-    border-color: var(--blue);
+    border-color: var(--control-line);
     background: var(--surface);
+  }
+  .chip:hover:not(:disabled) :global(svg) {
+    color: var(--blue);
+    transform: translate(2px, -2px);
+  }
+  .chip:active:not(:disabled) {
+    transform: scale(0.98);
+  }
+  .chip:disabled {
+    opacity: 0.6;
+    cursor: default;
   }
   .suggestion-confirm {
     display: grid;
@@ -3066,19 +3413,71 @@
     font-size: 18px;
     cursor: pointer;
   }
+  .to-end {
+    position: relative;
+    z-index: 4;
+    height: 0;
+    flex: none;
+  }
+  .to-end button {
+    position: absolute;
+    bottom: 12px;
+    left: 50%;
+    translate: -50% 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-width: 40px;
+    height: 40px;
+    padding: 0 11px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--surface);
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 800;
+    box-shadow: var(--lift-3);
+    cursor: pointer;
+    transition: border-color var(--t-1), transform var(--t-2) var(--ease-spring);
+    animation: rise var(--t-2) var(--ease-out);
+  }
+  .to-end button.news {
+    padding: 0 16px 0 12px;
+    border-color: var(--blue);
+    color: var(--text-strong);
+  }
+  .to-end button:hover {
+    border-color: var(--control-line);
+    transform: translateY(2px);
+  }
+  /* El borde lo pinta `.shell`, que crece con `transform`; aquí vive el color. */
   .composer {
     position: relative;
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 2px;
     max-width: var(--chat-width);
     width: calc(100% - 2 * var(--chat-gutter));
     margin: 10px auto 18px;
-    padding: 6px 8px 8px;
-    border-radius: 18px;
-    border: 2px solid var(--control-line);
-    background: var(--bg-dark);
+    padding: 8px 10px 10px;
+    border: 0 solid var(--control-line);
     flex: none;
+  }
+  .composer > :not(.shell, .mentions) {
+    position: relative;
+  }
+  .composer > .shell {
+    position: absolute;
+    inset: 0;
+    border: 1.5px solid;
+    border-color: inherit;
+    border-radius: 22px;
+    background: var(--bg-dark);
+    box-shadow: var(--lift-2), var(--edge);
+    transform-origin: bottom;
+    transition: border-color var(--t-1);
+    pointer-events: none;
   }
   .composer:focus-within {
     border-color: var(--cyan);
@@ -3090,6 +3489,31 @@
   }
   .tools .gap {
     flex: 1;
+    min-width: 0;
+  }
+  .addressed {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+    overflow: hidden;
+  }
+  .to {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    padding: 3px 10px 3px 6px;
+    border-radius: 999px;
+    background: var(--surface);
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 700;
+    animation: pop var(--t-2) var(--ease-spring);
+  }
+  .to > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   textarea {
     width: 100%;
@@ -3100,7 +3524,7 @@
     background: none;
     color: var(--text);
     font-size: 16px;
-    line-height: 1.35;
+    line-height: 1.45;
     resize: none;
     outline: none;
   }
@@ -3110,7 +3534,7 @@
   .composer button {
     width: 40px;
     height: 40px;
-    border-radius: 12px;
+    border-radius: 50%;
     border: 0;
     background: var(--blue);
     cursor: pointer;
@@ -3118,6 +3542,25 @@
     align-items: center;
     justify-content: center;
     flex: none;
+    transition: background var(--t-2), opacity var(--t-2), color var(--t-1), transform var(--t-2) var(--ease-spring);
+  }
+  .composer button:hover:not(:disabled) {
+    transform: scale(1.05);
+  }
+  .composer button:active:not(:disabled) {
+    transform: scale(0.92);
+  }
+  .composer .mentions button,
+  .composer .mentions button:is(:hover, :active) {
+    transform: none;
+  }
+  /* Sin nada que enviar, el botón espera apagado; al escribir se enciende. */
+  .composer button[type='submit']:disabled {
+    background: var(--surface);
+    opacity: 1;
+  }
+  .composer button[type='submit']:disabled svg {
+    stroke: var(--muted);
   }
   .composer button.clip {
     width: 36px;
@@ -3136,8 +3579,9 @@
     position: absolute;
     inset: 10px;
     z-index: 20;
-    border: 3px dashed var(--blue);
-    border-radius: 20px;
+    border: 2px dashed var(--blue);
+    border-radius: var(--r-4);
+    animation: appear var(--t-1);
     background: var(--bg-overlay);
     display: flex;
     align-items: center;
@@ -3162,11 +3606,12 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 6px 6px 6px 6px;
-    border-radius: 14px;
+    padding: 6px;
+    border-radius: var(--r-3);
     background: var(--surface-2);
-    border: 2px solid var(--line);
-    max-width: 260px;
+    border: 1px solid var(--line);
+    max-width: 280px;
+    animation: rise var(--t-2) var(--ease-out);
   }
   .draft.error {
     border-color: var(--error-line);
@@ -3174,9 +3619,9 @@
   .draft img,
   .dext {
     flex: none;
-    width: 44px;
-    height: 44px;
-    border-radius: 10px;
+    width: 52px;
+    height: 52px;
+    border-radius: var(--r-2);
     object-fit: cover;
   }
   .dext {
@@ -3188,6 +3633,10 @@
     display: flex;
     align-items: center;
     justify-content: center;
+  }
+  /* Solo late mientras sube. */
+  .dext.busy {
+    animation: rest 1.4s steps(7) infinite alternate;
   }
   .dmeta {
     display: flex;
@@ -3214,21 +3663,24 @@
   }
   .x {
     flex: none;
-    width: 26px;
-    height: 26px;
+    width: 32px;
+    height: 32px;
     border-radius: 50%;
     border: 0;
-    background: var(--bg-dark);
+    background: transparent;
     color: var(--soft);
     font-size: 17px;
     line-height: 1;
     cursor: pointer;
+    transition: background var(--t-1), color var(--t-1);
   }
   .x:hover {
+    background: var(--bg-dark);
     color: var(--red);
   }
   .composer button.stop {
     background: var(--red);
+    animation: pop var(--t-3) var(--ease-spring);
   }
   .queue {
     max-width: var(--chat-width);
@@ -3255,15 +3707,15 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 10px;
-    padding: 6px 8px 6px 12px;
-    border-radius: 12px;
-    border: 2px dashed var(--line);
+    padding: 4px 6px 4px 14px;
+    min-height: 42px;
+    border-radius: var(--r-2);
+    border: 1px solid transparent;
     background: var(--bg-dark);
-    opacity: 0.8;
+    animation: rise var(--t-2) var(--ease-out);
   }
   .qitem.mine {
-    opacity: 1;
-    border-style: solid;
+    border-color: var(--line);
   }
   .qitem.urgent {
     border-color: var(--red);

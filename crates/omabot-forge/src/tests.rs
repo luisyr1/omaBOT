@@ -2609,6 +2609,64 @@ async fn gitea_required_ci_checks_propagates_connection_failures() {
 }
 
 #[tokio::test]
+async fn review_diff_uses_the_authenticated_api_of_each_forge() {
+    let patch = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -0,0 +1 @@\n+Hola\n";
+    for kind in [ForgeKind::Gitea, ForgeKind::GitHub, ForgeKind::GitLab] {
+        let f = Fixture::new(kind).await;
+        let mock = match kind {
+            ForgeKind::Gitea => f.repo_request("GET", "/pulls/7.diff"),
+            ForgeKind::GitHub => Mock::given(method("GET"))
+                .and(path("/api/v3/repos/equipo/proyecto/pulls/7"))
+                .and(header("authorization", format!("Bearer {}", f.credential)))
+                .and(header("accept", "application/vnd.github.diff")),
+            ForgeKind::GitLab => f.request(
+                "GET",
+                "/projects/equipo%2Fproyecto/merge_requests/7/raw_diffs",
+            ),
+        };
+        mock.respond_with(ResponseTemplate::new(200).set_body_string(patch))
+            .expect(1)
+            .mount(&f.server)
+            .await;
+        assert_eq!(f.forge.pull_request_diff(&f.repo, 7).await.unwrap(), patch);
+    }
+}
+
+#[tokio::test]
+async fn review_diff_rejects_redirects_invalid_bodies_and_oversized_patches() {
+    let f = Fixture::new(ForgeKind::Gitea).await;
+    let other = MockServer::start().await;
+    for (number, response) in [
+        (
+            1,
+            ResponseTemplate::new(302).insert_header("location", other.uri().as_str()),
+        ),
+        (
+            2,
+            ResponseTemplate::new(200).set_body_string("<html>MARCADOR</html>"),
+        ),
+        (
+            3,
+            ResponseTemplate::new(200)
+                .set_body_string(format!("diff --git a/a b/a\n{}", "x".repeat(512 * 1024))),
+        ),
+    ] {
+        f.repo_request("GET", &format!("/pulls/{number}.diff"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&f.server)
+            .await;
+        let error = f
+            .forge
+            .pull_request_diff(&f.repo, number)
+            .await
+            .unwrap_err();
+        assert!(!error.to_string().contains("MARCADOR"));
+    }
+    assert!(other.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn gitlab_v4_reads_recorded_issue_response() {
     let server = MockServer::start().await;
     let forge = GitLab::new(&server.uri(), "token-ficticio").unwrap();

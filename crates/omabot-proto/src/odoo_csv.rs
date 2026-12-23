@@ -196,12 +196,20 @@ pub struct Rejection {
     pub reason: RowError,
 }
 
+/// Dos filas que representan el mismo documento sin cambios.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Duplicate {
+    pub first_line: usize,
+    pub duplicate_line: usize,
+}
+
 /// Resumen de una importación. Su `Display` solo cuenta filas y da números de fila.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImportReport {
     pub lines_read: usize,
     pub inserted: usize,
     pub unchanged: usize,
+    pub duplicates: Vec<Duplicate>,
     pub rejected: Vec<Rejection>,
 }
 
@@ -255,6 +263,10 @@ impl OdooInvoiceImport {
                         report.inserted += 1;
                     }
                     Entry::Occupied(slot) if slot.get().same_content(&invoice) => {
+                        report.duplicates.push(Duplicate {
+                            first_line: slot.get().source_line,
+                            duplicate_line: line,
+                        });
                         report.unchanged += 1;
                     }
                     Entry::Occupied(_) => report.rejected.push(Rejection {

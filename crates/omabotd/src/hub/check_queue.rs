@@ -14,7 +14,35 @@ use super::{Hub, Published, TurnId, lock};
 use crate::tools::dev::{self, CheckRun};
 
 const RETRY: Duration = Duration::from_secs(1);
-type CachedCheck = (String, Result<CheckRun, String>);
+/// Cuánto vale un resultado en rojo. Basta para que lo recoja un bot que perdió la respuesta, y no
+/// repite para siempre un fallo ajeno al código, como un disco lleno.
+const RED_FOR: Duration = Duration::from_secs(5 * 60);
+
+/// Último resultado de un worktree, con el contenido que se comprobó.
+struct CachedCheck {
+    fingerprint: String,
+    run: CheckRun,
+    at: Instant,
+}
+
+impl CachedCheck {
+    /// El resultado, si vale para `fingerprint`. Uno rojo dice que es repetido.
+    fn reuse(&self, fingerprint: &str, now: Instant) -> Option<CheckRun> {
+        let age = now.duration_since(self.at);
+        if self.fingerprint != fingerprint || (!self.run.ok && age >= RED_FOR) {
+            return None;
+        }
+        let mut run = self.run.clone();
+        if !run.ok {
+            run.output.push_str(&format!(
+                "\n(Resultado de hace {} s. Si el fallo no es de tus cambios, repite el control pasados {} minutos.)",
+                age.as_secs(),
+                RED_FOR.as_secs() / 60
+            ));
+        }
+        Some(run)
+    }
+}
 
 pub(super) struct CheckQueue {
     slots: Semaphore,
@@ -310,19 +338,22 @@ impl Hub {
     ) -> Option<Result<CheckRun, String>> {
         let _guard = self.lock_worktree_for_check(task, path, turn).await?;
         if let Some(fingerprint) = fingerprint.as_ref()
-            && let Some((_, result)) = lock(&self.check_queue.results)
+            && let Some(run) = lock(&self.check_queue.results)
                 .get(path)
-                .filter(|(cached, _)| cached == fingerprint)
+                .and_then(|cached| cached.reuse(fingerprint, Instant::now()))
         {
-            return Some(result.clone());
+            return Some(Ok(run));
         }
         let result = self
             .run_task_checks_inner(task, path, turn, ci, dev::CHECK_TIMEOUT)
             .await?;
-        if result.is_ok()
-            && let Some(fingerprint) = fingerprint
-        {
-            lock(&self.check_queue.results).insert(path.to_owned(), (fingerprint, result.clone()));
+        if let (Ok(run), Some(fingerprint)) = (&result, fingerprint) {
+            let cached = CachedCheck {
+                fingerprint,
+                run: run.clone(),
+                at: Instant::now(),
+            };
+            lock(&self.check_queue.results).insert(path.to_owned(), cached);
         }
         Some(result)
     }
@@ -388,5 +419,47 @@ impl Hub {
             return None;
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cached(ok: bool, at: Instant) -> CachedCheck {
+        CachedCheck {
+            fingerprint: "head-a".into(),
+            run: CheckRun {
+                ok,
+                rust_deferred: false,
+                code: Some(i32::from(!ok)),
+                output: "salida".into(),
+                secs: 142,
+            },
+            at,
+        }
+    }
+
+    #[test]
+    fn a_red_result_expires_and_says_it_is_repeated() {
+        let start = Instant::now();
+        let red = cached(false, start);
+        let soon = red
+            .reuse("head-a", start + Duration::from_secs(20))
+            .unwrap();
+        assert!(!soon.ok && soon.output.starts_with("salida"));
+        assert!(soon.output.contains("hace 20 s"), "{}", soon.output);
+        assert!(red.reuse("head-a", start + RED_FOR).is_none(), "se repite");
+        assert!(red.reuse("head-b", start).is_none(), "otro contenido");
+    }
+
+    #[test]
+    fn a_green_result_lasts_while_the_content_does() {
+        let start = Instant::now();
+        let green = cached(true, start);
+        let later = green.reuse("head-a", start + RED_FOR * 100).unwrap();
+        assert!(later.ok);
+        assert_eq!(later.output, "salida");
+        assert!(green.reuse("head-b", start).is_none());
     }
 }

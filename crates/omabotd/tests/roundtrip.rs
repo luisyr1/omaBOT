@@ -320,6 +320,61 @@ async fn utility_model_settings_are_advertised_and_apply_to_the_next_request() {
     daemon.stop().await;
 }
 
+/// Una propuesta en marcha (#1605) no ocupa la conexión: por ella misma se cancela.
+#[tokio::test]
+async fn a_bot_draft_is_cancelled_over_its_own_connection() {
+    use omabot_proto::{BotDraftFailure, BotDraftOutcome, version::CAP_BOT_DRAFT};
+
+    let dir = TempDir::new();
+    let mut cfg = config(&dir);
+    cfg.utility_engine = Some("fake".into());
+    cfg.fake_delay = Duration::from_secs(5);
+    let daemon = start(cfg.clone());
+    let mut client = Client::connect(&cfg).await;
+    assert!(matches!(client.request(Request::Hello {
+        protocol_version: PROTOCOL_VERSION, client: "prueba".into(), client_version: None,
+    }).await, Reply::Hello { capabilities, .. } if capabilities.iter().any(|c| c == CAP_BOT_DRAFT)));
+    let Reply::Bots { bots: before } = client.request(Request::ListBots).await else {
+        panic!("falta el equipo");
+    };
+
+    let request_id = uuid::Uuid::now_v7();
+    let draft = Request::DraftBot {
+        request_id,
+        phrase: "Que resuma mis notas".into(),
+        expected_engine: Some("fake".into()),
+        current: None,
+        change: None,
+    };
+    for (id, req) in [(100, draft), (101, Request::CancelBotDraft { request_id })] {
+        let line = to_line(&ClientMessage { id, req });
+        client.writer.write_all(line.as_bytes()).await.unwrap();
+    }
+    let (mut cancelled, mut acknowledged) = (false, false);
+    while !(cancelled && acknowledged) {
+        match client.read().await.expect("conexión cerrada") {
+            ServerMessage::Reply {
+                id: 100,
+                reply:
+                    Reply::BotDraft {
+                        outcome: BotDraftOutcome::Failed { reason, .. },
+                        ..
+                    },
+            } => cancelled = reason == BotDraftFailure::Cancelled,
+            ServerMessage::Reply {
+                id: 101,
+                reply: Reply::BotDraftCancelled { .. },
+            } => acknowledged = true,
+            other => panic!("respuesta inesperada: {other:?}"),
+        }
+    }
+    assert!(matches!(
+        client.request(Request::ListBots).await,
+        Reply::Bots { bots } if bots == before
+    ));
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn initial_team_replays_across_socket_connections_and_daemon_restart() {
     let dir = TempDir::new();
@@ -393,7 +448,8 @@ async fn say_stream_and_state_transitions() {
             omabot_proto::version::CAP_TASK_GRANTS,
             "set_routine_enabled",
             omabot_proto::version::CAP_ROUTINE_EXPECTED_VERSION,
-            omabot_proto::version::CAP_CREATE_INITIAL_TEAM
+            omabot_proto::version::CAP_CREATE_INITIAL_TEAM,
+            omabot_proto::version::CAP_BOT_DRAFT
         ]
     );
     assert!(matches!(

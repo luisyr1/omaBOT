@@ -181,6 +181,12 @@ struct QueuedItem {
     /// Mensaje al que responde (#382).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     in_reply_to: Option<MessageId>,
+    /// Tarea de la que hablaba al llegar (#1643), ver [`Hub::arrival_task`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task: Option<TaskId>,
+    /// De qué mensaje heredó la tarea, si no nombraba ninguna: si aquel se edita, cambia con él.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inherits: Option<Uuid>,
 }
 
 /// Turno en curso que se puede dirigir.
@@ -203,6 +209,7 @@ pub(super) struct BusyState {
     items: Mutex<Vec<QueuedItem>>,
     file: PathBuf,
     steer: Mutex<HashMap<BotId, SteerSlot>>,
+    directed_messages: Mutex<HashMap<TurnId, Vec<MessageId>>>,
     orientation_writes: watch::Sender<usize>,
 }
 
@@ -210,7 +217,7 @@ impl BusyState {
     /// Carga la cola guardada en `<data_dir>/queue.json`, si la hay.
     pub(super) fn load(data_dir: &std::path::Path) -> Self {
         let file = data_dir.join(QUEUE_FILE);
-        let items = match std::fs::read(&file) {
+        let items: Vec<QueuedItem> = match std::fs::read(&file) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
                 tracing::warn!("cola de mensajes ilegible ({}): {e}", file.display());
                 Vec::new()
@@ -221,6 +228,10 @@ impl BusyState {
                 Vec::new()
             }
         };
+        // Sus ids ya están dados: lo que se escriba ahora, respuestas incluidas, va detrás.
+        for item in &items {
+            omabot_store::follow(item.message_id);
+        }
         Self {
             waiters: Mutex::new(HashMap::new()),
             task_message_gate: Mutex::new(()),
@@ -229,12 +240,31 @@ impl BusyState {
             items: Mutex::new(items),
             file,
             steer: Mutex::new(HashMap::new()),
+            directed_messages: Mutex::new(HashMap::new()),
             orientation_writes: watch::channel(0).0,
         }
     }
 
     pub(super) fn bump(&self) {
         self.changed.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    /// Solo si el turno sigue abierto: de uno cerrado nadie los recogería.
+    fn add_directed_message(&self, turn: TurnId, message: MessageId) {
+        let slots = lock(&self.steer);
+        if !slots.values().any(|slot| slot.turn == turn) {
+            return;
+        }
+        lock(&self.directed_messages)
+            .entry(turn)
+            .or_default()
+            .push(message);
+    }
+
+    pub(super) fn take_directed_messages(&self, turn: TurnId) -> Vec<MessageId> {
+        lock(&self.directed_messages)
+            .remove(&turn)
+            .unwrap_or_default()
     }
 
     /// Número de orden para un turno nuevo.
@@ -399,6 +429,9 @@ impl Drop for SteerGuard<'_> {
         if slots.get(&self.bot_id).is_some_and(|s| s.turn == self.turn) {
             slots.remove(&self.bot_id);
         }
+        drop(slots);
+        // Un turno cancelado no recoge sus mensajes dirigidos.
+        self.hub.busy.take_directed_messages(self.turn);
     }
 }
 
@@ -518,7 +551,18 @@ impl Hub {
                     rank,
                     seq,
                     channel_id,
-                    task_id: self.resolve_turn_task(bot_id, reply_id),
+                    task_id: self.bound_turn_task(reply_id).unwrap_or_else(|| {
+                        self.pick_turn_task(
+                            bot_id,
+                            &super::turn_root::TurnHint {
+                                author: &prompt.author,
+                                origin: self.turn_origin(reply_id),
+                                direct: self.is_direct_channel(bot_id, channel_id),
+                                text: &prompt.text,
+                                in_reply_to: prompt.in_reply_to,
+                            },
+                        )
+                    }),
                     origin,
                     preview: preview(&prompt.text),
                     created_at_ms: now_ms(),
@@ -604,10 +648,14 @@ impl Hub {
         }
         let mut note = None;
         if !updating && mode == SendMode::Steer {
-            match self
-                .steer(bot, channel, text, attachments, context.in_reply_to, None)
-                .await?
-            {
+            let steered = match self.steers_elsewhere(bot, text, context) {
+                Some(why) => Err(why),
+                None => {
+                    self.steer(bot, channel, text, attachments, context.in_reply_to, None)
+                        .await?
+                }
+            };
+            match steered {
                 Ok((message_id, turn)) => {
                     return Ok(Some((
                         Reply::MessageAccepted {
@@ -694,6 +742,13 @@ impl Hub {
             )
         })?;
         self.check_reply_target(channel_id, in_reply_to)?;
+        let context = super::SendContext {
+            in_reply_to,
+            ..Default::default()
+        };
+        if let Some(why) = self.steers_elsewhere(&bot, text, &context) {
+            return Err((ErrorCode::Conflict, why));
+        }
         let (message_id, reply_id) = self
             .steer(&bot, &channel, text, &[], in_reply_to, Some(turn_id))
             .await?
@@ -707,6 +762,33 @@ impl Hub {
             delivery: Delivery::Steered,
             note: None,
         })
+    }
+
+    /// Por qué no se puede meter un mensaje en el turno en curso: habla de otra tarea y ese turno
+    /// no puede escribir en ella (#1643).
+    fn steers_elsewhere(
+        &self,
+        bot: &Bot,
+        text: &str,
+        context: &super::SendContext,
+    ) -> Option<String> {
+        let current = self.steer_task(bot.id)?;
+        let task = match context.task {
+            Some(id) => self.assigned_open_task(bot.id, id),
+            None => self.mentioned_task(bot.id, text, context.in_reply_to),
+        }?;
+        (current != Some(task.id)).then(|| {
+            format!(
+                "el turno en curso de {} no trabaja en «{}»",
+                bot.name, task.title
+            )
+        })
+    }
+
+    /// Tarea del turno en curso, si hay uno que se pueda dirigir.
+    pub(super) fn steer_task(&self, bot: BotId) -> Option<Option<TaskId>> {
+        let turn = lock(&self.busy.steer).get(&bot).map(|s| s.turn)?;
+        self.bound_turn_task(turn)
     }
 
     async fn steer(
@@ -757,13 +839,14 @@ impl Hub {
         // Al motor, con a qué responde (#382); al historial, tal cual.
         let steered = self.redact(&self.with_reply_context(bot.id, in_reply_to, text));
         let message = || Message {
-            id: Uuid::now_v7(),
+            id: omabot_store::new_id(),
             channel_id: channel.id,
             author: Author::Human,
             text: text.to_owned(),
             client_id: None,
             recipient_bot_id: None,
             in_reply_to,
+            replies_to: None,
             created_at_ms: now_ms(),
             attachments: vec![],
         };
@@ -806,6 +889,11 @@ impl Hub {
 
     fn save_orientation(&self, msg: Message, turn: TurnId) -> Result<MessageId, Failure> {
         self.dbx(|s| s.insert_message(&msg))?;
+        self.busy.add_directed_message(turn, msg.id);
+        // El mensaje ya está guardado y entregado: sin este enlace, la respuesta sigue siendo válida.
+        if let Err((_, error)) = self.dbx(|s| s.add_reply_target(turn, msg.id)) {
+            tracing::warn!(%turn, %error, "no se pudo enlazar el mensaje con su respuesta");
+        }
         tracing::info!(%turn, "mensaje metido en el turno en curso");
         let id = msg.id;
         self.emit(Event::MessageCreated { message: msg });
@@ -851,10 +939,16 @@ impl Hub {
             ));
         }
         // El historial va por orden de id: el mensaje antes que su respuesta.
-        let message_id = Uuid::now_v7();
+        let message_id = omabot_store::new_id();
+        let (task, inherits) = match context.task {
+            Some(task) => (Some(task), None),
+            None => self.arrival_task(bot.id, channel.id, text, context.in_reply_to, None),
+        };
         let item = QueuedItem {
-            id: Uuid::now_v7(),
+            id: omabot_store::new_id(),
             message_id,
+            task,
+            inherits,
             bot_id: bot.id,
             channel_id: channel.id,
             text: text.to_owned(),
@@ -909,7 +1003,7 @@ impl Hub {
                 },
                 seq,
                 channel_id: item.channel_id,
-                task_id: self.resolve_turn_task(item.bot_id, id),
+                task_id: self.queued_task(item),
                 origin: QueueOrigin::Human,
                 preview: String::new(),
                 created_at_ms: item.created_at_ms,
@@ -917,6 +1011,73 @@ impl Hub {
         );
         tokio::spawn(hub.run_queued(id));
         Ok(())
+    }
+
+    fn is_direct_channel(&self, bot_id: BotId, channel_id: ChannelId) -> bool {
+        self.db(|s| s.get_bot(bot_id))
+            .ok()
+            .flatten()
+            .is_some_and(|b| b.channel_id == Some(channel_id))
+    }
+
+    /// Tarea de la que habla un mensaje al llegar a la cola: la que nombra o a la que responde; si
+    /// no, la del que llegó antes y aún espera («y esto también»), y el primero, la que le tocaría
+    /// ahora. Se decide al llegar: lo que pase mientras espera no cambia de qué hablaba. `edited`:
+    /// el mensaje que ya estaba en la cola, si lo que cambia es su texto. Devuelve también de qué
+    /// mensaje la hereda.
+    fn arrival_task(
+        &self,
+        bot_id: BotId,
+        channel_id: ChannelId,
+        text: &str,
+        in_reply_to: Option<MessageId>,
+        edited: Option<Uuid>,
+    ) -> (Option<TaskId>, Option<Uuid>) {
+        if let Some(task) = self.mentioned_task(bot_id, text, in_reply_to) {
+            return (Some(task.id), None);
+        }
+        let before = self
+            .busy
+            .items_of(bot_id)
+            .into_iter()
+            .filter(|i| i.channel_id == channel_id && edited.is_none_or(|e| i.id < e))
+            .max_by_key(|i| i.id);
+        match before {
+            Some(item) => (self.queued_task(&item), Some(item.id)),
+            None => (
+                self.pick_person_task(bot_id, channel_id, text, in_reply_to),
+                None,
+            ),
+        }
+    }
+
+    fn pick_person_task(
+        &self,
+        bot_id: BotId,
+        channel_id: ChannelId,
+        text: &str,
+        in_reply_to: Option<MessageId>,
+    ) -> Option<TaskId> {
+        self.pick_turn_task(
+            bot_id,
+            &super::turn_root::TurnHint {
+                author: &Author::Human,
+                origin: Some(TurnOrigin::Person),
+                direct: self.is_direct_channel(bot_id, channel_id),
+                text,
+                in_reply_to,
+            },
+        )
+    }
+
+    /// Tarea en la que se abre un mensaje en cola: la que tenía al llegar o, si ya se cerró, la
+    /// que le toque ahora (#1643).
+    fn queued_task(&self, item: &QueuedItem) -> Option<TaskId> {
+        item.task
+            .and_then(|t| self.usable_task(item.bot_id, t))
+            .or_else(|| {
+                self.pick_person_task(item.bot_id, item.channel_id, &item.text, item.in_reply_to)
+            })
     }
 
     /// Orden de alta del turno `id`.
@@ -947,6 +1108,20 @@ impl Hub {
             self.set_turn(id, TurnStatus::Cancelled);
             return;
         };
+        // Los mensajes que esperan se atienden juntos solo si hablan de la misma tarea: cada una
+        // tiene su carpeta y su sesión del motor. Los demás conservan su turno (#1643). Se leen
+        // ahora: la persona ha podido editarlos mientras esperaban.
+        // El cerrojo de la cola evita que los edite a medias.
+        let queue_gate = self.task_message_gate();
+        let item = self.busy.item(id).unwrap_or(item);
+        let task = self.queued_task(&item);
+        let together: Vec<Uuid> = self
+            .busy
+            .items_of(item.bot_id)
+            .iter()
+            .filter(|i| i.channel_id == item.channel_id && self.queued_task(i) == task)
+            .map(|i| i.id)
+            .collect();
         let batch = self.busy.update_items(|items| {
             let mut turns = lock(&self.turns);
             let still_queued = |id| {
@@ -963,6 +1138,7 @@ impl Hub {
                 let take = i.id == id
                     || (i.bot_id == item.bot_id
                         && i.channel_id == item.channel_id
+                        && together.contains(&i.id)
                         && still_queued(i.id));
                 if take {
                     batch.push(i.clone());
@@ -978,6 +1154,7 @@ impl Hub {
             }
             batch
         });
+        drop(queue_gate);
         if batch.is_empty() {
             self.emit_queue(item.bot_id);
             self.set_turn(id, TurnStatus::Cancelled);
@@ -1035,6 +1212,7 @@ impl Hub {
         let mut texts = Vec::new();
         let mut all_attachments = Vec::new();
         let mut last = None;
+        let mut saved = Vec::new();
         for it in &batch {
             let attachments: Vec<Attachment> = it
                 .attachments
@@ -1052,6 +1230,7 @@ impl Hub {
                 client_id: it.client_id.clone(),
                 recipient_bot_id: None,
                 in_reply_to: it.in_reply_to,
+                replies_to: None,
                 created_at_ms: it.created_at_ms,
                 attachments: attachments.clone(),
             };
@@ -1068,6 +1247,7 @@ impl Hub {
                 texts.push(self.with_reply_context(item.bot_id, it.in_reply_to, it.text.trim()));
             }
             all_attachments.extend(attachments);
+            saved.push(msg.id);
             last = Some(msg);
         }
         let Some(last) = last else {
@@ -1088,9 +1268,43 @@ impl Hub {
             text,
             attachments: all_attachments,
             in_reply_to: None,
+            replies_to: Some(saved),
             ..last
         };
+        // Igual que un turno directo: sin origen, lo que lea de fuera no contaminaría el turno.
+        self.begin_origin(id, TurnOrigin::Person);
+        // Con varios mensajes juntos, el juez solo vería el último: que pregunte a la persona.
+        if batch.len() == 1 {
+            self.set_approval_request_message(id, prompt.id);
+        }
+        let _origin = super::origin::OriginGuard {
+            hub: &self,
+            turn: id,
+        };
         self.track_chat_reply(id, channel.id);
+        // La tarea de la que hablaba ya no está abierta para el bot: se dice dónde se atiende.
+        if let Some(gone) = item.task.filter(|t| task != Some(*t)) {
+            let title = |id: TaskId| {
+                self.db(|s| s.get_task(id))
+                    .ok()
+                    .flatten()
+                    .map_or_else(|| "?".to_owned(), |t| t.title)
+            };
+            let now = task.map_or_else(
+                || "fuera de sus tareas".to_owned(),
+                |t| format!("en «{}»", title(t)),
+            );
+            self.post_channel_note(
+                &channel,
+                &format!(
+                    "«{}» dejó de estar disponible mientras tu mensaje esperaba: {} lo atiende \
+                     {now}.",
+                    title(gone),
+                    bot.name
+                ),
+            );
+        }
+        self.bind_turn_task(id, task);
         self.clone()
             .run_locked(bot, channel, prompt, id, cancel, guard)
             .await;
@@ -1247,13 +1461,33 @@ impl Hub {
                 format!("el mensaje ocupa más de {} KiB", MAX_MESSAGE_TEXT / 1024),
             ));
         }
+        let _queue_gate = self.task_message_gate();
+        // Con otro texto puede hablar de otra tarea. Si ni antes ni ahora nombra una, sigue igual.
+        let moved = self.busy.item(id).and_then(|i| {
+            let named = |t: &str| self.mentioned_task(i.bot_id, t, i.in_reply_to).is_some();
+            (named(&text) || named(&i.text)).then(|| {
+                self.arrival_task(i.bot_id, i.channel_id, &text, i.in_reply_to, Some(i.id))
+            })
+        });
         let edited = self.busy.update_items(|items| {
             let item = items.iter_mut().find(|i| i.id == id)?;
             if text.trim().is_empty() && item.attachments.is_empty() {
                 return Some(Err(bad("mensaje vacío: para quitarlo usa remove_queued")));
             }
             item.text = text;
-            Some(Ok(item.bot_id))
+            let bot_id = item.bot_id;
+            if let Some((task, inherits)) = moved {
+                (item.task, item.inherits) = (task, inherits);
+                // Los que la heredaron de él, directamente o no, van detrás en la lista.
+                let mut from = vec![id];
+                for i in items.iter_mut() {
+                    if i.inherits.is_some_and(|p| from.contains(&p)) {
+                        i.task = task;
+                        from.push(i.id);
+                    }
+                }
+            }
+            Some(Ok(bot_id))
         });
         let bot_id = match edited {
             Some(r) => r?,
@@ -1379,6 +1613,7 @@ mod tests {
             client_id: None,
             recipient_bot_id: None,
             in_reply_to: None,
+            replies_to: None,
             created_at_ms: now_ms(),
             attachments: vec![],
         };
@@ -1394,6 +1629,10 @@ mod tests {
             },
         );
         pending.await.unwrap();
+        assert!(
+            hub.busy.take_directed_messages(turn).is_empty(),
+            "un turno cerrado no deja nada apuntado"
+        );
         assert_eq!(human_texts(&hub, &bot), ["indicación"]);
         assert!(matches!(
             events.try_recv().unwrap().event,
@@ -1425,6 +1664,7 @@ mod tests {
                 client_id: None,
                 recipient_bot_id: None,
                 in_reply_to: None,
+                replies_to: None,
                 created_at_ms: now_ms(),
                 attachments: vec![],
             };
@@ -1460,6 +1700,7 @@ mod tests {
             client_id: None,
             recipient_bot_id: None,
             in_reply_to: None,
+            replies_to: None,
             created_at_ms: now_ms(),
             attachments: vec![],
         };
@@ -1495,6 +1736,7 @@ mod tests {
                 client_id: None,
                 recipient_bot_id: None,
                 in_reply_to: None,
+                replies_to: None,
                 created_at_ms: now_ms(),
                 attachments: vec![],
             };
@@ -1539,6 +1781,7 @@ mod tests {
             client_id: None,
             recipient_bot_id: None,
             in_reply_to: None,
+            replies_to: None,
             created_at_ms: now_ms(),
             attachments: vec![],
         };
@@ -1953,6 +2196,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn single_message_reply_lists_its_prompt() {
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Pixel", &[]);
+        let (reply_id, _, _) = accepted(send(&hub, &bot, "uno", SendMode::Queue).await);
+        done(&hub, reply_id).await;
+        let reply = hub.db(|s| s.get_message(reply_id)).unwrap().unwrap();
+        assert_eq!(reply.replies_to, reply.in_reply_to.map(|id| vec![id]));
+        assert_eq!(reply.replies_to.as_ref().map(Vec::len), Some(1));
+    }
+
+    #[tokio::test]
     async fn a_queued_message_can_be_sent_now() {
         let hub = Hub::for_tests();
         let (bot, running) = busy_bot(&hub, "/espera-sordo 30").await;
@@ -1993,6 +2247,65 @@ mod tests {
             ),
             "{reply:?}"
         );
+    }
+
+    /// Los mensajes que esperaron en la cola corrían sin origen: leer una web no los contaminaba.
+    #[tokio::test]
+    async fn a_queued_turn_keeps_its_origin_and_can_be_tainted() {
+        let hub = Hub::for_tests();
+        let (bot, running) = busy_bot(&hub, "/espera-sordo 30").await;
+        let (queued, ..) = accepted(send(&hub, &bot, "/espera-sordo 30", SendMode::Queue).await);
+        // Se para el turno en curso: adelantar el mensaje le antepondría una nota.
+        hub.handle(Request::CancelTurn {
+            bot_id: None,
+            turn_id: Some(running),
+        })
+        .await;
+        let turn = |hub: &Hub| hub.current_turn(bot.id).filter(|t| *t != running);
+        until("el turno de la cola", || turn(&hub).is_some()).await;
+        let current = turn(&hub).unwrap();
+        assert_eq!(current, queued);
+        until("con origen", || hub.turn_info(bot.id).origin.is_some()).await;
+        assert_eq!(hub.turn_info(bot.id).origin, Some(TurnOrigin::Person));
+        assert!(hub.approval_request_text(current).is_some());
+        assert!(hub.clean_person_turn(current));
+
+        hub.record_engine_tool(bot.id, "WebFetch", "https://ejemplo.org");
+        assert!(hub.turn_info(bot.id).tainted.is_some());
+        assert!(!hub.clean_person_turn(current));
+
+        // Al acabar no queda nada apuntado.
+        hub.handle(Request::CancelTurn {
+            bot_id: Some(bot.id),
+            turn_id: None,
+        })
+        .await;
+        until("sin origen", || hub.turn_origin(current).is_none()).await;
+    }
+
+    /// «No mires X» y «sigue», juntos: el juez automático no debe decidir viendo solo «sigue».
+    #[tokio::test]
+    async fn a_burst_is_not_judged_by_its_last_message() {
+        let hub = Hub::for_tests();
+        let (bot, running) = busy_bot(&hub, "/espera-sordo 30").await;
+        accepted(send(&hub, &bot, "/espera-sordo 30", SendMode::Queue).await);
+        let (last, ..) = accepted(send(&hub, &bot, "sigue", SendMode::Queue).await);
+        hub.handle(Request::CancelTurn {
+            bot_id: None,
+            turn_id: Some(running),
+        })
+        .await;
+        until("los dos juntos", || {
+            hub.current_turn(bot.id) == Some(last) && hub.turn_origin(last).is_some()
+        })
+        .await;
+        assert_eq!(hub.turn_origin(last), Some(TurnOrigin::Person));
+        assert!(hub.approval_request_text(last).is_none());
+        hub.handle(Request::CancelTurn {
+            bot_id: Some(bot.id),
+            turn_id: None,
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -2044,10 +2357,14 @@ mod tests {
             .send_from_bot(&other, bot.id, "aviso del otro".into())
             .unwrap();
         until("el aviso en cola", || hub.queue_of(bot.id).len() == 1).await;
-        // …pero los dos mensajes de la persona pasan por delante, en su orden.
+        // …pero los mensajes de la persona pasan por delante, en su orden.
         let (uno, d1, _) = accepted(send(&hub, &bot, "uno", SendMode::Queue).await);
         let (dos, d2, _) = accepted(send(&hub, &bot, "dos", SendMode::Queue).await);
-        assert_eq!((d1, d2), (Delivery::Queued, Delivery::Queued));
+        let (tres, d3, _) = accepted(send(&hub, &bot, "tres", SendMode::Queue).await);
+        assert_eq!(
+            (d1, d2, d3),
+            (Delivery::Queued, Delivery::Queued, Delivery::Queued)
+        );
         let order: Vec<(QueueOrigin, String)> = hub
             .queue_of(bot.id)
             .into_iter()
@@ -2058,6 +2375,7 @@ mod tests {
             [
                 (QueueOrigin::Human, "uno".to_owned()),
                 (QueueOrigin::Human, "dos".to_owned()),
+                (QueueOrigin::Human, "tres".to_owned()),
                 (QueueOrigin::Bot, "aviso del otro".to_owned()),
             ]
         );
@@ -2070,8 +2388,39 @@ mod tests {
         let (_, delivery, _) = accepted(send(&hub, &bot, "acaba", SendMode::Steer).await);
         assert_eq!(delivery, Delivery::Steered);
         assert_eq!(done(&hub, running).await, "trabajando. Dirigido: «acaba».");
-        let text = done(&hub, dos).await;
-        assert_eq!(text, FakeEngine::reply_for("uno bis\n\ndos"));
+        let history = hub
+            .db(|s| s.recent_messages(bot.channel_id.unwrap(), 200))
+            .unwrap();
+        let steered = history
+            .iter()
+            .find(|message| message.text == "acaba")
+            .unwrap();
+        let running_reply = hub.db(|s| s.get_message(running)).unwrap().unwrap();
+        assert!(
+            running_reply
+                .replies_to
+                .as_ref()
+                .unwrap()
+                .contains(&steered.id),
+            "respuesta {:?}, mensaje dirigido {:?}, turno {:?}",
+            running_reply.replies_to,
+            steered.id,
+            running
+        );
+        let text = done(&hub, tres).await;
+        assert_eq!(text, FakeEngine::reply_for("uno bis\n\ndos\n\ntres"));
+        let grouped: Vec<_> = hub
+            .db(|s| s.recent_messages(bot.channel_id.unwrap(), 200))
+            .unwrap()
+            .into_iter()
+            .filter(|message| matches!(message.text.as_str(), "uno bis" | "dos" | "tres"))
+            .map(|message| message.id)
+            .collect();
+        let reply = hub.db(|s| s.get_message(tres)).unwrap().unwrap();
+        assert_eq!(reply.in_reply_to, grouped.last().copied());
+        let replied = reply.replies_to.unwrap();
+        assert_eq!(replied, grouped);
+        assert_eq!(done(&hub, dos).await, text);
         assert_eq!(done(&hub, uno).await, text);
         assert_eq!(
             done(&hub, from_bot).await,
@@ -2085,15 +2434,15 @@ mod tests {
         // Los de la cola guardan la hora a la que se escribieron: van antes que «acaba».
         assert_eq!(
             human_texts(&hub, &bot),
-            ["/espera 30", "uno bis", "dos", "acaba"]
+            ["/espera 30", "uno bis", "dos", "tres", "acaba"]
         );
-        assert!(pos(dos).is_some() && pos(uno).is_none());
-        // La respuesta única va detrás de los dos mensajes de la ráfaga.
+        assert!(pos(tres).is_some() && pos(uno).is_none());
+        // La respuesta única va detrás de los tres mensajes de la ráfaga.
         let burst_end = msgs
             .iter()
-            .rposition(|m| m.author == Author::Human && m.text == "dos")
+            .rposition(|m| m.author == Author::Human && m.text == "tres")
             .unwrap();
-        assert!(pos(dos).unwrap() > burst_end);
+        assert!(pos(tres).unwrap() > burst_end);
     }
 
     #[tokio::test]
@@ -2196,12 +2545,15 @@ mod tests {
             created_at_ms: 1,
             urgent: true,
             in_reply_to: Some(Uuid::now_v7()),
+            task: Some(Uuid::now_v7()),
+            inherits: Some(Uuid::now_v7()),
         };
         let state = BusyState::load(dir.path());
         state.update_items(|items| items.push(item.clone()));
         let again = BusyState::load(dir.path());
         assert_eq!(again.item(item.id).unwrap().text, "hola");
         assert_eq!(again.item(item.id).unwrap().in_reply_to, item.in_reply_to);
+        assert_eq!(again.item(item.id).unwrap().task, item.task);
         again.update_items(Vec::clear);
         assert!(!dir.path().join(QUEUE_FILE).exists());
         // Un fichero roto no impide arrancar.

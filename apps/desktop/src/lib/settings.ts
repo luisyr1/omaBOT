@@ -17,7 +17,7 @@ const TEAM_HINT = 'Crea tu primer equipo con propuestas listas, añade bots y mi
 export const SETTINGS_PAGES = [
   { kind: 'appearance', section: 'General', label: 'Apariencia', keywords: 'Piel, tema, colores, tipografía' },
   { kind: 'user', section: 'General', label: 'Sobre ti', keywords: 'Perfil, USER.md y propuestas' },
-  { kind: 'onboarding', section: 'General', label: 'Retomar la guía', keywords: 'Primer arranque, asistente, Coordi y configuración inicial' },
+  { kind: 'onboarding', section: 'General', label: 'Retomar la guía', keywords: 'Primer arranque, bienvenida, asistente, nombre y configuración inicial' },
   {
     kind: 'team', section: 'Bots y permisos', label: 'Preparar el equipo',
     hint: TEAM_HINT,
@@ -68,7 +68,7 @@ export function sectionAlerts(items: readonly { notice?: string }[]) {
 }
 
 const CHANNEL_FIELDS = 'Nombre, Descripción, Miembros, Quién responde, Modo de respuesta, Respuestas encadenadas entre agentes, Carpeta de trabajo, Instrucciones del canal, CHANNEL.md';
-const AGENT_FIELDS = 'Nombre, Posición, Mascota, Forma, Color, Estilo, Ojos, Mirada, Sorpréndeme, Motor, Modelo, Esfuerzo de razonamiento, Motores de respaldo, Contenido externo, Directorio de trabajo, Capacidades, Alma, SOUL.md, Instrucciones, AGENTS.md';
+const AGENT_FIELDS = 'Nombre, Posición, Mascota, Forma, Color, Rasgo, Estilo, Ojos, Mirada, Sorpréndeme, Motor, Modelo, Esfuerzo de razonamiento, Motores de respaldo, Contenido externo, Directorio de trabajo, Capacidades, Alma, SOUL.md, Instrucciones, AGENTS.md';
 
 /** Comparte el índice de controles entre las entradas de creación y edición. */
 export function channelSetting(name?: string) {

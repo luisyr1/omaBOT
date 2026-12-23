@@ -134,7 +134,7 @@
     try {
       const sent = await api.sendDiffNotes(taskId, extra.trim() || undefined);
       const who = store.botById(sent.bot_id)?.name ?? 'el bot';
-      sentMsg = `Enviadas ${sent.notes.length} notas a ${who}.`;
+      sentMsg = sent.notes.length === 1 ? `Enviada 1 nota a ${who}.` : `Enviadas ${sent.notes.length} notas a ${who}.`;
       extra = '';
       error = null;
       await loadNotes();
@@ -154,7 +154,7 @@
     }
   }
 
-  const STATUS: Record<DiffFile['status'], string> = { added: 'A', modified: 'M', deleted: 'D', renamed: 'R' };
+  const STATUS: Record<DiffFile['status'], string> = { added: 'Nuevo', modified: 'Cambiado', deleted: 'Borrado', renamed: 'Movido' };
   const short = (sha: string) => sha.slice(0, 7);
 </script>
 
@@ -168,7 +168,7 @@
   <div class="bar">
     {#if diff}
       <span class="meta">
-        contra <b>{diff.base_ref}</b> ({short(diff.base_sha)}) · {diff.files.length} ficheros
+        contra <b>{diff.base_ref}</b> ({short(diff.base_sha)}) · {diff.files.length} {diff.files.length === 1 ? 'fichero' : 'ficheros'}
         {#if diff.uncommitted}· {diff.uncommitted} sin confirmar{/if}
       </span>
     {/if}
@@ -265,7 +265,7 @@
         bind:value={extra}
       ></textarea>
       <div class="row">
-        <span class="meta">{pending.length} pendientes</span>
+        <span class="meta">{pending.length} {pending.length === 1 ? 'pendiente' : 'pendientes'}</span>
         <button
           class="btn small primary"
           onclick={send}
@@ -282,6 +282,7 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
+    min-width: 0;
     min-height: 0;
     flex: 1;
   }
@@ -317,13 +318,17 @@
     max-height: 32%;
     overflow: auto;
     border: 1px solid var(--line);
-    border-radius: 8px;
+    border-radius: var(--r-2);
+  }
+  .fhead:hover {
+    background: var(--surface-2);
   }
   .fhead[aria-pressed='true'] {
-    background: var(--surface-2);
+    background: var(--neutral-wash);
+    color: var(--text-strong);
     box-shadow: inset 3px 0 var(--blue);
   }
-  .patch { flex: 1; min-height: 6rem; overflow: auto; }
+  .patch { flex: 0 1 auto; min-height: 6rem; overflow: auto; }
   .hint {
     margin: 0;
     font-size: 12.5px;
@@ -343,8 +348,8 @@
     font-size: 13px;
   }
   .file {
-    border: 2px solid var(--line);
-    border-radius: 12px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-2);
     overflow: hidden;
     background: var(--surface-2);
   }
@@ -355,12 +360,14 @@
     width: 100%;
     border: 0;
     background: var(--surface);
-    padding: 6px 10px;
+    min-height: 36px;
+    padding: 6px 12px;
     cursor: pointer;
     text-align: left;
+    transition: background var(--t-1);
   }
   .st {
-    font-family: var(--mono);
+    flex: 0 0 5.6em;
     font-size: 12px;
     font-weight: 800;
     color: var(--yellow);
@@ -392,8 +399,8 @@
   .hunk {
     font-family: var(--mono);
     font-size: 11.5px;
-    color: var(--cyan);
-    padding: 3px 10px;
+    color: var(--muted);
+    padding: 5px 12px;
     background: var(--bg-dark);
   }
   .line {
@@ -404,12 +411,20 @@
     padding: 0;
     font-family: var(--mono);
     font-size: 12px;
-    line-height: 1.5;
+    line-height: 1.6;
+    color: var(--text);
     text-align: left;
   }
   button.line { cursor: pointer; }
   button.line:hover {
     background: var(--surface);
+  }
+  /* El color va en el signo y el fondo; el texto se lee como el resto. */
+  .line.add .sign {
+    color: var(--green);
+  }
+  .line.del .sign {
+    color: var(--red);
   }
   .line.add {
     background: var(--success-wash);
@@ -448,7 +463,7 @@
     padding: 6px 10px;
     border-left: 3px solid var(--blue);
     background: var(--bg-dark);
-    border-radius: 8px;
+    border-radius: var(--r-1);
     font-size: 13px;
   }
   .note.sent {
@@ -487,7 +502,7 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
-    border-top: 2px solid var(--line);
+    border-top: 1px solid var(--line);
     padding-top: 8px;
   }
   .link {

@@ -37,6 +37,8 @@ pub const MCP_BIN: &str = env!("CARGO_BIN_EXE_omabotd");
 #[derive(Default)]
 pub struct ForgeState {
     pub issues: HashMap<u64, Issue>,
+    /// Una lectura de la issue avisa al test y espera hasta que este permita responder.
+    pub pause_issue: HashMap<u64, Arc<tokio::sync::Barrier>>,
     pub comments: Vec<(u64, String)>,
     pub issue_comment_reads: Vec<(RepoRef, u64, &'static str)>,
     pub prs: Vec<(RepoRef, NewPullRequest)>,
@@ -49,6 +51,8 @@ pub struct ForgeState {
     pub whoami_forbidden: bool,
     /// PR por número: los abiertos con `create_pull_request` y los que ponga el test.
     pub pulls: HashMap<u64, PullRequest>,
+    /// Parches publicados que se pueden leer sin un worktree de omaBOT.
+    pub diffs: HashMap<u64, String>,
     /// Revisiones enviadas de cada PR.
     pub reviews: HashMap<u64, Vec<Review>>,
     /// PR pasados de borrador a listos (`mark_pull_request_ready`), en orden.
@@ -253,6 +257,11 @@ impl Forge for FakeForge {
         Ok(list.into_iter().map(|login| Account { login }).collect())
     }
     async fn get_issue(&self, _: &RepoRef, number: u64) -> omabot_forge::Result<Issue> {
+        let pause = self.0.lock().unwrap().pause_issue.remove(&number);
+        if let Some(pause) = pause {
+            pause.wait().await;
+            pause.wait().await;
+        }
         self.0
             .lock()
             .unwrap()
@@ -388,6 +397,15 @@ impl Forge for FakeForge {
         let mut s = self.0.lock().unwrap();
         s.follow_remote(n);
         s.pulls.get(&n).cloned().ok_or(ForgeError::NotFound)
+    }
+    async fn pull_request_diff(&self, _: &RepoRef, n: u64) -> omabot_forge::Result<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .diffs
+            .get(&n)
+            .cloned()
+            .ok_or(ForgeError::NotFound)
     }
     async fn branch_ci_status(
         &self,

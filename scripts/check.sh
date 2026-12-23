@@ -296,8 +296,9 @@ paso 'Pruebas de requisitos por distribución' python3 -B -m unittest discover -
 paso 'Pruebas del lanzador de Omarchy' python3 -B -m unittest discover -s scripts -p test_desktop_launcher.py
 if (( npm_completo )) || "${limpio[@]}" "${node_check[@]}" 2>/dev/null; then
   paso 'Prueba del primer inicio de Omarchy' python3 -B -m unittest discover -s scripts -p test_first_launch_omarchy.py
+  paso 'Pruebas del complemento de la barra de Omarchy' node --test scripts/test_barra_omarchy.mjs
 else
-  printf '%s\n' 'Se omite la prueba del primer inicio de Omarchy porque Node 26 no está disponible.'
+  printf '%s\n' 'Se omiten la prueba del primer inicio y la de la barra de Omarchy porque Node 26 no está disponible.'
 fi
 paso 'Pruebas del detector de restos temporales' bash scripts/test-restos-temporales.sh
 paso 'Pruebas de sccache opcional' bash scripts/test-check-sccache.sh

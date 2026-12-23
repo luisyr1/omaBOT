@@ -151,8 +151,48 @@ export function describeSchedule(routine: Routine): string {
     case 'workdays': return `De lunes a viernes a las ${time}`;
     case 'weekly': return `Cada ${days[weekday]} a las ${time}`;
     case 'hours': return hours === 1 ? 'Cada hora' : `Cada ${hours} horas`;
-    default: return `Cron · ${trigger.expr} · ${trigger.tz ?? 'hora del sistema'}`;
+    default: return plainCron(trigger.expr, trigger.tz) ?? `Cron · ${trigger.expr} · ${trigger.tz ?? 'hora del sistema'}`;
   }
+}
+
+const listed = (items: string[]) => items.length < 2 ? items.join() : `${items.slice(0, -1).join(', ')} y ${items.at(-1)}`;
+
+/** Un cron de horas y días sueltos, dicho como se diría en voz alta; nada si no es de esos. */
+export function plainCron(expr: string, tz?: string): string | undefined {
+  const [minute, hour, day, month, weekday, ...rest] = expr.trim().split(/\s+/);
+  if (!weekday || rest.length || month !== '*') return;
+  const zone = tz ? ` (hora de ${tz.split('/').at(-1)!.replaceAll('_', ' ')})` : '';
+  const every = /^\*\/(\d{1,2})$/.exec(minute);
+  if (every && hour === '*' && day === '*' && weekday === '*' && Number(every[1]) > 1 && 60 % Number(every[1]) === 0) return `Cada ${Number(every[1])} minutos`;
+  if (!/^\d{1,2}$/.test(minute) || Number(minute) > 59) return;
+  let when: string;
+  const step = /^\*\/(\d{1,2})$/.exec(hour);
+  if (hour === '*') when = Number(minute) ? `cada hora, a los ${Number(minute)} minutos` : 'cada hora';
+  else if (step && Number(step[1]) > 1 && 24 % Number(step[1]) === 0) when = `cada ${Number(step[1])} horas${Number(minute) ? `, a los ${Number(minute)} minutos` : ''}`;
+  else if (/^\d{1,2}(,\d{1,2})*$/.test(hour) && hour.split(',').every((h) => Number(h) < 24)) when = `a las ${listed(hour.split(',').map((h) => `${two(h)}:${two(minute)}`))}`;
+  else return;
+  let which: string;
+  if (day !== '*') {
+    if (weekday !== '*' || !/^\d{1,2}$/.test(day) || Number(day) < 1 || Number(day) > 31) return;
+    which = `El día ${Number(day)} de cada mes`;
+  } else if (weekday === '*') which = when.startsWith('a las') ? 'Cada día' : '';
+  else if (weekday === '1-5') which = 'De lunes a viernes';
+  else if (/^[0-7](,[0-7])*$/.test(weekday)) which = `Cada ${listed(weekday.split(',').map((d) => days[Number(d) % 7]))}`;
+  else return;
+  const text = which ? `${which}${when.startsWith('a las') ? ' ' : ', '}${when}` : when[0].toUpperCase() + when.slice(1);
+  return text + zone;
+}
+
+/** «Hoy a las 18:00», «Mañana a las 9:30», «El lunes a las 9:00» o la fecha si queda lejos. */
+export function nextRunText(ms: number, now: number): string {
+  const date = new Date(ms);
+  const midnight = (at: number) => new Date(at).setHours(0, 0, 0, 0);
+  const ahead = Math.round((midnight(ms) - midnight(now)) / 86_400_000);
+  const time = `a las ${two(date.getHours())}:${two(date.getMinutes())}`;
+  if (ahead === 0) return `Hoy ${time}`;
+  if (ahead === 1) return `Mañana ${time}`;
+  if (ahead > 1 && ahead < 7) return `El ${days[date.getDay()]} ${time}`;
+  return `El ${date.toLocaleDateString('es-ES', { day: 'numeric', month: 'long' })} ${time}`;
 }
 
 /** Orientativa, solo para los horarios sencillos. No sustituye a next_run_ms. */

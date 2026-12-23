@@ -12,8 +12,7 @@ test('la ventana oculta manda sobre una lectura inicial tardía y sobre el docum
   const ready = trackVisibility(page, async callback => { compositor = callback; },
     () => snapshot.promise, value => { changes.push(value); setRunning(value); });
   let frames = 0;
-  const animation = { pause() {}, set currentTime(_value: number) { frames++; } };
-  const dispose = clip({ getAnimations: () => [animation] });
+  const dispose = clip({ step() { frames++; } });
   t.after(() => { dispose(); setRunning(true); });
   await Promise.resolve();
   compositor!(false);

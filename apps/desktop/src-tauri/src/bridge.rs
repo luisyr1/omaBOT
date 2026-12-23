@@ -158,7 +158,7 @@ impl Bridge {
         // Estas peticiones esperan una respuesta completa del motor utilitario.
         let timeout = if matches!(
             req,
-            Request::LearnSkill { .. } | Request::CompactContext { .. }
+            Request::LearnSkill { .. } | Request::CompactContext { .. } | Request::DraftBot { .. }
         ) || matches!(&req, Request::SendMessage { text, .. } if omabot_proto::is_compact_command(text))
         {
             Duration::from_secs(100)

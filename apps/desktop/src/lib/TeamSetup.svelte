@@ -19,6 +19,10 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
   import AgentEditor from './AgentEditor.svelte';
+  import { seatTeam } from './handoff';
+  import Mascot from './Mascot.svelte';
+  import { lookFor } from './look';
+  import { normalizeShape } from './mascot';
   import type { ConfirmedBot } from './team-guide';
   import { api, onDaemonEvent } from './api';
   import { FIRST_TEAM_TEMPLATE_IDS, OPTIONAL_TEAM_TEMPLATE_IDS, applyBotEvent, canApplyBotSnapshot, canLeaveTeamSetup, effectiveBotEngine, findCreatedBot, firstTeamTemplates, mergeCreatedBot, optionalTeamTemplates, overlayConfirmedBots, proposedTeammate, reconcileConfirmedBots, teamMatches } from './team-guide';
@@ -30,7 +34,7 @@
     /** Abierta desde Ajustes → Bots y permisos, no desde la bienvenida. */
     fromSettings?: boolean;
   } = $props();
-  const frontName = $derived(store.front?.name ?? 'Coordi');
+  const frontName = $derived(store.front?.name ?? 'tu asistente');
   let catalog = $state<BotTemplate[]>([]);
   let editing = $state<BotTemplate>();
   let daemonDefaultEngine = $state('');
@@ -484,6 +488,13 @@
     }
   }
 
+  /** La mesa: desde la bienvenida, sus personajes viajan hasta el chat al salir. */
+  let table = $state<HTMLElement>();
+  function leave() {
+    if (!fromSettings) seatTeam(table);
+    onExit();
+  }
+
   async function returnToTeam() {
     editing = undefined;
     // El editor puede guardar sin que llegue bot_created. Recupera la lista estable del daemon.
@@ -500,12 +511,23 @@
 {:else}
 <main class="page" aria-labelledby="team-guide-title">
   <div class="page-inner">
-    <header>
+    <header class="intro">
       <p class="muted">{fromSettings ? 'Ajustes · Bots y permisos' : 'Primer arranque · Opcional'}</p>
       <h1 id="team-guide-title" tabindex="-1" bind:this={heading}>Prepara tu equipo</h1>
       <p>Empieza con una propuesta preparada. Añádela con un clic; después puedes cambiarla en cualquier momento.</p>
-      <p>Puedes ir directamente al chat sin configurar un repositorio ni un servicio de proyectos. Si quieres trabajar con ficheros locales, personaliza una propuesta y escribe una carpeta existente en «Directorio de trabajo».</p>
+      <p class="muted">Puedes ir directamente al chat sin configurar un repositorio ni un servicio de proyectos. Si quieres trabajar con ficheros locales, personaliza una propuesta y escribe una carpeta existente en «Directorio de trabajo».</p>
     </header>
+    <!-- La mesa: quién está ya en el equipo. Decorativa, las fichas y los avisos lo dicen con texto. -->
+    <div class="table" aria-hidden="true" bind:this={table}>
+      {#each visibleBots.slice(0, 7) as bot (bot.id)}
+        <span class="seat" class:new={created.includes(bot.id)}>
+          <Mascot {...lookFor(bot)} state={bot.id === successBotId ? 'celebrating' : teamAvailability(bot.id).tone === 'unknown' ? 'sleeping' : store.stateOf(bot.id)} size={56} pad={4} />
+          <span class="seat-name">{bot.name}</span>
+        </span>
+      {/each}
+      {#if visibleBots.length > 7}<span class="more">+{visibleBots.length - 7}</span>
+      {:else if canAddMore && visibleBots.length < 5}<span class="seat empty"><span class="hole"></span><span class="seat-name">Libre</span></span>{/if}
+    </div>
     <!-- Con la salida en una ficha, el grupo solo se bloquea durante una comprobación: sin conexión
          la salida sigue operable y cada propuesta se deshabilita por su cuenta. -->
     <fieldset disabled={busy || (proposalsLocked && !nextActionInCard)}>
@@ -513,44 +535,57 @@
       <legend class="sr-only">Elige una propuesta</legend>
       {#each groups as group (group.title)}
         <h2>{group.title}</h2>
+        <div class="people">
         {#each group.entries as entry (entry.id)}
           {@const existing = teamMatches(entry, visibleBots)}
           {@const abilities = describeCapabilities(entry.capabilities)}
-          <div class="card">
-            <h3>{entry.name}</h3>
-            <p>{entry.blurb}</p>
+          {@const mate = existing[0]?.bot}
+          <div class="card" class:joined={!!mate} style:--c={mate ? lookFor(mate).color : entry.mascot?.color}>
+            <div class="who">
+              <span class="portrait" aria-hidden="true">
+                {#if mate}<Mascot {...lookFor(mate)} state={mate.id === successBotId ? 'celebrating' : 'idle'} size={84} pad={8} />
+                {:else}<Mascot {...normalizeShape(entry.mascot ?? {})} color={entry.mascot?.color} state="idle" seed={entry.id.length * 701} size={84} pad={8} />{/if}
+              </span>
+              <div>
+                <h3>{entry.name}</h3>
+                <p>{entry.blurb}</p>
+              </div>
+            </div>
             {#if !existing.length}
               <!-- Solo para una alta nueva: lo que heredaría. Un bot existente muestra su modo efectivo. -->
-              <p>IA sugerida: {engineLabel(engine)}</p>
+              {#if abilities}<p class="can">Puede {abilities}.</p>{/if}
+              <p class="meta">IA sugerida: {engineLabel(engine)}</p>
               <p class="permissions" data-proposal={entry.id}>{store.connected && ready ? inheritedPermissions(mode) : 'Permisos sin confirmar.'}</p>
-              {#if abilities}<p>Puede {abilities}.</p>{/if}
             {/if}
             {#each existing as { bot, sameTemplate, sameName } (bot.id)}
               {@const justCreated = created.includes(bot.id)}
               {@const availability = teamAvailability(bot.id)}
-              <p><strong>{bot.name}</strong> · {justCreated ? 'Ya está en tu equipo' : `Ya existe (${sameTemplate ? 'misma plantilla' : 'mismo nombre, otra plantilla'}${sameTemplate && !sameName ? ', otro nombre' : ''})`}</p>
+              <p class="member"><strong>{bot.name}</strong> · {justCreated ? 'Ya está en tu equipo' : `Ya existe (${sameTemplate ? 'misma plantilla' : 'mismo nombre, otra plantilla'}${sameTemplate && !sameName ? ', otro nombre' : ''})`}</p>
               <p class="availability" data-tone={availability.tone}><strong>{availability.label}</strong> · {availability.next}</p>
-              <p>IA actual: {engineLabel(effectiveBotEngine(bot.engine, daemonDefaultEngine))}</p>
+              <p class="meta">IA actual: {engineLabel(effectiveBotEngine(bot.engine, daemonDefaultEngine))}</p>
               <p class="permissions" data-bot={bot.id}>
                 {(store.connected && ready) || botModes[bot.id] === null ? botPermissions(botModes[bot.id]) : 'Permisos sin confirmar.'}
               </p>
-              {#if describeCapabilities(bot.capabilities)}<p>Capacidades: puede {describeCapabilities(bot.capabilities)}.</p>{/if}
+              {#if describeCapabilities(bot.capabilities)}<p class="can">Capacidades: puede {describeCapabilities(bot.capabilities)}.</p>{/if}
               {#if nextActionInCard && bot.id === successBotId && entry.id === successEntryId}
                 <div class="next-action" bind:this={nextAction}>
                   <p id="team-next-step" class="next-step"><strong>Siguiente paso:</strong> pulsa «Continuar al chat» y pide un encargo a {frontName}; lo repartirá entre el equipo.</p>
                   <button type="button" class="btn primary" bind:this={nextButton} aria-describedby="team-next-hint"
-                    disabled={!canLeaveTeamSetup(busy)} onclick={onExit}>Continuar al chat</button>
+                    disabled={!canLeaveTeamSetup(busy)} onclick={leave}>Continuar al chat</button>
                   <p id="team-next-hint" class="muted">Abre el chat con {frontName}.{canAddMore ? ' Si quieres, antes puedes añadir otros bots de las propuestas.' : ''}</p>
                 </div>
               {/if}
             {:else}
-              <button type="button" class="btn primary" disabled={proposalsLocked} onclick={() => void addSuggested(entry)}>
-                Añadir {entry.name} al equipo
-              </button>
-              <button type="button" class="btn" aria-label="Cambiar la propuesta de {entry.name}" disabled={proposalsLocked} onclick={() => openEditor(entry)}>Cambiar la propuesta</button>
+              <div class="choose">
+                <button type="button" class="btn primary" disabled={proposalsLocked} onclick={() => void addSuggested(entry)}>
+                  Añadir {entry.name} al equipo
+                </button>
+                <button type="button" class="btn change" aria-label="Cambiar la propuesta de {entry.name}" disabled={proposalsLocked} onclick={() => openEditor(entry)}>Cambiar la propuesta</button>
+              </div>
             {/each}
           </div>
         {/each}
+        </div>
       {/each}
     </fieldset>
     {#if !store.connected}
@@ -572,7 +607,7 @@
       {#if onBack}<button type="button" class="btn" disabled={!canLeaveTeamSetup(busy)} onclick={onBack}>{fromSettings ? 'Volver a Ajustes' : 'Atrás'}</button>{/if}
       {#if onForge}<button type="button" class="btn" disabled={!canLeaveTeamSetup(busy)} onclick={onForge}>Conectar un servicio de proyectos (opcional)</button>{/if}
       <!-- Con un alta recién confirmada y operable, la acción principal está junto a su ficha: aquí no se repite. -->
-      {#if !nextActionInCard}<button type="button" class="btn" bind:this={footerExit} disabled={!canLeaveTeamSetup(busy)} onclick={onExit}>Continuar al chat</button>{/if}
+      {#if !nextActionInCard}<button type="button" class="btn" bind:this={footerExit} disabled={!canLeaveTeamSetup(busy)} onclick={leave}>Continuar al chat</button>{/if}
       <button type="button" class="btn" disabled={busy || !store.connected} onclick={refresh}>Volver a comprobar</button>
     </footer>
   </div>
@@ -580,8 +615,43 @@
 {/if}
 
 <style>
-  fieldset { display: grid; gap: 12px; min-width: 0; border: 1px solid var(--line); }
-  .card { overflow-wrap: anywhere; }
+  .page > :global(form.page), .page > :global(div.page) { overflow: visible; }
+  .page-inner { max-width: 980px; }
+  .page-inner p { margin: 0; line-height: 1.5; }
+  .muted { color: var(--muted); }
+  .intro { display: grid; gap: 8px; max-width: 720px; }
+  .intro .muted { font-size: 14px; }
+  .table { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 6px 18px; min-height: 96px; padding: 8px 4px 0; border-bottom: 3px solid var(--surface); }
+  .seat { display: grid; justify-items: center; gap: 2px; width: 84px; padding-bottom: 10px; }
+  /* Quien se incorpora cae en su sitio con un rebote corto. */
+  .seat.new { animation: sit var(--t-4) var(--ease-spring) backwards; }
+  .seat-name { max-width: 100%; overflow: hidden; color: var(--soft); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
+  .hole { width: 40px; height: 40px; margin: 12px; border: 2px dashed var(--line); border-radius: 50%; }
+  .empty .seat-name { color: var(--muted); }
+  .more { align-self: center; color: var(--muted); }
+  @keyframes sit { from { opacity: 0; transform: translateY(-34px) scale(0.8, 1.1); } }
+  fieldset { display: grid; gap: 14px; min-width: 0; margin: 0; padding: 0; border: 0; }
+  fieldset h2 { margin: 12px 0 0; color: var(--text-strong); font-size: 18px; }
+  .people { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: 16px; min-width: 0; }
+  .card {
+    display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 16px 18px 18px; border-color: transparent;
+    overflow-wrap: anywhere; box-shadow: var(--lift-1), var(--edge); transition: border-color var(--t-1), box-shadow var(--t-2);
+  }
+  .card:not(.joined):hover { border-color: var(--control-line); box-shadow: var(--lift-2), var(--edge); }
+  .card.joined { border-color: color-mix(in srgb, var(--green) 40%, transparent); }
+  .who { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px; }
+  .who h3 { margin: 0 0 4px; color: var(--text-strong); font-size: 20px; }
+  .who p { color: var(--soft); }
+  .portrait { margin: -4px 0 -4px -8px; border-radius: 50%; background: radial-gradient(closest-side, color-mix(in srgb, var(--c, var(--blue)) 18%, transparent), transparent); }
+  .portrait > :global(*) { transition: transform var(--t-2) var(--ease-spring); }
+  .card:not(.joined):hover .portrait > :global(*) { transform: translateY(-3px); }
+  .can { color: var(--text); }
+  .meta, .permissions { color: var(--muted); font-size: 13.5px; }
+  /* Alturas enteras: la salida al chat no se mueve al cambiar estos textos (#128). */
+  .page-inner :is(.meta, .permissions) { line-height: 20px; }
+  .choose { display: flex; flex-wrap: wrap; gap: 8px; margin-top: auto; padding-top: 6px; }
+  .choose .btn { flex: 0 1 auto; white-space: normal; }
+  .change { border-color: transparent; background: transparent; color: var(--soft); }
   /* El título recibe el foco por programa (tabindex="-1") para anunciar la página (#770);
      no es un control, así que no lleva contorno. */
   h1:focus { outline: none; }
@@ -598,6 +668,11 @@
   .next-action p { margin: 0; }
   /* El foco llega por programa tras un clic: el contorno se ve aunque no sea :focus-visible. */
   .next-action .btn:focus { outline: 2px solid var(--cyan); outline-offset: 2px; }
-  footer { display: flex; flex-wrap: wrap; gap: 8px; }
+  footer { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 14px; border-top: 1px solid var(--line); }
+  footer .btn { white-space: normal; }
   button { min-height: 44px; }
+  @media (prefers-reduced-motion: reduce) {
+    .seat.new { animation: none; }
+    .card:not(.joined):hover .portrait > :global(*) { transform: none; }
+  }
 </style>

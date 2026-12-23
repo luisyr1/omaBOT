@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { CLOSED_PAGE, COLUMNS, TASK_GUIDANCE, TASK_LABELS, ReadinessRequests, TaskSnapshots, ReadPool, closedTaskPage, latestWorkDispatch, openWithoutPr, taskBoardColumn, taskCiLabel, taskColumn, taskCounts, taskStatus, when } from '../src/lib/tasks.ts';
+import { CLOSED_PAGE, COLUMNS, TASK_GUIDANCE, TASK_LABELS, ReadinessRequests, TaskSnapshots, ReadPool, closedTaskPage, latestWorkDispatch, openWithoutPr, taskBoardColumn, taskCiLabel, elapsed, taskBotLine, taskColumn, taskCounts, taskStatus, when } from '../src/lib/tasks.ts';
 import type { Dispatch, MergeReadiness, Task } from '../src/lib/types.ts';
 
 const attempt = (id: string, attempt: number, state: Dispatch['state'], extra: Partial<Dispatch> = {}): Dispatch => ({
@@ -171,6 +171,22 @@ test('una tarea sin PR ya entregada sale de las abiertas y cuenta como resultado
   assert.deepEqual(counts(['i-entregada']), { open: 4, results: [] });
   // Sin datos del intento, se cuenta como antes.
   assert.deepEqual(taskCounts(tasks, () => undefined, () => false), { open: 5, results: [] });
+});
+
+test('desde la tarea se dice dónde está su bot y desde cuándo', () => {
+  const now = Date.UTC(2026, 11, 22, 12);
+  const at = (place: 'here' | 'elsewhere' | 'stopped' | 'idle', minutes?: number) =>
+    ({ task_id: 't', bot_id: 'b', place, since_ms: minutes === undefined ? undefined : now - minutes * 60_000 });
+  assert.equal(elapsed(now - 20_000, now), 'menos de 1 min');
+  assert.equal(elapsed(now - 125 * 60_000, now), '2 h 5 min');
+  assert.equal(elapsed(now - 50 * 3_600_000, now), '2 días');
+  assert.equal(taskBotLine(at('here', 4), 'Lumi', undefined, now).text, 'Lumi trabaja en esta tarea desde hace 4 min.');
+  assert.equal(taskBotLine(at('elsewhere', 4), 'Lumi', 'Otra', now).text, 'Lumi está ahora en otra tarea, «Otra», desde hace 4 min.');
+  assert.match(taskBotLine(at('elsewhere'), 'Lumi', undefined, now).text, /fuera de esta tarea\.$/);
+  const stopped = taskBotLine(at('stopped', 23), 'Lumi', undefined, now);
+  assert.match(stopped.text, /^Lumi está parado desde hace 23 min/);
+  assert.equal(stopped.tone, 'bad');
+  assert.equal(taskBotLine(at('idle'), 'Lumi', undefined, now).text, 'Lumi aún no ha empezado.');
 });
 
 test('la hora de las tareas sale en 24 h con dos dígitos', () => {

@@ -81,6 +81,15 @@ pub(crate) const ENV_ALLOW: &[&str] = &[
     "NVM_DIR",
 ];
 
+/// PATH de los controles, del setup y de las precomprobaciones: el mismo que recibe el motor. El del
+/// servicio no incluye Node ni otras herramientas instaladas con mise, nvm y parecidos.
+pub(crate) async fn tool_path() -> Option<std::ffi::OsString> {
+    tokio::task::spawn_blocking(omabot_engines::tool_path)
+        .await
+        .ok()
+        .or_else(|| std::env::var_os("PATH"))
+}
+
 /// `.omabot/worktree.toml` ya validado.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepoConfig {
@@ -515,6 +524,9 @@ pub async fn run_setup(
         if let Some(v) = std::env::var_os(key) {
             cmd.env(key, v);
         }
+    }
+    if let Some(path) = tool_path().await {
+        cmd.env("PATH", path);
     }
     cmd.env("OMABOT_ROOT_PATH", repo)
         .env("OMABOT_WORKTREE_PATH", worktree)

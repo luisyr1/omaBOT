@@ -41,6 +41,15 @@ const ENV_DISABLE_STARTUP_ENGINE_DETECTION: &str = "OMABOT_DISABLE_STARTUP_ENGIN
 
 pub const DEFAULT_IDLE_SLEEP_MIN: u32 = 15;
 
+/// Cupo compartido al repartir issues y retomar las que estaban paradas.
+pub(crate) fn max_dev_bots() -> usize {
+    std::env::var("OMABOT_MAX_DEV_BOTS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(3)
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub socket_path: PathBuf,

@@ -144,7 +144,7 @@ export async function checkNavigation(route: 'equipo' | 'directa' | 'forja' | 'o
     }
     checkFocus(heading);
     if (guideEngine(id) !== engine || guideAccess(id) !== engine || store.bots.length !== 1 ||
-        store.front?.id !== id || !document.querySelector('.coordi')?.textContent?.includes('Coordi') ||
+        store.front?.id !== id || !(document.querySelector<HTMLInputElement>('#guide-name')?.value ?? document.querySelector('.coordi')?.textContent)?.includes('Coordi') ||
         (review && !document.querySelector('.coordi')?.textContent?.includes('Nube')) ||
         !document.body.textContent?.includes('Motor ficticio') || document.querySelector('input[type=password]')) {
       throw Error('Se perdió la configuración de Coordi');

@@ -401,6 +401,9 @@ pub async fn run_precheck_command(
             command.env(key, v);
         }
     }
+    if let Some(path) = crate::wtsetup::tool_path().await {
+        command.env("PATH", path);
+    }
     // La etiqueta de los procesos de omaBOT (#389).
     command.envs(env.iter().map(|(k, v)| (k, v)));
     let (mut command, execution) = omabot_engines::Execution::prepare(

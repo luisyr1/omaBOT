@@ -1,28 +1,29 @@
 import assert from 'node:assert/strict';
+import { draftStorage } from '../src/lib/draft-storage.ts';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
-  addSheetComment, createSpreadsheetDraft, createSpreadsheetSender, editCell, extractSpreadsheet, persistSpreadsheetDraft,
-  decideSheetProposal, spreadsheetProposal,
-  readSpreadsheetProposal, sheetProposalStatusLabel,
+  addSheetComment, createSpreadsheetDraft, createSpreadsheetSender, editCell, extractSpreadsheet, hasOwnSheetWork, restoreSpreadsheetDraft, spreadsheetDraftShape,
+  readSpreadsheetProposal,
   restoreSpreadsheetRevision, sanitizeSpreadsheetRevisions, SPREADSHEET_HISTORY_LIMIT,
   formulaCellCount, isSpreadsheetReviewSent,
   parseDelimited, serializeDelimited, serializeXlsx, spreadsheetReviewMessage, xmlInvalidCharacterCount,
 } from '../src/lib/spreadsheet-draft.ts';
+import { decideSheetChanges, sheetChangeState, sheetProposal } from '../src/lib/sheet-proposal.ts';
 
 const source = 'Concepto,Coste,Total\nServicio,10,=B2*2';
-const component = readFileSync(new URL('../src/lib/SpreadsheetDraft.svelte', import.meta.url), 'utf8');
+const component = readFileSync(new URL('../src/lib/SheetGrid.svelte', import.meta.url), 'utf8');
 
 test('acepta cada celda propuesta por separado, rechaza sin alterar y conserva historial restaurable', () => {
   const original = createSpreadsheetDraft('Concepto,Coste\nServicio,10', 'csv');
-  const changes = spreadsheetProposal(original.rows, [['Concepto', 'Coste'], ['Servicio', '12']]);
+  const changes = sheetProposal(original.rows, [['Concepto', 'Coste'], ['Servicio', '12']]);
   assert.equal(changes.length, 1);
-  const rejected = decideSheetProposal(original, changes, changes[0].id, false);
+  const rejected = decideSheetChanges(original, changes, [changes[0].id], false);
   assert.equal(rejected.draft.rows[1][1], '10');
   assert.equal(rejected.draft.revisions.length, 0);
   assert.equal(rejected.changes[0].status, 'rejected');
 
-  const accepted = decideSheetProposal(original, changes, changes[0].id, true);
+  const accepted = decideSheetChanges(original, changes, [changes[0].id], true);
   assert.equal(accepted.draft.rows[1][1], '12');
   assert.equal(accepted.draft.revisions.length, 1);
   assert.equal(accepted.changes[0].status, 'accepted');
@@ -33,13 +34,13 @@ test('acepta cada celda propuesta por separado, rechaza sin alterar y conserva h
 
 test('aceptar y rechazar propuestas no llaman al emisor del chat', () => {
   const original = createSpreadsheetDraft('A,B\nuno,dos', 'csv');
-  const changes = spreadsheetProposal(original.rows, [['A', 'B'], ['uno', 'tres']]);
+  const changes = sheetProposal(original.rows, [['A', 'B'], ['uno', 'tres']]);
   let sends = 0;
   const sender = createSpreadsheetSender(async () => { sends += 1; return {}; }, () => 'id');
-  const rejected = decideSheetProposal(original, changes, changes[0].id, false);
+  const rejected = decideSheetChanges(original, changes, [changes[0].id], false);
   assert.equal(rejected.draft.rows[1][1], 'dos');
   assert.equal(rejected.changes[0].status, 'rejected');
-  const accepted = decideSheetProposal(original, changes, changes[0].id, true);
+  const accepted = decideSheetChanges(original, changes, [changes[0].id], true);
   assert.equal(accepted.draft.rows[1][1], 'tres');
   assert.equal(accepted.changes[0].status, 'accepted');
   assert.equal(typeof sender.send, 'function');
@@ -56,18 +57,18 @@ test('valida el pegado sin bloque por estructura y columnas de la hoja actual', 
   assert.equal(readSpreadsheetProposal('Concepto,Coste\nServicio,12', ',', true, 2, 2), null);
 });
 
-test('muestra en español aceptación, rechazo y conflicto por celda editada', () => {
+test('distingue aceptación, rechazo y conflicto por celda editada', () => {
   const original = createSpreadsheetDraft('Concepto,Coste\nServicio,10', 'csv');
-  const changes = spreadsheetProposal(original.rows, [['Concepto', 'Coste'], ['Servicio', '12']]);
-  const accepted = decideSheetProposal(original, changes, changes[0].id, true);
-  const rejected = decideSheetProposal(original, changes, changes[0].id, false);
-  assert.equal(sheetProposalStatusLabel(accepted.changes[0].status), 'aceptado');
-  assert.equal(sheetProposalStatusLabel(rejected.changes[0].status), 'rechazado');
+  const changes = sheetProposal(original.rows, [['Concepto', 'Coste'], ['Servicio', '12']]);
+  const accepted = decideSheetChanges(original, changes, [changes[0].id], true);
+  const rejected = decideSheetChanges(original, changes, [changes[0].id], false);
+  assert.equal(accepted.changes[0].status, 'accepted');
+  assert.equal(rejected.changes[0].status, 'rejected');
 
   const edited = editCell(original, 1, 1, '11');
-  const conflict = decideSheetProposal(edited, changes, changes[0].id, true);
-  assert.equal(conflict.changes[0].status, 'conflict');
-  assert.equal(sheetProposalStatusLabel(conflict.changes[0].status), 'la celda ha cambiado desde la propuesta: revísala a mano');
+  const conflict = decideSheetChanges(edited, changes, [changes[0].id], true);
+  assert.equal(conflict.changes[0].status, 'pending', 'sigue a la vista hasta que la persona lo descarte');
+  assert.equal(sheetChangeState(conflict.changes[0], edited.rows), 'conflict');
   assert.equal(conflict.draft.rows[1][1], '11');
 });
 
@@ -198,7 +199,7 @@ test('edita celdas y ancla comentarios a una celda o rango', () => {
 });
 
 test('el label accesible queda contenido en el scroll horizontal de la tabla', () => {
-  assert.match(component, /<div class="grid-wrap">\s*<table>[\s\S]*?<label class="sr-only"/,
+  assert.match(component, /<div class="grid-wrap"[^\n]*>\s*<table[\s\S]*?<label class="sr-only"/,
     'las etiquetas accesibles de celdas pertenecen al contenedor desplazable');
   assert.match(component, /\.grid-wrap\s*\{[^}]*position:\s*relative;[^}]*max-width:\s*100%;[^}]*overflow:\s*auto;/,
     'el scroll container limita la posición absoluta de la etiqueta al ancho disponible');
@@ -265,15 +266,19 @@ test('limita a 20 revisiones tanto al editar como al restaurar', () => {
 
 test('si falla el guardado completo, conserva borrador y comentarios sin revisiones', () => {
   const draft = addSheetComment(editCell(createSpreadsheetDraft(source, 'csv'), 1, 1, '12'), 'B2', 'Revisar');
-  const writes: string[] = [];
-  const storage = { setItem: (_key: string, value: string) => {
-    writes.push(value);
-    if (writes.length === 1) throw new Error('cuota llena');
-  } };
-
-  persistSpreadsheetDraft(() => storage, 'hoja', draft);
-  assert.equal(writes.length, 2);
-  const saved = JSON.parse(writes[1]);
+  const kept = new Map<string, string>();
+  // Cabe la hoja con su comentario, pero no el historial.
+  const storage = {
+    length: 0, key: () => null,
+    getItem: (key: string) => kept.get(key) ?? null,
+    removeItem: (key: string) => { kept.delete(key); },
+    setItem: (key: string, value: string) => {
+      if (key === 'hoja') throw new Error('cuota llena');
+      kept.set(key, value);
+    },
+  };
+  assert.equal(draftStorage(() => storage, 'hoja', spreadsheetDraftShape).save(draft).state, 'partial');
+  const saved = JSON.parse(draftStorage(() => storage, 'hoja', spreadsheetDraftShape).read()!);
   assert.equal(saved.rows[1][1], '12');
   assert.equal(saved.comments[0].note, 'Revisar');
   assert.deepEqual(saved.revisions, []);
@@ -290,4 +295,14 @@ test('valida revisiones persistidas y avanza el siguiente id sobre el máximo v�
 
   assert.deepEqual(result.revisions, [valid]);
   assert.equal(result.nextRevisionId, 9);
+});
+
+test('un borrador de otra versión de la hoja se recupera con su tabla y se distingue si tiene cambios', () => {
+  const untouched = createSpreadsheetDraft(source, 'csv');
+  assert.equal(hasOwnSheetWork(untouched), false);
+  const edited = { ...editCell(untouched, 1, 1, '12'), pageVersion: 3 };
+  const back = restoreSpreadsheetDraft(JSON.stringify(edited));
+  assert.deepEqual(back, edited);
+  assert.equal(hasOwnSheetWork(back!), true);
+  for (const raw of [null, '{roto', '{}', JSON.stringify({ ...edited, rows: 'x' })]) assert.equal(restoreSpreadsheetDraft(raw), null);
 });
