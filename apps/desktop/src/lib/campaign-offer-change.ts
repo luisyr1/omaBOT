@@ -67,7 +67,7 @@ function valuesPattern(values: string[]): RegExp {
   return new RegExp(`(?<![\\p{L}\\p{N}]|\\p{N}[.,])(?:${alternatives})(?![\\p{L}\\p{N}]|[.,]\\p{N})`, 'gu');
 }
 
-function mentions(text: PieceText, value: string): boolean {
+export function mentions(text: PieceText, value: string): boolean {
   const pattern = valuesPattern([value]);
   return pattern.test(text.title) || pattern.test(text.body);
 }

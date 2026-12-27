@@ -18,8 +18,9 @@
   import { responseAnnouncementState } from './quick-announcements';
   import { quickChatAnnouncementConnection } from './quick-chat-connection';
   import { createLiveAnnouncementQueue } from './live-announcement';
-  import { onWindowFocusChanged } from './transport';
+  import { invoke, listen, onWindowFocusChanged } from './transport';
   import ChatActivity from './ChatActivity.svelte';
+  import QuickCapture from './QuickCapture.svelte';
   import Mascot from './Mascot.svelte';
   import { api, onConnection, onDaemonEvent, onQuickShown } from './api';
   import { setRunning } from './anim';
@@ -72,6 +73,8 @@
   let liveAnnouncement = $state(responseAnnouncementState());
   let announcementVisible = $state(false);
   let sending = $state(false);
+  let captureOpen = $state(false);
+  let choosingCapture = false;
   let input: HTMLTextAreaElement | undefined = $state();
   let scroller: HTMLDivElement | undefined = $state();
   let liveRegion: HTMLParagraphElement | undefined = $state();
@@ -96,6 +99,15 @@
     const ch = channelFor(bot, channels);
     if (draftTarget && (!currentBot || ch?.id !== draftTarget.channelId)) return undefined;
     return ch;
+  });
+  let captureDestination: string | undefined;
+  $effect(() => {
+    const destination = `${bot?.id ?? ''}:${channel?.id ?? ''}`;
+    if (captureDestination !== undefined && captureDestination !== destination) {
+      captureOpen = false;
+      choosingCapture = false;
+    }
+    captureDestination = destination;
   });
   const recipient = $derived(pendingPrompt ? promptTarget(pendingPrompt, bots, channels, targets[0]) : null);
   const botState = $derived<BotState>(connected ? ((bot && states[bot.id]) || 'idle') : 'sleeping');
@@ -278,7 +290,11 @@
     lastBotId = readLastBot();
     announcementVisible = true;
     const prefill = await api.quickTake().catch(() => null);
-    if (prefill) pendingPrompt = prefill;
+    if (prefill) {
+      captureOpen = false;
+      choosingCapture = false;
+      pendingPrompt = prefill;
+    }
     if (connected) await loadLines().catch(() => {});
     await focusComposer();
   }
@@ -297,6 +313,8 @@
 
   function hide() {
     disarmEsc();
+    captureOpen = false;
+    choosingCapture = false;
     announcementVisible = false;
     setRunning(false);
     void api.quickHide();
@@ -349,6 +367,7 @@
   let activeRequestId: number | null = null;
 
   async function send(confirmed?: Prefill) {
+    if (captureOpen) return;
     const ch = confirmed ? recipient?.channel : channel;
     const to = confirmed ? recipient?.bot : bot;
     const body = messageToSend(text, pendingPrompt, confirmed);
@@ -396,6 +415,8 @@
 
   function cycle() {
     if (draftTarget || targets.length < 2 || !bot) return;
+    captureOpen = false;
+    choosingCapture = false;
     const i = targets.findIndex((b) => b.id === bot.id);
     const next = targets[(i + 1) % targets.length];
     chosen = next.id;
@@ -405,6 +426,8 @@
 
   function openInApp(botId = bot?.id) {
     announcementVisible = false;
+    captureOpen = false;
+    choosingCapture = false;
     setRunning(false);
     void api.quickOpenInApp(botId);
   }
@@ -454,6 +477,15 @@
         }),
       );
       cleanups.push(await onQuickShown(() => void shown()));
+      cleanups.push(await listen<string | null>('omabot:rapido-limpiar', (event) => {
+        disarmEsc();
+        captureOpen = false;
+        choosingCapture = false;
+        if (event.payload !== null) {
+          const generation = event.payload;
+          void tick().then(() => invoke('quick_cleaned', { generation })).catch(() => {});
+        }
+      }));
       // Perder el foco la esconde (con un respiro: al mapearse, Hyprland puede quitárselo y
       // devolvérselo en el mismo instante).
       cleanups.push(
@@ -465,7 +497,7 @@
           }
           if (!everFocused) return;
           blurTimer = setTimeout(() => {
-            if (!document.hasFocus()) hide();
+            if (!document.hasFocus() && !choosingCapture) hide();
           }, 150);
         }),
       );
@@ -609,7 +641,11 @@
       </section>
     {/each}
   {:else}
+    {#if captureOpen}
+      <QuickCapture ondiscard={() => { captureOpen = false; }} onpicking={(value) => { choosingCapture = value; }} />
+    {/if}
     <div class="composer">
+      <button class="ghost" type="button" onclick={() => { captureOpen = true; }} disabled={captureOpen}>Añadir captura</button>
       <textarea
         aria-label="Mensaje del chat rápido"
         bind:this={input}
@@ -621,7 +657,7 @@
         placeholder={connected ? `Escribe a ${nameOf(bot)}… (Intro envía, Mayús+Intro salto de línea)` : 'Sin conexión'}
         disabled={!connected}
       ></textarea>
-      <button class="send" onclick={() => send()} disabled={!connected || !channel || sending || !text.trim()}>Enviar</button>
+      <button class="send" onclick={() => send()} disabled={captureOpen || !connected || !channel || sending || !text.trim()}>Enviar</button>
     </div>
   {/if}
   <footer>

@@ -1126,6 +1126,9 @@ async fn drafts_stream_quietly_and_the_final_answer_is_a_new_message() {
         },
     );
     let delta = |d: &str| Event::MessageDelta {
+        attempt_id: None,
+        engine: None,
+        model: None,
         message_id: reply_id,
         channel_id: general,
         bot_id: coordi.id,
@@ -1154,6 +1157,8 @@ async fn drafts_stream_quietly_and_the_final_answer_is_a_new_message() {
         &hub,
         gw.as_ref(),
         &Event::MessageDone {
+            engine: None,
+            model: None,
             message_id: reply_id,
             channel_id: general,
             bot_id: coordi.id,
@@ -1184,6 +1189,8 @@ async fn followers_get_bot_messages_in_silence_with_the_name_of_other_bots() {
     let general = coordi.channel_id.unwrap();
     let pixel = hub.test_bot("Pixel", &[]);
     let done = |bot: BotId, channel, text: &str| Event::MessageDone {
+        engine: None,
+        model: None,
         message_id: Uuid::now_v7(),
         channel_id: channel,
         bot_id: bot,
@@ -1229,6 +1236,8 @@ async fn every_gateway_message_identifies_its_bot_sender() {
             &hub,
             gw.as_ref(),
             &Event::MessageDone {
+                engine: None,
+                model: None,
                 message_id: Uuid::now_v7(),
                 channel_id: channel,
                 bot_id: coordi.id,
@@ -1595,6 +1604,8 @@ async fn files_from_bots_go_to_the_chat_unless_they_are_too_big() {
         &hub,
         gw.as_ref(),
         &Event::MessageDone {
+            engine: None,
+            model: None,
             message_id: reply_id,
             channel_id: general,
             bot_id: coordi.id,
@@ -1766,6 +1777,8 @@ async fn duplicate_events_do_not_repeat_any_chunk_or_attachment() {
     let path = dir.path().join("nota.txt");
     std::fs::write(&path, "un adjunto").unwrap();
     let item = Event::MessageDone {
+        engine: None,
+        model: None,
         message_id: Uuid::now_v7(),
         channel_id: front.channel_id.unwrap(),
         bot_id: front.id,
@@ -1848,6 +1861,9 @@ fn team_reply(hub: &Hub, prompt: &str, text: &str) -> Event {
         author: Author::System,
         text: prompt.into(),
         client_id: None,
+        engine: None,
+        model: None,
+        notice_for: None,
         recipient_bot_id: None,
         in_reply_to: None,
         replies_to: None,
@@ -2051,6 +2067,9 @@ async fn telegram_text_routes_choose_format_independently_of_the_layout() {
         &hub,
         gw.as_ref(),
         &Event::MessageDelta {
+            attempt_id: None,
+            engine: None,
+            model: None,
             message_id,
             channel_id,
             bot_id: front.id,
@@ -2067,6 +2086,8 @@ async fn telegram_text_routes_choose_format_independently_of_the_layout() {
         &hub,
         gw.as_ref(),
         &Event::MessageDone {
+            engine: None,
+            model: None,
             message_id,
             channel_id,
             bot_id: front.id,
@@ -2100,6 +2121,9 @@ async fn telegram_text_routes_choose_format_independently_of_the_layout() {
             &hub,
             gw.as_ref(),
             &Event::MessageDelta {
+                attempt_id: None,
+                engine: None,
+                model: None,
                 message_id,
                 channel_id,
                 bot_id: front.id,
@@ -2110,6 +2134,8 @@ async fn telegram_text_routes_choose_format_independently_of_the_layout() {
         assert!(matches!(gw.ops().last(), Some(Op::Send { .. })));
         let terminal = if cancelled {
             Event::TurnCancelled {
+                engine: None,
+                model: None,
                 message_id,
                 channel_id,
                 bot_id: front.id,
@@ -2967,6 +2993,8 @@ async fn thread_links_tasks_and_outbox_targets_without_broadcasting_across_gatew
         },
     );
     let reply = Event::MessageDone {
+        engine: None,
+        model: None,
         message_id: id,
         channel_id: front.channel_id.unwrap(),
         bot_id: front.id,
@@ -3136,6 +3164,46 @@ fn gateway_approval(
 #[tokio::test]
 async fn approvals_require_the_signed_button_for_this_pending_card_and_pairing() {
     check_signed_approvals(TG).await;
+}
+
+#[tokio::test]
+async fn remote_cards_show_complete_detail_or_require_the_app() {
+    for kind in [GatewayKind::Slack, GatewayKind::Discord] {
+        let (hub, gw) = setup_kind(kind).await;
+        pair_kind(&hub, kind);
+        let mut q = gateway_approval(
+            &hub,
+            omabot_proto::ApprovalRisk::Low,
+            true,
+            now_ms() + 60_000,
+        );
+        q.explain.as_mut().unwrap().detail = Some("ruta y patrón ficticio".into());
+        event(
+            &hub,
+            gw.as_ref(),
+            &Event::QuestionAsked {
+                question: q.clone(),
+            },
+        )
+        .await;
+        let (_, card) = last_send(&gw);
+        assert!(card.text.contains("ruta y patrón ficticio"));
+        assert!(!card.buttons.is_empty());
+
+        let mut q = gateway_approval(
+            &hub,
+            omabot_proto::ApprovalRisk::Low,
+            true,
+            now_ms() + 60_000,
+        );
+        let e = q.explain.as_mut().unwrap();
+        e.summary = "x".repeat(2000);
+        e.detail = Some("y".repeat(CARD_REQUEST_MAX));
+        event(&hub, gw.as_ref(), &Event::QuestionAsked { question: q }).await;
+        let (_, card) = last_send(&gw);
+        assert!(card.buttons.is_empty());
+        assert_eq!(card.text, Outbound::markdown(OPEN_APP).text);
+    }
 }
 
 #[tokio::test]

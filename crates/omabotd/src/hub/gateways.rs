@@ -144,7 +144,13 @@ fn remote_motor_approval(explain: &omabot_proto::ApprovalExplain) -> bool {
     explain.groupable
         && !explain.unclassified
         && explain.risk == omabot_proto::ApprovalRisk::Low
-        && explain.request.chars().count() <= CARD_REQUEST_MAX
+        && explain
+            .detail
+            .as_deref()
+            .unwrap_or(&explain.request)
+            .chars()
+            .count()
+            <= CARD_REQUEST_MAX
 }
 /// Mínimo entre dos ediciones del borrador de una respuesta.
 pub(crate) const DRAFT_EDIT_EVERY: Duration = Duration::from_millis(1500);
@@ -2266,7 +2272,14 @@ impl Hub {
 
     fn telegram_notice(&self, id: MessageId, bot: BotId) -> Option<TelegramNotice> {
         self.db(|s| {
-            let Some(prompt_id) = s.get_message(id)?.and_then(|message| message.in_reply_to) else {
+            let Some(message) = s.get_message(id)? else {
+                return Ok(None);
+            };
+            // La respuesta a varios avisos juntos (#1649) no es la de ninguno en concreto.
+            if message.replies_to.is_some_and(|ids| ids.len() > 1) {
+                return Ok(None);
+            }
+            let Some(prompt_id) = message.in_reply_to else {
                 return Ok(None);
             };
             if !s.is_team_notice(prompt_id)? || s.front_bot()?.is_none_or(|front| front.id != bot) {
@@ -2302,7 +2315,10 @@ impl Hub {
         for warning in &e.warnings {
             text.push_str(&format!("\n⚠ {warning}"));
         }
-        let mut details = format!("Ver la orden exacta\n{}", e.request);
+        let mut details = format!(
+            "Ver la orden exacta\n{}",
+            e.detail.as_deref().unwrap_or(&e.request)
+        );
         if e.parts.len() > 1 || e.parts.first().is_some_and(|p| *p != e.request) {
             details.push_str(&format!(
                 "\nLo que se ejecuta de verdad\n{}",
@@ -2379,15 +2395,17 @@ impl Hub {
                 );
                 return;
             }
-            let (mut text, details) = self.approval_card_sections(q, e);
-            text.push_str("\n\nDecide con los botones o desde la app.");
-            let details = if text.chars().count() + details.chars().count() + 2 <= gw.max_text() {
-                details
+            let (text, details) = self.approval_card_sections(q, e);
+            let card = self.redact(&format!(
+                "{text}\n\nDecide con los botones o desde la app.\n\n{details}"
+            ));
+            let out = if card.chars().count() <= gw.max_text() {
+                let mut out = Outbound::plain(card);
+                out.buttons = buttons;
+                out
             } else {
-                "Ver la orden exacta en la app. El detalle no cabe aquí.".into()
+                Outbound::markdown(OPEN_APP)
             };
-            let mut out = Outbound::plain(self.redact(&format!("{text}\n\n{details}")));
-            out.buttons = buttons;
             self.enqueue_outbound(
                 gw.kind(),
                 chat,

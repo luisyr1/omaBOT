@@ -2737,17 +2737,21 @@ async fn auth_error_continues_the_turn_on_the_fallback_engine() {
         unreachable!()
     };
     assert!(
-        detail.contains("Continuado en fake (respaldo) porque fake rechazó la cuenta"),
+        detail
+            .contains("Continuado en fake (respaldo 1) porque fake (principal) rechazó la cuenta"),
         "{detail}"
     );
     let text = c.done_text(reply_id).await;
     assert!(
-        text.contains("sigue en fake (respaldo) porque fake rechazó la cuenta")
+        text.contains("sigue en fake (respaldo 1) porque fake (principal) rechazó la cuenta")
             && text.contains("/auth"),
         "{text}"
     );
-    let notes = system_notes(&c, "Continuado en fake (respaldo)");
+    let notes = system_notes(&c, "Continuado en fake");
     assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(c.events.iter().any(|e| matches!(e,
+        Event::MessageCreated { message } if message.notice_for == Some(reply_id)
+    )));
     assert!(
         !c.events
             .iter()
@@ -2772,7 +2776,7 @@ async fn usage_limit_switches_engine_unless_the_bot_prefers_to_wait() {
     let reply_id = c.send("/limite 60").await;
     let text = c.done_text(reply_id).await;
     assert!(
-        text.contains("sigue en fake (respaldo) porque fake llegó al límite de uso"),
+        text.contains("sigue en fake (respaldo 1) porque fake (principal) llegó al límite de uso"),
         "{text}"
     );
     assert!(
@@ -2837,7 +2841,10 @@ async fn no_fallback_on_prompt_rejection_generic_failures_or_after_effects() {
     // La cuota sin efectos, sí.
     let reply_id = c.send("/cuota").await;
     let text = c.done_text(reply_id).await;
-    assert!(text.contains("porque fake se quedó sin cuota"), "{text}");
+    assert!(
+        text.contains("porque fake (principal) se quedó sin cuota"),
+        "{text}"
+    );
     d.stop().await;
 }
 
@@ -2852,8 +2859,8 @@ fn start_with_stall(stuck: Duration) -> Running {
 }
 
 /// #359: un turno sin eventos del motor da primero la pista «sin novedades» y, pasado el
-/// umbral, un aviso en el canal del bot, al Coordinador y en la bandeja. No se corta solo; con
-/// «Cancelar el turno», sí.
+/// umbral, un aviso en el canal del bot y en la bandeja. El primero no lo corta; «Cancelar el
+/// turno», sí.
 #[tokio::test]
 async fn silent_turn_is_flagged_as_stuck_and_can_be_cancelled_from_the_inbox() {
     let d = start_with_stall(Duration::from_millis(800));
@@ -2910,19 +2917,18 @@ async fn silent_turn_is_flagged_as_stuck_and_can_be_cancelled_from_the_inbox() {
         if tool == "engine_stalled" && *message_id == reply_id)
     })
     .await;
-    // Aviso en el canal de Pixel y al Coordinador (en el suyo).
+    // Aviso en el canal de Pixel; al Coordinador, nada: no puede hacer nada (#1649).
     let notes = system_notes(&c, "sin respuesta del modelo");
     assert!(
         notes.iter().any(|n| n.starts_with("Pixel lleva")),
         "{notes:?}"
     );
-    c.wait_event(|e| {
+    let to_front = |e: &Event| {
         matches!(e, Event::MessageCreated { message }
         if message.author == omabot_proto::Author::System
-            && Some(message.channel_id) == front.channel_id
-            && message.text.contains("Pixel lleva"))
-    })
-    .await;
+            && Some(message.channel_id) == front.channel_id)
+    };
+    assert!(!c.events.iter().any(to_front));
     // La bandeja lo trae, con sus dos acciones.
     let Reply::Attention { items, .. } = c.request(Request::Attention).await else {
         panic!("attention")
@@ -2932,7 +2938,7 @@ async fn silent_turn_is_flagged_as_stuck_and_can_be_cancelled_from_the_inbox() {
         .find(|i| i.ref_id.as_deref() == Some(question.id.to_string().as_str()))
         .expect("en la bandeja");
     assert_eq!(item.source, "stuck_turn");
-    // El vigilante no corta el turno.
+    // El primer aviso no corta el turno.
     assert!(
         !c.events
             .iter()

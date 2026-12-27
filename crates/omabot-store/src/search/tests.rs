@@ -16,13 +16,20 @@ fn post(s: &Store, channel: ChannelId, author: Author, text: &str) -> Message {
         author,
         text: text.into(),
         client_id: None,
+        engine: None,
+        model: None,
+        notice_for: None,
         recipient_bot_id: None,
         in_reply_to: None,
         replies_to: None,
         created_at_ms: now_ms(),
         attachments: Vec::new(),
     };
-    s.insert_message(&m).unwrap();
+    if s.schema_version().unwrap() < 64 {
+        crate::tests::insert_legacy_message(s, &m);
+    } else {
+        s.insert_message(&m).unwrap();
+    }
     m
 }
 

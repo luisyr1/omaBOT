@@ -47,6 +47,15 @@ impl FakeSocket {
             .unwrap()
     }
 
+    fn run_with_lc_all(&self, args: &[&str], locale: &str) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_omabot"))
+            .args(args)
+            .env("OMABOT_SOCKET", &self.socket_path)
+            .env("LC_ALL", locale)
+            .output()
+            .unwrap()
+    }
+
     fn was_contacted(&self) -> bool {
         self.listener.accept().is_ok()
     }
@@ -103,13 +112,66 @@ fn say_help_prints_usage_and_never_connects() {
         &["bandeja", "--help"],
         &["revisar-contactos", "--help"],
     ] {
-        let out = sock.run(args);
+        let out = sock.run_with_lc_all(args, "es_ES.UTF-8");
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success(), "{args:?}: {out:?}");
         assert!(stdout.contains("Uso:"), "{args:?}: {stdout}");
         assert!(stdout.contains(&format!("omabot {}", args[0])), "{stdout}");
     }
     assert!(!sock.was_contacted(), "la ayuda no debe conectar al daemon");
+}
+
+#[test]
+fn bots_help_uses_selected_language_and_never_connects() {
+    let sock = FakeSocket::new("bots-help");
+    for (locale, args, expected_header) in [
+        (
+            "es_ES.UTF-8",
+            &["bots", "--help"][..],
+            "omabot bots — consulta los bots del equipo",
+        ),
+        (
+            "en_US.UTF-8",
+            &["bots", "--help"],
+            "omabot bots — view the team's bots",
+        ),
+        (
+            "es_ES.UTF-8",
+            &["bots", "create", "-h"],
+            "omabot bots create — crea un bot",
+        ),
+        (
+            "en_US.UTF-8",
+            &["bots", "create", "-h"],
+            "omabot bots create — create a bot",
+        ),
+    ] {
+        let out = sock.run_with_lc_all(args, locale);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{locale} {args:?}: {out:?}");
+        assert!(stdout.starts_with(expected_header), "{locale}: {stdout}");
+    }
+    assert!(!sock.was_contacted(), "la ayuda no debe conectar al daemon");
+}
+
+#[test]
+fn logs_help_uses_selected_language_and_never_connects() {
+    let sock = FakeSocket::new("logs-help");
+    for (flag, locale, expected) in [
+        ("--help", "es_ES.UTF-8", "Uso: omabot logs"),
+        ("-h", "es_ES.UTF-8", "Uso: omabot logs"),
+        ("--help", "en_US.UTF-8", "Usage: omabot logs"),
+        ("-h", "en_US.UTF-8", "Usage: omabot logs"),
+    ] {
+        let out = sock.run_with_lc_all(&["logs", flag], locale);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{locale} {flag}: {out:?}");
+        assert!(stdout.contains(expected), "{locale} {flag}: {stdout}");
+    }
+    assert!(
+        !sock.was_contacted(),
+        "logs help must not connect to the daemon"
+    );
 }
 
 /// `omabot revisar-contactos` solo lee el fichero y no enseña datos personales (#916).

@@ -66,7 +66,21 @@
             "null"
           ]
         },
+        "cwd": {
+          "description": "Carpeta del turno en la que se pide una orden.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "detail": {
+          "description": "Parámetros adicionales para la tarjeta, redactados y con aviso si se recortan.",
           "type": [
             "string",
             "null"
@@ -92,6 +106,17 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "prompt": {
+          "description": "Qué le pide el bot a la página en un `WebFetch`, recortado si es largo.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "quick": {
+          "$ref": "#/definitions/QuickAnswer",
+          "description": "Qué admite fuera de la app, calculado con la entrada original (#92). Las UIs leen `AttentionItem.quick`, que añade el estado de la pregunta."
         },
         "request": {
           "description": "La petición entera, sin recortar: la orden de shell, el fichero o la URL.",
@@ -310,6 +335,10 @@
             "integer",
             "null"
           ]
+        },
+        "quick": {
+          "$ref": "#/definitions/QuickAnswer",
+          "description": "Qué se puede decidir fuera de la app. Se omite si nada."
         },
         "ref_id": {
           "description": "Id del objeto sobre el que se actúa: la pregunta (`answer_question`), la propuesta (`accept_*_proposal`), la tarea…",
@@ -1045,6 +1074,23 @@
         "max_bytes",
         "path",
         "prompt_limit_chars"
+      ],
+      "type": "object"
+    },
+    "BotMessagePreview": {
+      "description": "Un mensaje de un bot tal como lo enseña un cliente ligero: redactado y recortado.",
+      "properties": {
+        "created_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "created_at_ms",
+        "text"
       ],
       "type": "object"
     },
@@ -3915,6 +3961,14 @@
         {
           "description": "Trozo de texto en streaming de la respuesta `message_id` de un bot.",
           "properties": {
+            "attempt_id": {
+              "description": "Identifica el intento que produjo el fragmento, también entre relevos del mismo motor.",
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "bot_id": {
               "format": "uuid",
               "type": "string"
@@ -3926,9 +3980,21 @@
             "delta": {
               "type": "string"
             },
+            "engine": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "message_id": {
               "format": "uuid",
               "type": "string"
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "type": {
               "enum": [
@@ -4084,9 +4150,21 @@
               "format": "uuid",
               "type": "string"
             },
+            "engine": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "message_id": {
               "format": "uuid",
               "type": "string"
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "task_id": {
               "description": "Tarea activa del bot, si la tiene.",
@@ -4399,9 +4477,21 @@
               "format": "uuid",
               "type": "string"
             },
+            "engine": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "message_id": {
               "format": "uuid",
               "type": "string"
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "task_id": {
               "description": "Tarea activa del bot, si la tiene.",
@@ -7131,11 +7221,32 @@
           "format": "int64",
           "type": "integer"
         },
+        "engine": {
+          "description": "Motor y modelo confirmados para esta respuesta; ausentes si se desconocen.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "id": {
           "format": "uuid",
           "type": "string"
         },
         "in_reply_to": {
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "notice_for": {
+          "description": "Respuesta a la que acompaña un aviso de cambio de IA, sin convertirlo en reintento.",
           "format": "uuid",
           "type": [
             "string",
@@ -8435,6 +8546,32 @@
         "text"
       ],
       "type": "object"
+    },
+    "QuickAnswer": {
+      "description": "Qué se puede hacer con un permiso desde un cliente ligero (el panel de la barra) sin abrir la app. Lo clasifica el daemon; quien no reciba el campo, o reciba un valor que no conoce, abre la app.",
+      "oneOf": [
+        {
+          "description": "Solo denegar. Permitirlo exige verlo en la app.",
+          "enum": [
+            "deny"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Permitirlo una vez o denegarlo.",
+          "enum": [
+            "decide"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Nada: se ve y se decide en la app.",
+          "enum": [
+            "open"
+          ],
+          "type": "string"
+        }
+      ]
     },
     "Reaction": {
       "description": "Reacción de la persona.",
@@ -9757,6 +9894,13 @@
         },
         {
           "properties": {
+            "recent": {
+              "description": "Lo pedido con `recent`: del más antiguo al más nuevo, sin los vacíos.",
+              "items": {
+                "$ref": "#/definitions/BotMessagePreview"
+              },
+              "type": "array"
+            },
             "text": {
               "type": [
                 "string",
@@ -14856,6 +15000,15 @@
               "format": "uuid",
               "type": "string"
             },
+            "recent": {
+              "description": "Además, sus últimos mensajes en `recent` (como mucho [`MAX_RECENT_BOT_MESSAGES`]). Un daemon anterior no lo conoce y contesta solo con el último.",
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "type": {
               "enum": [
                 "last_bot_message"
@@ -15360,6 +15513,26 @@
           },
           "required": [
             "id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "La persona cancela una tarea que sigue sin bot asignado.",
+          "properties": {
+            "task_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "cancel_unassigned_task"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "task_id",
             "type"
           ],
           "type": "object"
@@ -21356,6 +21529,29 @@
         }
       ]
     },
+    "TurnsByOrigin": {
+      "description": "Turnos de un bot en la ventana de un informe, por quién los puso en marcha.",
+      "properties": {
+        "bot_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "origin": {
+          "$ref": "#/definitions/TurnOrigin"
+        },
+        "turns": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "bot_id",
+        "origin",
+        "turns"
+      ],
+      "type": "object"
+    },
     "Urgency": {
       "description": "Cuánto corre prisa la respuesta (las UIs pueden destacarla más o menos).",
       "enum": [
@@ -21581,6 +21777,13 @@
           "description": "Motores que han avisado de su límite de uso y aún no se han reiniciado.",
           "items": {
             "$ref": "#/definitions/EngineLimit"
+          },
+          "type": "array"
+        },
+        "origins": {
+          "description": "Quién puso en marcha los turnos con uso informado, por bot (#1649). Solo al agrupar por bot; sale de la línea de tiempo, así que no cuenta los que ya haya podado.",
+          "items": {
+            "$ref": "#/definitions/TurnsByOrigin"
           },
           "type": "array"
         },

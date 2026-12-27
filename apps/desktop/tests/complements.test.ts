@@ -27,13 +27,13 @@ for (const query of ['correo', 'email', 'buzón', 'buzon', 'Correos', 'enviar un
 
 test('«Preparar mi mañana» devuelve Gmail y Outlook al mismo nivel', () => {
   const query = 'Preparar mi mañana';
-  assert.deepEqual(ids({ query }), ['gmail', 'outlook', 'calendar']);
+  assert.deepEqual(ids({ query }), ['google-calendar', 'gmail', 'outlook', 'calendar']);
   assert.equal(entry('gmail').category, entry('outlook').category);
   assert.equal(entry('gmail').route, entry('outlook').route);
 });
 
 test('las tareas de la issue encuentran sus complementos', () => {
-  assert.deepEqual(ids({ query: 'preparar una reunión' }), ['gmail', 'outlook', 'calendar']);
+  assert.deepEqual(ids({ query: 'preparar una reunión' }), ['google-calendar', 'gmail', 'outlook', 'calendar']);
   assert.deepEqual(ids({ query: 'campaña' }), ['campaigns']);
   for (const query of ['revisar un PR', 'PR', 'pull requests']) assert.deepEqual(ids({ query }), ['github', 'gitea'], query);
   assert.deepEqual(ids({ query: 'hablar desde el móvil' }), ['telegram', 'slack', 'discord']);
@@ -55,7 +55,7 @@ test('los filtros se combinan con la búsqueda', () => {
 
 test('sin leer el estado no se afirma si está configurado', () => {
   const unread = { ...empty, plugins: undefined, gatewaysLoaded: false };
-  assert.deepEqual(ids({ availability: 'unknown' }, unread), ['github', 'gitea', 'telegram', 'slack', 'discord']);
+  assert.deepEqual(ids({ availability: 'unknown' }, unread), ['github', 'gitea', 'telegram', 'slack', 'discord', 'google-calendar']);
 });
 
 test('lo pendiente nunca figura como conectado ni con acciones', () => {
@@ -90,6 +90,17 @@ test('guardar un token no equivale a una conexión comprobada', () => {
   assert.match(connection(plugin()).state, /sin comprobar/);
   assert.equal(connection(plugin({ secrets: [] })).usable, false);
   assert.match(connection(plugin({ identity: 'cuenta-ficticia' })).state, /@cuenta-ficticia/);
+});
+
+test('la cuenta de Google sigue lo que dice su pantalla y ningún agente la usa', () => {
+  const at = (google: Known['google']) => situationOf(entry('google-calendar'), { ...empty, google, bots: [bot('Lupa', ['accounts', 'plugin:google'])] }, nameOf);
+  assert.deepEqual(at(undefined), { availability: 'unknown', connections: [] });
+  assert.deepEqual(at('none'), { availability: 'available', connections: [] });
+  assert.equal(at('connected').connections[0].usable, true);
+  assert.equal(at('reconnect').connections[0].usable, false);
+  assert.match(at('connected').connections[0].effective.join(), /Ningún agente/);
+  assert.doesNotMatch(JSON.stringify(at('connected')), /Lupa/);
+  assert.deepEqual(ids({ query: 'mi agenda de hoy' }), ['google-calendar']);
 });
 
 test('una pasarela encendida sin chats no da acceso a nadie', () => {

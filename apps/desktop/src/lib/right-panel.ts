@@ -1,3 +1,4 @@
+import { translate, type Language } from './i18n-core.ts';
 import type { AttentionItem, Bot, Channel, Dispatch, Suggestion, TimelineEntry, UsageRecord } from './types';
 
 export type PanelTab = 'bot' | 'attention';
@@ -79,11 +80,13 @@ export function panelTurnLines(milestones: readonly PanelMilestone[]): PanelTurn
 }
 
 /** Texto de una línea de turnos, antes de la hora, y lo que va delante de la hora. */
-export function turnLineLabel(line: PanelTurnLine): { text: string; at: string } {
-  if (line.kind === 'open') return { text: 'Turno en curso', at: 'desde ' };
-  if (line.kind === 'error') return { text: 'Error en el turno', at: '' };
-  if (line.kind === 'cancelled') return { text: 'Turno cancelado', at: '' };
-  return line.count === 1 ? { text: 'Terminó un turno', at: '' } : { text: `Terminó ${line.count} turnos`, at: 'el último, ' };
+export function turnLineLabel(line: PanelTurnLine, language: Language = 'es'): { text: string; at: string } {
+  if (line.kind === 'open') return { text: translate('activity.open', language), at: translate('activity.since', language) };
+  if (line.kind === 'error') return { text: translate('activity.turnError', language), at: '' };
+  if (line.kind === 'cancelled') return { text: translate('activity.cancelled', language), at: '' };
+  return line.count === 1
+    ? { text: translate('activity.done', language), at: '' }
+    : { text: translate('activity.several', language, { count: line.count }), at: translate('activity.last', language) };
 }
 
 /**

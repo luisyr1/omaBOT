@@ -54,6 +54,7 @@ test('Vistas de trabajo: movimiento, continuidad y equivalentes accesibles', { t
     };
     await until(async () => (await wd('GET', '/status')).ready, 'chromedriver');
     session = (await wd('POST', '/session', { capabilities: { alwaysMatch: { browserName: 'chrome', 'goog:chromeOptions': {
+      prefs: { 'intl.accept_languages': 'es-ES,es' },
       args: ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--hide-scrollbars'],
     } } } })).sessionId;
     const command = (method: string, route: string, body?: unknown) => wd(method, `/session/${session}${route}`, body);
@@ -67,6 +68,13 @@ test('Vistas de trabajo: movimiento, continuidad y equivalentes accesibles', { t
     };
     const noOverflow = async (what: string) => assert.equal(
       await run('return document.documentElement.scrollWidth <= innerWidth'), true, `${what}: sin desbordamiento horizontal`);
+    /** Con `OMABOT_WORK_VIEWS_CAPTURES`, guarda la vista. */
+    const capture = async (name: string) => {
+      const dir = process.env.OMABOT_WORK_VIEWS_CAPTURES;
+      if (!dir) return;
+      await mkdir(dir, { recursive: true });
+      await writeFile(path.join(dir, `${name}.png`), Buffer.from(await command('GET', '/screenshot'), 'base64'));
+    };
     const settled = () => until(() => run(`return document.getAnimations().every((a) => a.playState !== 'running')`), 'fin del movimiento');
 
     await t.test('Te necesita: al resolver, la lista cambia ya y solo sale una copia muda', async () => {
@@ -103,6 +111,31 @@ test('Vistas de trabajo: movimiento, continuidad y equivalentes accesibles', { t
       assert.equal(await run(`return document.body.textContent.split('Nada pendiente.').length - 1`), 1);
     });
 
+    await t.test('Te necesita: una tarea que omaBOT paró se retoma desde su tarjeta (#1649)', async () => {
+      await open('view=inbox&state=parada');
+      await settled();
+      const card = await run<string>(`return document.querySelector('[data-attention-key]').textContent`);
+      assert.match(card, /Tarea parada/);
+      assert.match(card, /Preparar el informe de ventas de noviembre/);
+      assert.match(card, /nadie contestó a los dos avisos/);
+      assert.doesNotMatch(card, /no pudo terminar|Pedírselo a/, 'no es una tarea fallida');
+      await capture('tarea-parada');
+      await run(`[...document.querySelectorAll('.actions button')].find((b) => b.textContent.trim() === 'Retomar').click()`);
+      await until(() => run(`return window.__work.calls.some((c) => c.type === 'resume_task' && c.task_id === 't1')`), 'retomar');
+      await until(() => run(`return !document.querySelector('[data-attention-key]')`), 'la tarjeta se retira');
+    });
+
+    await t.test('Uso: cuántos turnos pidió la persona y cuántos salieron solos (#1649)', async () => {
+      await open('view=usage', 1280, 1500);
+      await until(() => run(`return document.querySelector('.figures')?.textContent.includes('26 pedidos por ti, 62 automáticos')`), 'resumen');
+      await run(`[...document.querySelectorAll('summary')].find((s) => s.textContent.includes('Quién pidió')).click()`);
+      const who = await run<string>(`return document.querySelector('.asked').innerText`);
+      assert.match(who, /Nora: 14 pedidos por ti · 22 automáticos \(16 por avisos de omaBOT, 6 por novedades de la forja\)/);
+      await settled();
+      await noOverflow('uso');
+      await capture('uso-quien-pidio');
+    });
+
     await t.test('Tareas: la tarjeta viaja a su columna, avanza y conserva el foco', async () => {
       await open('view=tasks', 1500);
       await settled();
@@ -120,6 +153,24 @@ test('Vistas de trabajo: movimiento, continuidad y equivalentes accesibles', { t
       assert.equal(await run(`return document.querySelector('[data-task="t1"]').closest('.col').querySelector('h2').id`), 'tasks-review');
       assert.equal(await steps('t1'), 3);
       assert.equal(await run('return document.activeElement.id'), 'task-title-t1');
+    });
+
+    await t.test('Tareas: el aviso de enlace y la mascota siguen el idioma en vivo', async () => {
+      await open('view=tasks', 1500);
+      await run(`__work.store.plugins = [{ enabled: true, kind: 'gitea', config: { base_url: 'https://example.invalid' } }]`);
+      await run(`document.querySelector('[data-task="t3"] a[href$="/issues/31"]').click()`);
+      const notice = '.board-message[role="alert"]';
+      await until(() => run(`return document.querySelector('${notice}')`), 'aviso de enlace');
+      for (const [lang, prefix, pet] of [
+        ['es', 'No se pudo abrir el enlace', /^Mascota /],
+        ['en', 'Could not open the link', / mascot, /],
+      ] as const) {
+        await run(`__work.languagePreference.set('${lang}')`);
+        assert.equal(await run(`return document.querySelector('${notice}').textContent.trim()`), `${prefix}: E42 {error} || ??`);
+        assert.match(await run(`return document.querySelector('.team svg').getAttribute('aria-label')`), pet);
+        await capture(`enlace-${lang}`);
+      }
+      assert.equal(await run(`return __work.calls.filter(c => c.type === 'open_url').length`), 1);
     });
 
     await t.test('Tareas: dentro de cada una se ve dónde está su bot y desde cuándo', async () => {
@@ -188,6 +239,57 @@ test('Vistas de trabajo: movimiento, continuidad y equivalentes accesibles', { t
       assert.ok(place.apart < 40, `la tarjeta está a la altura del texto (${place.apart}px)`);
       await run(`document.querySelector('.comments li button').focus()`);
       await until(() => run(`return document.querySelector('.doc mark.active') && document.querySelector('svg.link path')`), 'enlace con el texto');
+    });
+
+    await t.test('Páginas a 480 px: Tab recorre la tabla y la tasa de la revisión abierta', async () => {
+      await open('view=pages&state=campaign', 480);
+      await until(() => run("return !!document.querySelector('.page-list button')"), 'campaña');
+      await run("document.querySelector('.page-list button').click()");
+      await until(() => run("return document.activeElement.matches('article h3')"), 'título de la página');
+      const tabTo = async (selector: string) => {
+        await command('POST', '/actions', { actions: [{ type: 'key', id: 'keyboard', actions: [
+          { type: 'keyDown', value: '\uE004' }, { type: 'keyUp', value: '\uE004' },
+        ] }] });
+        assert.equal(await run(`const el = document.activeElement;
+          return el.matches('${selector}:focus-visible') && parseFloat(getComputedStyle(el).outlineWidth) > 0`), true, selector);
+      };
+      await tabTo('.md-table');
+      await tabTo('.campaign-chart');
+      const snapshot = () => run(`
+        const chart = document.querySelector('.campaign-chart');
+        return [document.querySelector('article .version').textContent.trim(),
+          document.querySelector('tbody tr:nth-child(2) td:nth-child(2)').textContent,
+          chart.querySelector('strong').textContent.trim(), chart.querySelector('span').textContent.replaceAll('.', '').trim(),
+          chart.querySelector('meter')?.value ?? null];
+      `);
+      const refresh = async (version: number) => {
+        await run(`[...document.querySelectorAll('.pages button')].find(b => b.textContent.trim() === 'Actualizar').click()`);
+        await until(() => run(`return document.querySelector('article .version').textContent.trim() === 'Revisión ${version}'`), 'actualización');
+      };
+      const metadata = () => run(`
+        const paragraph = document.querySelector('article .markdown > p.h + p');
+        return paragraph && paragraph.getClientRects().length && getComputedStyle(paragraph).visibility === 'visible'
+          ? paragraph.innerText.trim() : null;
+      `);
+      const campaignFits = async () => {
+        await noOverflow('campaña');
+        assert.equal(await run(`const elements = ['.pages', '.campaign-chart', 'article .markdown > p.h + p']
+          .map(selector => document.querySelector(selector));
+          return elements.every(el => el && el.scrollWidth <= el.clientWidth);`), true);
+      };
+      assert.deepEqual(await snapshot(), ['Revisión 1', '40', 'Tasa de clics · 4,00 %', '40 clics · 1000 impresiones', 4]);
+      assert.equal(await metadata(), 'Fuente: ventas.csv, fila 2. Fecha: 2026-01-01. Unidad: impresiones y clics.');
+      assert.equal(await run("return !!document.querySelector('article img, article script')"), false);
+      await campaignFits();
+      await refresh(2);
+      assert.deepEqual(await snapshot(), ['Revisión 2', '50', 'Tasa de clics · 5 %', '50 clics · 1000 impresiones', 5]);
+      assert.equal(await metadata(), 'Fuente: muestra-febrero.csv, fila 3. Fecha: 2026-02-02. Unidad: impresiones y clics diarios.');
+      await campaignFits();
+      await refresh(3);
+      assert.deepEqual(await snapshot(), ['Revisión 3', '0', 'Tasa de clics · Sin dato', '0 clics · 0 impresiones', null]);
+      assert.equal(await metadata(), 'Fuente: muestra-marzo.csv, fila 4. Fecha: 2026-03-03. Unidad: impresiones y clics semanales.');
+      assert.match(await run("return document.querySelector('.campaign-chart').innerText"), /sin una base de impresiones/);
+      await campaignFits();
     });
 
     await t.test('Con movimiento reducido no se anima nada', async () => {

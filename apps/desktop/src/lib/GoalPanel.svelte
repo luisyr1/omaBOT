@@ -1,5 +1,6 @@
 <script lang="ts">
   import { watchGoal } from './goal-watch';
+  import { language, t } from './i18n';
   import { api } from './api';
   import { store } from './store.svelte';
   import type { GoalState, Task, TaskGoal } from './types';
@@ -17,14 +18,19 @@
   let generation = $state(0);
   let eligible = $derived(!!task.assigned_bot_id && !['stopped', 'failed', 'merged', 'cancelled'].includes(task.state));
 
-  const labels: Record<GoalState, string> = {
-    running: 'En marcha', done: 'Hecho', stopped: 'Parado', blocked: 'Bloqueado',
-    iteration_limit: 'Límite de iteraciones', time_limit: 'Límite de tiempo',
-    cost_limit: 'Límite de coste', interrupted: 'Interrumpido',
-  };
+  const labels: Record<GoalState, string> = $derived({
+    running: t('tasks.goal.running', {}, $language),
+    done: t('tasks.goal.done', {}, $language),
+    stopped: t('tasks.goal.stopped', {}, $language),
+    blocked: t('tasks.goal.blocked', {}, $language),
+    iteration_limit: t('tasks.goal.iteration_limit', {}, $language),
+    time_limit: t('tasks.goal.time_limit', {}, $language),
+    cost_limit: t('tasks.goal.cost_limit', {}, $language),
+    interrupted: t('tasks.goal.interrupted', {}, $language),
+  });
 
   function usd(micros: number) {
-    return (micros / 1_000_000).toLocaleString('es', { maximumFractionDigits: 6 }) + ' USD';
+    return (micros / 1_000_000).toLocaleString($language, { maximumFractionDigits: 6 }) + ' USD';
   }
 
   $effect(() => {
@@ -85,48 +91,50 @@
   }
 </script>
 
-<section class="goal" aria-label="Seguir hasta cumplir el objetivo">
+<section class="goal" aria-label={t('tasks.goal.title', {}, $language)}>
   <div class="heading">
-    <strong>Seguir hasta cumplir el objetivo</strong>
+    <strong>{t('tasks.goal.title', {}, $language)}</strong>
     {#if goal?.state === 'running'}
-      <button class="btn" onclick={stop} disabled={!store.connected || busy}>Parar</button>
+      <button class="btn" onclick={stop} disabled={!store.connected || busy}>{t('tasks.goal.stop', {}, $language)}</button>
     {:else if eligible && !editing}
-      <button class="btn" onclick={configure} disabled={!store.connected || busy}>Sigue trabajando</button>
+      <button class="btn" onclick={configure} disabled={!store.connected || busy}>{t('tasks.goal.continue', {}, $language)}</button>
     {/if}
   </div>
   {#if goal}
     <div class="meter" aria-hidden="true"><span style:transform="scaleX({Math.min(goal.iteration / goal.spec.max_iterations, 1)})"></span></div>
     <p aria-live="polite">
-      <strong>{labels[goal.state]}</strong> · {goal.iteration}/{goal.spec.max_iterations} iteraciones
-      · {usd(goal.cost_micros)} de {usd(goal.spec.max_cost_micros)}
+      <strong>{labels[goal.state]}</strong> · {t('tasks.goal.progress', {
+        current: goal.iteration, limit: goal.spec.max_iterations,
+        cost: usd(goal.cost_micros), budget: usd(goal.spec.max_cost_micros),
+      }, $language)}
     </p>
     <p class="reason">{goal.reason}</p>
     {#if goal.verdict_reason && goal.verdict_reason !== goal.reason}
-      <p class="reason">Última revisión: {goal.verdict ? 'ya está hecho' : 'aún no está hecho'}. {goal.verdict_reason}</p>
+      <p class="reason">{goal.verdict ? t('tasks.goal.complete', {}, $language) : t('tasks.goal.incomplete', {}, $language)} {goal.verdict_reason}</p>
     {/if}
     {#if !editing}
       <details>
-        <summary>Objetivo y criterios</summary>
+        <summary>{t('tasks.goal.details', {}, $language)}</summary>
         <p class="reason">{goal.spec.objective}</p>
         <p class="reason">{goal.spec.criteria}</p>
-        <p>Plazo máximo de {goal.spec.timeout_s} s.</p>
+        <p>{t('tasks.goal.timeout', { seconds: goal.spec.timeout_s }, $language)}</p>
       </details>
     {/if}
   {:else if !editing}
-    <p>{eligible ? 'El bot repite turnos y, tras cada uno, otra IA revisa la evidencia frente a tus criterios. Para cuando los da por cumplidos o se agota el límite de turnos, tiempo o coste.' : 'Disponible para una tarea activa asignada a un bot.'}</p>
+    <p>{eligible ? t('tasks.goal.help', {}, $language) : t('tasks.goal.unavailable', {}, $language)}</p>
   {/if}
   {#if editing && goal?.state !== 'running'}
     <form onsubmit={start}>
-      <label>Objetivo <textarea class="textarea" bind:value={objective} maxlength="4000" rows="2" required></textarea></label>
-      <label>Cómo comprobar que está hecho <textarea class="textarea" bind:value={criteria} maxlength="4000" rows="3" required placeholder="Qué prueba o comprobación debe pasar"></textarea></label>
+      <label>{t('tasks.goal.objective', {}, $language)} <textarea class="textarea" bind:value={objective} maxlength="4000" rows="2" required></textarea></label>
+      <label>{t('tasks.goal.criteria', {}, $language)} <textarea class="textarea" bind:value={criteria} maxlength="4000" rows="3" required placeholder={t('tasks.goal.placeholder', {}, $language)}></textarea></label>
       <div class="limits">
-        <label>Iteraciones <input class="input" type="number" bind:value={iterations} min="1" max="20" required /></label>
-        <label>Segundos <input class="input" type="number" bind:value={seconds} min="1" max="3600" required /></label>
-        <label>Coste en USD <input class="input" type="number" bind:value={dollars} min="0.000001" max="20" step="0.000001" required /></label>
+        <label>{t('tasks.goal.iterations', {}, $language)} <input class="input" type="number" bind:value={iterations} min="1" max="20" required /></label>
+        <label>{t('tasks.goal.seconds', {}, $language)} <input class="input" type="number" bind:value={seconds} min="1" max="3600" required /></label>
+        <label>{t('tasks.goal.cost', {}, $language)} <input class="input" type="number" bind:value={dollars} min="0.000001" max="20" step="0.000001" required /></label>
       </div>
       <div class="actions">
-        <button type="submit" class="btn primary" aria-busy={busy} disabled={!store.connected || !eligible || busy}>Iniciar objetivo</button>
-        <button type="button" class="btn" onclick={() => (editing = false)} disabled={busy}>Cancelar</button>
+        <button type="submit" class="btn primary" aria-busy={busy} disabled={!store.connected || !eligible || busy}>{t('tasks.goal.start', {}, $language)}</button>
+        <button type="button" class="btn" onclick={() => (editing = false)} disabled={busy}>{t('tasks.goal.cancel', {}, $language)}</button>
       </div>
     </form>
   {/if}

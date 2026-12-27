@@ -1,5 +1,6 @@
 <script lang="ts">
   import { api } from './api';
+  import { language, t } from './i18n';
   import { store } from './store.svelte';
   import { clearSavedDraft, fileTree, markdownDraftKey, type FileNode } from './worktree-panel';
 
@@ -11,8 +12,8 @@
   let selected = $state('');
   let content = $state('');
   let savedHash = $state('');
-  let editorError = $state('');
-  let editorNotice = $state('');
+  let editorError = $state<{ action: 'open' | 'save'; error: string }>();
+  let saved = $state(false);
   let saving = $state(false);
   let channelId = $state('');
   const tree = $derived(fileTree(paths));
@@ -36,10 +37,10 @@
   }
 
   async function open(path: string) {
-    selected = path; editorError = ''; editorNotice = '';
+    selected = path; editorError = undefined; saved = false;
     const stored = globalThis.localStorage?.getItem(markdownDraftKey(taskId, path));
     try { const result = await api.taskMarkdown(taskId, channelId, path); content = stored ?? result.content; savedHash = await hash(result.content); }
-    catch (e) { editorError = `No se pudo abrir. El borrador local se conserva. ${String(e)}`; content = stored ?? ''; }
+    catch (e) { editorError = { action: 'open', error: String(e) }; content = stored ?? ''; }
   }
   async function hash(value: string) {
     const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
@@ -47,7 +48,7 @@
   }
   async function save() {
     if (!selected || !channelId) return;
-    saving = true; editorError = ''; editorNotice = '';
+    saving = true; editorError = undefined; saved = false;
     // Instantánea de lo que se envía: el usuario puede seguir editando o cambiar de fichero.
     const path = selected;
     const sent = content;
@@ -56,9 +57,9 @@
     try {
       const result = await api.saveTaskMarkdown(taskId, channelId, path, sent, savedHash || undefined);
       clearSavedDraft(globalThis.localStorage, key, sent);
-      if (selected === path) { savedHash = result.content_hash; editorNotice = 'Guardado en la carpeta de la tarea.'; }
+      if (selected === path) { savedHash = result.content_hash; saved = true; }
     }
-    catch (e) { if (selected === path) editorError = `No se guardó; se conserva el borrador local. Si el documento cambió, recárgalo antes de guardar. ${String(e)}`; }
+    catch (e) { if (selected === path) editorError = { action: 'save', error: String(e) }; }
     finally { saving = false; }
   }
 </script>
@@ -81,26 +82,34 @@
 {/snippet}
 
 <div class="bar">
-  <span>Árbol de la carpeta de trabajo · solo lectura</span>
-  <span>Archivos de la carpeta de trabajo · Markdown editable</span>
-  <button class="btn" disabled={loading || !store.connected} onclick={() => load(taskId)}>Recargar</button>
+  <span>{t('files.tree', {}, $language)}</span>
+  <span>{t('files.editable', {}, $language)}</span>
+  <button class="btn" disabled={loading || !store.connected} onclick={() => load(taskId)}>{t('files.reload', {}, $language)}</button>
 </div>
 {#if error}
-  <p role="alert">No se pudo leer el árbol: {error}</p>
+  <p role="alert">{t('files.readError', { error }, $language)}</p>
 {:else if loading && !paths.length}
-  <p>Cargando los ficheros…</p>
+  <p>{t('files.loading', {}, $language)}</p>
 {:else if !tree.length}
-  <p>Sin ficheros en la carpeta de trabajo.</p>
+  <p>{t('files.empty', {}, $language)}</p>
 {:else}
-  {#if truncated}<p>Lista parcial. Se alcanzó el límite de ficheros.</p>{/if}
-  <div class="tree" aria-label="Ficheros de la carpeta de trabajo">{@render branch(tree)}</div>
+  {#if truncated}<p>{t('files.partial', {}, $language)}</p>{/if}
+  <div class="tree" aria-label={t('files.label', {}, $language)}>{@render branch(tree)}</div>
 {/if}
 {#if selected}
-  <section class="editor" aria-label={`Editor Markdown ${selected}`}>
+  <section class="editor" aria-label={t('files.editor', { path: selected }, $language)}>
     <h3>{selected}</h3>
-    <textarea aria-label="Contenido Markdown" bind:value={content} oninput={() => { globalThis.localStorage?.setItem(markdownDraftKey(taskId, selected), content); }}></textarea>
-    <div><button class="btn" disabled={saving || !store.connected || !channelId} onclick={save}>Guardar Markdown</button><button class="btn" type="button" onclick={() => open(selected)}>Recargar del worktree</button></div>
-    {#if editorNotice}<p role="status">{editorNotice}</p>{/if}{#if editorError}<p role="alert">{editorError}</p>{/if}
+    <textarea aria-label={t('files.content', {}, $language)} bind:value={content} oninput={() => { globalThis.localStorage?.setItem(markdownDraftKey(taskId, selected), content); }}></textarea>
+    <div>
+      <button class="btn" disabled={saving || !store.connected || !channelId} onclick={save}>{t('files.save', {}, $language)}</button>
+      <button class="btn" type="button" onclick={() => open(selected)}>{t('files.reloadFile', {}, $language)}</button>
+    </div>
+    {#if saved}<p role="status">{t('files.saved', {}, $language)}</p>{/if}
+    {#if editorError}
+      <p role="alert">{editorError.action === 'open'
+        ? t('files.openError', { error: editorError.error }, $language)
+        : t('files.saveError', { error: editorError.error }, $language)}</p>
+    {/if}
   </section>
 {/if}
 

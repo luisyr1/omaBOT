@@ -36,6 +36,7 @@ use serde_json::Value;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+use super::notices::Notice;
 use super::review::{ReviewOrigin, review_check};
 use super::{Failure, Hub, TurnId, TurnStatus, bad, lock, not_found};
 use crate::config::NoticeTurns;
@@ -275,9 +276,12 @@ impl Hub {
             );
             let wake = self.config.notice_turns != NoticeTurns::None
                 && (to.is_front || to.capabilities.iter().any(|c| c == CAP_COORDINATION));
-            let scope = self.notice_scope(to.id, dispatch.task_id);
-            let origin = omabot_proto::TurnOrigin::System;
-            if let Err(e) = self.post_task_notice_after(&to, text, wake, origin, None, scope) {
+            let notice = Notice::new(text)
+                .wakes(wake)
+                .about(dispatch.task_id)
+                .scope(self.notice_scope(to.id, dispatch.task_id))
+                .topic("intento-parado");
+            if let Err(e) = self.post(&to, notice) {
                 tracing::warn!(dispatch = %dispatch.id, bot = %to.id,
                     "no se pudo avisar del intento sin turno: {e}");
                 continue;
@@ -929,10 +933,17 @@ impl Hub {
             && self.config.notice_turns != NoticeTurns::None
             && !(suppress_if_awaited && in_turn.is_some_and(|t| self.dispatch.is_awaited(t)))
             && (to.is_front || to.capabilities.iter().any(|c| c == CAP_COORDINATION));
-        // Habla del trabajo de otro: no se atiende en una tarea propia de quien lo recibe.
-        let scope = self.notice_scope(to.id, d.task_id);
-        let origin = omabot_proto::TurnOrigin::System;
-        if let Err(e) = self.post_task_notice_after(&to, text, wake, origin, in_turn, scope) {
+        let notice = Notice::new(text)
+            .parent(in_turn)
+            .about(d.task_id)
+            .scope(self.notice_scope(to.id, d.task_id));
+        // Sin turno porque nadie tiene que hacer nada: va con los siguientes avisos (#1649).
+        let notice = if may_wake {
+            notice.wakes(wake)
+        } else {
+            notice.info()
+        };
+        if let Err(e) = self.post(&to, notice) {
             tracing::warn!(bot = %to.id, "no se pudo avisar del intento: {e}");
         }
     }
@@ -1070,8 +1081,31 @@ impl Hub {
             // Parado por la persona: el intento se cierra y quien lo encargó se entera, pero
             // sin turno (parar no despierta a nadie, #358).
             WorkerTurnEnd::Stopped => {
-                let why = "La persona paró el turno del trabajador antes de que informara; la \
-                           tarea queda parada y se puede retomar.";
+                let stalled = self.stop_cause(turn) == Some(super::stop::StopCause::Stalled);
+                // Lo ha cortado omaBOT por no dar señales (#1649) y no hay tarea que la persona
+                // pueda retomar (una revisión, p. ej.): lo decide quien lo encargó.
+                let parked = self
+                    .db(|s| s.get_task(d.task_id))
+                    .ok()
+                    .flatten()
+                    .is_some_and(|t| t.state == TaskState::Stopped);
+                if stalled && !parked {
+                    let why = "omaBOT cortó el turno: el modelo no daba señales y nadie \
+                               contestó a los avisos.";
+                    if let Some(closed) =
+                        self.close_dispatch(&d, DispatchState::Cancelled, Some(why), None, None)
+                    {
+                        self.after_settle(&closed, Some(turn));
+                    }
+                    return;
+                }
+                let why = if stalled {
+                    "omaBOT cortó el turno: el modelo no daba señales y nadie contestó a los \
+                     avisos. La tarea queda parada y la persona la puede retomar."
+                } else {
+                    "La persona paró el turno del trabajador antes de que informara; la \
+                     tarea queda parada y se puede retomar."
+                };
                 if let Some(closed) =
                     self.close_dispatch(&d, DispatchState::Cancelled, Some(why), None, None)
                 {
@@ -1154,11 +1188,13 @@ impl Hub {
         // Continuación del intento aceptado: sin este turno no puede informar.
         match self.post_admitted_notice(
             bot,
-            text,
+            // Cuenta el turno de este recordatorio en concreto: va solo.
+            Notice::new(text)
+                .wakes(true)
+                .parent(Some(turn))
+                .scope(Some((d.kind == DispatchKind::Work).then_some(d.task_id)))
+                .alone(),
             Some(self.update.track()),
-            omabot_proto::TurnOrigin::System,
-            Some(turn),
-            Some((d.kind == DispatchKind::Work).then_some(d.task_id)),
         ) {
             Ok(Some(turn)) => {
                 lock(&self.dispatch.reminders).insert(d.id, turn);

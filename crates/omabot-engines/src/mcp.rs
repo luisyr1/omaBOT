@@ -52,8 +52,9 @@ impl std::fmt::Debug for McpServer {
     }
 }
 
-/// Presupuesto del motor para el traspaso, incluida la aceptación y ambos arranques.
-pub(crate) const BROWSER_HANDOFF_WAIT: Duration = Duration::from_secs(35 * 60);
+/// Presupuesto del motor para el traspaso: la hora que omabotd concede a la persona entre
+/// aceptar, usar la ventana y volver a abrirla (`handoff::TOTAL_TIME`), más los arranques.
+pub(crate) const BROWSER_HANDOFF_WAIT: Duration = Duration::from_secs(65 * 60);
 
 /// Presupuesto de las herramientas que esperan a los controles del daemon: la cola de
 /// compilación y hasta 30 min de `check.sh`. Con el plazo por defecto del motor, un control
@@ -350,11 +351,11 @@ fn handoff_server_allows_the_human_wait_in_codex_and_claude() {
             .any(|o| o.contains("tool_timeout_sec"))
     );
     server.tools.push("browser_handoff".into());
-    assert_eq!(server.claude_entry()["timeout"], json!(2_100_000));
+    assert_eq!(server.claude_entry()["timeout"], json!(3_900_000));
     assert!(
         server
             .codex_overrides()
-            .contains(&"mcp_servers.omabot.tool_timeout_sec=2100".into())
+            .contains(&"mcp_servers.omabot.tool_timeout_sec=3900".into())
     );
 }
 
@@ -376,7 +377,7 @@ fn check_tools_get_room_for_the_queue_and_the_checks() {
     );
     // Con el traspaso del navegador vale el mayor de los dos.
     server.tools.push("browser_handoff".into());
-    assert_eq!(server.tool_wait(), Some(CHECKS_WAIT));
+    assert_eq!(server.tool_wait(), Some(BROWSER_HANDOFF_WAIT));
     server.tools = vec!["task_commit_push".into()];
     assert_eq!(server.tool_wait(), Some(CHECKS_WAIT));
     server.tools = vec!["task_report".into()];

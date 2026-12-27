@@ -15,7 +15,12 @@ export type SettingsSection = (typeof SETTINGS_SECTIONS)[number];
 const TEAM_HINT = 'Crea tu primer equipo con propuestas listas, añade bots y mira quién está disponible';
 
 export const SETTINGS_PAGES = [
-  { kind: 'appearance', section: 'General', label: 'Apariencia', keywords: 'Piel, tema, colores, tipografía' },
+  { kind: 'appearance', section: 'General', label: 'Apariencia', keywords: 'Piel, tema, colores, tipografía, idioma de la interfaz, idioma, español, inglés' },
+  {
+    kind: 'notices', section: 'General', label: 'Avisos de escritorio',
+    hint: 'Se activan y se eligen en la bandeja, con el botón Avisos',
+    keywords: 'Notificaciones, avisos, aprobaciones, preguntas, PR listos, bots que terminan, errores y tareas fallidas',
+  },
   { kind: 'user', section: 'General', label: 'Sobre ti', keywords: 'Perfil, USER.md y propuestas' },
   { kind: 'onboarding', section: 'General', label: 'Retomar la guía', keywords: 'Primer arranque, bienvenida, asistente, nombre y configuración inicial' },
   {
@@ -24,12 +29,13 @@ export const SETTINGS_PAGES = [
     keywords: `${TEAM_HINT}, crear equipo, añadir compañero, agregar bots`,
   },
   { kind: 'sharing', section: 'Bots y permisos', label: 'Plantillas compartidas', keywords: 'Importar y exportar bots, equipo y plantillas' },
+  { kind: 'import', section: 'Bots y permisos', label: 'Traer un agente', hint: 'De OpenClaw o de Hermes, con su personalidad y su memoria', keywords: 'Importar, migrar, OpenClaw, Clawdbot, Hermes, MEMORY.md, memoria, habilidades' },
   { kind: 'gateways', section: 'Pasarelas', label: 'Pasarelas', keywords: 'Telegram, Slack, Discord, OpenAI API local, móvil y emparejamiento' },
   { kind: 'aux-models', section: 'Motores', label: 'Modelos auxiliares', keywords: 'Explicaciones, resúmenes, títulos, memoria y jueces' },
   { kind: 'models', section: 'Motores', label: 'Modelos', keywords: 'Detección, Claude, Codex, Grok, Ollama y API' },
   { kind: 'usage', section: 'Motores', label: 'Uso', keywords: 'Tokens, cuotas, costes y límites de gasto' },
   { kind: 'vault', section: 'Privacidad y seguridad', label: 'Bóveda', keywords: 'Credenciales, contraseñas y permisos de uso' },
-  { kind: 'plugins', section: 'Avanzado', label: 'Complementos', keywords: 'Plugins, GitHub, Gitea, forjas y tokens' },
+  { kind: 'plugins', section: 'Avanzado', label: 'Complementos', keywords: 'Plugins, Google Calendar, calendario, agenda, GitHub, Gitea, forjas y tokens' },
   { kind: 'system', section: 'Avanzado', label: 'Sistema', keywords: 'Disco, limpieza, umbral de espacio y procesos' },
   { kind: 'checks', section: 'Avanzado', label: 'Controles de compilación', keywords: 'Cola, paralelismo, prioridad, Cargo, RAM, memoria, CPU y PSI' },
   { kind: 'compaction', section: 'Avanzado', label: 'Compactación de contexto', keywords: 'Umbral automático por bot' },
@@ -42,6 +48,12 @@ export const SETTINGS_PAGES = [
 }[];
 
 export type SettingsPage = (typeof SETTINGS_PAGES)[number]['kind'];
+
+/** Adónde lleva una página de Ajustes. «Avisos de escritorio» no tiene vista propia: abre la
+ * bandeja, donde están sus ajustes (el mismo nombre de vista, `inbox`, ya es otra ruta). */
+export function pageTarget(kind: SettingsPage): { kind: 'inbox' } | { kind: Exclude<SettingsPage, 'notices'> } {
+  return kind === 'notices' ? { kind: 'inbox' } : { kind: kind as Exclude<SettingsPage, 'notices'> };
+}
 
 export function sectionForSetting(kind: string): SettingsSection | undefined {
   if (kind === 'agent') return 'Bots y permisos';

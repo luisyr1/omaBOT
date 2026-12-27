@@ -48,6 +48,9 @@ function reposo(nombre) {
   return Object.assign(p, POSTURAS[nombre] || POSTURAS.reposo);
 }
 
+/** Lo que dura el alivio (s). */
+var SUSPIRO = 1.1;
+
 function Cuerpo(nombre) {
   this.nombre = POSTURAS[nombre] ? nombre : "reposo";
   this.pose = reposo(this.nombre);
@@ -60,6 +63,7 @@ function Cuerpo(nombre) {
   this.parpadeo = -9;
   this.agachada = -1;
   this.impulso = 0;
+  this.aliviada = -9;
   this.vuela = false;
   this.encima = false;
   this.pulsada = false;
@@ -79,6 +83,7 @@ Cuerpo.prototype = {
     CANALES.forEach(function (c) { v[c] = 0; });
     this.golpe = this.parpadeo = -9;
     this.agachada = -1;
+    this.aliviada = -9;
     this.vuela = false;
   },
 
@@ -108,6 +113,13 @@ Cuerpo.prototype = {
     if (this.vuela || this.agachada > this.t) return;
     this.agachada = this.t + 0.15;
     this.impulso = Math.sqrt(2 * GRAVEDAD * altura);
+  },
+
+  /** Ya está resuelto: coge aire, lo suelta con los ojos en arco y vuelve a lo suyo. */
+  alivia: function () {
+    if (this.nombre === "apagada") return;
+    this.aliviada = this.t + SUSPIRO;
+    this.v.stretch += 2.2;
   },
 
   raton: function (encima) {
@@ -198,6 +210,13 @@ Cuerpo.prototype = {
         to.ex = u < 0.9 ? -3.2 + Math.floor(u / 0.3) * 3.2 : -3.2;
       }
     }
+    if (this.t < this.aliviada && this.nombre !== "apagada") {
+      var suelta = this.aliviada - this.t < SUSPIRO * 0.6;
+      Object.assign(to, {
+        joy: 1, round: 0, shut: 0, lid: 0, squint: 0, tilt: 0, brow: 0, browTilt: 0, browOdd: 0, roll: 0,
+        stretch: suelta ? -0.09 : 0.06, perk: suelta ? -0.5 : 0.6
+      });
+    }
     if (this.encima && this.nombre !== "apagada") {
       to.stretch += 0.035;
       to.lid *= 0.4;
@@ -258,7 +277,7 @@ Cuerpo.prototype = {
 
   /** Asentada: ningún fotograma más cambiaría nada que se vea. */
   quieta: function () {
-    if (this.vuela || this.agachada > 0 || this.t - this.parpadeo < 0.25) return false;
+    if (this.vuela || this.agachada > 0 || this.t < this.aliviada || this.t - this.parpadeo < 0.25) return false;
     if (this.atenta()) {
       if (this.t - this.mirado < 0.42) return false;
     } else if (this.nombre === "trabajando" && this.t - this.golpe < 1) return false;

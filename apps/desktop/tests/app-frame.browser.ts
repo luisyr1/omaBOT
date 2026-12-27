@@ -51,7 +51,10 @@ async function request(method: string, route: string, body?: unknown): Promise<a
 
 async function open(query: string, width: number, args: string[] = []) {
   const { sessionId } = await request('POST', '', { capabilities: { alwaysMatch: { browserName: 'chrome',
-    'goog:chromeOptions': { args: ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', ...args] } } } });
+    'goog:chromeOptions': {
+      prefs: { 'intl.accept_languages': 'es-ES,es' },
+      args: ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', ...args],
+    } } } });
   const post = (route: string, body: unknown) => request('POST', `/${sessionId}${route}`, body);
   const run = <T = any>(script: string): Promise<T> => post('/execute/sync', { script, args: [] });
   const until = async (condition: string) => {

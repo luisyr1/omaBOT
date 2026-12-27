@@ -124,6 +124,29 @@ impl AttentionKind {
 /// Las tareas fallidas salen en la bandeja durante este tiempo desde su último cambio.
 pub const FAILED_TASK_WINDOW_MS: i64 = 7 * 24 * 3600 * 1000;
 
+/// Qué se puede hacer con un permiso desde un cliente ligero (el panel de la barra) sin abrir la
+/// app. Lo clasifica el daemon; quien no reciba el campo, o reciba un valor que no conoce, abre
+/// la app.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickAnswer {
+    /// Solo denegar. Permitirlo exige verlo en la app.
+    Deny,
+    /// Permitirlo una vez o denegarlo.
+    Decide,
+    /// Nada: se ve y se decide en la app.
+    #[default]
+    #[serde(other)]
+    Open,
+}
+
+impl QuickAnswer {
+    pub(crate) fn is_open(&self) -> bool {
+        *self == Self::Open
+    }
+}
+
 /// Un elemento de la bandeja. Los textos llegan ya redactados y recortados.
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +183,9 @@ pub struct AttentionItem {
     /// Admite «permitir para esta sesión».
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub grantable: bool,
+    /// Qué se puede decidir fuera de la app. Se omite si nada.
+    #[serde(default, skip_serializing_if = "QuickAnswer::is_open")]
+    pub quick: QuickAnswer,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -192,6 +218,7 @@ impl AttentionItem {
             urgency: Urgency::Normal,
             options: Vec::new(),
             grantable: false,
+            quick: QuickAnswer::Open,
             repo: None,
             pr_number: None,
             head_sha: None,
@@ -240,6 +267,23 @@ pub struct ChannelUnread {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unknown_quick_answer_opens_the_app() {
+        for (wire, quick) in [
+            ("deny", QuickAnswer::Deny),
+            ("decide", QuickAnswer::Decide),
+            ("open", QuickAnswer::Open),
+            ("para_siempre", QuickAnswer::Open),
+        ] {
+            let item: AttentionItem = serde_json::from_value(serde_json::json!({
+                "key": "k", "kind": "approval", "title": "t", "created_at_ms": 0, "quick": wire
+            }))
+            .unwrap();
+            assert_eq!(item.quick, quick, "{wire}");
+        }
+        assert_eq!(serde_json::json!(QuickAnswer::Deny), "deny");
+    }
 
     #[test]
     fn wire_names_and_unknown_kinds() {

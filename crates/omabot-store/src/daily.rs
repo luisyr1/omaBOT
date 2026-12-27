@@ -11,7 +11,7 @@
 use std::collections::HashSet;
 use std::fs::{File, Permissions};
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -90,6 +90,8 @@ pub enum DailyError {
     Unsound,
     #[error("se ha interrumpido")]
     Cancelled,
+    #[error("la carpeta de datos ha cambiado desde que arrancó omaBOT")]
+    Moved,
     #[error("{}", io_text(*.0))]
     Io(io::ErrorKind),
     #[error("{}", sqlite_text(*.0))]
@@ -258,10 +260,44 @@ fn list_in(dir: &File) -> io::Result<Vec<DailyCopy>> {
     Ok(copies)
 }
 
+/// La carpeta de datos tal como estaba al arrancar, resuelta una sola vez y con su identidad
+/// (dispositivo e inodo). Las copias van siempre a esta carpeta: si el enlace de la carpeta de
+/// datos se cambia después, la base que el daemon tiene abierta sigue siendo esta, y si esta
+/// carpeta se sustituye por otra, no se copia nada.
+#[derive(Debug, Clone)]
+pub struct Pinned {
+    root: PathBuf,
+    id: (u64, u64),
+}
+
+impl Pinned {
+    pub fn pin(data_dir: &Path) -> io::Result<Self> {
+        let root = data_dir.canonicalize()?;
+        let id = identity(&root)?;
+        Ok(Self { root, id })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn check(&self) -> Result<(), DailyError> {
+        if identity(&self.root)? != self.id {
+            return Err(DailyError::Moved);
+        }
+        Ok(())
+    }
+}
+
+fn identity(path: &Path) -> io::Result<(u64, u64)> {
+    let meta = path.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
 /// Hace la copia de `day` (`AAAA-MM-DD`) si aún no está, la comprueba y rota las antiguas.
 /// `reserve` es lo que debe quedar libre en el disco ([`RESERVE_BYTES`]).
 pub fn create(
-    root: &Path,
+    pinned: &Pinned,
     day: &str,
     reserve: u64,
     cancel: &Cancel,
@@ -269,9 +305,10 @@ pub fn create(
     if week(day).is_none() {
         return Err(DailyError::Other);
     }
-    // La carpeta de datos puede pasar por un enlace; SQLite, al no seguirlos, los rechaza en
-    // cualquier tramo de la ruta. Se resuelve aquí y el fichero sigue sin poder ser uno.
-    let root = &root.canonicalize()?;
+    pinned.check()?;
+    // La ruta ya viene resuelta: SQLite no sigue enlaces en ningún tramo, y el fichero no puede
+    // ser uno.
+    let root = pinned.root();
     let source = root.join(DB_FILE);
     let mut needed = source.metadata()?.len();
     match root.join(format!("{DB_FILE}-wal")).metadata() {
@@ -428,7 +465,7 @@ mod tests {
     use std::process::{Command, Stdio};
 
     fn copy(root: &Path, day: &str) -> Result<Outcome, DailyError> {
-        create(root, day, 0, &Cancel::default())
+        create(&Pinned::pin(root)?, day, 0, &Cancel::default())
     }
 
     fn folder(root: &Path) -> PathBuf {
@@ -600,7 +637,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         drop(Store::open(dir.path()).unwrap());
         copy(dir.path(), "2026-01-05").unwrap();
-        let result = create(dir.path(), "2026-01-06", u64::MAX, &Cancel::default());
+        let pinned = Pinned::pin(dir.path()).unwrap();
+        let result = create(&pinned, "2026-01-06", u64::MAX, &Cancel::default());
         assert!(matches!(result, Err(DailyError::NoSpace)));
         assert_eq!(days(dir.path()), ["2026-01-05"]);
         assert_eq!(fs::read_dir(folder(dir.path())).unwrap().count(), 1);
@@ -670,11 +708,30 @@ mod tests {
         drop(Store::open(dir.path()).unwrap());
         let cancel = Cancel::default();
         cancel.cancel();
+        let pinned = Pinned::pin(dir.path()).unwrap();
         assert!(matches!(
-            create(dir.path(), "2026-01-05", 0, &cancel),
+            create(&pinned, "2026-01-05", 0, &cancel),
             Err(DailyError::Cancelled)
         ));
         assert_eq!(fs::read_dir(folder(dir.path())).unwrap().count(), 0);
+    }
+
+    /// Una carpeta sustituida después de arrancar no es la de la base abierta: no se copia.
+    #[test]
+    fn a_folder_replaced_after_start_is_not_copied() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("datos");
+        fs::create_dir(&root).unwrap();
+        drop(Store::open(&root).unwrap());
+        let pinned = Pinned::pin(&root).unwrap();
+        fs::rename(&root, base.path().join("vieja")).unwrap();
+        fs::create_dir(&root).unwrap();
+        drop(Store::open(&root).unwrap());
+        assert!(matches!(
+            create(&pinned, "2026-01-05", 0, &Cancel::default()),
+            Err(DailyError::Moved)
+        ));
+        assert!(days(&root).is_empty());
     }
 
     #[test]

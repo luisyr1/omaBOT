@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { budgetHealth, contextMeter, costText, fmtTokens, fmtUsd, untilText } from '../src/lib/usage.ts';
+import { askedText, askedTurns, budgetHealth, contextMeter, costText, fmtTokens, fmtUsd, untilText } from '../src/lib/usage.ts';
 
 test('formatea tokens y dólares como la CLI', () => {
   assert.equal(fmtTokens(830), '830');
@@ -53,4 +53,20 @@ test('cuánto falta para un reinicio', () => {
   assert.equal(untilText(40 * 60000, 0), 'en 40 min');
   assert.equal(untilText(125 * 60000, 0), 'en 2 h 5 min');
   assert.equal(untilText(3 * 86_400_000, 0), 'en 3 días');
+});
+
+test('separa los turnos que pidió la persona de los automáticos y dice por qué (#1649)', () => {
+  const origins = [
+    { bot_id: 'coordi', origin: 'person' as const, turns: 3 },
+    { bot_id: 'coordi', origin: 'system' as const, turns: 9 },
+    { bot_id: 'coordi', origin: 'event' as const, turns: 2 },
+    { bot_id: 'pixel', origin: 'bot' as const, turns: 1 },
+  ];
+  assert.equal(askedText(askedTurns(origins, 'coordi')!),
+    '3 pedidos por ti · 11 automáticos (9 por avisos de omaBOT, 2 por novedades de la forja)');
+  assert.equal(askedText(askedTurns(origins, 'pixel')!), '0 pedidos por ti · 1 automático (1 por encargos de otros agentes)');
+  assert.equal(askedTurns(origins)!.automatic, 12);
+  // Un daemon anterior no lo manda: no se inventa un cero.
+  assert.equal(askedTurns(undefined), null);
+  assert.equal(askedTurns(origins, 'otro'), null);
 });

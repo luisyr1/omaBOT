@@ -163,6 +163,11 @@ El fichero queda en \`informes/trimestre.md\`.`;
     return { question: { id, answer } };
   }) as unknown as typeof api.answerQuestion;
   api.listQuestions = async () => $state.snapshot(store.questions) as Question[];
+  let pendingSend: { channel: string; text: string; clientId: string; resolve: (value: Awaited<ReturnType<typeof api.sendMessage>>) => void } | undefined;
+  api.sendMessage = (channel, text, _attachments, _mode, opts) => new Promise((resolve) => {
+    if (!opts?.clientId) throw new Error('Falta el identificador del envío');
+    pendingSend = { channel, text, clientId: opts.clientId, resolve };
+  });
 
   reset();
   Object.assign(window, {
@@ -170,6 +175,14 @@ El fichero queda en \`informes/trimestre.md\`.`;
       scene(name: string) { reset(); SCENES[name](); },
       ask(name: string) { store.questions = [...store.questions, { ...QUESTIONS[name] }]; },
       failNextAnswer() { failNext = true; },
+      confirmSend(id: string) {
+        const send = pendingSend;
+        if (!send) throw new Error('No hay envío pendiente');
+        pendingSend = undefined;
+        apply({ type: 'message_created', message: { id, channel_id: send.channel, client_id: send.clientId,
+          text: send.text, created_at_ms: Date.now(), author: { kind: 'human' } } });
+        send.resolve({ message_id: id, channel_id: send.channel, bot_id: 'coordi', reply_id: 'reply', delivery: 'queued' });
+      },
       delta(id: string, delta: string, bot_id = 'coordi') { apply({ type: 'message_delta', channel_id: 'general', message_id: id, bot_id, delta }); },
       tool(id: string, tool: string, detail?: string) { apply({ type: 'tool_activity', message_id: id, bot_id: 'coordi', tool, detail }); },
       done(id: string, text: string) { apply({ type: 'message_done', channel_id: 'general', message_id: id, bot_id: 'coordi', text }); },

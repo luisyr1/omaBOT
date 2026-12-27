@@ -24,6 +24,43 @@ function limpio(texto, tope) {
   return letras.length > tope ? letras.slice(0, tope - 1).join("").trim() + "…" : t;
 }
 
+/** Se ven como un espacio y no lo son. */
+var RELLENOS = [0xa0, 0x1680, 0x202f, 0x205f, 0x3000, 0x034f, 0x115f, 0x1160, 0x17b4, 0x17b5, 0x180e, 0x3164, 0xffa0];
+
+/** ¿Es un carácter que no se ve o que cambia el sentido de lo que se lee? */
+function escondido(c, antes, despues) {
+  if (c === 0x0a || c === 0x09) return false;
+  // El unido y el selector de los emojis son suyos.
+  if (c === 0x200d) return !(antes >= 0x2190 && despues >= 0x2190);
+  if (c === 0xfe0e || c === 0xfe0f) return !(antes >= 0x2190 || antes === 0xa9 || antes === 0xae || antes === 0x23 || antes === 0x2a || (antes >= 0x30 && antes <= 0x39));
+  return c < 0x20 || (c >= 0x7f && c <= 0x9f) || c === 0xad || c === 0x061c || (c >= 0x2000 && c <= 0x200f)
+    || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) || (c >= 0xfe00 && c <= 0xfe0d) || c === 0xfeff
+    || (c >= 0xfff9 && c <= 0xfffb) || (c >= 0xd800 && c <= 0xdfff) || c >= 0xe0000 || RELLENOS.indexOf(c) >= 0;
+}
+
+/**
+ * Lo que hay que leer antes de decidir: entero, con sus saltos de línea y lo escondido a la vista,
+ * marcado como lo marca el daemon (⟦U+202E⟧). `oculto`: había algo que marcar; `corto`: no cabía.
+ */
+function aLaVista(texto, tope) {
+  if (typeof texto !== "string") return { texto: "", oculto: false, corto: true };
+  var corto = texto.length > tope * 2;
+  var letras = Array.from(texto.slice(0, tope * 2));
+  if (letras.length > tope) { corto = true; letras = letras.slice(0, tope); }
+  var codigos = letras.map(function (l) { return l.codePointAt(0); });
+  var oculto = false;
+  var visto = letras.map(function (l, i) {
+    if (l === "\t") return "    ";
+    if (!escondido(codigos[i], codigos[i - 1] || 0, codigos[i + 1] || 0)) return l;
+    oculto = true;
+    return "\u27e6U+" + ("000" + codigos[i].toString(16).toUpperCase()).replace(/^0+(?=.{4})/, "") + "\u27e7";
+  }).join("");
+  return { texto: visto, oculto: oculto, corto: corto };
+}
+
+/** Letras que se escriben de derecha a izquierda: reordenan lo que se lee. */
+var AL_REVES = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefe]|\ud802[\udc00-\udfff]|\ud803[\udc00-\udfff]|\ud83a[\udc00-\udfff]|\ud83b[\udc00-\udfff]/;
+
 /** Los diez estados del daemon, en las posturas que se distinguen a 20 px. */
 var POSTURAS = {
   idle: "reposo",
@@ -82,7 +119,7 @@ function aspecto(m) {
 }
 
 function vacio() {
-  return { conectado: false, aspecto: COORDI, sinEsperar: false, incompatible: false, nombre: "", postura: "apagada", mensaje: "", total: 0, pendientes: [], activos: [] };
+  return { conectado: false, aspecto: COORDI, sinEsperar: false, incompatible: false, nombre: "", postura: "apagada", mensaje: "", recientes: [], total: 0, pendientes: [], decide: false, tarjetas: [], activos: [] };
 }
 
 function pendientes(grupo, tipo, nombres) {
@@ -90,6 +127,114 @@ function pendientes(grupo, tipo, nombres) {
   return items.filter(function (i) { return i && typeof i === "object"; }).map(function (i) {
     return { tipo: tipo, nombre: nombres[String(i.bot_id)] || "" };
   });
+}
+
+var MAX_TARJETAS = 50;
+/** Los topes de la CLI, con aire: lo que los pase no es suyo. */
+var MAX_ACCION = 1300;
+var MAX_DETALLE = 320;
+var RIESGOS = ["low", "medium", "high"];
+var EFECTOS = ["read", "execute", "internet", "project", "outside"];
+var ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+/**
+ * Una tarjeta de `omabot watch --json --detalle`. Qué se puede hacer (`puede`) lo dice el daemon;
+ * aquí solo se quita: «abrir» si no se entiende, y nada de permitir lo que no se ve entero.
+ */
+function tarjeta(c, nombres) {
+  if (!c || typeof c !== "object" || !ID.test(c.id) || !/^[0-9a-f]{64}$/.test(c.view)) return null;
+  var permiso = c.kind === "approval";
+  var accion = aLaVista(c.action, MAX_ACCION);
+  var dudas = accion.oculto || accion.corto || AL_REVES.test(accion.texto) || accion.texto.trim() === "" || c.clipped !== false;
+  var detalle = function (v) {
+    if (v === undefined || v === null) return "";
+    var t = aLaVista(v, MAX_DETALLE);
+    if (t.oculto || t.corto) dudas = true;
+    return t.texto.trim();
+  };
+  var lista = function (v) {
+    if (!Array.isArray(v)) return [];
+    if (v.length > 12) dudas = true;
+    return v.slice(0, 12).map(detalle);
+  };
+  var opciones = lista(c.options);
+  var t = {
+    id: c.id, huella: c.view, permiso: permiso,
+    bot: typeof c.bot_id === "string" && ID.test(c.bot_id) ? c.bot_id : "",
+    nombre: nombres[String(c.bot_id)] || "",
+    accion: accion.texto, carpeta: detalle(c.cwd), pide: detalle(c.prompt),
+    resumen: detalle(c.summary), tarea: detalle(c.task), dice: detalle(c.said), porque: detalle(c.why),
+    avisos: lista(c.warnings), opciones: opciones,
+    riesgo: RIESGOS.indexOf(c.risk) >= 0 ? c.risk : "",
+    efecto: EFECTOS.indexOf(c.effect) >= 0 ? c.effect : "",
+    caduca: typeof c.expires_at_ms === "number" ? c.expires_at_ms : 0
+  };
+  var puede = c.can === "decide" || c.can === "deny" ? c.can : "open";
+  // Las preguntas de los bots, y lo que no esté clasificado, se deciden en omaBOT.
+  if (!permiso || t.riesgo === "") puede = "open";
+  if (puede === "decide" && (dudas || t.riesgo === "high")) puede = "deny";
+  t.puede = puede;
+  // Se reconoce, pero no se ve entera o no a las claras.
+  t.incompleta = dudas;
+  return t;
+}
+
+/** Lo que hay que esperar (ms) para decidir desde que algo cambia de sitio o de texto. */
+var ESPERA_DECIDIR = 500;
+
+/**
+ * Una pulsación, una decisión, sobre lo que se estaba viendo. `clave` es la tarjeta, su contenido
+ * y su sitio: si algo cambia, hay que dar tiempo a verlo. Sin temporizadores, con la hora.
+ */
+function Guardia() {
+  this.clave = "";
+  this.desde = Infinity;
+  this.apretada = null;
+}
+Guardia.prototype = {
+  cambia: function (clave, ahora) {
+    if (clave === this.clave) return;
+    this.clave = clave;
+    this.desde = ahora;
+  },
+  /** El ratón baja sobre un botón. */
+  aprieta: function (ahora) {
+    this.apretada = this.pronto(ahora) ? null : this.clave;
+  },
+  pronto: function (ahora) { return !(ahora - this.desde >= ESPERA_DECIDIR); },
+  /** ¿Vale esta pulsación? Con el ratón, tuvo que empezar sobre lo mismo. */
+  vale: function (ahora, raton) {
+    var misma = !raton || (this.apretada !== null && this.apretada === this.clave);
+    this.apretada = null;
+    return misma && !this.pronto(ahora);
+  }
+};
+
+/** Los argumentos de `omabot decidir`: ni la orden ni el nombre del bot. */
+function argumentos(t, que) {
+  return ["decidir", t.id, "--vista", t.huella, que];
+}
+
+var RESULTADOS = ["done", "gone", "expired", "changed", "app", "offline", "unknown"];
+
+/** Lo que contesta `omabot decidir`. Lo que no se entiende es «no se sabe». */
+function desenlace(salida) {
+  var r = null;
+  try {
+    r = JSON.parse(typeof salida === "string" ? salida.slice(0, 20000) : "");
+  } catch (e) {}
+  if (!r || typeof r !== "object" || RESULTADOS.indexOf(r.result) < 0) return { que: "unknown", respuesta: "" };
+  return { que: r.result, respuesta: limpio(r.answer, 80) };
+}
+
+/** Los mensajes anteriores al último, que ya sale junto a la mascota. */
+function recientes(lista, ultimo) {
+  var v = (Array.isArray(lista) ? lista.slice(-5) : []).filter(function (m) {
+    return m && typeof m === "object" && typeof m.created_at_ms === "number";
+  }).map(function (m) { return { texto: limpio(m.text, MAX_MENSAJE), cuando: m.created_at_ms }; })
+    .filter(function (m) { return m.texto !== ""; });
+  if (v.length && v[v.length - 1].texto === ultimo) v.pop();
+  return v.slice(-2);
 }
 
 function cuenta(grupo) {
@@ -136,6 +281,13 @@ function leer(linea) {
   v.sinEsperar = "front_mascot" in estado;
   v.mensaje = limpio(estado.last_message, MAX_MENSAJE);
   v.pendientes = pendientes(estado.approvals, "aprobacion", nombres).concat(pendientes(estado.questions, "pregunta", nombres));
+  v.recientes = recientes(estado.recent_messages, v.mensaje);
+  // Un `omabot` anterior no manda tarjetas: solo se puede abrir la app.
+  v.decide = Array.isArray(estado.cards);
+  if (v.decide) {
+    v.tarjetas = estado.cards.slice(0, MAX_TARJETAS).map(function (c) { return tarjeta(c, nombres); })
+      .filter(function (t) { return t !== null; });
+  }
   v.total = cuenta(estado.approvals) + cuenta(estado.questions);
   // Algo te espera, sea de quien sea: lo dice el principal, que es quien está en la barra.
   if (v.total > 0) v.postura = "espera";
@@ -161,6 +313,8 @@ function fallosTras(fallos, vivo) {
 
 /** Lo que espera la barra (ms) a `omabot say --sin-esperar`, que ya se rinde solo a los 5 s. */
 var MAX_ENVIANDO = 8000;
+/** Lo que espera la barra (ms) a `omabot decidir`, que se rinde solo a los 5 s de cada intento. */
+var MAX_DECIDIENDO = 12000;
 /** Envíos a la vez. */
 var MAX_ENVIOS = 4;
 

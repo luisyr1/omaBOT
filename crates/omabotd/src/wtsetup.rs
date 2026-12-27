@@ -13,6 +13,7 @@
 //! # Ficheros que parecen secretos (.env, *.pem, *.key…): solo se copian si están aquí.
 //! include_secrets = []
 //! # Directorios ignorados que se clonan con reflink (por defecto, target y node_modules).
+//! # Sin reflink, solo se copia node_modules de forma ordinaria y con un tope.
 //! reflink = ["target", "node_modules"]
 //! ```
 //!

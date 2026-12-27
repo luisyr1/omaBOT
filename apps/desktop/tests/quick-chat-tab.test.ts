@@ -114,9 +114,13 @@ for (const [width, height] of [[480, 800], [1280, 800]] as const) {
     await press(KEY.shift, KEY.tab);
     kept(await measure('mayus-tab'), 'editor', 'Mayús+Tab desde «Enviar»');
     await press(KEY.shift, KEY.tab);
+    kept(await measure('mayus-tab-captura'), 'Añadir captura', 'Mayús+Tab desde el editor');
+    await press(KEY.shift, KEY.tab);
     const header = await measure('mayus-tab-cabecera');
-    kept(header, 'Abrir en la app Ctrl O', 'Mayús+Tab desde el editor');
+    kept(header, 'Abrir en la app Ctrl O', 'Mayús+Tab desde captura');
     assert.ok(header.focusVisible, 'el foco en la cabecera se ve');
+    await press(KEY.tab);
+    kept(await measure('tab-a-captura'), 'Añadir captura', 'Tab desde la cabecera');
     await press(KEY.tab);
     kept(await measure('tab-al-editor'), 'editor', 'Tab desde la cabecera');
 
@@ -139,6 +143,8 @@ for (const [width, height] of [[480, 800], [1280, 800]] as const) {
       assert.deepEqual(step.sends, afterFaro, `${what}: no se envía nada más`);
     };
     await press(KEY.shift, KEY.tab);
+    still(await measure('vacio-mayus-tab-captura'), 'Añadir captura', 'Faro', 'Mayús+Tab con el editor vacío');
+    await press(KEY.shift, KEY.tab);
     still(await measure('vacio-mayus-tab-cabecera'), 'Abrir en la app Ctrl O', 'Faro', 'Mayús+Tab con el editor vacío');
     await press(KEY.shift, KEY.tab);
     const toNube = await measure('boton-nube');
@@ -149,6 +155,8 @@ for (const [width, height] of [[480, 800], [1280, 800]] as const) {
     still(chosen, 'Faro', 'Nube', 'Intro en el botón de Nube (queda con el foco y ofrece volver a Faro)');
     await press(KEY.tab);
     still(await measure('tab-cabecera-con-nube'), 'Abrir en la app Ctrl O', 'Nube', 'Tab desde el botón del otro bot');
+    await press(KEY.tab);
+    still(await measure('tab-captura-con-nube'), 'Añadir captura', 'Nube', 'Tab desde la cabecera');
     await press(KEY.tab);
     const back = await measure('editor-para-nube');
     still(back, 'editor', 'Nube', 'Tab de vuelta al editor');

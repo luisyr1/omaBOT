@@ -1,4 +1,23 @@
 #!/usr/bin/env bash
+# Comprobación manual en Omarchy: pulsa Super, busca omaBOT y comprueba su
+# icono; ábrelo y confirma que aparece la ventana principal. Si hay varias
+# ventanas, comprueba que se agrupan bajo una sola entrada del lanzador.
+# Para validar la instalación por usuario, ejecuta:
+#   desktop-file-validate "${XDG_DATA_HOME:-$HOME/.local/share}/applications/omabot.desktop"
+# Para la instalación mediante el paquete Arch, ejecuta:
+#   desktop-file-validate /usr/share/applications/omabot.desktop
+# Una salida vacía y un código de salida cero indican que la entrada es válida.
+# Si desktop-file-validate está disponible, las pruebas también validan la
+# entrada instalada en el perfil temporal, el lanzador distribuido y la plantilla
+# renderizada. Si falta, se omite esa validación formal; siguen las demás
+# comprobaciones de instalación, icono y apertura del menú simulado.
+# Desde la raíz del repositorio, ejecuta ambas pruebas por separado:
+#   python3 -B scripts/test_desktop_launcher.py
+#     Comprueba la entrada instalada, el SVG y la apertura del menú simulado.
+#   bash packaging/desktop/test-install-links.sh
+#     Comprueba la instalación, los PNG, el lanzador y la plantilla renderizada.
+# Conserva el mensaje de éxito u omisión de desktop-file-validate de cada una
+# junto con su resultado, para saber qué validación formal se ha ejecutado.
 set -euo pipefail
 
 origen=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -179,10 +198,16 @@ sed '/{{#if comment}}/d; /{{\/if}}/d; s/{{name}}/omaBOT/g;
       "$origen/omabot.desktop.hbs" > "$raiz/plantilla.desktop"
 cmp -- "$origen/omabot.desktop" "$raiz/plantilla.desktop"
 if command -v desktop-file-validate >/dev/null; then
-  desktop-file-validate "$origen/omabot.desktop" "$raiz/plantilla.desktop"
-  printf '%s\n' 'desktop-file-validate: lanzador y plantilla renderizada OK'
+  if desktop-file-validate "$origen/omabot.desktop" "$raiz/plantilla.desktop" >"$raiz/desktop-file-validate.log" 2>&1; then
+    printf '%s\n' 'desktop-file-validate éxito: lanzador y plantilla renderizada OK'
+  else
+    estado=$?
+    printf 'desktop-file-validate error (estado %s): lanzador o plantilla renderizada\n' "$estado" >&2
+    cat -- "$raiz/desktop-file-validate.log" >&2
+    exit "$estado"
+  fi
 else
-  printf '%s\n' 'desktop-file-validate no está instalado; validación formal no ejecutada.'
+  printf '%s\n' 'desktop-file-validate omitido: no está instalado; lanzador y plantilla sin validar formalmente.'
 fi
 
 grep -Fxq 'StartupWMClass=omabot' "$origen/omabot.desktop"

@@ -62,6 +62,7 @@ use omabot_proto::{
     ServerMessage, Task, TaskState, UPLOAD_CHUNK_SIZE, Urgency, to_line, transport::LocalStream,
 };
 
+mod decide;
 mod doctor;
 mod queue;
 
@@ -207,8 +208,9 @@ Uso:
   omabot cola ya ID              Para el turno en curso y atiende ese mensaje tuyo el primero
   omabot cola quitar ID          Quita un mensaje de la cola (o cancela el turno que espera)
   omabot cola vaciar BOT         Vacía la cola de BOT; su turno en curso sigue
-  omabot watch [--json] [--orden-exacta]
-                                 Muestra eventos o un resumen JSON por cambio
+  omabot watch [--json [--detalle]] [--orden-exacta]
+                                 Muestra eventos o un resumen JSON por cambio; --detalle añade
+                                 lo que espera una decisión y los últimos mensajes
   omabot buscar [--en ÁMBITO] [--canal CANAL] [-n N] [--json] CONSULTA…
                                  Busca en las conversaciones, la memoria de los bots, las
                                  tareas y rutinas y las skills, sin distinguir mayúsculas ni
@@ -293,6 +295,11 @@ Uso:
                                  --siempre crea una regla allow exacta en la configuración del
                                  bot y --siempre-regla, la regla sugerida de la tarjeta
                                  (p. ej. Bash(cargo test:*))
+  omabot decidir ID --vista HUELLA permitir|denegar
+                                 Para complementos (la barra de Omarchy): decide lo que se
+                                 ha visto en `watch --json --detalle`, solo por esta vez y
+                                 solo si no ha cambiado. Escribe el resultado en JSON.
+                                 Las preguntas se contestan en la app o con `answer`
   omabot nueva BOT               Nueva conversación con BOT: olvida la sesión de su motor en
                                  su canal y deja un separador; el historial sigue y conserva
                                  su memoria, sus ficheros y sus rutinas (alias: new-chat)
@@ -525,8 +532,9 @@ Uso:
                                  pide --parar, porque corta los turnos de los bots
   omabot uninstall [--purge [--simular]]
                                  Sin opciones, retira con seguridad la unidad y conserva los datos.
-                                 --purge lleva además los datos a la papelera: con omaBOT parado,
-                                 en una terminal y tras confirmarlo. --simular solo enseña el plan
+                                 --purge también retira credenciales seleccionadas y lleva los
+                                 datos a la papelera: con omaBOT parado, en una terminal y tras
+                                 confirmarlo. --simular solo enseña el plan
   omabot help | --version
 
 Con --help (o -h), cualquier orden muestra su ayuda y no hace nada más. Un TEXTO
@@ -596,6 +604,7 @@ Usage:
   omabot bandeja                 View items needing attention
   omabot questions               List pending questions
   omabot answer                  Answer a question
+  omabot decidir                 Decide from a desktop widget
   omabot nueva                   Start a new conversation
   omabot cancel                  Stop a bot's current and queued turns
   omabot parar                   Stop a bot and its descendants
@@ -687,7 +696,14 @@ fn main() -> ExitCode {
     };
     // `--help`/`-h` en cualquier orden: ayuda y fuera, sin conectar al daemon.
     if let Some((cmd, rest)) = args.split_first()
+        && cmd == "bots"
         && wants_help(rest)
+    {
+        return ci::exit(bots::run(rest).map(|()| 0));
+    }
+    if let Some((cmd, rest)) = args.split_first()
+        && wants_help(rest)
+        && cmd != "logs"
         && let Some(help) = command_help(cmd)
     {
         println!("{help}");
@@ -723,6 +739,7 @@ fn main() -> ExitCode {
         Some("questions") => cmd_questions(&args[1..]),
         Some("bandeja" | "inbox") => inbox::cmd_inbox(&args[1..]),
         Some("answer") => cmd_answer(&args[1..]),
+        Some("decidir") => return ci::exit(decide::run(&args[1..])),
         Some("cancel") => cmd_cancel(&args[1..]),
         Some("nueva" | "new-chat") => cmd_new_conversation(&args[1..]),
         Some("parar" | "stop") => cmd_stop(&args[1..]),
@@ -2490,7 +2507,7 @@ fn cmd_say(args: &[String]) -> Res<u8> {
 
 fn cmd_watch(args: &[String]) -> Res<()> {
     if args.iter().any(|a| a == "--json") {
-        return watch_json::run();
+        return watch_json::run(args.iter().any(|a| a == "--detalle"));
     }
     let exact = args.iter().any(|a| a == "--orden-exacta");
     let mut c = Conn::open()?;

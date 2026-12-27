@@ -5,11 +5,12 @@
 //! No usa ningún motor. Si falla se reintenta a la hora siguiente; la bandeja avisa cuando la
 //! última copia buena tiene ya [`STALE_MS`].
 
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use omabot_proto::{AttentionItem, AttentionKind, BackupStatus, Urgency, now_ms};
-use omabot_store::daily::{self, Cancel, DailyError, Fingerprint, Outcome};
+use omabot_store::daily::{self, Cancel, DailyError, Fingerprint, Outcome, Pinned};
 
 use super::{Hub, lock};
 
@@ -29,6 +30,8 @@ pub(crate) struct BackupState {
     failing: Mutex<Option<Failing>>,
     /// Cómo estaba la base al hacer la última copia de esta ejecución.
     copied: Mutex<Option<Fingerprint>>,
+    /// La carpeta de datos fijada al arrancar: las copias van siempre a ella.
+    pinned: OnceLock<Pinned>,
 }
 
 #[derive(Clone)]
@@ -71,6 +74,9 @@ impl Hub {
             tracing::info!("copia diaria apagada ({ENV_BACKUP}=off)");
             return None;
         }
+        if let Err(error) = self.pinned() {
+            tracing::warn!("no se fija la carpeta de datos para la copia diaria: {error:?}");
+        }
         let hub = self.clone();
         Some(tokio::spawn(async move {
             let mut tick =
@@ -85,20 +91,39 @@ impl Hub {
         }))
     }
 
+    /// La carpeta de datos tal como estaba al arrancar. Si no se pudo fijar, se reintenta la
+    /// vez siguiente (y el fallo llega como una copia fallida).
+    fn pinned(&self) -> Result<Pinned, DailyError> {
+        if let Some(pinned) = self.backup.pinned.get() {
+            return Ok(pinned.clone());
+        }
+        let pinned = Pinned::pin(&self.config.data_dir)?;
+        Ok(self.backup.pinned.get_or_init(|| pinned).clone())
+    }
+
+    /// Dónde está la base que copia el daemon; si no se pudo fijar, la configurada.
+    fn copy_root(&self) -> PathBuf {
+        self.pinned().map_or_else(
+            |_| self.config.data_dir.clone(),
+            |pinned| pinned.root().to_path_buf(),
+        )
+    }
+
     /// Hace la copia de `day` si falta y la base ha cambiado desde la anterior.
     async fn daily_backup(&self, day: &str, reserve: u64) {
-        let (root, day) = (self.config.data_dir.clone(), day.to_owned());
+        let (pinned, day) = (self.pinned(), day.to_owned());
         let before = lock(&self.backup.copied).clone();
         let cancel = Cancel::default();
         let _guard = CancelOnDrop(cancel.clone());
         let started = std::time::Instant::now();
         let result = tokio::task::spawn_blocking(move || {
+            let pinned = pinned?;
             // Antes de copiar: lo que se escriba mientras tanto cuenta como cambio.
-            let now = daily::fingerprint(&root)?;
+            let now = daily::fingerprint(pinned.root())?;
             if before.as_ref() == Some(&now) {
                 return Ok((None, now));
             }
-            daily::create(&root, &day, reserve, &cancel).map(|outcome| (Some(outcome), now))
+            daily::create(&pinned, &day, reserve, &cancel).map(|outcome| (Some(outcome), now))
         })
         .await
         .unwrap_or(Err(DailyError::Other));
@@ -122,7 +147,7 @@ impl Hub {
             Err(error) => {
                 tracing::warn!("no se pudo hacer la copia diaria de la base: {error:?}");
                 let now = now_ms();
-                let last = match daily::list(&self.config.data_dir) {
+                let last = match daily::list(&self.copy_root()) {
                     Err(_) => Last::Unreadable,
                     Ok(copies) if copies.is_empty() => Last::None,
                     // Una fecha futura no dice cuánto hace.
@@ -153,7 +178,7 @@ impl Hub {
         if !enabled() {
             return None;
         }
-        let root = self.config.data_dir.clone();
+        let root = self.copy_root();
         let copies = tokio::task::spawn_blocking(move || daily::list(&root)).await;
         let (copies, unreadable) = match copies {
             Ok(Ok(copies)) => (copies, None),
@@ -285,6 +310,34 @@ mod tests {
         hub.daily_backup("2026-01-05", 0).await;
         drop(held);
         assert_eq!(copies(&hub), 1);
+    }
+
+    /// Cambiar el enlace de la carpeta de datos con el daemon en marcha no desvía la copia: sigue
+    /// yendo a la base que el daemon tiene abierta.
+    #[tokio::test]
+    async fn a_relinked_data_folder_keeps_copying_the_one_in_use() {
+        let dir = Hub::test_tempdir("omabot-enlace-");
+        let real = dir.path().join("real");
+        let fresh = dir.path().join("nueva");
+        let link = dir.path().join("datos");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::create_dir(&fresh).unwrap();
+        drop(Store::open(&fresh).unwrap());
+        let store = Store::open(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let hub = Hub::for_tests_in(link.clone(), store);
+        hub.keep_test_dir(dir);
+
+        hub.daily_backup("2026-01-05", 0).await;
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&fresh, &link).unwrap();
+        hub.dbx(|s| s.put_setting("prueba", "1")).unwrap();
+        hub.daily_backup("2026-01-06", 0).await;
+
+        assert_eq!(daily::list(&real).unwrap().len(), 2);
+        assert_eq!(daily::list(&fresh).unwrap().len(), 0);
+        let status = hub.backup_status().await.unwrap();
+        assert_eq!((status.count, status.error), (2, None));
     }
 
     #[tokio::test]

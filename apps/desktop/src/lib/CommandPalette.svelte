@@ -10,7 +10,7 @@
   import { lookFor, nameOf } from './look';
   import { STATE_SHORT } from './mascot';
   import { SECTION_LABELS, SETTINGS_SHORTCUT, matchesLiterally, rank, wantsFullText, type PaletteItem } from './palette';
-  import { SETTINGS_PAGES } from './settings';
+  import { SETTINGS_PAGES, pageTarget } from './settings';
   import { glide } from './motion';
   import { language, t } from './i18n';
   import { store } from './store.svelte';
@@ -146,7 +146,7 @@
       shortcut: SETTINGS_SHORTCUT, run: () => (store.view = { kind: 'settings' }),
     });
     for (const page of SETTINGS_PAGES) {
-      setting(page.kind, page.label, () => (store.view = { kind: page.kind }), page.keywords,
+      setting(page.kind, page.label, () => (store.view = pageTarget(page.kind)), page.keywords,
         page.kind === 'team' ? page.section : undefined);
     }
     for (const b of store.botOrder) {

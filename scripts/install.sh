@@ -137,6 +137,9 @@ only_adds_folders() {
   local line folder found=0
   local plain='^ReadWritePaths=-?(/[^[:space:]%$\"'\'']*)$' quoted='^ReadWritePaths="-?(/[^%$\"'\'']*)"$'
   [[ "$1" == "$unit.d/"* && "${1#"$unit.d/"}" != */* && -f "$1" && ! -L "$1" ]] || return 1
+  # Un byte nulo o un retorno de carro podría esconder otra directiva: `read` y systemd no
+  # parten igual la línea. El tabulador sí se admite. grep no sirve: no ve el byte nulo.
+  (($(LC_ALL=C tr -cd '\000-\010\013-\037\177' < "$1" | wc -c) == 0)) || return 1
   while IFS= read -r line || [[ -n "$line" ]]; do
     [[ ! "$line" =~ ^[[:space:]]*([#\;].*)?$ && "$line" != '[Service]' ]] || continue
     [[ "$line" =~ $plain || "$line" =~ $quoted ]] || return 1
@@ -1627,10 +1630,11 @@ if ((complete)); then
   # La unidad anterior se guarda junto a la nueva, con un nombre que systemd no carga: así
   # volver atrás es un cambio de nombre que repone el mismo fichero.
   forget_old_unit() {
-    local file
+    local file failed=
     for file in "$old_unit" "$new_unit"; do
-      [[ -z "$file" || ! -e "$file" ]] || rm -- "$file" || return 1
+      [[ -z "$file" || ! -e "$file" ]] || { rm -- "$file" || { failed=$file; break; }; }
     done
+    [[ -z "$failed" ]] || { echo "No se pudo borrar la copia de la configuración de arranque: $failed" >&2; return 1; }
     old_unit=
     new_unit=
   }
@@ -1732,7 +1736,7 @@ if ((complete)); then
     fi
     # También si el corte llegó antes de publicar la nueva o no hacía falta renovarla.
     # Una copia que no se pueda borrar no impide volver a la versión anterior: systemd no la carga.
-    forget_old_unit || echo "No se pudo borrar la copia de la configuración de arranque: $old_unit" >&2
+    forget_old_unit || true
     if [[ -n "$guard_pid" ]]; then
       if ((restarting_previous && was_active)); then
         release_profile_guard "arrancar $installation_id" || return 1

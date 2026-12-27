@@ -17,7 +17,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{BotId, ChannelId, MessageId, TaskId};
+use crate::{BotId, ChannelId, MessageId, TaskId, TurnOrigin};
 
 /// Ventana de tiempo de un informe o de un límite, en la hora local del daemon.
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -317,6 +317,19 @@ pub struct UsageReport {
     /// Motores que han avisado de su límite de uso y aún no se han reiniciado.
     #[serde(default)]
     pub limits: Vec<EngineLimit>,
+    /// Quién puso en marcha los turnos con uso informado, por bot (#1649). Solo al agrupar por
+    /// bot; sale de la línea de tiempo, así que no cuenta los que ya haya podado.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origins: Vec<TurnsByOrigin>,
+}
+
+/// Turnos de un bot en la ventana de un informe, por quién los puso en marcha.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnsByOrigin {
+    pub bot_id: BotId,
+    pub origin: TurnOrigin,
+    pub turns: u32,
 }
 
 /// Fracción (0–1) de la ventana `[start, end)` que ha pasado en `now`.

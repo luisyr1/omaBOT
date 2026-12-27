@@ -1,15 +1,19 @@
 //! App de escritorio de omaBOT: una webview (Svelte) que habla con omabotd a través del
 //! [`bridge::Bridge`]. Toda la lógica vive en el daemon; aquí solo hay transporte.
 
+#[cfg(target_os = "linux")]
+mod agents;
 mod applink;
 mod bridge;
 mod close;
 mod files;
+mod google;
 mod hypr;
 mod library;
 mod manager;
 mod notify;
 mod omarchy;
+mod preferences;
 mod quick;
 mod sharing;
 mod terminal;
@@ -334,14 +338,21 @@ pub fn run(launched: Instant) -> Result<(), String> {
         omabot_proto::links::Forward::Done(Err(e)) => return Err(e),
     }
     let socket = omabot_proto::paths::socket_path();
+    let mut context = tauri::generate_context!();
+    preferences::configure(context.config_mut(), &socket);
     tracing::info!(socket = %socket.display(), "arrancando omabot-desktop");
     let manager = manager::Manager::new(socket.clone());
+    let google = google::Google::new(socket.clone());
     let bridge = Bridge::new(socket);
     let vis = Arc::new(hypr::Visibility::new());
     let pending = Arc::new(quick::Pending::default());
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "linux")]
+    let builder = builder.manage(agents::ReadingNow::default());
+    builder
         .manage(bridge)
         .manage(manager)
+        .manage(google)
         .manage(Startup {
             launched,
             bridge_started: AtomicBool::new(false),
@@ -374,7 +385,7 @@ pub fn run(launched: Instant) -> Result<(), String> {
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::CloseRequested { api, .. } if window.label() == quick::LABEL => {
                 api.prevent_close();
-                let _ = window.hide();
+                let _ = quick::quick_hide(window.app_handle().clone());
             }
             tauri::WindowEvent::CloseRequested { .. } if window.label() == quick::MAIN => {
                 close::watch(window);
@@ -412,6 +423,17 @@ pub fn run(launched: Instant) -> Result<(), String> {
             request_structured,
             save_guide_forge,
             manager::password_manager,
+            #[cfg(target_os = "linux")]
+            agents::agents_detect,
+            #[cfg(target_os = "linux")]
+            agents::agents_read,
+            #[cfg(target_os = "linux")]
+            agents::agents_cancel,
+            #[cfg(target_os = "linux")]
+            agents::agents_create,
+            #[cfg(target_os = "linux")]
+            agents::agents_undo,
+            google::google_account,
             sharing::save_template,
             sharing::save_external_draft,
             open_url,
@@ -425,10 +447,11 @@ pub fn run(launched: Instant) -> Result<(), String> {
             files::paste_clipboard_image,
             quick::quick_take,
             quick::quick_hide,
+            quick::quick_cleaned,
             quick::quick_open_in_app,
             quick::take_link
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error al arrancar la app de omaBOT")
         .run(|_, _event| {
             #[cfg(target_os = "linux")]

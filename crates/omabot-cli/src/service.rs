@@ -98,7 +98,7 @@ pub fn cmd_uninstall(args: &[String]) -> Res<()> {
         Uninstall::Preview => format!(
             "{}\n{}",
             purge_preview(&env, &data),
-            crate::purge::preview(&purge_world(data))
+            crate::purge::preview_system(&purge_world(data))
         ),
         Uninstall::Purge => {
             let mut service = PurgeService {
@@ -141,8 +141,29 @@ fn purge_world(data: PathBuf) -> crate::purge::World {
         protected: protected_directories(home.as_deref()),
         socket: omabot_proto::paths::socket_path(),
         proc_root,
+        retained: purge_retained_paths(home.as_deref()),
         omabot: crate::program::name(),
     }
+}
+
+fn purge_retained_paths(home: Option<&Path>) -> Vec<(PathBuf, String)> {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| home.map(|home| home.join(".config")))
+        .map(|root| root.join(omabot_proto::paths::instance_name()));
+    let mut paths: Vec<PathBuf> = config.into_iter().collect();
+    paths.extend(omabot_proto::paths::state_dir());
+    paths.push(omabot_proto::paths::runtime_dir());
+    paths.sort();
+    paths.dedup();
+    paths
+        .into_iter()
+        .map(|path| {
+            let status = ownership_preview_status(&path, home);
+            (path, status)
+        })
+        .collect()
 }
 
 struct Terminal;
@@ -313,10 +334,6 @@ fn purge_preview_paths(
         push_ownership_preview(&mut out, "Socket y estado temporal", path, home);
     }
     push_unit_preview(&mut out, env);
-    let _ = writeln!(
-        out,
-        "Credenciales del llavero: no se ha podido contar; no se ha consultado el servicio ni el llavero."
-    );
     if let Some(root) = binaries {
         let registry = root.join(".omabot-install-v1");
         let _ = writeln!(
@@ -1081,13 +1098,37 @@ fn missing_lines<'a>(text: &str, wanted: &'a str) -> Vec<&'a str> {
 
 /// Aparta la unidad editada y pone la de omaBOT con la misma identidad. Usa la CLI instalada, porque
 /// la de un paquete puede haber desaparecido al pegar la orden, y no `--forzar`: en versiones
-/// anteriores perdía la identidad.
+/// anteriores perdía la identidad. La copia va a un nombre libre, y `ln` falla en vez de no hacer
+/// nada si alguien lo ocupa antes de pegar la orden (`mv -n` acaba bien sin mover). Si la
+/// instalación falla, la unidad de la persona vuelve a su sitio.
 fn restore_command(unit: &Path, id: &str) -> String {
-    let unit = unit.display().to_string().replace('\'', "'\\''");
+    let copy = free_copy_name(unit);
+    let quote = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
+    let (unit, copy) = (quote(unit), quote(&copy));
     format!(
-        "mv -n -- '{unit}' '{unit}.mia' && \"$HOME/.local/bin/omabot\" service install --bin \
-         \"$HOME/.local/bin/omabotd\" --perfil-nuevo {id} && systemctl --user daemon-reload"
+        "ln -T -- {unit} {copy} && rm -- {unit} && {{ \"$HOME/.local/bin/omabot\" service install \
+         --bin \"$HOME/.local/bin/omabotd\" --perfil-nuevo {id} || {{ mv -fT -- {copy} {unit}; \
+         false; }}; }} && systemctl --user daemon-reload"
     )
+}
+
+/// `<unidad>.mia`, o `<unidad>.mia.N` con el primer N libre: nunca una copia que ya exista.
+fn free_copy_name(unit: &Path) -> PathBuf {
+    let mut name = unit.as_os_str().to_owned();
+    name.push(".mia");
+    let base = PathBuf::from(name);
+    let taken = |path: &Path| fs::symlink_metadata(path).is_ok();
+    if !taken(&base) {
+        return base;
+    }
+    (2u32..)
+        .map(|n| {
+            let mut name = base.clone().into_os_string();
+            name.push(format!(".{n}"));
+            PathBuf::from(name)
+        })
+        .find(|path| !taken(path))
+        .unwrap_or(base)
 }
 
 /// `omabot service renovar`: al actualizar, pone al día la unidad que generó omaBOT, con el mismo
@@ -2164,7 +2205,23 @@ mod tests {
         let why = f.run("renovar").unwrap_err();
         assert!(why.contains("\n  PrivateTmp=yes\n"), "{why}");
         assert!(!why.contains("ExecStart="), "{why}");
-        assert!(why.contains(&format!("--perfil-nuevo {id} && ")), "{why}");
+        assert!(why.contains(&format!("--perfil-nuevo {id} || ")), "{why}");
+        let unit = f.env.unit().display().to_string();
+        assert!(
+            why.contains(&format!("ln -T -- '{unit}' '{unit}.mia' && ")),
+            "{why}"
+        );
+        // Una copia anterior no se pisa ni deja la orden sin efecto: se usa otro nombre.
+        fs::write(format!("{unit}.mia"), "anterior").unwrap();
+        fs::write(format!("{unit}.mia.2"), "anterior").unwrap();
+        let why = f.run("renovar").unwrap_err();
+        assert!(why.contains(&format!(" '{unit}.mia.3' && ")), "{why}");
+        assert!(
+            why.contains(&format!("mv -fT -- '{unit}.mia.3' '{unit}'; false")),
+            "{why}"
+        );
+        fs::remove_file(format!("{unit}.mia")).unwrap();
+        fs::remove_file(format!("{unit}.mia.2")).unwrap();
         assert_eq!(f.unit_text(), mine);
         // Forzar también conserva la identidad, si es de las que pone el instalador.
         f.run("install --forzar").unwrap();
@@ -2467,6 +2524,7 @@ mod tests {
             protected: Ok(Vec::new()),
             socket: temp.path().join("run/omabotd.sock"),
             proc_root: temp.path().join("proc"),
+            retained: Vec::new(),
             omabot: "omabot".into(),
         };
         for (answer, why) in [

@@ -7,7 +7,8 @@ import {
   readSpreadsheetProposal,
   restoreSpreadsheetRevision, sanitizeSpreadsheetRevisions, SPREADSHEET_HISTORY_LIMIT,
   formulaCellCount, isSpreadsheetReviewSent,
-  parseDelimited, serializeDelimited, serializeXlsx, spreadsheetReviewMessage, xmlInvalidCharacterCount,
+  parseDelimited, serializeDelimited, serializeXlsx, spreadsheetReviewMessage, xlsxExportNotice, xmlInvalidCharacterCount,
+  defaultSaveFormulas, formulaSafety, saveFormulasChoice,
 } from '../src/lib/spreadsheet-draft.ts';
 import { decideSheetChanges, sheetChangeState, sheetProposal } from '../src/lib/sheet-proposal.ts';
 
@@ -104,6 +105,89 @@ test('solo opt-in emite fórmulas y el recuento incluye celdas no vacías con pr
   const xml = readStoredZip(serializeXlsx(rows, { saveFormulas: true })).get('xl/worksheets/sheet1.xml')!;
   assert.equal((xml.match(/<f>/g) ?? []).length, 3);
   assert.match(xml, /<f>1\+1<\/f>/);
+});
+
+test('una sola «=» sigue siendo texto aunque se guarden fórmulas; «=A1&B1» sí es fórmula y su & va escapado', () => {
+  const xml = readStoredZip(serializeXlsx([['=', '=A1&B1']], { saveFormulas: true })).get('xl/worksheets/sheet1.xml')!;
+  assert.match(xml, /<c r="A1" t="inlineStr"><is><t xml:space="preserve">=<\/t><\/is><\/c>/);
+  assert.match(xml, /<c r="B1"><f>A1&amp;B1<\/f><\/c>/);
+  assert.equal((xml.match(/<f>/g) ?? []).length, 1);
+  // El recuento del aviso sigue a lo que se emite: el «=» suelto no cuenta como fórmula.
+  assert.equal(formulaCellCount([['=', '=A1&B1']]), 1);
+  assert.match(xlsxExportNotice('Hoja.xlsx', { omitted: 0, formulaCells: formulaCellCount([['=', '=A1&B1']]), saveFormulas: true }), /La fórmula se ha guardado para que Excel haga las cuentas\./);
+});
+
+test('tras descargar, el aviso dice el nombre y cuenta las fórmulas según se hayan guardado', () => {
+  const formulas = xlsxExportNotice('ventas.xlsx', { omitted: 0, formulaCells: 3, saveFormulas: true });
+  assert.equal(formulas, 'Descargando «ventas.xlsx». Suele quedar en tu carpeta de descargas. Las 3 fórmulas se han guardado para que Excel haga las cuentas.');
+  assert.doesNotMatch(formulas, /ruta|navegador|se ha guardado en|Búscalo/, 'no afirma dónde ha quedado ni habla del navegador');
+
+  const text = xlsxExportNotice('Hoja.xlsx', { omitted: 3, formulaCells: 2, saveFormulas: false });
+  assert.match(text, /^Descargando «Hoja\.xlsx»\. Suele quedar en tu carpeta de descargas\./);
+  assert.match(text, /Se omitieron 3 caracteres no permitidos por XML 1\.0/);
+  assert.match(text, /Las 2 celdas con «=» se han guardado como texto\./);
+
+  assert.equal(xlsxExportNotice('una.xlsx', { omitted: 0, formulaCells: 1, saveFormulas: true }).endsWith('La fórmula se ha guardado para que Excel haga las cuentas.'), true);
+  assert.doesNotMatch(xlsxExportNotice('Vacía.xlsx', { omitted: 0, formulaCells: 0, saveFormulas: false }), /«=»|fórmula/);
+});
+
+test('«Guardar fórmulas» viene marcada solo si todas las fórmulas son cálculos normales', () => {
+  assert.equal(defaultSaveFormulas([['Total', '=SUM(B1:B3)', '=IF(A1>0,ROUND(B1/2,1),0)'], ['1', '2', '3']]), true);
+  assert.equal(defaultSaveFormulas([['=COUNTIF(A1:A3,"x")+AVERAGE(B1:B2)*2', '=$A$1^2']]), true);
+  assert.equal(defaultSaveFormulas([['Solo texto', '1,5']]), false, 'sin fórmulas no hay nada que marcar');
+  assert.equal(defaultSaveFormulas([['=', 'x']]), false, 'el «=» suelto no es una fórmula');
+
+  const link = formulaSafety([['=HYPERLINK("https://ejemplo.invalid";"web")', '=SUM(A1:A2)']]);
+  assert.equal(defaultSaveFormulas([['=HYPERLINK("https://ejemplo.invalid";"web")', '=SUM(A1:A2)']]), false);
+  assert.equal(link.count, 2);
+  assert.deepEqual(link.unsafe.map((item) => item.cell), ['A1']);
+  assert.match(link.unsafe[0].reason, /HYPERLINK, que puede pedir o abrir algo de fuera/);
+});
+
+test('cada fórmula que no es cálculo normal queda explicada: otra hoja, fichero, «|», función o nombre', () => {
+  const cases: [string, RegExp][] = [
+    ['=Hoja2!A1+1', /otra hoja/],
+    ['=[otro.xlsx]Hoja1!A1', /otro fichero/],
+    ['=A1|B1', /«\|»/],
+    ['=WEBSERVICE("x")', /WEBSERVICE/],
+    ['=FOO(1)', /función FOO/],
+    ['=Total*2', /«Total»/],
+    ['=A1+{1}', /caracteres/],
+  ];
+  for (const [formula, reason] of cases) {
+    const safety = formulaSafety([[formula]]);
+    assert.equal(safety.unsafe.length, 1, formula);
+    assert.match(safety.unsafe[0].reason, reason, formula);
+    assert.equal(defaultSaveFormulas([[formula]]), false, formula);
+  }
+});
+
+test('una fórmula mal escrita no cuenta como cálculo normal, aunque sus funciones lo sean', () => {
+  for (const formula of ['=SUM(A1,', '=SUM(A1', '=1+', '=5 5', '=1,5+A1', '=SUM(A1:A2', '=(A1+2', '=A1+2)', '=A1+*2', '=2*', '=SUM(,A1)', '=SUM(A1 A2)', '=SUM(A1,,A2)', '=1.', '=A1 B1', '=(A1)(B1)', '=()']) {
+    const safety = formulaSafety([[formula]]);
+    assert.equal(safety.unsafe.length, 1, formula);
+    assert.match(safety.unsafe[0].reason, /no está bien escrita/, formula);
+    assert.equal(defaultSaveFormulas([[formula]]), false, formula);
+  }
+  assert.match(formulaSafety([['=IF(A1>0;1;2)']]).unsafe[0].reason, /Excel espera comas/);
+  for (const formula of ['=(A1+B1)*2', '=-A1', '=10%', '=SUM(A1:A3,B2)', '=IF(A1>=2,"sí","no")', '=ROUND(A1,2)', '=SUM(1,2)', '=SUM(A1:A2)', '=(A1+2)*3', '=SUM()', '=A1%', '=$A$1^2']) {
+    assert.equal(defaultSaveFormulas([[formula]]), true, formula);
+  }
+});
+
+test('una elección manual de la casilla manda sobre el valor por defecto', () => {
+  const sum = [['=SUM(A1:A2)']];
+  const link = [['=HYPERLINK("x";"y")']];
+  assert.equal(saveFormulasChoice(undefined, sum), true, 'por defecto, marcada');
+  assert.equal(saveFormulasChoice(false, sum), false, 'la persona la desmarca');
+  assert.equal(saveFormulasChoice(undefined, link), false, 'por defecto, desmarcada');
+  assert.equal(saveFormulasChoice(true, link), true, 'la persona la marca aunque haya un enlace');
+});
+
+test('el recuento del aviso cuenta solo fórmulas: el «=» suelto no cuenta', () => {
+  assert.equal(formulaCellCount([['=', '=A1&B1']]), 1);
+  assert.equal(formulaSafety([['=', '=A1&B1']]).count, 1);
+  assert.match(xlsxExportNotice('Hoja.xlsx', { omitted: 0, formulaCells: formulaCellCount([['=', '=A1&B1']]), saveFormulas: true }), /La fórmula se ha guardado/);
 });
 
 test('el gráfico OOXML usa únicamente el rango tabular solicitado y no añade fórmulas a la hoja', () => {

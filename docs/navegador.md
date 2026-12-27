@@ -32,7 +32,7 @@ el daemon. El perfil retirado no se reutiliza para otro bot.
 | `browser_write` | `selector`, `text` | Rellena un campo de texto sin enviarlo. |
 | `browser_click` | `selector` | Abre enlaces, activa casillas, radios o desplegables HTML y, con aprobación, envía formularios. |
 | `browser_screenshot` | ninguno | Devuelve la vista actual como imagen JPEG de MCP y una lectura textual para el escáner. |
-| `browser_handoff` | `url`, `reason` (`login`, `2fa`, `captcha`) | Pide que la persona tome el navegador y espera a que lo devuelva. |
+| `browser_handoff` | `url`, `reason` (`login`, `2fa`, `captcha`), `purpose` (opcional) | Pide que la persona tome el navegador y espera a que lo devuelva. |
 
 Cuando el bot pulsa un botón de envío, el daemon congela el destino, método y campos,
 y pregunta a la persona. La tarjeta muestra el origen, método y número de campos, no
@@ -48,30 +48,55 @@ desde un turno atendido. El daemon valida la URL inicial con la lista de dominio
 avisa en el chat y en **Te necesita** y pone el turno en **Espera tu decisión**. Si
 los avisos de aprobaciones están activados, también llega uno al escritorio.
 
-1. Pulsa **Tomar el control** en la tarjeta. La aceptación caduca a los dos minutos.
-   Si eliges **Cancelar** o no respondes, no se abre ninguna ventana y se conserva la
-   página que ya tenía el bot.
+En la app es una sola tarjeta que cambia de fase. Una frase dice qué bot, en qué web,
+para qué y qué tienes que hacer. El dominio destacado es el que ha comprobado el daemon,
+con «(sin cifrar)» si la página es HTTP. El motivo (`purpose`, opcional) lo escribe el bot:
+va citado, detrás del dominio, en una línea de 120 caracteres como mucho.
+
+1. Pulsa **Tomar el control**. La tarjeta te espera diez minutos. Con **Ahora no** no se
+   abre ninguna ventana y se conserva la página que ya tenía el bot.
 2. El daemon cierra el Chromium sin ventana antes de abrir un Chromium visible con el
-   mismo perfil del bot. Comprueba el destino en su barra de direcciones. Introduce
-   las credenciales o códigos solo en Chromium. Mientras dure la cesión, el daemon
+   mismo perfil del bot. Para el escritorio, la ventana es de la clase `omabot-navegador`.
+   Comprueba el destino en su barra de direcciones y escribe
+   las credenciales o códigos solo allí. Mientras dure la cesión, el daemon
    rechaza todas las llamadas a herramientas MCP de omaBOT de ese bot, incluidas las
    lecturas y capturas. No se conecta a las pestañas de la persona ni captura su
-   pantalla, registra pulsaciones o recibe valores de sus formularios.
-3. Pulsa **Devolver** en la nueva tarjeta sin cerrar tú la ventana. El daemon cierra
+   pantalla, registra pulsaciones o recibe valores de sus formularios. Solo consulta el
+   tamaño de la ventana, para saber si sigue abierta. El perfil no guarda contraseñas ni
+   recuerda formularios, y Chromium no lo ofrece.
+3. Pulsa **Listo, sigue tú** sin cerrar tú la ventana. El daemon cierra
    el Chromium visible y, solo entonces, abre otro sin ventana con el mismo perfil.
    Vuelve por GET a la URL inicial en una pestaña nueva. No reutiliza las pestañas,
    historial de navegación ni campos de la persona como entrada para el bot. El
    mismo turno recibe la confirmación y puede comprobar el resultado con `browser_read`.
 
-El plazo de la tarjeta **Devolver** se configura al arrancar el daemon con
-`OMABOT_BROWSER_HANDOFF_TIMEOUT_S` (300 segundos por defecto, limitado a 1–1800).
-Empieza al publicar la tarjeta. El arranque de Chromium visible tiene su propio
-plazo de E/S, independiente del tiempo concedido a la persona.
-Al caducar, cancelar el traspaso o interrumpir el turno, el daemon cierra la ventana
-sin declarar el login completado. Si la persona cierra Chromium, el traspaso termina
-sin devolver el control de esa página. Las tarjetas no se reanudan tras un reinicio.
-La ventana requiere que el daemon tenga acceso a una sesión gráfica local de Linux
-(Wayland o X11).
+La tarjeta dice a qué hora se cierra la ventana y cuánto queda. Son diez minutos, que se
+cambian al arrancar el daemon con `OMABOT_BROWSER_HANDOFF_TIMEOUT_S` (600 segundos por
+defecto, limitado a 1–1800) y empiezan al publicar la tarjeta, no al arrancar Chromium.
+Dos minutos antes del cierre llega un aviso de escritorio si no estás en omaBOT.
+**Necesito más tiempo** concede otro plazo entero sin cerrar la ventana.
+
+Si se acaba el tiempo, cierras la ventana o no llega a abrirse, la misma tarjeta lo cuenta
+y ofrece **Abrir otra vez**. Si ya habías terminado, pulsa **Listo, sigue tú** sin abrirla.
+Mejor no cierres tú la ventana: Chromium olvida entonces las cookies de sesión sin fecha
+de caducidad y algunas webs vuelven a pedir el acceso.
+El bot no se entera de esos tropiezos: sigue esperando en la misma llamada, hasta una hora
+en total. Mientras, su turno deja libre la plaza para otros bots y la recupera una sola vez,
+con la ventana ya cerrada. Los plazos y los botones no esperan a esa plaza. El bot, sí. Lo que la web haya guardado con fecha en el perfil se conserva; lo escrito a medias en un
+formulario, no.
+
+Con **Ahora no**, **No he podido** o si nadie responde, el bot recibe que no se ha
+completado el acceso y el daemon rechaza que lo vuelva a pedir para esa web en el mismo
+turno. Si llegas tarde, **Ya puedo, pídemelo otra vez** le manda un mensaje normal y el bot
+sigue con la conversación que tenía. Al interrumpir el turno se cierra la ventana. Las
+tarjetas no se reanudan tras un reinicio del daemon.
+
+La ventana requiere una sesión gráfica local de Linux (Wayland o X11). Como servicio, el
+daemon puede arrancar antes que el escritorio: al abrir cada ventana pregunta por la
+pantalla al gestor de servicios de la persona, donde la publica el escritorio (ver
+[servicio](servicio.md)).
+Las directivas de `packaging/systemd/omabotd.service` permiten abrir la ventana en Wayland.
+Con `PrivateTmp`, X11 depende de su socket abstracto y no está comprobado.
 
 Codex y Claude Code reciben un plazo MCP superior al del daemon para que la espera
 no se corte antes de devolver el control. En motores con un plazo de MCP más corto,
@@ -103,21 +128,21 @@ formulario. En un turno nuevo, al elegir **Enviar una vez**, el bot extrae con
 El mismo test comprueba el rechazo de destinos no permitidos y que otro bot no
 recibe la cookie del perfil de la primera.
 
-Para comprobar el traspaso sin escritorio, el siguiente par de pruebas usa un doble
-de Chromium que solo acepta abrir y cerrar la ventana por CDP:
+Para comprobar el traspaso sin escritorio, estas pruebas usan un doble
+de Chromium que solo acepta abrir, medir y cerrar la ventana por CDP:
 
 ```sh
-cargo test --locked -p omabotd --lib handoff_ -- --nocapture
+cargo test --locked -p omabotd --lib browser::handoff -- --nocapture
 ```
 
-Para la demo con ventana real, ejecuta desde una sesión gráfica, con Chromium y
+Para las demos con ventana real (devolver con el botón y tras cerrar la ventana), ejecuta desde una sesión gráfica, con Chromium y
 `unshare` disponibles:
 
 ```sh
-cargo test --locked -p omabotd --lib handoff_visible_reopens_with_session_cookie_and_without_human_tab -- --ignored --nocapture
+cargo test --locked -p omabotd --lib handoff_visible_ -- --ignored --nocapture --test-threads=1
 ```
 
-El test acepta ambas tarjetas por protocolo y abre un formulario ficticio. El sitio
+Los tests aceptan las tarjetas por protocolo y abren un formulario ficticio. El sitio
 de prueba entrega una cookie de sesión sin fecha de caducidad a la ventana visible.
 Al devolverla, el sitio devuelve «Sesión iniciada» a Chromium sin ventana. No se usan
 credenciales reales ni se toca el navegador personal.
@@ -128,7 +153,7 @@ un bot con **Navegador aislado** y un sitio de pruebas público que controles en
 de tu sitio, y sigue los pasos de la tarjeta en la app:
 
 ```text
-/tool browser_handoff {"url":"https://sesion.example/entrada","reason":"login"}
+/tool browser_handoff {"url":"https://sesion.example/entrada","reason":"login","purpose":"descargar la factura"}
 ```
 
 ## Alcance

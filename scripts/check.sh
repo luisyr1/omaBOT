@@ -284,6 +284,8 @@ paso 'Pruebas del resumen de fallos Rust' python3 -B -m unittest discover -s scr
 paso_interno 'Pruebas del alcance de la CI' test_ci_alcance.py
 paso 'Prueba de invocación de Clippy ligero' bash scripts/test-check-light-rust.sh
 paso 'Prueba de detección de cambios de escritorio ligero' bash scripts/test-check-desktop-changed.sh
+paso 'Pruebas del temporal de navegador' python3 -B -m unittest discover -s scripts -p test_check_desktop_browser.py
+paso 'Pruebas de selección de escritorio ligero' python3 -B -m unittest discover -s scripts -p test_check_desktop_light.py
 paso 'Prueba de npm en alcance Rust rápido' bash scripts/test-check-fast.sh
 paso_interno 'Pruebas de auditoría de publicación' test_auditoria_publicacion.py
 paso_interno 'Pruebas de preparación del árbol público' test_preparar_publicacion.py
@@ -304,11 +306,11 @@ paso 'Pruebas del detector de restos temporales' bash scripts/test-restos-tempor
 paso 'Pruebas de sccache opcional' bash scripts/test-check-sccache.sh
 paso 'Formato Rust' cargo fmt --all --check
 if (( ligero )); then
+  escritorio 'Dependencias de escritorio (lockfile)' npm ci --no-audit --no-fund
   if escritorio_cambiado; then
-    escritorio 'Dependencias de escritorio (lockfile)' npm ci --no-audit --no-fund
     escritorio 'Tipos de Svelte' npm run check
-    escritorio 'Pruebas de la app (node --test)' npm run test:unit
   fi
+  escritorio 'Pruebas de la app (modo ligero)' python3 -B ../../scripts/check-desktop-light.py "${XDG_RUNTIME_DIR:-}"
   plan=$("${limpio[@]}" python3 -B scripts/check-light-rust.py "$raiz") || {
     selector_exit=$?
     [[ "$selector_exit" != 86 ]] || selector_exit=1
@@ -359,7 +361,7 @@ fi
 if (( npm_completo )); then
   escritorio 'Dependencias de escritorio (lockfile)' npm ci --no-audit --no-fund
   escritorio 'Tipos de Svelte' npm run check
-  escritorio 'Pruebas de la app (node --test)' npm run test:unit
+  escritorio 'Pruebas de la app (node --test)' bash ../../scripts/check-desktop-browser.sh "${XDG_RUNTIME_DIR:-}"
   # Tauri necesita frontendDist (apps/desktop/dist) para compilar sus pruebas.
   escritorio 'Compilación de Vite' npm run build
 fi

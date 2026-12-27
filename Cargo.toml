@@ -41,6 +41,7 @@ jiff = "1"
 omabot-proto = { path = "crates/omabot-proto" }
 omabot-permissions = { path = "crates/omabot-permissions" }
 omabot-store = { path = "crates/omabot-store" }
+omabot-keyring = { path = "crates/omabot-keyring" }
 omabot-engines = { path = "crates/omabot-engines" }
 omabot-forge = { path = "crates/omabot-forge" }
 omabot-transport = { path = "crates/omabot-transport" }

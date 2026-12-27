@@ -4,16 +4,19 @@ use std::io::{self, BufRead, Write};
 use std::os::fd::AsRawFd;
 
 use omabot_proto::{
-    AttentionItem, AttentionKind, Author, BotId, BotState, ErrorCode, Event, MascotLook, Reply,
-    Request, ServerMessage,
+    AttentionItem, AttentionKind, Author, BotId, BotMessagePreview, BotState, ErrorCode, Event,
+    MascotLook, Reply, Request, ServerMessage,
 };
 use serde::Serialize;
 
+use crate::decide::Card;
 use crate::{Conn, Res};
 
 const VERSION: u32 = 1;
 const INITIAL_WAIT_MS: i32 = 100;
 const MAX_WAIT_MS: i32 = 5_000;
+/// Mensajes del bot principal en `recent_messages`.
+const RECENT: u32 = 3;
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 struct PendingItem {
@@ -62,6 +65,17 @@ struct Snapshot {
     front_bot_id: Option<BotId>,
     front_mascot: Option<MascotLook>,
     last_message: Option<String>,
+    /// Solo con `--detalle`.
+    #[serde(flatten)]
+    detail: Option<Detail>,
+}
+
+/// Lo que hace falta para decidir sin abrir la app. Lleva órdenes y textos de los bots, así que
+/// solo sale si se pide.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct Detail {
+    cards: Vec<Card>,
+    recent_messages: Vec<BotMessagePreview>,
 }
 
 #[derive(Serialize)]
@@ -74,6 +88,7 @@ struct Frame<'a> {
 struct Session {
     conn: Conn,
     last_message_supported: bool,
+    detail: bool,
 }
 
 impl Snapshot {
@@ -104,10 +119,21 @@ impl Snapshot {
         let Reply::Attention { items, .. } = request(conn, Request::Attention)? else {
             return Err("respuesta inesperada a attention".into());
         };
-        let last_message = if let Some(bot_id) = front_bot_id {
-            last_message(conn, bot_id, &mut session.last_message_supported)?
+        let cards = if session.detail {
+            let Reply::Questions { questions } =
+                request(conn, Request::ListQuestions { all: false })?
+            else {
+                return Err("respuesta inesperada a list_questions".into());
+            };
+            Some(crate::decide::cards(&items, &questions))
         } else {
             None
+        };
+        let (last_message, recent_messages) = if let Some(bot_id) = front_bot_id {
+            let recent = session.detail.then_some(RECENT);
+            last_message(conn, bot_id, recent, &mut session.last_message_supported)?
+        } else {
+            (None, Vec::new())
         };
         Ok(Self {
             bots,
@@ -117,6 +143,10 @@ impl Snapshot {
             front_bot_id,
             front_mascot,
             last_message,
+            detail: cards.map(|cards| Detail {
+                cards,
+                recent_messages,
+            }),
         })
     }
 
@@ -130,6 +160,8 @@ impl Snapshot {
             | Event::QuestionAsked { .. }
             | Event::QuestionAnswered { .. }
             | Event::QuestionExpired { .. } => true,
+            // Cambia la explicación de una tarjeta que se está viendo.
+            Event::QuestionExplanation { .. } => self.detail.is_some(),
             // El reenviador avisa de un hueco con un error sin bot, turno ni tarea.
             Event::Error {
                 bot_id: None,
@@ -148,25 +180,25 @@ impl Snapshot {
     }
 }
 
-pub(crate) fn run() -> Res<()> {
+pub(crate) fn run(detail: bool) -> Res<()> {
     // SAFETY: restaura SIG_IGN para que una carrera al escribir devuelva BrokenPipe.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
-    match run_loop(&mut io::stdout().lock()) {
+    match run_loop(&mut io::stdout().lock(), detail) {
         Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         other => other.map_err(|err| err.to_string()),
     }
 }
 
-fn run_loop(out: &mut impl Write) -> io::Result<()> {
+fn run_loop(out: &mut impl Write, detail: bool) -> io::Result<()> {
     let mut wait_ms = INITIAL_WAIT_MS;
     let mut announced_offline = false;
     loop {
         if !wait_for_io(None, 0)? {
             return Ok(());
         }
-        if let Ok((mut session, mut snapshot)) = connect() {
+        if let Ok((mut session, mut snapshot)) = connect(detail) {
             emit(out, Some(&snapshot))?;
             announced_offline = false;
             wait_ms = INITIAL_WAIT_MS;
@@ -207,7 +239,7 @@ fn emit(out: &mut impl Write, state: Option<&Snapshot>) -> io::Result<()> {
     out.flush()
 }
 
-fn connect() -> Res<(Session, Snapshot)> {
+fn connect(detail: bool) -> Res<(Session, Snapshot)> {
     let stream = crate::doctor::connect().map_err(|err| err.to_string())?;
     let mut conn = Conn::from_stream(stream)?;
     let Reply::Hello {
@@ -243,6 +275,7 @@ fn connect() -> Res<(Session, Snapshot)> {
     let mut session = Session {
         conn,
         last_message_supported,
+        detail,
     };
     let snapshot = Snapshot::load(&mut session)?;
     Ok((session, snapshot))
@@ -259,11 +292,21 @@ fn warn_missing_last_message() {
     );
 }
 
-fn last_message(conn: &mut Conn, bot_id: BotId, supported: &mut bool) -> Res<Option<String>> {
+fn last_message(
+    conn: &mut Conn,
+    bot_id: BotId,
+    recent: Option<u32>,
+    supported: &mut bool,
+) -> Res<(Option<String>, Vec<BotMessagePreview>)> {
     if !*supported {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     }
-    let response = conn.request_with_reader(Request::LastBotMessage { bot_id }, |conn| {
+    let nothing = || Reply::LastBotMessage {
+        text: None,
+        recent: Vec::new(),
+    };
+    let request = Request::LastBotMessage { bot_id, recent };
+    let response = conn.request_with_reader(request, |conn| {
         match read(conn)? {
             ServerMessage::Reply {
                 id,
@@ -281,7 +324,7 @@ fn last_message(conn: &mut Conn, bot_id: BotId, supported: &mut bool) -> Res<Opt
                 warn_missing_last_message();
                 Ok(ServerMessage::Reply {
                     id,
-                    reply: Reply::LastBotMessage { text: None },
+                    reply: nothing(),
                 })
             }
             ServerMessage::Reply {
@@ -295,14 +338,14 @@ fn last_message(conn: &mut Conn, bot_id: BotId, supported: &mut bool) -> Res<Opt
                 // El principal pudo cambiar desde list_bots. Su evento recargará la vista.
                 Ok(ServerMessage::Reply {
                     id,
-                    reply: Reply::LastBotMessage { text: None },
+                    reply: nothing(),
                 })
             }
             other => Ok(other),
         }
     })?;
     match response {
-        Reply::LastBotMessage { text } => Ok(text),
+        Reply::LastBotMessage { text, recent } => Ok((text, recent)),
         _ => Err("respuesta inesperada a last_bot_message".into()),
     }
 }
@@ -414,6 +457,7 @@ mod tests {
             front_bot_id: Some(id),
             front_mascot: Some(MascotLook::new("nube", "solido", "#7aa2f7")),
             last_message: Some("Hola\nmundo".into()),
+            detail: None,
         };
         let mut out = Vec::new();
         emit(&mut out, Some(&snapshot)).unwrap();

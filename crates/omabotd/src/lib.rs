@@ -19,6 +19,8 @@ pub mod asana;
 mod assign;
 mod attachments;
 pub mod awake;
+#[cfg(test)]
+mod bitwarden_contract_tests;
 pub mod brevo;
 mod brief;
 pub mod calendar;
@@ -52,6 +54,7 @@ pub mod mailchimp;
 mod mailchimp_contract_tests;
 pub mod mattermost;
 pub mod mcp;
+pub mod mcp_policy;
 mod memory;
 pub mod microsoft_todo;
 pub mod morning;

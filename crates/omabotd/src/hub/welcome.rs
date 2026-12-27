@@ -102,7 +102,7 @@ impl Hub {
             () = cancel_requested(cancel) => None,
             result = self.welcome_text(bot, prompt, reply_id, &mut seat_cancel) => result,
         };
-        let Some(text) = result else {
+        let Some((text, engine, model)) = result else {
             self.finish_cancelled(bot, channel, reply_id, String::new(), true);
             return;
         };
@@ -112,6 +112,9 @@ impl Hub {
             author: Author::Bot { bot_id: bot.id },
             text: self.redact(&text),
             client_id: None,
+            engine: engine.clone(),
+            model: model.clone(),
+            notice_for: None,
             recipient_bot_id: None,
             in_reply_to: None,
             replies_to: None,
@@ -145,6 +148,8 @@ impl Hub {
             Ok(true) => {
                 self.record_message(bot.id, &message);
                 self.emit(Event::MessageDone {
+                    engine,
+                    model,
                     message_id: message.id,
                     channel_id: channel.id,
                     bot_id: bot.id,
@@ -176,7 +181,7 @@ impl Hub {
         prompt: &Message,
         turn: TurnId,
         cancel: &mut watch::Receiver<bool>,
-    ) -> Option<String> {
+    ) -> Option<(String, Option<String>, Option<String>)> {
         for attempt in 1..=2 {
             let result = match self.engine_for(bot).await {
                 Ok(engine) => {
@@ -205,7 +210,7 @@ impl Hub {
                 Err(e) => Ok(Err(e)),
             };
             match result {
-                Ok(Ok(Some(text))) => return Some(text),
+                Ok(Ok(Some(result))) => return Some(result),
                 Ok(Ok(None)) => break,
                 outcome => {
                     let why = match outcome {
@@ -216,9 +221,13 @@ impl Hub {
                 }
             }
         }
-        Some(format!(
-            "¡Hola! Soy {}. Si quieres, podemos ajustar cómo te ayudo.",
-            bot.name
+        Some((
+            format!(
+                "¡Hola! Soy {}. Si quieres, podemos ajustar cómo te ayudo.",
+                bot.name
+            ),
+            None,
+            None,
         ))
     }
 
@@ -229,7 +238,7 @@ impl Hub {
         engine: &dyn omabot_engines::Engine,
         transport_permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
         priority: bool,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<(String, Option<String>, Option<String>)>, String> {
         let landlock = self.engine_landlock(engine, Some(bot.id), None).await?;
         let cwd = tempfile::tempdir().map_err(|e| e.to_string())?;
         let started = Instant::now();
@@ -252,10 +261,19 @@ impl Hub {
             })
             .await
             .map_err(|e| e.to_string())?;
+        let mut model = None;
         while let Some(event) = stream.next().await {
             match event {
                 EngineEvent::Done { text, .. } if !text.trim().is_empty() => {
-                    return Ok(Some(text.trim().chars().take(1000).collect()));
+                    let name = crate::config::KNOWN_ENGINES
+                        .contains(&engine.name())
+                        .then(|| engine.name().to_owned());
+                    let model = name.as_ref().and(model);
+                    return Ok(Some((
+                        text.trim().chars().take(1000).collect(),
+                        name,
+                        model,
+                    )));
                 }
                 EngineEvent::Done { .. } => break,
                 EngineEvent::Error(error) => return Err(error),
@@ -265,15 +283,20 @@ impl Hub {
                 EngineEvent::UsageLimited { resets_at_ms, .. } => {
                     self.note_engine_limit(engine.name(), resets_at_ms);
                 }
-                EngineEvent::Usage(usage) => self.record_usage(
-                    bot,
-                    Some(prompt.channel_id),
-                    None,
-                    engine.name(),
-                    bot.model.as_deref(),
-                    started,
-                    usage,
-                ),
+                EngineEvent::Usage(usage) => {
+                    if let Some(value) = usage.model.as_deref() {
+                        model = self.safe_response_model(value);
+                    }
+                    self.record_usage(
+                        bot,
+                        Some(prompt.channel_id),
+                        None,
+                        engine.name(),
+                        bot.model.as_deref(),
+                        started,
+                        usage,
+                    )
+                }
                 _ => {}
             }
         }

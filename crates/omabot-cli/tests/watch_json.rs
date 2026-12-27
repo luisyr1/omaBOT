@@ -300,6 +300,7 @@ async fn check_loss_notice(preview: Preview) {
                         },
                         Preview::ForbiddenOnce => Reply::LastBotMessage {
                             text: Some("Mensaje disponible".into()),
+                            recent: vec![],
                         },
                     }
                 }

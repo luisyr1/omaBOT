@@ -350,7 +350,10 @@ fn task_start() -> Tool {
                     .caches
                     .iter()
                     .map(|c| match &c.skipped {
-                        None => format!("{}/ clonado con reflink en {} ms", c.dir, c.millis),
+                        None if c.reflinked => {
+                            format!("{}/ clonado con reflink en {} ms", c.dir, c.millis)
+                        }
+                        None => format!("{}/ copiado sin reflink en {} ms", c.dir, c.millis),
                         Some(why) => format!("{}/ sin copiar ({why})", c.dir),
                     })
                     .collect();

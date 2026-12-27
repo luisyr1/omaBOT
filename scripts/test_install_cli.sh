@@ -69,17 +69,31 @@ cp -- "$tmp/bin/omabotd" "$HOME/.local/bin/omabotd"
 rm -- "$OMABOT_TEST_UNIT"
 "$cli" service install --bin "$HOME/.local/bin/omabotd" --perfil-nuevo "$id" >/dev/null
 echo 'Nice=5' >> "$OMABOT_TEST_UNIT"
+edited=$(cat "$OMABOT_TEST_UNIT")
+# Una copia de otra vez no se pisa ni deja la orden sin efecto.
+echo 'copia anterior' > "$OMABOT_TEST_UNIT.mia"
 if "$cli" service renovar --simular 2>"$tmp/editada"; then exit 1; fi
 suggested=$(tail -n 1 "$tmp/editada")
-[[ "$suggested" == "mv -n -- "* ]]
+[[ "$suggested" == "ln -T -- "* ]]
+# Si la instalación falla, la unidad de la persona vuelve a su sitio.
+mv -- "$HOME/.local/bin/omabot" "$tmp/omabot-real"
+printf '#!/bin/sh\nexit 1\n' > "$HOME/.local/bin/omabot"
+chmod 755 "$HOME/.local/bin/omabot"
+if bash -c "$suggested" >/dev/null 2>&1; then exit 1; fi
+[[ "$(cat "$OMABOT_TEST_UNIT")" == "$edited" && ! -e "$OMABOT_TEST_UNIT.mia.2" ]] || {
+  echo "La orden sugerida no repuso la unidad editada tras fallar la instalación" >&2
+  exit 1
+}
+mv -f -- "$tmp/omabot-real" "$HOME/.local/bin/omabot"
 bash -c "$suggested" >/dev/null
 status=$("$cli" service status)
 [[ "${status%%$'\n'*}" == "Unidad:   $OMABOT_TEST_UNIT (la de omaBOT)" ]]
 grep -Fxq "ExecStart=$HOME/.local/bin/omabotd" "$OMABOT_TEST_UNIT"
 grep -Fxq "Environment=OMABOT_INSTALLATION_ID=$id" "$OMABOT_TEST_UNIT"
-grep -Fxq 'Nice=5' "$OMABOT_TEST_UNIT.mia"
+grep -Fxq 'copia anterior' "$OMABOT_TEST_UNIT.mia"
+grep -Fxq 'Nice=5' "$OMABOT_TEST_UNIT.mia.2"
 "$cli" service renovar | grep -q 'al día'
-rm -- "$OMABOT_TEST_UNIT.mia" "$HOME/.local/bin/"{omabot,omabotd}
+rm -- "$OMABOT_TEST_UNIT.mia" "$OMABOT_TEST_UNIT.mia.2" "$HOME/.local/bin/"{omabot,omabotd}
 
 "$cli" uninstall >/dev/null
 [[ ! -e "$OMABOT_TEST_UNIT" && "$(cat "$OMABOT_TEST_STATE")" == inactive ]] || {

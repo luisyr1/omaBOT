@@ -13,7 +13,7 @@
   import Mascot from './Mascot.svelte';
   import './work-views.css';
   import type { BudgetStatus, UsageBudget, UsageRange, UsageReport, UsageRow } from './types';
-  import { HEALTH_LABEL, budgetHealth, costText, fmtTokens, fmtUsd, tokens, untilText } from './usage';
+  import { HEALTH_LABEL, askedText, askedTurns, budgetHealth, costText, fmtTokens, fmtUsd, tokens, untilText } from './usage';
 
   const RANGES: { id: UsageRange; label: string }[] = [
     { id: 'day', label: 'Hoy' },
@@ -139,6 +139,8 @@
   }
   let picked = $state<string | null>(null);
   const pickedBar = $derived(days?.bars.find((b) => b.key === picked));
+  /** Cuántos turnos pidió la persona y cuántos salieron solos (#1649). */
+  const asked = $derived(askedTurns(byBot?.origins));
   const maxBotTokens = $derived(Math.max(1, ...(byBot?.rows ?? []).map((r) => tokens(r.totals))));
 
   // La entrada de los gráficos se ve una vez, con los primeros datos; al cambiar de ventana, no.
@@ -311,7 +313,8 @@
           <small>{fmtTokens(byEngine.total.input_tokens)} de entrada, {fmtTokens(byEngine.total.output_tokens)} de salida</small></dd></div>
         <div><dt>Coste informado</dt><dd>{byEngine.total.cost_micros == null ? '—' : fmtUsd(byEngine.total.cost_micros)}
           {#if byEngine.total.cost_micros != null && byEngine.total.unpriced}<small>+ {byEngine.total.unpriced} sin precio</small>{/if}</dd></div>
-        <div><dt>Turnos</dt><dd>{byEngine.total.turns}</dd></div>
+        <div><dt>Turnos</dt><dd>{byEngine.total.turns}
+          {#if asked}<small>{asked.person} {asked.person === 1 ? 'pedido' : 'pedidos'} por ti, {asked.automatic} {asked.automatic === 1 ? 'automático' : 'automáticos'}</small>{/if}</dd></div>
         <div><dt>Tiempo</dt><dd>{minutes(byEngine.total.duration_ms)}</dd></div>
       </dl>
 
@@ -417,6 +420,17 @@
             {/each}
           </ul>
           <details><summary>Ver la tabla por bot</summary>{@render table(byBot, 'Bot')}</details>
+          {#if asked}
+            <details>
+              <summary>Quién pidió los turnos</summary>
+              <ul class="asked">
+                {#each byBot.rows as row (row.key)}
+                  {@const mine = askedTurns(byBot.origins, row.key)}
+                  {#if mine}<li><b>{row.label}</b>: {askedText(mine)}</li>{/if}
+                {/each}
+              </ul>
+            </details>
+          {/if}
         {:else}<p class="hint">Sin turnos con uso informado.</p>{/if}
       </div>
 
@@ -543,6 +557,7 @@
   summary { min-height: 28px; width: fit-content; font-size: 13px; color: var(--soft); cursor: pointer; }
   .scroll { overflow-x: auto; padding-top: 10px; }
 
+  .asked { margin: 8px 0 0; padding: 0; list-style: none; display: grid; gap: 6px; font-size: 14px; }
   .bots { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
   .bots li { display: grid; grid-template-columns: 28px minmax(4rem, 7rem) minmax(0, 1fr) 4rem; align-items: center; gap: 12px; font-size: 14px; }
   .bots .name { font-weight: 600; color: var(--text-strong); overflow: hidden; text-overflow: ellipsis; }

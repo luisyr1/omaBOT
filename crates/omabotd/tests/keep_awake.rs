@@ -42,6 +42,10 @@ fn write_stub(dir: &Path) {
 }
 
 fn start_daemon(root: &Path, bin: &Path) -> (Child, Config) {
+    start_daemon_with(root, bin, &[])
+}
+
+fn start_daemon_with(root: &Path, bin: &Path, env: &[(&str, &str)]) -> (Child, Config) {
     let path = format!(
         "{}:{}",
         bin.display(),
@@ -63,6 +67,7 @@ fn start_daemon(root: &Path, bin: &Path) -> (Child, Config) {
         .env("OMABOT_KEEP_AWAKE", "auto")
         .env("OMABOT_KEEP_AWAKE_DEBOUNCE_S", "1")
         .env("OMABOT_KEEP_AWAKE_MIN_BATTERY", "0")
+        .envs(env.iter().copied())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -189,4 +194,57 @@ async fn a_turn_holds_the_inhibitor_and_idle_releases_it() {
     daemon.wait().unwrap();
     let lines = wait_log(&bin, |l| l.len() == 4).await;
     assert_eq!(lines[3], "suelta");
+}
+
+/// #1649: un turno atascado, o que espera un buen rato a la persona, deja suspender el equipo
+/// aunque siga abierto; si vuelve a trabajar, lo vuelve a tomar.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stuck_or_waiting_turn_releases_the_inhibitor() {
+    let dir = TempDir::new("atascado");
+    let bin: PathBuf = dir.0.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    write_stub(&bin);
+    let (mut daemon, cfg) = start_daemon_with(&dir.0, &bin, &[("OMABOT_STUCK_MINUTES", "0.02")]);
+    let mut c = Client::connect(&cfg).await;
+    assert!(matches!(
+        c.request(Request::Subscribe { after_seq: None }).await,
+        Reply::Subscribed { .. }
+    ));
+    // Callado: se toma al empezar, se suelta al darlo por atascado y, con el turno acabado, se
+    // queda suelto.
+    let turn = c.send("/silencio 6").await;
+    let lines = wait_log(&bin, |l| l.iter().any(|x| x == "suelta")).await;
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(
+        !c.events
+            .iter()
+            .any(|e| matches!(e, Event::MessageDone { message_id, .. } if *message_id == turn)),
+        "el turno seguía abierto"
+    );
+    c.wait_done(turn).await;
+
+    // Esperando un permiso: el puente aguanta la hora de la pregunta.
+    c.send(r#"/permiso Bash {"command":"cargo publish --dry-run"}"#)
+        .await;
+    let Event::QuestionAsked { question } = c
+        .wait_event(
+            |e| matches!(e, Event::QuestionAsked { question } if question.approval.is_some()),
+        )
+        .await
+    else {
+        unreachable!()
+    };
+    let released = |l: &[String]| l.iter().rev().take_while(|x| *x == "suelta").count() > 0;
+    wait_log(&bin, |l| released(l)).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(released(&log(&bin)));
+    assert_eq!(keep_awake(&mut c).await.work.turns, 0);
+    c.request(Request::AnswerQuestion {
+        id: question.id,
+        answer: "Denegar".into(),
+        grant: None,
+    })
+    .await;
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
 }

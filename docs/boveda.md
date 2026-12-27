@@ -26,6 +26,8 @@ aplicación de escritorio.
    Si lleva tildes o eñes verás también cómo se escribe en internet (`xn--…`).
 3. Acepta en 1Password si pide permiso.
 4. Elige la cuenta, si hay varias, y la entrada. Si solo hay una, ya sale elegida.
+   Si hay varias, verás un número y el final del identificador de cada una.
+   El nombre se muestra solo mientras eliges y se omite si se repite o parece una dirección.
 5. Ponle un nombre y pulsa **Vincular**. Queda en la lista como **Vinculada**.
 
 Tienes unos dos minutos para confirmar. Después hay que buscar otra vez, y la
@@ -39,16 +41,26 @@ instante, mira la lista al volver a abrirla.
 
 | Qué ves | Qué hacer |
 | --- | --- |
-| 1Password está bloqueado o no ha dado permiso | Desbloquéalo, acepta su aviso y vuelve a intentarlo. |
 | Falta instalar «1Password CLI» | Instálalo con el instalador de programas de tu sistema. El paquete suele llamarse `1password-cli`. |
-| 1Password no está disponible | Repasa los tres pasos de arriba. |
+| 1Password no está disponible | Comprueba que 1Password esté abierto y desbloqueado y que la integración con «1Password CLI» esté activada. |
+| 1Password no ha contestado a tiempo | Comprueba si espera tu permiso y vuelve a intentarlo. |
+| No se ha podido guardar el vínculo | Comprueba el almacenamiento del ordenador y vuelve a intentarlo. |
+| No se sabe si ha llegado a guardarse | Revisa la lista antes de volver a intentarlo. |
 | Ya hay otra búsqueda en marcha | Espera a que termine y vuelve a intentarlo. |
+| No se pueden distinguir algunas coincidencias | Revisa el listado en 1Password antes de volver a elegir. |
 | No hay ninguna entrada para esta web | La web debe coincidir con la apuntada en 1Password: `www.ejemplo.com` y `ejemplo.com` son distintas. Si no aparece ninguna de ninguna web, repasa también la integración. |
 | Entradas que no se enseñan | Su título es muy largo o lleva caracteres que no se ven. Cámbialo en 1Password. |
 | Este omaBOT todavía no puede conectar 1Password | La aplicación y el servicio son de versiones distintas, o la aplicación se abrió desde otra carpeta. Cierra omaBOT y ábrelo desde el menú de aplicaciones. Si sigue igual, actualízalo. |
 
+Para verificar la pantalla con datos ficticios: a 480 px de ancho, recorre con
+Tab y Mayús+Tab los botones, la elección de cuenta y el nombre; confirma con
+Intro o Espacio y comprueba que el foco llega al título del error. El texto y las
+acciones deben quedar visibles sin desplazamiento horizontal. Repite con plazo
+agotado, almacenamiento cerrado y respuesta perdida; esta última debe ofrecer
+revisar la lista.
+
 omaBOT guarda la web, el nombre que le pones, la fecha y los identificadores de la
-cuenta, la caja fuerte y la entrada. Los títulos solo están en memoria mientras
+cuenta, la caja fuerte y la entrada. Los títulos y nombres de cuenta solo están en memoria mientras
 eliges. La aplicación no los escribe en registros, almacenamiento local, direcciones
 ni historial. Detalles en [referencias privadas](protocolo-referencias-gestor.md).
 

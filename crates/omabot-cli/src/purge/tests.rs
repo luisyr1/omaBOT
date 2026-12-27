@@ -1,5 +1,5 @@
-//! Todo ocurre en una carpeta temporal que crea la propia prueba: [`assert_sandbox`] falla si
-//! alguna ruta sale de ella. El servicio, la terminal y `/proc` son de mentira, y no hay llavero.
+//! Todo ocurre en carpetas y un llavero ficticio que crea la propia prueba: [`assert_sandbox`] falla
+//! si alguna ruta sale del entorno aislado. El servicio, la terminal y `/proc` también son falsos.
 
 use super::*;
 use omabot_proto::ownership;
@@ -13,6 +13,7 @@ fn assert_sandbox(temp: &Path, world: &World) {
     let mut paths = vec![&world.data, &world.socket, &world.proc_root];
     paths.extend(&world.trash);
     paths.extend(world.protected.iter().flatten());
+    paths.extend(world.retained.iter().map(|(path, _)| path));
     for path in paths {
         assert!(
             path.starts_with(&temp),
@@ -24,6 +25,7 @@ fn assert_sandbox(temp: &Path, world: &World) {
 struct Script {
     terminal: bool,
     answer: Option<&'static str>,
+    answers: Vec<&'static str>,
     said: String,
     /// Se ejecuta al pedir la confirmación: otro proceso, mientras la persona lee.
     meanwhile: Option<Box<dyn FnMut()>>,
@@ -34,6 +36,7 @@ impl Script {
         Self {
             terminal: true,
             answer: Some(answer),
+            answers: Vec::new(),
             said: String::new(),
             meanwhile: None,
         }
@@ -52,7 +55,12 @@ impl Console for Script {
         if let Some(act) = &mut self.meanwhile {
             act();
         }
-        Ok(self.answer.map(str::to_owned))
+        let answer = if self.answers.is_empty() {
+            self.answer
+        } else {
+            Some(self.answers.remove(0))
+        };
+        Ok(answer.map(str::to_owned))
     }
 }
 
@@ -138,6 +146,67 @@ struct Sandbox {
     temp: tempfile::TempDir,
     world: World,
     service: FakeService,
+    keyring: FakeKeyring,
+}
+
+#[derive(Default)]
+struct FakeKeyring {
+    entries: Vec<keyring::Entry>,
+    deleted: Vec<String>,
+    attempted: Vec<String>,
+    fail_on: Option<String>,
+    replace_on_delete: Option<keyring::Entry>,
+}
+
+impl keyring::Keyring for FakeKeyring {
+    fn list(&mut self) -> Res<Vec<keyring::Entry>> {
+        Ok(self.entries.clone())
+    }
+
+    fn delete(&mut self, chosen: &keyring::Entry) -> Res<()> {
+        let reference = chosen.reference.as_deref().unwrap_or_default();
+        self.attempted.push(reference.to_owned());
+        if self.fail_on.as_deref() == Some(reference) {
+            return Err("fallo ficticio del llavero".into());
+        }
+        if let Some(replacement) = self.replace_on_delete.take()
+            && let Some(entry) = self.entries.first_mut()
+        {
+            *entry = replacement;
+        }
+        let Some(index) = self.entries.iter().position(|entry| {
+            entry.reference == chosen.reference
+                && entry.identity == chosen.identity
+                && entry.collection == chosen.collection
+                && entry.target == chosen.target
+                && entry.in_daemon_scope
+        }) else {
+            return Err("la credencial cambió de objeto o ámbito; se conserva".into());
+        };
+        self.deleted.push(reference.to_owned());
+        self.entries.remove(index);
+        Ok(())
+    }
+}
+
+fn credential(reference: &str) -> keyring::Entry {
+    keyring::Entry {
+        reference: Some(reference.into()),
+        target: Some("default".into()),
+        collection: Some("/org/freedesktop/secrets/collection/default".into()),
+        identity: Some(format!(
+            "/org/freedesktop/secrets/collection/default/{reference}"
+        )),
+        in_daemon_scope: true,
+    }
+}
+
+fn out_of_scope_credential(reference: &str) -> keyring::Entry {
+    keyring::Entry {
+        in_daemon_scope: false,
+        target: Some("custom".into()),
+        ..credential(reference)
+    }
 }
 
 fn private(path: &Path) {
@@ -208,14 +277,16 @@ impl Sandbox {
             data,
             socket: root.join("run/omabot/omabotd.sock"),
             proc_root: root.join("proc"),
+            retained: Vec::new(),
             omabot: "omabot".into(),
         };
         let s = Self {
             temp,
             world,
             service: FakeService::default(),
+            keyring: FakeKeyring::default(),
         };
-        put(&s.data("omabot.sqlite"), "base ficticia");
+        create_profile_database(&s.data("omabot.sqlite"));
         put(&s.data("bots/uno/SOUL.md"), "x");
         put(&s.data("notas mías.txt"), "mío");
         put(&s.data("worktrees/tarea/nuevo.txt"), "trabajo sin subir");
@@ -246,7 +317,13 @@ impl Sandbox {
 
     fn run_with(&mut self, console: &mut Script, hook: Hook) -> Res<String> {
         assert_sandbox(&self.root(), &self.world);
-        run_with(&self.world, console, &mut self.service, hook)
+        run_with(
+            &self.world,
+            console,
+            &mut self.service,
+            &mut self.keyring,
+            hook,
+        )
     }
 
     /// Ejecuta `act` al llegar a ese momento del traslado, que tiene que acabar en error.
@@ -325,6 +402,19 @@ impl Sandbox {
         fs::remove_file(note).unwrap();
         target
     }
+}
+
+fn create_profile_database(path: &Path) {
+    private(path.parent().unwrap());
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE engine_configs (engine_id TEXT PRIMARY KEY, secret_ref TEXT);
+         CREATE TABLE plugins (id TEXT PRIMARY KEY, kind TEXT, secret_refs TEXT NOT NULL);
+         CREATE TABLE bot_secrets (secret_ref TEXT NOT NULL);
+         CREATE TABLE connections (provider TEXT, credential_ref TEXT);
+         CREATE TABLE daemon_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+    )
+    .unwrap();
 }
 
 #[test]
@@ -411,7 +501,11 @@ fn nothing_moves_without_a_terminal_or_the_exact_words() {
 
 #[test]
 fn the_preview_shows_what_matters_and_touches_nothing() {
-    let s = Sandbox::new();
+    let mut s = Sandbox::new();
+    let config = s.home().join(".config/omabot");
+    s.world
+        .retained
+        .push((config.clone(), "no tiene marca de propiedad".into()));
     let before = snapshot(&s.home());
     let out = preview(&s.world);
     let size = human_size(used(&s.world.data).unwrap());
@@ -419,16 +513,412 @@ fn the_preview_shows_what_matters_and_touches_nothing() {
         format!("{:?} ({size})", s.world.data),
         format!("Papelera: {:?}", s.trash()),
         "puede haber trabajo de los bots sin subir".to_owned(),
-        "No se borra nada".to_owned(),
+        "La carpeta de datos no se borra todavía".to_owned(),
         "Si la orden se corta a medias".to_owned(),
         format!("{:?}", s.reserve()),
-        "Las claves del llavero".to_owned(),
+        "entradas del llavero".to_owned(),
+        format!("{:?}", config),
+        "no tiene marca de propiedad".to_owned(),
     ] {
         assert!(out.contains(&part), "falta «{part}» en:\n{out}");
     }
     assert_eq!(snapshot(&s.home()), before);
     assert!(!s.trash().exists(), "ni la papelera");
     assert!(!s.world.socket.parent().unwrap().exists(), "ni el cerrojo");
+}
+
+#[test]
+fn confirmed_purge_keeps_unmarked_config_logs_and_runtime_resources() {
+    let mut s = Sandbox::new();
+    let config = s.home().join(".config/omabot");
+    let logs = s.home().join(".local/state/omabot/logs");
+    let runtime = s.world.socket.parent().unwrap().to_path_buf();
+    put(&config.join("config.toml"), "config ficticia");
+    put(&logs.join("omabotd.log"), "registro ficticio");
+    put(&runtime.join("dato-ajeno"), "recurso sin marca");
+    s.world.retained = vec![
+        (config.clone(), "sin marca de propiedad".into()),
+        (
+            logs.parent().unwrap().to_path_buf(),
+            "sin marca de propiedad".into(),
+        ),
+        (runtime.clone(), "sin marca de propiedad".into()),
+    ];
+    let mut console = Script::new(CONFIRM);
+
+    let out = s.run(&mut console).unwrap();
+
+    assert!(out.contains("Credenciales retiradas: 0"), "{out}");
+    assert!(console.said.contains(&format!("{config:?}")));
+    assert!(
+        console
+            .said
+            .contains(&format!("{:?}", logs.parent().unwrap()))
+    );
+    assert!(console.said.contains(&format!("{runtime:?}")));
+    assert_eq!(
+        fs::read(config.join("config.toml")).unwrap(),
+        b"config ficticia"
+    );
+    assert_eq!(
+        fs::read(logs.join("omabotd.log")).unwrap(),
+        b"registro ficticio"
+    );
+    assert_eq!(
+        fs::read(runtime.join("dato-ajeno")).unwrap(),
+        b"recurso sin marca"
+    );
+}
+
+#[test]
+fn the_isolated_preview_lists_metadata_and_keeps_unattributed_credentials() {
+    let mut s = Sandbox::new();
+    let db = rusqlite::Connection::open(s.data("omabot.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO engine_configs (engine_id, secret_ref) VALUES ('claude', ?1)",
+        ["referencia-propia"],
+    )
+    .unwrap();
+    s.keyring.entries = vec![
+        credential("referencia-propia"),
+        credential("referencia-otro-perfil"),
+    ];
+    drop(db);
+    let before = snapshot(&s.home());
+
+    let out = preview_with(&s.world, &mut s.keyring);
+
+    assert!(out.contains("Motor Claude"), "{out}");
+    assert!(out.contains("entrada #2"), "{out}");
+    assert!(
+        !out.contains("referencia-propia"),
+        "no expone referencias: {out}"
+    );
+    assert!(
+        !out.contains("referencia-otro-perfil"),
+        "no expone referencias: {out}"
+    );
+    assert!(
+        out.contains("se conserva (la base del perfil no acredita"),
+        "{out}"
+    );
+    assert!(out.contains("nunca se leen los valores"), "{out}");
+    assert!(s.keyring.deleted.is_empty());
+    assert_eq!(snapshot(&s.home()), before);
+    assert!(!s.trash().exists());
+}
+
+#[test]
+fn profile_credentials_are_attributed_from_every_store_reference_source() {
+    let s = Sandbox::new();
+    let db = rusqlite::Connection::open(s.data("omabot.sqlite")).unwrap();
+    db.execute_batch(
+        "INSERT INTO engine_configs (engine_id, secret_ref) VALUES ('claude', 'engine-ref');
+         INSERT INTO plugins (id, kind, secret_refs) VALUES ('plugin-uno', 'github', '{\"token\":\"plugin-ref\"}');
+         INSERT INTO bot_secrets (secret_ref) VALUES ('bot-ref');
+         INSERT INTO connections (provider, credential_ref) VALUES ('google', 'connection-ref');
+         INSERT INTO daemon_settings (key, value)
+             VALUES ('forge_webhook', '{\"secret_ref\":\"webhook-ref\"}');",
+    )
+    .unwrap();
+    drop(db);
+    let mut keyring = FakeKeyring {
+        entries: [
+            "engine-ref",
+            "plugin-ref",
+            "bot-ref",
+            "connection-ref",
+            "webhook-ref",
+            "untracked-ref",
+        ]
+        .into_iter()
+        .map(credential)
+        .collect(),
+        ..FakeKeyring::default()
+    };
+
+    let plan = keyring::plan(&s.world.data, &mut keyring).unwrap();
+
+    assert_eq!(
+        plan.iter()
+            .filter(|entry| matches!(&entry.ownership, keyring::Ownership::Profile(_)))
+            .count(),
+        4
+    );
+    assert_eq!(
+        plan.iter()
+            .filter(|entry| matches!(&entry.ownership, keyring::Ownership::Ambiguous(_)))
+            .count(),
+        2
+    );
+    assert!(plan.iter().any(|entry| matches!(
+        &entry.ownership,
+        keyring::Ownership::Ambiguous(reason) if reason.contains("etiqueta segura")
+    )));
+    assert!(plan.iter().any(|entry| matches!(
+        &entry.ownership,
+        keyring::Ownership::Ambiguous(reason) if reason.contains("base del perfil no acredita")
+    )));
+}
+
+#[test]
+fn confirmed_purge_deletes_only_selected_profile_references_and_keeps_another_profile_key() {
+    let mut s = Sandbox::new();
+    let other_profile = s.home().join(".local/share/omabot-otro");
+    assert!(ownership::create_for_new_directory(&other_profile).unwrap());
+    create_profile_database(&other_profile.join("omabot.sqlite"));
+    rusqlite::Connection::open(other_profile.join("omabot.sqlite"))
+        .unwrap()
+        .execute(
+            "INSERT INTO engine_configs (engine_id, secret_ref) VALUES ('claude', ?1)",
+            ["referencia-otro-perfil"],
+        )
+        .unwrap();
+    let db = rusqlite::Connection::open(s.data("omabot.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO engine_configs (engine_id, secret_ref) VALUES ('claude', ?1)",
+        ["referencia-propia"],
+    )
+    .unwrap();
+    drop(db);
+    s.keyring.entries = vec![
+        credential("referencia-propia"),
+        credential("referencia-otro-perfil"),
+    ];
+    let mut console = Script::new(CONFIRM);
+    console.answers = vec!["borrar"];
+
+    let out = s.run(&mut console).unwrap();
+
+    assert!(out.contains("Credenciales retiradas: 1"), "{out}");
+    assert_eq!(s.keyring.deleted, ["referencia-propia"]);
+    assert_eq!(s.keyring.entries.len(), 1);
+    assert_eq!(
+        s.keyring.entries[0].reference.as_deref(),
+        Some("referencia-otro-perfil")
+    );
+    assert!(console.said.contains("Si la usa otro programa o perfil"));
+    assert!(other_profile.join(ownership::MARKER_FILE).exists());
+    assert!(other_profile.join("omabot.sqlite").exists());
+    assert_eq!(s.service.removed, 1);
+    assert!(!s.world.data.exists());
+}
+
+#[test]
+fn two_profile_credentials_have_stable_labels_and_only_the_selected_one_is_deleted() {
+    let mut s = Sandbox::new();
+    rusqlite::Connection::open(s.data("omabot.sqlite"))
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO engine_configs (engine_id, secret_ref) VALUES ('claude', 'motor-uno');
+             INSERT INTO engine_configs (engine_id, secret_ref) VALUES ('codex', 'motor-dos');",
+        )
+        .unwrap();
+    s.keyring.entries = vec![credential("motor-uno"), credential("motor-dos")];
+    let mut console = Script::new(CONFIRM);
+    console.answers = vec!["borrar"];
+
+    let out = s.run(&mut console).unwrap();
+
+    assert!(console.said.contains("Motor Claude"));
+    assert!(console.said.contains("Motor Codex"));
+    assert_eq!(s.keyring.deleted, ["motor-uno"]);
+    assert!(out.contains("Credenciales retiradas: 1"));
+}
+
+#[test]
+fn declining_the_final_confirmation_keeps_selected_credentials_and_profile_data() {
+    let mut s = Sandbox::new();
+    rusqlite::Connection::open(s.data("omabot.sqlite"))
+        .unwrap()
+        .execute(
+            "INSERT INTO engine_configs (engine_id, secret_ref) VALUES ('claude', ?1)",
+            ["referencia-propia"],
+        )
+        .unwrap();
+    s.keyring.entries.push(credential("referencia-propia"));
+    let before = snapshot(&s.home());
+    let mut console = Script::new("");
+    console.answers = vec!["borrar"];
+
+    let err = s.run(&mut console).unwrap_err();
+
+    assert!(err.contains("cancelado"), "{err}");
+    assert!(s.keyring.deleted.is_empty());
+    assert_eq!(snapshot(&s.home()), before);
+    assert_eq!(s.service.removed, 0);
+}
+
+#[test]
+fn a_keyring_failure_keeps_data_for_retry_and_reports_prior_deletions() {
+    let mut s = Sandbox::new();
+    let db = rusqlite::Connection::open(s.data("omabot.sqlite")).unwrap();
+    db.execute_batch(
+        "INSERT INTO engine_configs (engine_id, secret_ref) VALUES ('claude', 'referencia-uno');
+         INSERT INTO engine_configs (engine_id, secret_ref) VALUES ('codex', 'referencia-dos');",
+    )
+    .unwrap();
+    drop(db);
+    s.keyring.entries = ["referencia-uno", "referencia-dos"]
+        .into_iter()
+        .map(credential)
+        .collect();
+    s.keyring.fail_on = Some("referencia-dos".into());
+    let mut console = Script::new(CONFIRM);
+    console.answers = vec!["borrar", "borrar"];
+
+    let err = s.run(&mut console).unwrap_err();
+
+    assert!(err.contains("fallo parcial del llavero"), "{err}");
+    assert!(
+        err.contains("se confirmaron 1 credenciales retiradas"),
+        "{err}"
+    );
+    assert_eq!(s.keyring.deleted, ["referencia-uno"]);
+    assert_eq!(s.keyring.attempted, ["referencia-uno", "referencia-dos"]);
+    assert!(s.world.data.exists());
+    assert_eq!(s.service.removed, 0);
+    assert!(!s.trash().exists());
+
+    s.keyring.fail_on = None;
+    let mut retry = Script::new(CONFIRM);
+    retry.answers = vec!["borrar"];
+    s.run(&mut retry).unwrap();
+    assert_eq!(
+        s.keyring.attempted,
+        ["referencia-uno", "referencia-dos", "referencia-dos"]
+    );
+    assert_eq!(s.keyring.deleted, ["referencia-uno", "referencia-dos"]);
+    assert_eq!(s.service.removed, 1);
+}
+
+#[test]
+fn duplicate_safe_labels_and_entries_outside_daemon_scope_are_preserved() {
+    let s = Sandbox::new();
+    let db = rusqlite::Connection::open(s.data("omabot.sqlite")).unwrap();
+    db.execute_batch(
+        "INSERT INTO plugins (id, kind, secret_refs) VALUES ('github-uno', 'github', '{\"token\":\"primera\"}');
+         INSERT INTO plugins (id, kind, secret_refs) VALUES ('github-dos', 'github', '{\"token\":\"segunda\"}');",
+    )
+    .unwrap();
+    drop(db);
+    let mut keyring = FakeKeyring {
+        entries: vec![credential("primera"), credential("segunda")],
+        ..FakeKeyring::default()
+    };
+
+    let plan = keyring::plan(&s.world.data, &mut keyring).unwrap();
+
+    assert!(plan.iter().all(|item| matches!(
+        &item.ownership,
+        keyring::Ownership::Ambiguous(reason) if reason.contains("etiqueta segura")
+            || reason.contains("etiqueta segura se repite")
+    )));
+    let mut keyring = FakeKeyring {
+        entries: vec![out_of_scope_credential("primera")],
+        ..FakeKeyring::default()
+    };
+    let plan = keyring::plan(&s.world.data, &mut keyring).unwrap();
+    assert!(matches!(
+        &plan[0].ownership,
+        keyring::Ownership::Ambiguous(reason) if reason.contains("colección o target")
+    ));
+}
+
+#[test]
+fn one_available_credential_with_a_duplicate_plugin_label_is_not_offered_or_deleted() {
+    for available in [&["github-ref-b"][..], &["github-ref-a", "github-ref-b"][..]] {
+        let mut s = Sandbox::new();
+        rusqlite::Connection::open(s.data("omabot.sqlite"))
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO plugins (id, kind, secret_refs) VALUES ('plugin-a-uno', 'github', '{\"token\":\"github-ref-a\"}');
+                 INSERT INTO plugins (id, kind, secret_refs) VALUES ('plugin-a-dos', 'github', '{\"token\":\"github-ref-a\"}');
+                 INSERT INTO plugins (id, kind, secret_refs) VALUES ('plugin-b', 'github', '{\"token\":\"github-ref-b\"}');",
+            )
+            .unwrap();
+        s.keyring.entries = available.iter().copied().map(credential).collect();
+        let mut console = Script::new(CONFIRM);
+
+        let out = s.run(&mut console).unwrap();
+
+        assert!(!console.said.contains("¿Borrar «"), "{}", console.said);
+        assert!(
+            console.said.lines().any(|line| {
+                line.starts_with("  entrada #1: se conserva (")
+                    && line.contains(
+                        "el perfil no tiene una etiqueta segura y única para identificarla",
+                    )
+            }),
+            "{}",
+            console.said
+        );
+        let diagnoses = console
+            .said
+            .lines()
+            .filter(|line| {
+                line.contains("entrada #")
+                    && line.contains(
+                        "se conserva (el perfil no tiene una etiqueta segura y única para identificarla)",
+                    )
+            })
+            .count();
+        assert_eq!(diagnoses, available.len(), "{}", console.said);
+        assert_eq!(s.keyring.attempted.len(), 0);
+        assert!(s.keyring.deleted.is_empty());
+        assert_eq!(
+            s.keyring
+                .entries
+                .iter()
+                .filter_map(|entry| entry.reference.as_deref())
+                .collect::<Vec<_>>(),
+            available.to_vec()
+        );
+        assert!(
+            out.contains(&format!(
+                "credenciales conservadas o ambiguas: {}",
+                available.len()
+            )),
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn replacement_after_confirmation_is_not_deleted() {
+    for changed in ["object", "collection", "target"] {
+        let mut s = Sandbox::new();
+        rusqlite::Connection::open(s.data("omabot.sqlite"))
+            .unwrap()
+            .execute(
+                "INSERT INTO engine_configs (engine_id, secret_ref) VALUES ('claude', 'referencia-propia')",
+                [],
+            )
+            .unwrap();
+        s.keyring.entries.push(credential("referencia-propia"));
+        let mut replacement = credential("referencia-propia");
+        match changed {
+            "object" => replacement.identity = Some("/objeto/sustituto".into()),
+            "collection" => replacement.collection = Some("/otra/coleccion".into()),
+            "target" => replacement.target = Some("otro-target".into()),
+            _ => unreachable!(),
+        }
+        s.keyring.replace_on_delete = Some(replacement);
+        let mut console = Script::new(CONFIRM);
+        console.answers = vec!["borrar"];
+
+        let err = s.run(&mut console).unwrap_err();
+
+        assert!(err.contains("fallo parcial del llavero"), "{err}");
+        assert!(err.contains("cambió de objeto o ámbito"), "{err}");
+        assert!(s.keyring.deleted.is_empty());
+        assert_eq!(
+            s.keyring.entries[0].reference.as_deref(),
+            Some("referencia-propia")
+        );
+        assert!(s.world.data.exists());
+        assert_eq!(s.service.removed, 0);
+    }
 }
 
 #[test]
@@ -716,6 +1206,41 @@ fn an_unconfirmed_move_says_where_the_data_is_and_keeps_the_service() {
     assert!(!s.reserve().exists());
     s.assert_empty_trash();
     s.run(&mut Script::new(CONFIRM)).unwrap();
+}
+
+#[test]
+fn a_post_move_failure_keeps_its_recovery_diagnostic_and_counts_one_credential() {
+    let mut s = Sandbox::new();
+    rusqlite::Connection::open(s.data("omabot.sqlite"))
+        .unwrap()
+        .execute(
+            "INSERT INTO engine_configs (engine_id, secret_ref) VALUES ('claude', 'credencial-prueba')",
+            [],
+        )
+        .unwrap();
+    s.keyring.entries.push(credential("credencial-prueba"));
+    let mut console = Script::new(CONFIRM);
+    console.answers = vec!["borrar"];
+    let mut hook = |step| {
+        if step == Step::Settle {
+            Err(io::Error::other("fallo ficticio"))
+        } else {
+            Ok(())
+        }
+    };
+
+    let err = s.run_with(&mut console, &mut hook).unwrap_err();
+
+    assert!(
+        err.contains("La carpeta de datos ya ha cambiado de sitio"),
+        "{err}"
+    );
+    assert!(
+        err.contains("Credenciales retiradas antes del fallo: 1"),
+        "{err}"
+    );
+    assert!(!err.contains("no se ha movido nada"), "{err}");
+    assert_eq!(s.keyring.deleted, ["credencial-prueba"]);
 }
 
 /// Un corte con la carpeta ya en la papelera, antes de quitar el servicio: la siguiente ejecución

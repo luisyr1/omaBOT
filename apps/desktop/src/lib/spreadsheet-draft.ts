@@ -128,6 +128,120 @@ export function xmlInvalidCharacterCount(rows: string[][]): number {
   return rows.flat().reduce((count, value) => count + countInvalidXml10Characters(value), 0);
 }
 
+/** Funciones de lista cerrada que «Guardar fórmulas» acepta por defecto. */
+const NORMAL_FUNCTIONS = new Set(['SUM', 'AVERAGE', 'MIN', 'MAX', 'COUNT', 'COUNTA', 'ROUND', 'ABS', 'IF', 'IFERROR', 'AND', 'OR', 'NOT', 'SUMIF', 'COUNTIF', 'PRODUCT']);
+/** Funciones que, en otro programa, piden o abren algo de fuera. */
+const OUTSIDE_FUNCTIONS = new Set(['HYPERLINK', 'HIPERVINCULO', 'WEBSERVICE', 'SERVICIOWEB', 'IMAGE', 'IMAGEN', 'RTD', 'DDE', 'FILTERXML', 'IMPORTDATA', 'IMPORTXML', 'IMPORTRANGE', 'IMPORTHTML', 'IMPORTFEED']);
+
+/** Por qué una fórmula (sin el «=») no es un cálculo normal, o nada si lo es. */
+function unsafeFormulaReason(body: string): string | undefined {
+  const plain = body.replace(/"(?:[^"]|"")*"/g, '""');
+  const calls = [...plain.matchAll(/([A-Za-z_][A-Za-z0-9_.]*)\s*\(/g)].map((match) => match[1].toUpperCase());
+  const outside = calls.find((name) => OUTSIDE_FUNCTIONS.has(name));
+  if (outside) return `usa ${outside}, que puede pedir o abrir algo de fuera`;
+  if (/\[|\\|:\/\//.test(plain)) return 'enlaza con otro fichero o con una dirección';
+  if (plain.includes('|')) return 'usa «|», que no es un cálculo normal';
+  if (plain.includes('!')) return 'hace referencia a otra hoja';
+  const unknown = calls.find((name) => !NORMAL_FUNCTIONS.has(name));
+  if (unknown) return `usa la función ${unknown}, que no está en la lista de cálculos normales`;
+  if (plain.includes(';')) return 'usa «;» como separador; Excel espera comas dentro del archivo';
+  if (/[^A-Za-z0-9\s$.,;:()+\-*/^&=<>%"_]/.test(plain)) return 'usa caracteres que no son de un cálculo normal';
+  return formulaStructureReason(plain);
+}
+
+const BROKEN_FORMULA = 'no está bien escrita (revisa paréntesis, operadores o comas)';
+
+/** Recorre los tokens: un operando donde toca, paréntesis cerrados y argumentos separados dentro de una función. */
+function formulaStructureReason(plain: string): string | undefined {
+  const stack: boolean[] = []; // true: paréntesis de una función
+  let expectOperand = true;
+  let justOpened = false;
+  let pos = 0;
+  while (pos < plain.length) {
+    if (!plain.slice(pos).trim()) break;
+    FORMULA_TOKEN.lastIndex = pos;
+    const match = FORMULA_TOKEN.exec(plain);
+    if (!match) return BROKEN_FORMULA;
+    pos = FORMULA_TOKEN.lastIndex;
+    const [, operand, name, open, number, operator, punct] = match;
+    const wasJustOpened = justOpened;
+    justOpened = false;
+    if (operand !== undefined || number !== undefined) {
+      if (!expectOperand) return BROKEN_FORMULA;
+      expectOperand = false;
+    } else if (name !== undefined) {
+      if (!expectOperand) return BROKEN_FORMULA;
+      if (open) { stack.push(true); expectOperand = true; justOpened = true; }
+      else if (name.toUpperCase() === 'TRUE' || name.toUpperCase() === 'FALSE') expectOperand = false;
+      else return `usa «${name}», que no es una celda de esta hoja`;
+    } else if (operator !== undefined) {
+      if (operator === '%') { if (expectOperand) return BROKEN_FORMULA; }
+      else if (expectOperand) { if (operator !== '+' && operator !== '-') return BROKEN_FORMULA; }
+      else expectOperand = true;
+    } else if (punct === '(') {
+      if (!expectOperand) return BROKEN_FORMULA;
+      stack.push(false); expectOperand = true;
+    } else if (punct === ')') {
+      if (!stack.length || (expectOperand && !(wasJustOpened && stack[stack.length - 1]))) return BROKEN_FORMULA;
+      stack.pop(); expectOperand = false;
+    } else {
+      // Coma solo entre argumentos de una función, después de un operando.
+      if (!stack.length || stack[stack.length - 1] !== true || expectOperand) return BROKEN_FORMULA;
+      expectOperand = true;
+    }
+  }
+  return expectOperand || stack.length ? BROKEN_FORMULA : undefined;
+}
+
+const CELL_PART = String.raw`\$?[A-Za-z]{1,3}\$?[1-9]\d{0,6}`;
+const FORMULA_TOKEN = new RegExp(String.raw`\s*(?:(""|${CELL_PART}(?::${CELL_PART})?(?![\w(.]))|([A-Za-z_][A-Za-z0-9_.]*)(\s*\()?|(\d+(?:\.\d+)?)|(<>|<=|>=|[-+*/^&=<>%])|([(),;]))`, 'y');
+
+export interface FormulaSafety {
+  /** Celdas que se escriben como fórmula si se guardan (mismo criterio que `formulaCellCount`). */
+  count: number;
+  unsafe: { cell: string; formula: string; reason: string }[];
+}
+
+/** Revisa cada fórmula de la hoja. El «=» suelto no es fórmula y no cuenta. */
+export function formulaSafety(rows: string[][]): FormulaSafety {
+  const unsafe: FormulaSafety['unsafe'] = [];
+  let count = 0;
+  rows.forEach((cells, row) => cells.forEach((value, column) => {
+    if (!(value.startsWith('=') && value.length > 1)) return;
+    count += 1;
+    const reason = unsafeFormulaReason(value.slice(1));
+    if (reason) unsafe.push({ cell: spreadsheetCellName(row, column), formula: value, reason });
+  }));
+  return { count, unsafe };
+}
+
+/** «Guardar fórmulas» viene marcada solo si hay fórmulas y todas son cálculos normales. */
+export function defaultSaveFormulas(rows: string[][]): boolean {
+  const safety = formulaSafety(rows);
+  return safety.count > 0 && safety.unsafe.length === 0;
+}
+
+/** Si la persona ha cambiado la casilla, su elección manda sobre el valor por defecto. */
+export function saveFormulasChoice(manual: boolean | undefined, rows: string[][]): boolean {
+  return manual ?? defaultSaveFormulas(rows);
+}
+
+/**
+ * Aviso breve tras descargar el XLSX. Usa solo el nombre pedido al navegador: la carpeta la decide el navegador.
+ */
+export function xlsxExportNotice(fileName: string, options: { omitted: number; formulaCells: number; saveFormulas: boolean }): string {
+  const parts = [`Descargando «${fileName}». Suele quedar en tu carpeta de descargas.`];
+  if (options.omitted) parts.push(`Se omitieron ${options.omitted} caracteres no permitidos por XML 1.0 al crear el XLSX.`);
+  if (options.formulaCells) {
+    const many = options.formulaCells !== 1;
+    const n = options.formulaCells;
+    parts.push(options.saveFormulas
+      ? `${many ? `Las ${n} fórmulas se han guardado` : 'La fórmula se ha guardado'} para que Excel haga las cuentas.`
+      : `${many ? `Las ${n} celdas con «=» se han guardado` : 'La celda con «=» se ha guardado'} como texto.`);
+  }
+  return parts.join(' ');
+}
+
 /** XLSX mínimo; por defecto todo se trata como texto. */
 export function serializeXlsx(rows: string[][], options: { saveFormulas?: boolean; chartRange?: string } = {}): Uint8Array {
   const xml = escapeXml10;

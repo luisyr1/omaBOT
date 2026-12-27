@@ -609,6 +609,7 @@ impl Daemon {
                     self.hub.stop_gateways();
                     http_startup.abort();
                     self.hub.stop_openai_api().await;
+                    self.hub.stop_google();
                     webhook_startup.abort();
                     self.hub.stop_forge_webhook().await;
                     let hub = self.hub.clone();
@@ -968,6 +969,53 @@ struct ManagerMessage {
     req: omabot_proto::vault::ManagerRequest,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentImportMessage {
+    id: u64,
+    req: omabot_proto::agent_import::AgentImportRequest,
+}
+
+/// Traer un agente (#1604): solo la aplicación de escritorio verificada. No llega por MCP ni por
+/// la CLI, así que un bot no lo tiene entre sus herramientas.
+async fn agent_import_line(hub: &Hub, desktop: bool, msg: AgentImportMessage) -> String {
+    use omabot_proto::agent_import::{AgentImportReply, AgentImportRequest};
+    if !desktop {
+        return error_line(
+            msg.id,
+            ErrorCode::Forbidden,
+            "se requiere la aplicación de escritorio",
+        );
+    }
+    let writes = matches!(
+        msg.req,
+        AgentImportRequest::Create { .. }
+            | AgentImportRequest::AddSkill { .. }
+            | AgentImportRequest::Undo { .. }
+    );
+    let reply = hub.agent_import(msg.req);
+    if writes {
+        let refused = matches!(reply, AgentImportReply::Refused { .. });
+        hub.persist_receipt(
+            crate::hub::receipts::ReceiptDraft::new(
+                "instalacion",
+                if refused { "fallida" } else { "completada" },
+            )
+            .operation("agente_traido")
+            .actor(omabot_proto::ReceiptActor::Client),
+        )
+        .await;
+    }
+    to_line(&serde_json::json!({"kind":"reply","id":msg.id,"reply":reply}))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GoogleMessage {
+    id: u64,
+    req: omabot_proto::google::GoogleRequest,
+}
+
 struct PrivateClient<'a, R> {
     hub: &'a Hub,
     id: u64,
@@ -1057,6 +1105,36 @@ async fn read_message<R: ProcessReader + Sync>(
                             "se requiere la aplicación de escritorio",
                         )
                     };
+                    if out.send(line).await.is_err() {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                // La cuenta de Google (#1654), con la misma puerta: ni bots ni puente MCP.
+                if let Some(client) = private.as_deref()
+                    && let Ok(msg) = serde_json::from_str::<GoogleMessage>(text)
+                {
+                    let seen = client.hub.observe_client(client.id, client.reader).await;
+                    let line = if client.desktop(&seen) {
+                        let reply = client.hub.google(msg.req).await;
+                        to_line(&serde_json::json!({"kind":"reply","id":msg.id,"reply":reply}))
+                    } else {
+                        error_line(
+                            msg.id,
+                            ErrorCode::Forbidden,
+                            "se requiere la aplicación de escritorio",
+                        )
+                    };
+                    if out.send(line).await.is_err() {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                if let Some(client) = private.as_deref()
+                    && let Ok(msg) = serde_json::from_str::<AgentImportMessage>(text)
+                {
+                    let seen = client.hub.observe_client(client.id, client.reader).await;
+                    let line = agent_import_line(client.hub, client.desktop(&seen), msg).await;
                     if out.send(line).await.is_err() {
                         return Ok(None);
                     }
@@ -1220,6 +1298,13 @@ async fn handle_conn(
             let _ = out_tx.send(line).await;
             continue;
         }
+        if let Request::CancelUnassignedTask { task_id } = &msg.req {
+            let seen = hub.observe_client(conn.conn_id, &process_reader).await;
+            let reply = hub.cancel_unassigned_task_from(conn.conn_id, *task_id, &seen);
+            let line = to_line(&ServerMessage::Reply { id: msg.id, reply });
+            let _ = out_tx.send(line).await;
+            continue;
+        }
         let is_hello = match &msg.req {
             Request::Hello {
                 client,
@@ -1259,6 +1344,8 @@ async fn handle_conn(
                 capabilities.push(omabot_proto::update::UPDATE_CAPABILITY.into());
                 if private.desktop(&seen) {
                     capabilities.push(omabot_proto::vault::MANAGER_CAPABILITY.into());
+                    capabilities.push(omabot_proto::agent_import::AGENT_IMPORT_CAPABILITY.into());
+                    capabilities.push(omabot_proto::google::GOOGLE_CAPABILITY.into());
                 }
             }
         }
@@ -2175,6 +2262,178 @@ mod tests {
         assert!(matches!(hello, Reply::Hello { capabilities, .. }
             if capabilities.iter().any(|c| c == omabot_proto::vault::MANAGER_CAPABILITY)));
         (input, writer, serving)
+    }
+
+    /// #1604: el canal para traer agentes solo existe para la aplicación instalada junto al daemon.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn only_the_installed_desktop_can_import_agents() {
+        use serde_json::json;
+        let hub = Hub::for_tests();
+        let create = |name: &str| {
+            to_line(&json!({"id":9,"req":{"type":"agent_import_create",
+                "agent":{"origin":"a".repeat(64),"name":name}}}))
+        };
+        // Otro programa que se presenta como la aplicación, y el puente MCP.
+        for client_name in ["omabot-desktop", "omabot-cli", "omabotd-mcp"] {
+            let reader = crate::peer_process::fixture::FakeProcess::app();
+            let (socket, server) = tokio::io::duplex(65536);
+            let peer = Peer {
+                uid: 1000,
+                pid: Some(41),
+                process: None,
+            };
+            let serving = tokio::spawn(handle_conn(
+                hub.clone(),
+                tokio::io::split(server),
+                peer,
+                PeerProcess::capture_fake(41, &reader),
+                reader,
+            ));
+            let (input, mut writer) = tokio::io::split(socket);
+            let mut input = BufReader::new(input);
+            let hello = socket_request(
+                &mut input,
+                &mut writer,
+                &mut 0,
+                Request::Hello {
+                    protocol_version: omabot_proto::PROTOCOL_VERSION,
+                    client: client_name.into(),
+                    client_version: None,
+                },
+            )
+            .await;
+            assert!(matches!(hello, Reply::Hello { capabilities, .. }
+                if !capabilities.iter().any(|c| c == omabot_proto::agent_import::AGENT_IMPORT_CAPABILITY)));
+            writer.write_all(create("Lola").as_bytes()).await.unwrap();
+            let mut line = String::new();
+            input.read_line(&mut line).await.unwrap();
+            assert!(line.contains("forbidden"), "{client_name}: {line}");
+            drop((input, writer));
+            serving.await.unwrap().unwrap();
+        }
+        let lola = || {
+            let bots = hub.db(|s| s.list_bots()).unwrap();
+            bots.iter().any(|b| b.name == "Lola")
+        };
+        assert!(!lola());
+
+        let (mut input, mut writer, serving) = manager_socket(&hub).await;
+        writer.write_all(create("Lola").as_bytes()).await.unwrap();
+        let mut line = String::new();
+        input.read_line(&mut line).await.unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["reply"]["state"], "created", "{line}");
+        assert!(lola());
+        drop((input, writer));
+        serving.await.unwrap().unwrap();
+    }
+
+    /// La cuenta de Google (#1654): solo la ve la aplicación instalada. Ni otro programa, ni un
+    /// bot por el socket de herramientas.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_google_account_is_private_to_the_installed_desktop() {
+        use serde_json::json;
+        const SECRET: &str = "GOCSPX-testigo";
+        let key = json!({"client_id": "1-a.apps.googleusercontent.com", "client_secret": SECRET});
+        let requests = [
+            json!({"type":"google_status"}),
+            json!({"type":"google_connect"}),
+            json!({"type":"google_connect", "key": key}),
+            json!({"type":"google_wait"}),
+            json!({"type":"google_cancel"}),
+            json!({"type":"google_agenda"}),
+            json!({"type":"google_confirm", "account": "vega@ejemplo.test"}),
+            json!({"type":"google_disconnect"}),
+            // Mal escritas: el error no repite lo recibido.
+            json!({"type":"google_connect", "key": {"client_id": 1, "client_secret": SECRET}}),
+            json!({"type":"google_connect", "key": key, "otro": SECRET}),
+        ];
+        let hub = Hub::for_tests_with(|_| {});
+        let (mut input, mut writer, serving) = manager_socket(&hub).await;
+        let mut ask = async |req: &serde_json::Value| {
+            let line = to_line(&json!({"id": 9, "req": req}));
+            assert!(serde_json::from_str::<ClientMessage>(&line).is_err());
+            writer.write_all(line.as_bytes()).await.unwrap();
+            let mut line = String::new();
+            input.read_line(&mut line).await.unwrap();
+            assert!(!line.contains(SECRET), "{line}");
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()["reply"].take()
+        };
+        assert_eq!(ask(&requests[0]).await, json!({"state": "disconnected"}));
+        for request in &requests[8..] {
+            assert_eq!(ask(request).await["code"], "bad_request");
+        }
+        writer.shutdown().await.unwrap();
+        serving.await.unwrap().unwrap();
+
+        // La misma aplicación, pero desde otra carpeta; y un bot con su socket.
+        let peer = || Peer {
+            uid: 1000,
+            pid: Some(41),
+            process: None,
+        };
+        for tools in [false, true] {
+            let (ours, theirs) = Stream::pair().unwrap();
+            let reader = crate::peer_process::fixture::FakeProcess::app();
+            let process = PeerProcess::capture_fake(41, &reader);
+            let serving = if tools {
+                tokio::spawn(handle_tools_conn(
+                    hub.clone(),
+                    theirs,
+                    peer(),
+                    process.into(),
+                ))
+            } else {
+                tokio::spawn(handle_conn(
+                    hub.clone(),
+                    theirs.into_split(),
+                    peer(),
+                    process,
+                    reader,
+                ))
+            };
+            let (input, mut writer) = ours.into_split();
+            let mut input = BufReader::new(input);
+            if !tools {
+                let mut id = 0;
+                let hello = Request::Hello {
+                    protocol_version: omabot_proto::PROTOCOL_VERSION,
+                    client: "omabot-desktop".into(),
+                    client_version: None,
+                };
+                let hello = socket_request(&mut input, &mut writer, &mut id, hello).await;
+                assert!(matches!(hello, Reply::Hello { capabilities, .. }
+                    if !capabilities.iter().any(|c| c == omabot_proto::google::GOOGLE_CAPABILITY)));
+            }
+            for (at, request) in requests.iter().enumerate() {
+                let line = to_line(&json!({"id": 9, "req": request}));
+                writer.write_all(line.as_bytes()).await.unwrap();
+                let mut line = String::new();
+                input.read_line(&mut line).await.unwrap();
+                let reply = serde_json::from_str::<serde_json::Value>(&line).unwrap();
+                let code = if tools || at >= 8 {
+                    "bad_request"
+                } else {
+                    "forbidden"
+                };
+                assert_eq!(reply["reply"]["code"], code, "{line}");
+                assert!(!line.contains(SECRET), "{line}");
+            }
+            drop((input, writer));
+            serving.await.unwrap().unwrap();
+        }
+        // Nadie ha llegado a empezar un recorrido.
+        let status = hub
+            .google(omabot_proto::google::GoogleRequest::Status)
+            .await;
+        assert!(matches!(
+            status,
+            omabot_proto::google::GoogleReply::Disconnected
+        ));
+        // Ni capacidad ni herramienta que conceder a un bot: eso es de otro corte.
+        assert!(!omabot_proto::TOOL_CAPABILITIES.contains(&"accounts"));
     }
 
     #[cfg(target_os = "linux")]

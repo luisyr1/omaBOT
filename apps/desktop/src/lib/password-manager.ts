@@ -7,8 +7,6 @@ import { invoke, isWeb } from './transport.ts';
 export const MANAGER_CAPABILITY = 'password_manager_links_v1';
 /** El daemon da 120 s para confirmar. Se avisa antes de que rechace. */
 export const CHOICE_MS = 110_000;
-/** El daemon corta el listado a los 60 s y contesta lo mismo que si faltara el gestor. */
-const TIMEOUT_MS = 58_000;
 const ALIAS_BYTES = 160;
 
 export interface ManagerChoice {
@@ -25,18 +23,21 @@ export type ManagerReply =
   | { state: 'choices'; items: ManagerChoice[]; skipped: number }
   | { state: 'linked'; created?: boolean; link: ManagerLink }
   | { state: 'links'; links: ManagerLink[] }
-  | { state: 'unlinked' | 'cancelled' | 'locked' | 'ambiguous' | 'unavailable' | 'invalid_selection' | 'not_found' };
-type Failure = 'offline' | 'unsupported' | 'busy' | 'not_installed' | 'timeout' | 'unknown';
+  | { state: 'unlinked' | 'cancelled' | 'locked' | 'ambiguous' | 'unavailable' | 'invalid_selection' | 'not_found' | 'revalidation_failed' | 'timeout' | 'save_failed' | 'write_unknown' };
+type Failure = 'offline' | 'unsupported' | 'busy' | 'not_installed' | 'unknown';
 export type Outcome = ManagerReply | { state: Failure };
 
-const FAILURES: readonly unknown[] = ['offline', 'unsupported', 'busy', 'not_installed', 'timeout', 'unknown'];
+const FAILURES: readonly unknown[] = ['offline', 'unsupported', 'busy', 'not_installed', 'unknown'];
 
 /** Nunca lanza: un error desconocido se queda en «no se sabe», sin arrastrar su texto. */
 async function send(req: Record<string, unknown>): Promise<Outcome> {
   try {
     return await invoke<ManagerReply>('password_manager', { req });
   } catch (error) {
-    return { state: FAILURES.includes(error) ? (error as Failure) : 'unknown' };
+    if (error === 'timeout') return { state: req.type === 'manager_select' ? 'offline' : 'unknown' };
+    const state = FAILURES.includes(error) ? (error as Failure) : 'unknown';
+    // Buscar nunca escribe, aunque se pierda la respuesta.
+    return { state: req.type === 'manager_select' && state === 'unknown' ? 'unavailable' : state };
   }
 }
 
@@ -146,19 +147,28 @@ export interface Account { key: string; name: string; entries: Entry[] }
 
 const tail = (id: string) => `…${id.slice(-4)}`;
 
-/** Por cuenta y en el orden del gestor. Se numeran si falta el nombre visible. */
+/** Por ID y en el orden del gestor. El ordinal distingue incluso nombres como «Cuenta 2». */
 export function groupAccounts(items: readonly ManagerChoice[]): Account[] {
   const groups = new Map<string, ManagerChoice[]>();
   for (const item of items) {
     const key = `${item.account_id}:${item.user_id ?? ''}`;
     groups.set(key, [...(groups.get(key) ?? []), item]);
   }
-  return [...groups].map(([key, own], index) => ({
-    key,
-    name: `${own[0].account_name || `Cuenta ${index + 1}`} (${tail(own[0].user_id ?? own[0].account_id)})`,
-    entries: own.map((item) => (own.some((other) => other !== item && other.title.trim() === item.title.trim())
-      ? { ...item, detail: `Caja fuerte ${tail(item.vault_id)}, entrada ${tail(item.item_id)}` } : item)),
-  }));
+  const names = [...groups.values()].map(([first]) => {
+    const name = first.account_name?.trim();
+    return name && !aliasError(name) && !/[@.:/\\]/.test(name) ? name : '';
+  });
+  return [...groups].map(([key, own], index) => {
+    const label = names[index];
+    const unique = label && names.indexOf(label) === names.lastIndexOf(label);
+    const name = unique && groups.size === 1 ? label : `Cuenta ${index + 1}${unique ? ` · ${label}` : ''}`;
+    return {
+      key,
+      name: `${name} (${tail(own[0].user_id ?? own[0].account_id)})`,
+      entries: own.map((item) => (own.some((other) => other !== item && other.title.trim() === item.title.trim())
+        ? { ...item, detail: `Caja fuerte ${tail(item.vault_id)}, entrada ${tail(item.item_id)}` } : item)),
+    };
+  });
 }
 
 /** La misma entrada en otro listado, donde su `choice` ya es otro. */
@@ -188,24 +198,28 @@ export function createdBy(reply: Outcome, known: readonly ManagerLink[]): boolea
   return reply.state === 'linked' && reply.created === true && !known.some((item) => item.id === reply.link.id);
 }
 
-const NOT_SAVED: readonly Outcome['state'][] = ['cancelled', 'locked', 'ambiguous', 'invalid_selection', 'busy', 'not_installed'];
+const NOT_SAVED: readonly Outcome['state'][] = ['cancelled', 'locked', 'ambiguous', 'invalid_selection', 'busy', 'not_installed', 'revalidation_failed', 'timeout', 'save_failed'];
 /** Respuestas a un vínculo que aseguran que no se escribió. Las demás no lo aclaran. */
 export const surelyNotSaved = (state: Outcome['state']) => NOT_SAVED.includes(state);
 
 // ── Lo que ha ido mal ──
 
 export type Problem =
-  | 'locked' | 'missing' | 'setup' | 'timeout' | 'busy' | 'ambiguous' | 'changed' | 'none' | 'untitled' | 'offline' | 'unsupported' | 'unknown';
+  | 'missing' | 'timeout' | 'busy' | 'ambiguous' | 'changed' | 'none' | 'untitled' | 'offline' | 'unsupported' | 'unknown' | 'unavailable' | 'save_failed';
 
-/** Un estado que no es el esperado. `elapsed` separa «no disponible» de «ha tardado demasiado». */
-export function problemOf(state: Outcome['state'], elapsed: number): Problem {
+/** Un estado que no es el esperado, sin inferir su causa por el tiempo. */
+export function problemOf(state: Outcome['state']): Problem {
   switch (state) {
-    case 'locked': case 'ambiguous': case 'busy': case 'timeout': case 'offline': case 'unsupported': case 'unknown': return state;
+    case 'ambiguous': case 'busy': case 'timeout': case 'offline': case 'unsupported': case 'unknown': return state;
     case 'not_installed': return 'missing';
-    case 'unavailable': return elapsed >= TIMEOUT_MS ? 'timeout' : 'setup';
+    // Los daemons antiguos devolvían locked ante cualquier salida fallida.
+    case 'locked': case 'revalidation_failed': return 'unavailable';
+    case 'save_failed': return 'save_failed';
+    case 'write_unknown': return 'unknown';
+    case 'unavailable': return 'unavailable';
     case 'invalid_selection': case 'not_found': return 'changed';
     // Uno que esta versión no conoce: no disponible.
-    default: return 'setup';
+    default: return 'unavailable';
   }
 }
 
@@ -220,28 +234,23 @@ export const CONNECT_STEPS = [
 export const CONNECT_NOTE = '«1Password CLI» es el complemento oficial con el que otras aplicaciones consultan 1Password. Se instala aparte.';
 
 export const PROBLEMS: Record<Problem, Explained> = {
-  locked: {
-    title: '1Password está bloqueado o no ha dado permiso',
-    text: 'No se ha guardado nada.',
-    steps: ['Abre 1Password y desbloquéalo.', 'Vuelve aquí y pulsa «Volver a intentarlo».', 'Si 1Password pide permiso, acéptalo.'],
-    connect: true,
-  },
   missing: {
     title: 'Falta instalar «1Password CLI»',
     text: 'Es el complemento oficial con el que otras aplicaciones consultan 1Password. Se instala una vez y no hay que abrirlo.',
     steps: ['Busca «1Password CLI» en el instalador de programas de tu sistema e instálalo. El paquete suele llamarse 1password-cli.', 'Vuelve aquí y pulsa «Volver a intentarlo».'],
     connect: true,
   },
-  setup: { title: '1Password no está disponible', text: 'Lo más normal es que falte activar su conexión con otras aplicaciones. Se hace una sola vez:', steps: CONNECT_STEPS },
+  unavailable: { title: '1Password no está disponible', text: 'Comprueba que 1Password esté abierto y desbloqueado y que la integración con «1Password CLI» esté activada.', connect: true },
+  save_failed: { title: 'No se ha podido guardar el vínculo', text: 'No se ha guardado nada. Comprueba el almacenamiento del ordenador y vuelve a intentarlo.' },
   timeout: { title: '1Password no ha contestado a tiempo', text: 'Se ha esperado un minuto. Mira si 1Password tiene una ventana esperando tu permiso y vuelve a intentarlo.', connect: true },
   busy: { title: 'Ya hay otra búsqueda en marcha', text: 'Solo puede haber una a la vez. Espera a que termine y vuelve a intentarlo.' },
-  ambiguous: { title: '1Password tiene la misma cuenta repetida', text: 'No se sabe cuál usar y no se ha guardado nada. Mira en los ajustes de 1Password si una cuenta aparece dos veces, quita la que sobre y vuelve a intentarlo.' },
+  ambiguous: { title: 'No se pueden distinguir algunas coincidencias', text: 'No se ha guardado nada. Revisa el listado en 1Password antes de volver a elegir.' },
   changed: { title: 'Hay que volver a elegir la entrada', text: 'Ha cambiado en 1Password o ha pasado demasiado tiempo. No se ha guardado nada.' },
   none: { title: 'No hay ninguna entrada para esta web', text: 'Tiene que coincidir con la web apuntada en 1Password, y empezar por https://.', connect: true },
   untitled: { title: 'Hay entradas, pero no se pueden enseñar', text: 'Su título es demasiado largo o lleva caracteres que no se ven. Cámbiaselo en 1Password y vuelve a buscar.' },
   offline: { title: 'Se ha perdido la conexión con omaBOT', text: 'Vuelve a intentarlo cuando se recupere.' },
   unsupported: { title: 'Este omaBOT todavía no puede conectar 1Password', text: 'La aplicación y el servicio de omaBOT no son de la misma versión, o la aplicación se ha abierto desde una carpeta distinta de la del servicio. Cierra omaBOT del todo y ábrelo desde el menú de aplicaciones. Si sigue igual, actualízalo.' },
-  unknown: { title: 'No se sabe si ha llegado a guardarse', text: 'Se cortó la conexión a mitad. Mira la lista: si la entrada aparece, está vinculada.' },
+  unknown: { title: 'No se sabe si ha llegado a guardarse', text: 'Mira la lista antes de volver a intentarlo. Si la entrada aparece, está vinculada.' },
 };
 
 export const skippedNote = (count: number) => (count === 1

@@ -18,7 +18,7 @@ pub(super) struct Session {
 
 impl Session {
     pub async fn start(program: &Path, profile: &Path) -> Result<Self, String> {
-        let cdp = Cdp::start(program, profile, false).await?;
+        let cdp = Cdp::start(program, profile, None).await?;
         let mut s = Self {
             cdp,
             pending: VecDeque::new(),

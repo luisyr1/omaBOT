@@ -1,15 +1,21 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer as createNetServer } from 'node:net';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { test } from 'node:test';
 import { createServer } from './vite-server.ts';
 
 // Las mascotas de verdad en un navegador: que se dejen tocar sin estorbar a lo que las contiene.
 test('mascotas: responden a la mano, no roban clics y se quedan quietas cuando toca', async (t) => {
-  if (spawnSync('chromedriver', ['--version'], { stdio: 'ignore' }).status !== 0
-    || spawnSync('chromium', ['--version'], { stdio: 'ignore' }).status !== 0) {
-    t.skip('Chromium y ChromeDriver no están instalados');
-    return;
+  for (const binary of ['chromedriver', 'chromium']) {
+    const { error, status } = spawnSync(binary, ['--version'], { stdio: 'ignore' });
+    if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+      t.skip(`Galería de mascotas omitida porque falta ${binary} en PATH`);
+      return;
+    }
+    if (error) throw error;
+    assert.equal(status, 0, `Falló ${binary} --version`);
   }
   const vite = await createServer({
     server: { host: '127.0.0.1', port: 0, strictPort: false },
@@ -22,6 +28,7 @@ test('mascotas: responden a la mano, no roban clics y se quedan quietas cuando t
       await vite.listen();
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'EPERM') {
+        if (process.env.CI) throw error;
         t.skip('El entorno bloquea el puerto local que necesita la prueba de navegador');
         return;
       }
@@ -45,7 +52,7 @@ test('mascotas: responden a la mano, no roban clics y se quedan quietas cuando t
     });
     const { sessionId } = await wd('POST', '/session', {
       capabilities: { alwaysMatch: { browserName: 'chrome', 'goog:chromeOptions': {
-        args: ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--window-size=1200,1000'],
+        args: ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--force-device-scale-factor=1', '--window-size=1900,1000'],
       } } },
     });
     end = () => wd('DELETE', `/session/${sessionId}`);
@@ -111,6 +118,33 @@ test('mascotas: responden a la mano, no roban clics y se quedan quietas cuando t
     await pointer([move(sx, sy), down, up]);
     assert.equal(await writes('.flow', 600), 0);
     assert.ok(await height('figure svg') > 0);
+
+    // Captura de formas y materiales en reposo; la subida en CI depende de las herramientas e2e.
+    await command('POST', '/url', { url: `http://127.0.0.1:${appPort}/tests/fixtures/mascot-gallery.html?v=formas` });
+    await until(() => run(`const figures = [...document.querySelectorAll('.grid figure svg')];
+      return figures.length === 48 && figures.every((svg) => svg.querySelector('.eyes path[d]'));`));
+    await run(`document.documentElement.style.setProperty('scroll-behavior', 'auto');
+      const style = document.createElement('style');
+      style.textContent = '* { animation: none !important; transition: none !important; caret-color: transparent !important; } figcaption { font-family: "Inter Variable", sans-serif !important; }';
+      document.head.append(style);
+      window.scrollTo(0, 0);`);
+    const painted = await command('POST', '/execute/async', { args: [], script: `
+      const done = arguments[arguments.length - 1];
+      const timer = setTimeout(() => done(false), 10000);
+      document.fonts.load('12px "Inter Variable"').then((fonts) => {
+        if (!fonts.length) throw new Error('No se cargó Inter');
+        return document.fonts.ready;
+      }).then(() => {
+        requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(timer); done(true); }));
+      }).catch(() => { clearTimeout(timer); done(false); });` });
+    assert.equal(painted, true, 'la fuente y el pintado de la galería deben estar listos');
+    const captureDir = process.env.OMABOT_MASCOT_GALLERY_CAPTURES
+      ?? resolve(process.cwd(), '../../target/desktop-e2e-artifacts');
+    await mkdir(captureDir, { recursive: true });
+    const screenshot = await command('POST', '/goog/cdp/execute', {
+      cmd: 'Page.captureScreenshot', params: { format: 'png', captureBeyondViewport: true },
+    });
+    await writeFile(resolve(captureDir, 'mascotas-galeria.png'), Buffer.from(screenshot.data, 'base64'));
   } finally {
     await end?.().catch(() => {});
     driver?.kill('SIGTERM');

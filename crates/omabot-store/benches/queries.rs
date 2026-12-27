@@ -67,6 +67,9 @@ fn message(id: Uuid, channel_id: ChannelId, text: &str, created_at_ms: i64) -> M
     Message {
         id,
         client_id: None,
+        engine: None,
+        model: None,
+        notice_for: None,
         channel_id,
         author: Author::Human,
         text: text.into(),

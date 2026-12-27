@@ -153,6 +153,19 @@ fn conflict(message: impl Into<String>) -> Failure {
 }
 
 impl Hub {
+    /// Ejecuta una operación mientras se mantiene cerrado el alta de un objetivo para la tarea.
+    pub(super) fn while_no_task_goal<T>(
+        &self,
+        task_id: TaskId,
+        action: impl FnOnce() -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        let goals = lock(&self.goals.0);
+        if goals.contains_key(&task_id) {
+            return Err(conflict("la tarea tiene un objetivo en marcha"));
+        }
+        action()
+    }
+
     pub(super) fn goal_active(&self, task_id: TaskId) -> bool {
         lock(&self.goals.0).contains_key(&task_id)
     }
@@ -279,6 +292,16 @@ impl Hub {
             return Err(conflict(
                 "ya hay un objetivo en marcha para esta tarea o este bot",
             ));
+        }
+        // La cancelación puede haber ganado el cerrojo después de la lectura inicial. Releer
+        // aquí, con la guarda de `goals` retenida, coordina el alta del objetivo con el cierre.
+        let latest = self.get_task_for_tool(id)?;
+        if latest.state != task.state
+            || latest.assigned_bot_id != Some(bot.id)
+            || latest.state.is_terminal()
+            || matches!(latest.state, TaskState::Stopped | TaskState::Failed)
+        {
+            return Err(conflict("la tarea cambió mientras se iniciaba el objetivo"));
         }
         let deadline = Instant::now() + Duration::from_secs(spec.timeout_s);
         let goal = TaskGoal {
@@ -515,7 +538,11 @@ impl Hub {
         let _origin = super::origin::OriginGuard { hub: self, turn };
         self.trace_turn_with_task(bot.id, turn, &prompt, Some(task.id));
         if goal.verdict.is_some() {
-            self.taint_turn(bot.id, "incluye el motivo del juez del objetivo como dato");
+            self.taint_turn_from(
+                bot.id,
+                super::outflow::Source::Home,
+                "incluye el motivo del juez del objetivo como dato",
+            );
         }
         self.set_turn(turn, TurnStatus::Running);
         self.set_state(bot.id, BotState::Thinking);
@@ -534,6 +561,7 @@ impl Hub {
                 false,
                 &mut false,
                 Some(&charge),
+                None,
             )
             .await;
         let billed = charge.settle(goal);
@@ -546,6 +574,7 @@ impl Hub {
         }
         self.set_state(bot.id, BotState::Idle);
         if let Err(end @ End(GoalState::CostLimit, _)) = billed {
+            super::lock(&self.turn_identity).remove(&turn);
             return Err(end);
         }
         let response = response.map_err(|error| {
@@ -553,6 +582,7 @@ impl Hub {
             self.finish_cancelled(&bot, channel, turn, String::new(), false);
             turn_error(error)
         })?;
+        super::lock(&self.turn_identity).remove(&turn);
         billed?;
         let (_, current_bot) = self
             .goal_task_bot(task.id)
@@ -681,6 +711,9 @@ fn goal_prompt(
         author: Author::System,
         text,
         client_id: None,
+        engine: None,
+        model: None,
+        notice_for: None,
         recipient_bot_id: None,
         in_reply_to: None,
         replies_to: None,

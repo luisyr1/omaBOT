@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"></head>
+<body><main></main>
+<script type="module">
+import { mount, tick } from 'svelte';
+import '../../src/app.css';
+import ModelsView from '../../src/lib/ModelsView.svelte';
+import { store } from '../../src/lib/store.svelte';
+
+const command = 'orden-ficticia-' + 'larga'.repeat(60);
+const entry = (id, method) => ({ id, display_name: id, kind: 'cli', status: { state: 'not_installed' },
+  models: [], install: { action: 'install', method, command } });
+store.engines = { checked_at_ms: Date.now(), default_engine: 'uno', engines: [entry('uno', 'npm'), entry('dos', 'pacman')] };
+store.connection = { state: 'connected', socket: 'simulado' };
+const calls = [];
+store.loadEngines = async refresh => { calls.push(refresh); };
+mount(ModelsView, { target: document.querySelector('main') });
+const check = (condition, message) => { if (!condition) throw Error(message); };
+const card = index => document.querySelectorAll('article.engine')[index];
+const find = (index, label) => [...card(index).querySelectorAll('button')].find(button => button.textContent.trim() === label);
+const click = async (index, label) => { const button = find(index, label); check(button && !button.disabled, label); button.click(); await tick(); };
+const confirmation = index => card(index).querySelector('[aria-label="Confirmar paso manual"]');
+window.checkModels = async () => {
+  await tick();
+  await click(0, 'Ya he terminado');
+  check(confirmation(0).textContent.includes(command) && confirmation(0).textContent.includes('npm'), 'orden y origen');
+  await click(1, 'Ya he terminado');
+  check(!confirmation(0) && confirmation(1).textContent.includes('pacman'), 'cambio de tarjeta');
+  await click(1, 'Cancelar');
+  check(!confirmation(1) && calls.length === 0, 'cancelación');
+  for (const [field, value] of [['command', 'otra orden ficticia'], ['method', 'official'], ['action', 'update']]) {
+    await click(0, 'Ya he terminado');
+    store.engines.engines[0].install[field] = value;
+    await tick();
+    check(!confirmation(0) && calls.length === 0, 'cambio de ' + field);
+  }
+  await click(0, 'Ya he terminado');
+  store.engines.engines[0].install = undefined;
+  await tick();
+  check(!confirmation(0) && calls.length === 0, 'retirada de sugerencia');
+  store.engines.engines[0].install = { action: 'install', method: 'npm', command };
+  await tick();
+  await click(0, 'Ya he terminado');
+  store.enginesLoading = true;
+  await tick();
+  check(find(0, 'Confirmar y volver a detectar').disabled, 'lectura en curso');
+  find(0, 'Confirmar y volver a detectar').click();
+  check(confirmation(0) && calls.length === 0, 'conserva selección durante lectura');
+  store.enginesLoading = false;
+  store.connection = { state: 'disconnected', socket: 'simulado' };
+  await tick();
+  check(find(0, 'Confirmar y volver a detectar').disabled, 'sin conexión');
+  store.connection = { state: 'connected', socket: 'simulado' };
+  await tick();
+  const box = card(0).getBoundingClientRect();
+  check(window.innerWidth === 320 && box.width <= 320 && box.left >= 0 && box.right <= window.innerWidth, 'ancho de tarjeta y ventana');
+  for (const element of confirmation(0).querySelectorAll('code, button')) {
+    const rect = element.getBoundingClientRect();
+    check(rect.left >= box.left && rect.right <= box.right && element.scrollWidth <= element.clientWidth, 'desbordamiento');
+  }
+  await click(0, 'Confirmar y volver a detectar');
+  check(!confirmation(0) && calls.length === 1 && calls[0] === true, 'detección única');
+  return 'ok';
+};
+</script></body></html>

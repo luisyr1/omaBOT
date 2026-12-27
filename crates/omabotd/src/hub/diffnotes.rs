@@ -21,6 +21,7 @@ use omabot_proto::{
 };
 
 use super::feedback::{defang, fence};
+use super::notices::Notice;
 use super::{Failure, Hub, bad, not_found};
 use crate::diffnotes::{self, context, file_lines, line_of};
 
@@ -384,27 +385,39 @@ impl Hub {
         }
         let extra = extra.map(|e| self.redact(&e));
         let text = notes_notice(&task, &cited, extra.as_deref());
+        // Si la actualización impide abrir turno, tampoco publiques una copia
+        // en el canal que se repetiría al volver a enviar las notas.
+        let admission = self.update.admit()?;
+        if self.is_draining() {
+            return Err(bad("omaBOT se está apagando. Las notas siguen pendientes."));
+        }
+        let ids = cited.iter().map(|c| c.note.id).collect();
+        let at = now_ms();
         let turn_id = self
-            .post_task_notice_after(
+            .post_admitted_notice(
                 &bot,
-                text,
-                true,
-                omabot_proto::TurnOrigin::System,
-                None,
-                Some(Some(task_id)),
+                // Las ha escrito la persona: no se mezclan con avisos.
+                Notice::new(text)
+                    .wakes(true)
+                    .scope(Some(Some(task_id)))
+                    .diff_notes(ids, at),
+                Some(admission),
             )
             .map_err(|e| {
                 (
                     ErrorCode::Internal,
                     format!("no se pudo avisar al bot: {e}"),
                 )
-            })?;
-        let ids: Vec<DiffNoteId> = cited.iter().map(|c| c.note.id).collect();
-        let at = now_ms();
-        self.dbx(|s| s.mark_diff_notes_sent(&ids, at))?;
+            })?
+            .ok_or_else(|| bad("El bot no pudo iniciar el turno. Las notas siguen pendientes. Vuelve a enviarlas."))?;
+        #[cfg(test)]
+        if let Some(saved) = self.pause_before_notes_ack.get() {
+            saved.notify_one();
+            std::future::pending::<()>().await;
+        }
         let places: Vec<String> = cited.iter().map(|c| place(&c.note)).collect();
         self.record_diff_notes(&task, bot.id, &places);
-        tracing::info!(task = %task_id, bot = %bot.id, notas = ids.len(), "notas del diff enviadas");
+        tracing::info!(task = %task_id, bot = %bot.id, notas = cited.len(), "notas del diff enviadas");
         self.emit(Event::DiffNotesChanged { task_id });
         let notes = cited
             .into_iter()
@@ -416,7 +429,7 @@ impl Hub {
         Ok(DiffNotesSent {
             task_id,
             bot_id: bot.id,
-            turn_id,
+            turn_id: Some(turn_id),
             notes,
         })
     }
@@ -521,7 +534,10 @@ mod tests {
 
     /// Hub con un bot programador y una tarea suya con worktree de verdad, con un cambio.
     async fn setup() -> (Arc<Hub>, Bot, Task, Repo, PathBuf) {
-        let hub = Hub::for_tests();
+        setup_in(Hub::for_tests()).await
+    }
+
+    async fn setup_in(hub: Arc<Hub>) -> (Arc<Hub>, Bot, Task, Repo, PathBuf) {
         let dev = hub.test_bot("Pixel", &[CAP_DEV]);
         let repo = Repo::new();
         let task = hub
@@ -641,6 +657,145 @@ mod tests {
             hub.turn_workdir(&dev, None, &mut String::new()).await,
             Some(unrelated.path().canonicalize().unwrap())
         );
+    }
+
+    #[tokio::test]
+    async fn diff_notes_without_a_turn_remain_unsent() {
+        let (hub, dev, task, _repo, _) = setup().await;
+        hub.add_diff_note(
+            task.id,
+            "app/main.rs".into(),
+            2,
+            DiffSide::New,
+            "Revisa".into(),
+        )
+        .await
+        .unwrap();
+        hub.shutdown().await;
+        assert!(hub.send_diff_notes(task.id, None).await.is_err());
+        assert!(notices(&hub, &dev).is_empty());
+        assert_eq!(
+            hub.db(|s| s.list_diff_notes(task.id, true)).unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn diff_notes_retry_once_after_update_releases_admission() {
+        use omabot_proto::update::{UpdateAction, UpdateRequest};
+
+        let (hub, dev, task, _repo, _) = setup().await;
+        hub.add_diff_note(
+            task.id,
+            "app/main.rs".into(),
+            2,
+            DiffSide::New,
+            "Revisa".into(),
+        )
+        .await
+        .unwrap();
+        let operation_id = Uuid::now_v7();
+        hub.update_status(UpdateRequest {
+            action: UpdateAction::PrepareUpdate,
+            operation_id,
+        })
+        .unwrap();
+        assert!(hub.send_diff_notes(task.id, None).await.is_err());
+        assert!(notices(&hub, &dev).is_empty());
+        assert_eq!(
+            hub.db(|s| s.list_diff_notes(task.id, true)).unwrap().len(),
+            1
+        );
+        hub.update_status(UpdateRequest {
+            action: UpdateAction::CancelUpdate,
+            operation_id,
+        })
+        .unwrap();
+        let sent = hub.send_diff_notes(task.id, None).await.unwrap();
+        let (_, status) = hub
+            .await_turn(sent.turn_id.unwrap(), std::time::Duration::from_secs(10))
+            .await
+            .unwrap();
+        let super::super::TurnStatus::Done { text } = status else {
+            panic!("el bot no recibió las notas");
+        };
+        assert_eq!(text.matches("## Nota 1: app/main.rs:2").count(), 1);
+        assert!(hub.send_diff_notes(task.id, None).await.is_err());
+        assert_eq!(notices(&hub, &dev).len(), 1);
+    }
+
+    #[test]
+    fn queued_diff_notes_require_manual_retry_after_shutdown_or_crash() {
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        for (orderly, before_ack) in [(false, true), (false, false), (true, false)] {
+            let tmp = Hub::test_tempdir("omabot-notes-cut-");
+            let dir = tmp.path();
+            let open =
+                || Hub::for_tests_in(dir.to_path_buf(), omabot_store::Store::open(dir).unwrap());
+            let (dev, task, _repo, turn) = runtime().block_on(async {
+                let (hub, dev, task, repo, _) = setup_in(open()).await;
+                hub.add_diff_note(
+                    task.id,
+                    "app/main.rs".into(),
+                    2,
+                    DiffSide::New,
+                    "Nota en línea".into(),
+                )
+                .await
+                .unwrap();
+                let _slot = hub.hold_dispatch_turn_for_tests(dev.id).await;
+                let sending = hub.send_diff_notes(task.id, Some("Comentario pendiente".into()));
+                let turn = if before_ack {
+                    let saved = hub
+                        .pause_before_notes_ack
+                        .get_or_init(tokio::sync::Notify::new);
+                    tokio::select! {
+                        result = sending => panic!("acuse prematuro: {result:?}"),
+                        () = saved.notified() => hub.last_turn_for_tests(dev.id).unwrap(),
+                    }
+                } else {
+                    sending.await.unwrap().turn_id.unwrap()
+                };
+                // Sin ceder el hilo al ejecutor tras el acuse, o con apagado ordenado.
+                if orderly {
+                    hub.shutdown().await;
+                    hub.close_database().await;
+                }
+                (dev, task, repo, turn)
+            });
+            runtime().block_on(async {
+                let hub = open();
+                assert!(
+                    hub.db(|s| s.list_diff_notes(task.id, true))
+                        .unwrap()
+                        .is_empty()
+                );
+                hub.announce_recovery();
+                tokio::task::yield_now().await;
+                assert!(hub.first_turn_for_tests(dev.id).is_none());
+                let (_, super::super::After::RunTurn(job)) = hub.retry_turn(turn).unwrap() else {
+                    panic!("falta el reintento");
+                };
+                assert_eq!(hub.bound_turn_task(job.reply_id), Some(Some(task.id)));
+                let retry = job.reply_id;
+                hub.clone().run_turn(job).await;
+                let (_, status) = hub
+                    .await_turn(retry, std::time::Duration::from_secs(10))
+                    .await
+                    .unwrap();
+                let super::super::TurnStatus::Done { text } = status else {
+                    panic!("el bot no recibió las notas");
+                };
+                assert_eq!(text.matches("Nota en línea").count(), 1);
+                assert_eq!(text.matches("Comentario pendiente").count(), 1);
+                assert!(hub.send_diff_notes(task.id, None).await.is_err());
+            });
+        }
     }
 
     #[tokio::test]

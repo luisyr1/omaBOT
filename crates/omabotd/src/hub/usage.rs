@@ -109,7 +109,11 @@ impl Hub {
             task_id: reply_id.and_then(|_| self.turn_of(bot.id).1),
             engine: engine.to_owned(),
             unverified: omabot_engines::usage_scope_unverified(engine),
-            model: usage.model.or_else(|| model.map(str::to_owned)),
+            model: usage
+                .model
+                .as_deref()
+                .and_then(|m| self.safe_response_model(m))
+                .or_else(|| model.and_then(|m| self.safe_response_model(m))),
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,
             cache_read_tokens: usage.cache_read_tokens,
@@ -307,6 +311,10 @@ impl Hub {
             .cloned()
             .collect();
         limits.sort_by(|a, b| a.engine.cmp(&b.engine));
+        let origins = match group_by {
+            UsageGroup::Bot => self.dbx(|s| s.turns_by_origin(since, until))?,
+            _ => Vec::new(),
+        };
         Ok(UsageReport {
             range,
             group_by,
@@ -316,6 +324,7 @@ impl Hub {
             rows,
             budgets,
             limits,
+            origins,
         })
     }
 
@@ -435,6 +444,29 @@ mod tests {
             }
         }
         assert_eq!(seen, 2);
+        // Quién los pidió (#1649): solo los que informaron de uso.
+        let origin = |origin, turns| omabot_proto::TurnsByOrigin {
+            bot_id: front.id,
+            origin,
+            turns,
+        };
+        assert_eq!(r.origins, [origin(omabot_proto::TurnOrigin::Person, 2)]);
+        let notice = hub
+            .post_notice(&front, "Aviso\n[fake] /uso 10 5".into(), true)
+            .unwrap()
+            .unwrap();
+        hub.await_turn(notice, Duration::from_secs(10))
+            .await
+            .unwrap();
+        let r = report(&hub, UsageGroup::Bot).await;
+        assert_eq!(
+            r.origins,
+            [
+                origin(omabot_proto::TurnOrigin::Person, 2),
+                origin(omabot_proto::TurnOrigin::System, 1),
+            ]
+        );
+        assert!(report(&hub, UsageGroup::Engine).await.origins.is_empty());
     }
 
     // Datos simulados, sin CLI, credenciales ni contenido de conversaciones.

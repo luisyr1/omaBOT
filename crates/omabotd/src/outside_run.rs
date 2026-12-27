@@ -74,8 +74,6 @@ pub(crate) enum Failure {
 /// Lo que escribió un programa que terminó bien. Antes de saberlo no se entrega nada.
 pub(crate) struct Output {
     pub(crate) data: Vec<u8>,
-    /// Escribió algo por la salida de error. El texto no sale del ayudante.
-    pub(crate) complained: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -234,7 +232,7 @@ async fn main_pid(unit: &str) -> Option<u32> {
         .filter(|pid| *pid != 0)
 }
 
-/// Encargo y salida: bloques con su longitud delante, uno vacío al acabar, el resultado y si se quejó.
+/// Bloques con longitud, uno vacío al acabar, el resultado y un byte reservado.
 async fn exchange(
     stream: &mut tokio::net::UnixStream,
     request: &Request,
@@ -257,9 +255,10 @@ async fn exchange(
         stream.read_exact(&mut data[start..]).await?;
     }
     let result = stream.read_u8().await?;
-    let complained = stream.read_u8().await? != 0;
+    // Byte reservado por compatibilidad con el ayudante anterior.
+    let _ = stream.read_u8().await?;
     Ok(match result {
-        DONE => Ok(Output { data, complained }),
+        DONE => Ok(Output { data }),
         FAILED => Err(Failure::Failed),
         _ => Err(Failure::Unavailable),
     })
@@ -330,7 +329,7 @@ fn serve(args: &[OsString]) -> io::Result<()> {
     let request: Request = serde_json::from_slice(&request)?;
     // Sin programa: solo se comprueba que se puede llegar hasta aquí.
     if request.program.as_os_str().is_empty() {
-        return finish(&mut stream, DONE, false);
+        return finish(&mut stream, DONE);
     }
     // Las pruebas ejecutan un programa falso con sus propias órdenes.
     if !cfg!(test) && !allowed(&request) {
@@ -338,7 +337,6 @@ fn serve(args: &[OsString]) -> io::Result<()> {
     }
     // Sockets y no una tubería: `/proc/<pid>/fd` no deja reabrirlos.
     let (output, theirs) = UnixStream::pair()?;
-    let (errors, their_errors) = UnixStream::pair()?;
     let mut command = Command::new(&request.program);
     command
         .args(&request.args)
@@ -348,21 +346,21 @@ fn serve(args: &[OsString]) -> io::Result<()> {
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::from(OwnedFd::from(theirs)))
-        .stderr(Stdio::from(OwnedFd::from(their_errors)));
+        .stderr(Stdio::null());
     let spawned = command.spawn();
-    // `command` retiene los otros extremos: sin soltarlos no se vería el final de la salida.
+    // Soltar el extremo de escritura permite detectar el final de la salida.
     drop(command);
     let Ok(mut child) = spawned else {
-        return finish(&mut stream, NOT_STARTED, false);
+        return finish(&mut stream, NOT_STARTED);
     };
-    let relayed = relay(&mut stream, output, errors, &mut child);
+    let relayed = relay(&mut stream, output, &mut child);
     // Hasta aquí no se ha recogido al líder, así que su grupo no puede ser de otro.
     // SAFETY: `kill` no recibe punteros; el grupo es el que se acaba de crear.
     unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
     let status = child.wait()?;
-    let complained = relayed?;
+    relayed?;
     let result = if status.success() { DONE } else { FAILED };
-    finish(&mut stream, result, complained)
+    finish(&mut stream, result)
 }
 
 /// Las dos listas de `password_manager.rs`, que solo dan metadatos. Leer un campo queda fuera: no
@@ -391,20 +389,14 @@ fn allowed(request: &Request) -> bool {
             .all(|(name, _)| VARIABLES.contains(&name.as_str()))
 }
 
-fn finish(stream: &mut UnixStream, result: u8, complained: bool) -> io::Result<()> {
-    stream.write_all(&[0, 0, 0, 0, result, u8::from(complained)])
+fn finish(stream: &mut UnixStream, result: u8) -> io::Result<()> {
+    stream.write_all(&[0, 0, 0, 0, result, 0])
 }
 
 /// Pasa la salida al daemon hasta que el programa la cierra y termina. Error si el daemon se va.
-/// Devuelve si escribió algo por la salida de error, que se descarta.
-fn relay(
-    stream: &mut UnixStream,
-    mut output: UnixStream,
-    mut errors: UnixStream,
-    child: &mut Child,
-) -> io::Result<bool> {
+fn relay(stream: &mut UnixStream, mut output: UnixStream, child: &mut Child) -> io::Result<()> {
     let mut chunk = vec![0; 4 + CHUNK];
-    let (mut open, mut errors_open, mut complained) = (true, true, false);
+    let mut open = true;
     loop {
         // Antes de mirar: lo que escribiera al terminar ya está en los sockets.
         let finished = !open && exited(child)?;
@@ -417,12 +409,11 @@ fn relay(
         let mut watched = [
             watch(stream.as_raw_fd(), true),
             watch(output.as_raw_fd(), open),
-            watch(errors.as_raw_fd(), errors_open),
         ];
         // Cerrada la salida solo falta que termine el programa, que no avisa por aquí.
         let wait = if open { -1 } else { 20 };
-        // SAFETY: `watched` es una matriz viva de tres elementos.
-        if unsafe { libc::poll(watched.as_mut_ptr(), 3, wait) } < 0 {
+        // SAFETY: `watched` contiene los dos descriptores durante toda la llamada.
+        if unsafe { libc::poll(watched.as_mut_ptr(), watched.len() as _, wait) } < 0 {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::Interrupted {
                 continue;
@@ -433,10 +424,6 @@ fn relay(
         if watched[0].revents != 0 {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        if watched[2].revents != 0 {
-            errors_open = errors.read(&mut chunk[4..])? != 0;
-            complained |= errors_open;
-        }
         if watched[1].revents != 0 {
             let size = output.read(&mut chunk[4..])?;
             open = size != 0;
@@ -445,8 +432,8 @@ fn relay(
                 stream.write_all(&chunk[..4 + size])?;
             }
         }
-        if finished && watched[2].revents == 0 {
-            return Ok(complained);
+        if finished {
+            return Ok(());
         }
     }
 }
@@ -618,7 +605,7 @@ case "$1" in
   entorno) /usr/bin/env ;;
   justo) /usr/bin/head -c 4194304 /dev/zero ;;
   de-mas) /usr/bin/head -c 4194305 /dev/zero ;;
-  queja) echo privado >&2; echo bien ;;
+  queja) [ /proc/self/fd/2 -ef /dev/null ] || exit 1; echo privado >&2; echo bien ;;
   falla) echo '[]'; exit 7 ;;
   espera) /usr/bin/setsid /usr/bin/sleep 60 & echo "$! $$" > "$2"; /usr/bin/sleep 60 ;;
 esac
@@ -630,9 +617,7 @@ esac
             let program = program.clone();
             async move {
                 let env = vec![("HOME".to_owned(), OsString::from("/casa"))];
-                run(&program, args, env, LIMIT)
-                    .await
-                    .map(|out| (out.data, out.complained))
+                run(&program, args, env, LIMIT).await.map(|out| out.data)
             }
         };
 
@@ -641,18 +626,17 @@ esac
         // Lo que pasaba: colgando del daemon hereda la restricción.
         let direct = Command::new(&program).arg("estado").output().unwrap();
         assert_eq!(direct.stdout, b"NoNewPrivs:\t1\n");
-        assert_eq!(op(&["estado"]).await.unwrap().0, b"NoNewPrivs:\t0\n");
+        assert_eq!(op(&["estado"]).await.unwrap(), b"NoNewPrivs:\t0\n");
 
-        let env = String::from_utf8(op(&["entorno"]).await.unwrap().0).unwrap();
+        let env = String::from_utf8(op(&["entorno"]).await.unwrap()).unwrap();
         for line in env.lines() {
             let name = line.split('=').next().unwrap();
             assert!(["HOME", "PWD", "SHLVL", "_"].contains(&name), "{line}");
         }
         assert!(env.contains("HOME=/casa"));
-        assert_eq!(op(&["justo"]).await.unwrap().0.len(), LIMIT);
+        assert_eq!(op(&["justo"]).await.unwrap().len(), LIMIT);
         assert_eq!(op(&["de-mas"]).await, Err(Failure::Unavailable));
-        // Se sabe que se ha quejado, pero no qué ha dicho.
-        assert_eq!(op(&["queja"]).await, Ok((b"bien\n".to_vec(), true)));
+        assert_eq!(op(&["queja"]).await, Ok(b"bien\n".to_vec()));
         assert_eq!(op(&["falla"]).await, Err(Failure::Failed));
         let missing = run(&dir.join("no-esta"), &[], Vec::new(), LIMIT).await;
         assert_eq!(missing.err(), Some(Failure::NotInstalled));

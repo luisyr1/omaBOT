@@ -13,6 +13,7 @@
   import Onboarding from './Onboarding.svelte';
   import SettingsSummary from './SettingsSummary.svelte';
   import PluginsView from './PluginsView.svelte';
+  import AgentImport from './AgentImport.svelte';
   import SharingView from './SharingView.svelte';
   import SystemView from './SystemView.svelte';
   import TeamSetup, { teamAvailability } from './TeamSetup.svelte';
@@ -24,7 +25,7 @@
   import { guideProgress, resumeOnboardingBot, saveGuideProgress } from './onboarding';
   import { botLabel } from './templates.svelte';
   import {
-    agentSetting, channelSetting, groupSettings, matchesSetting, sectionAlerts, sectionForSetting,
+    agentSetting, channelSetting, groupSettings, matchesSetting, pageTarget, sectionAlerts, sectionForSetting,
     settingsNotices, SETTINGS_PAGES, type SettingsSection,
   } from './settings';
   import { highlight, hiddenMatches } from './settingsSearch';
@@ -80,7 +81,7 @@
   const sections = $derived.by(() => {
     const pages: Entry[] = SETTINGS_PAGES.map((page) => ({
       ...page,
-      target: { kind: page.kind },
+      target: pageTarget(page.kind),
       notice: notices[page.kind],
       current: currentValue(page.kind),
     }));
@@ -165,9 +166,11 @@
   };
   const rowIcons: Record<string, string> = {
     appearance: 'M12 3a9 9 0 1 0 0 18h2a2 2 0 0 0 0-4h-1a2 2 0 0 1 0-4h4a4 4 0 0 0 4-4c0-3-4-6-9-6zM7 10h.01M10 7h.01M15 7h.01',
+    notices: 'M6 16V11a6 6 0 0 1 12 0v5l2 2H4zM10 21h4',
     user: 'M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0zM4 20a8 6 0 0 1 16 0',
     usage: 'M4 20h16M7 16v-4m5 4V8m5 8V4',
     system: 'M4 5h16v14H4zM4 14h16m-12 3h.01',
+    import: 'M10 4H5v16h5M20 12H10m4-4-4 4 4 4',
     sharing: 'M12 3v12m-4-4 4 4 4-4M5 15v5h14v-5',
     team: 'M9 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM3 20a6 5 0 0 1 12 0M17 8v6m-3-3h6',
     plugins: 'M8 4h8v4h4v8h-4v4H8v-4H4V8h4z',
@@ -409,6 +412,8 @@
         onForge={() => { store.view = { kind: 'plugins' }; }} />
     {:else if store.view.kind === 'sharing'}
       <SharingView />
+    {:else if store.view.kind === 'import'}
+      <AgentImport />
     {:else if store.view.kind === 'aux-models'}
       <AuxModelsView />
     {:else if store.view.kind === 'models'}

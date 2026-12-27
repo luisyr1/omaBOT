@@ -76,17 +76,44 @@ si está disponible `desktop-file-validate`.
 
 ## Validación pendiente en Arch limpio
 
-En un entorno desechable con base-devel, las dependencias de la receta y
-namcap ya disponibles, copia solo el PKGBUILD a un directorio vacío.
-Como usuario sin privilegios, con HOME temporal y acceso a la forja, a
-rustup, a crates.io y a npm, ejecuta
+La prueba local `test-package.py` valida una receta y un contenido simulado;
+no demuestra que una compilación real funcione. Para la validación real,
+prepara un entorno Arch desechable y limpio con base-devel, las dependencias
+de la receta y namcap instalados de antemano. No instales paquetes durante
+esta comprobación. Como usuario sin privilegios, con HOME temporal y acceso
+a la forja, a rustup, a crates.io y a npm, indica la ruta absoluta de la copia
+del repositorio cuya receta quieres evaluar y ejecuta en una sesión Bash:
 
-```sh
-makepkg --nosign
-namcap PKGBUILD omabot-git-*.pkg.tar.zst
-bsdtar -tvf omabot-git-r*.pkg.tar.zst
+```bash
+set -eu
+revision=/ruta/absoluta/a/la/copia
+mkdir comprobacion-arch
+cd comprobacion-arch
+cp "$revision/packaging/arch/PKGBUILD" "$revision/packaging/arch/verify-namcap.py" .
+export PKGDEST="$PWD/paquetes" BUILDDIR="$PWD/build" SRCDEST="$PWD/fuentes" LC_ALL=C
+mkdir "$PKGDEST" "$BUILDDIR" "$SRCDEST"
+makepkg --cleanbuild --noconfirm --nosign
+git -C "$BUILDDIR/omabot-git/src/omabot" rev-parse HEAD
+python3 -B verify-namcap.py PKGBUILD --from-makepkg
 ```
 
-La prueba ficticia omite la descarga, `pkgver()` y `build()`. No verifica
-la compilación con el Rust de `rust-toolchain.toml`, las bibliotecas enlazadas,
-la instalación ni el arranque. No publica en AUR.
+Conserva el SHA impreso: la receta descarga `main`, que puede haber avanzado
+respecto a la copia de la receta. Los directorios nuevos evitan reutilizar
+un paquete previo y `set -e` detiene la secuencia si falla la compilación.
+El script consulta `makepkg --packagelist`, excluye el paquete de depuración
+y exige una sola ruta del paquete principal. También admite esa ruta como
+segundo argumento explícito.
+
+`verify-namcap.py` exige que exista
+`namcap`, valida tanto PKGBUILD como ese paquete y falla si namcap devuelve
+error o emite cualquier diagnóstico. Después compara la lista de archivos
+del mismo paquete, sus tipos y permisos con los 13 archivos esperados y sus
+tres metadatos. Así no se confunde una salida de error con una validación limpia
+ni se selecciona un paquete antiguo mediante un glob. `test_namcap.py`
+simula éxito, diagnósticos, errores de proceso e inventario incompleto; no
+reemplaza la ejecución de namcap en Arch.
+
+La validación real descrita aquí sigue pendiente. La prueba ficticia omite la
+descarga, `pkgver()` y `build()`; no verifica la compilación con el Rust de
+`rust-toolchain.toml`, las bibliotecas enlazadas, la instalación ni el
+arranque. Tampoco publica en AUR.

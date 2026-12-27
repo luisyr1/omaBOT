@@ -74,9 +74,18 @@ revisión al canal abierto; no hay selector de destino ni envío a servicios ext
 
 El editor consume y devuelve los datos tabulares CSV/TSV del bloque de la página, en línea con el
 flujo de libros CSV/XLSX de #924. Descarga una copia nueva: nunca sobrescribe el origen. Como el
-formato CSV/TSV no distingue una fórmula de texto que empieza por `=`, el XLSX guarda esos valores
-como texto por defecto. Marca **Guardar fórmulas** para emitirlos como fórmulas; revisa el recuento
-visible antes de descargar. Esta opción solo afecta a la copia descargada, no al envío al chat.
+formato CSV/TSV no distingue una fórmula de texto que empieza por `=`, **Guardar fórmulas** viene marcada
+solo si todas las fórmulas de la hoja son cálculos normales: operaciones, referencias a celdas de esa
+misma hoja y SUM, AVERAGE, MIN, MAX, COUNT, COUNTA, ROUND, ABS, IF, IFERROR, AND, OR, NOT, SUMIF,
+COUNTIF o PRODUCT. Si alguna no lo es (por ejemplo HYPERLINK, WEBSERVICE, referencias a otra hoja o a
+otro fichero, `|`, una función fuera de esa lista o una fórmula mal escrita, con paréntesis u operadores
+sin cerrar o sin operando), viene desmarcada y el recuento visible indica
+cuál y por qué. Los argumentos de las funciones se separan con comas dentro del archivo, no con punto
+y coma. Un `=` solo es texto. Si cambias la casilla, manda tu elección. Con la casilla desmarcada, el XLSX guarda
+esos valores como texto; marcada, los emite como fórmulas. Tras descargar, el aviso indica el nombre
+del fichero, que suele quedar en la carpeta de descargas, y cuántas fórmulas se han guardado o escrito
+como texto. El navegador no comunica la ruta de destino. Esta opción solo afecta a la
+copia descargada, no al envío al chat.
 
 Para crear un gráfico local, marca **Incluir gráfico local** e indica un rectángulo con encabezados,
 categorías en la primera columna y al menos una serie adicional, por ejemplo `A1:B4`. El gráfico
@@ -544,7 +553,8 @@ si el agente acaba de generar algo. La ventana indica si el catálogo alcanzó s
   reinicia; los motores que esperan al reinicio de su límite de uso (#39), con la hora. Debajo,
   tablas por bot y por día (turnos, entrada, salida, caché, coste, tiempo) y los límites: poner
   y quitar (`set_usage_budgets`). El coste es el que informa el motor; sin él, «—». Se pone al
-  día con `usage_recorded`. El parte diario enseña la línea «Uso de ayer», que abre esta vista.
+  día con `usage_recorded`. Bajo «Turnos», cuántos pidió la persona y cuántos salieron solos
+  (`origins`); «Quién pidió los turnos» lo dice por bot, con el motivo (#1649). El parte diario enseña la línea «Uso de ayer», que abre esta vista.
 - **Sistema** (#388, #389): el disco del directorio de datos y de los worktrees, con una barra
   por sistema de archivos, lo que ocupa omaBOT (worktrees, `target/`, parches archivados, logs,
   resto), cuándo se hizo la última [copia diaria](nucleo.md#copia-diaria-de-la-base) y el umbral
@@ -653,7 +663,8 @@ dice y no deja seguir con la versión antigua. Si no puede volver a leer las rut
   se guarda con el resto). Las actividades `engine_fallback`, `engine_quiet` («Sin novedades
   del modelo en 20 s») y `engine_stalled` (#359) se muestran con su texto bajo el mensaje; el
   aviso de turno atascado sale en «Te necesita» como «· sin respuesta», con «Seguir esperando»
-  y «Cancelar el turno». La mascota en ronda está «de ronda» (`patrolling`).
+  y «Cancelar el turno»; si nadie contesta a dos avisos, el turno se corta y sale «Tarea parada»
+  con «Retomar» (#1649). La mascota en ronda está «de ronda» (`patrolling`).
 - **Escáner de inyección** (#71): en el editor del agente (pestaña General), «Bloquear
   inyecciones claras» (`get_injection_mode`/`set_injection_mode`, se guarda con el resto). Las
   entradas `injection_scan` de la línea de tiempo salen en rojo. En las tarjetas de aprobación,
@@ -916,6 +927,7 @@ seguridad y Avanzado. La búsqueda filtra las entradas por nombre, sección y pa
 
 | Acceso anterior | Destino en Ajustes |
 | --- | --- |
+| Nuevo · [Traer un agente](traer-agentes.md) | Bots y permisos → Traer un agente |
 | Menú · Plantillas compartidas | Bots y permisos → Plantillas compartidas |
 | Menú · Sobre ti | General → Sobre ti |
 | Menú · Modelos | Motores → Modelos |
@@ -1050,6 +1062,34 @@ indicación, muestra el error y conserva el borrador sin encolar nada.
 - **Retirar el lanzador**: ejecuta `bash packaging/desktop/install-links.sh --uninstall`.
   Solo retira los archivos que instaló y que no han cambiado. No cambia las preferencias
   del escritorio. Si elegiste manualmente una aplicación predeterminada, revísala aparte.
+
+#### Tapar y descartar una imagen en el chat rápido
+
+1. Abre «omaBOT rápido» con tu atajo habitual para `omabot rapido` (Super+B si
+   usas el ejemplo de abajo). El atajo solo abre el chat. La captura directa
+   de una ventana o región sigue pendiente.
+2. Escribe tu pregunta y pulsa «Añadir captura». En «Elegir imagen de una región
+   o ventana», selecciona un archivo que ya tengas. Desde que abres el panel,
+   «Enviar» queda desactivado e Intro en el campo de texto tampoco envía.
+3. Arrastra sobre la vista previa y suelta para cubrir la zona con un rectángulo
+   negro opaco. Puedes tapar más zonas. Para empezar de nuevo, vuelve a elegir
+   el archivo, porque los trazos no se pueden deshacer.
+4. Pulsa «Descartar captura». La vista previa desaparece y puedes enviar solo
+   el texto. Si ocultas el chat con Esc mientras la imagen sigue pendiente,
+   también se descarta. Al volver a abrirlo con el atajo, se conserva el borrador
+   de texto sin la imagen.
+
+El chat rápido procesa la imagen en memoria. No modifica el archivo original,
+no guarda una copia ni permite enviar la imagen, incluso después de taparla.
+
+**Comprobación sin capturar la pantalla.** Usa un PNG sintético con dos figuras
+de colores y escribe «Borrador». Tapa una figura y comprueba que la otra sigue
+visible y que Intro en el campo de texto no envía nada. Descarta la imagen y
+comprueba que sigue «Borrador». Pulsa de nuevo «Añadir captura», elige el mismo
+PNG y comprueba que aparecen ambas figuras. Pulsa **Esc una sola vez** y espera
+a que se oculte la ventana. Si el bot está ocupado, tarda 1,5 segundos en ocultarse.
+Pulsar Esc otra vez durante ese intervalo solicita parar al bot y sus encargos.
+Reabre el chat con el atajo. Debe quedar «Borrador» sin vista previa.
 
 #### Atajo de Hyprland
 

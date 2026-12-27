@@ -45,6 +45,9 @@ fn client_process() {
     say(json!("ready"));
     std::io::stdin().read_line(&mut String::new()).unwrap();
     let stream = UnixStream::connect(socket).unwrap();
+    if mode == "google" {
+        return talk_google(stream);
+    }
     if mode == "exec" {
         let fd = stream.as_raw_fd();
         // SAFETY: descriptor propio y abierto; solo se le quita el cierre al ejecutar.
@@ -99,6 +102,59 @@ fn talk(stream: UnixStream) {
     say(
         json!({"hello": hello, "hello_us": hello_us, "update": update, "dismiss": dismiss,
         "onboarding": onboarding, "links": links, "clients": clients}),
+    );
+}
+
+/// La aplicación empieza a conectar Google y el navegador vuelve. Google no interviene: basta con la
+/// respuesta de quien cancela, que no necesita canje.
+fn talk_google(stream: UnixStream) {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut ask = |request: Value| -> Value {
+        writeln!(writer, "{}", json!({"id": 1, "req": request})).unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()["reply"].take()
+    };
+    let hello = ask(
+        json!({"type": "hello", "protocol_version": omabot_proto::PROTOCOL_VERSION, "client": "omabot-desktop"}),
+    );
+    let started = ask(json!({"type": "google_connect", "key":
+        {"client_id": "1-inventado.apps.googleusercontent.com", "client_secret": "GOCSPX-inventado"}}));
+    let url = started["auth_url"].as_str().unwrap().to_owned();
+    let part = |name: &str| {
+        let from = url.find(&format!("{name}=")).unwrap() + name.len() + 1;
+        url[from..].split('&').next().unwrap().to_owned()
+    };
+    // http%3A%2F%2F127.0.0.1%3APUERTO%2F
+    let port = part("redirect_uri")
+        .trim_end_matches("%2F")
+        .rsplit("%3A")
+        .next()
+        .unwrap()
+        .to_owned();
+    let host = format!("127.0.0.1:{port}");
+    let visit = |state: &str| {
+        let mut page = String::new();
+        let mut browser = std::net::TcpStream::connect(&host).unwrap();
+        write!(
+            browser,
+            "GET /?error=access_denied&state={state} HTTP/1.1\r\nHost: {host}\r\n\r\n"
+        )
+        .unwrap();
+        std::io::Read::read_to_string(&mut browser, &mut page).unwrap();
+        page.lines().next().unwrap().to_owned()
+    };
+    let stranger = visit("otro");
+    let back = visit(&part("state"));
+    let after = ask(json!({"type": "google_wait"}));
+    let closed = std::net::TcpStream::connect(&host).is_err();
+    say(
+        json!({"hello": hello, "url": url, "stranger": stranger, "back": back, "after": after,
+        "closed": closed}),
     );
 }
 
@@ -179,7 +235,7 @@ fn systemctl(args: &[&str]) -> Option<String> {
 
 impl Service {
     /// `None` si aquí no hay un gestor de usuario con el que probar.
-    fn start() -> Option<Self> {
+    fn start(daemon: &Path) -> Option<Self> {
         let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
         systemctl(&["show", "--property=Version"])?;
         // `PrivateTmp` escondería el socket si estuviera en `/tmp`.
@@ -235,7 +291,7 @@ impl Service {
         ] {
             command.arg(format!("--setenv={name}={value}"));
         }
-        assert!(command.arg("--").arg(DAEMON).status().unwrap().success());
+        assert!(command.arg("--").arg(daemon).status().unwrap().success());
         let deadline = Instant::now() + Duration::from_secs(20);
         while UnixStream::connect(&service.socket).is_err() {
             assert!(Instant::now() < deadline, "el servicio no ha arrancado");
@@ -328,19 +384,60 @@ fn assert_denied(what: &str, answers: &Value, reason: &str) {
     assert_eq!(answers["links"]["code"], "forbidden", "{what}: {answers}");
 }
 
-#[test]
-fn the_service_identifies_its_clients() {
-    let Some(service) = Service::start().filter(Service::isolated) else {
+/// `None`, y lo dice, si aquí no se puede probar.
+fn isolated_service(daemon: &Path) -> Option<Service> {
+    let service = Service::start(daemon).filter(Service::isolated);
+    if service.is_none() {
         assert!(
             std::env::var_os("OMABOT_REQUIRE_SERVICE_TEST").is_none(),
             "falta el gestor de usuario o no aísla el servicio"
         );
         let mut stderr = std::io::stderr().lock();
-        return writeln!(
+        writeln!(
             stderr,
             "OMITIDA: sin gestor de usuario que aísle el servicio"
         )
         .unwrap();
+    }
+    service
+}
+
+/// Conectar Google con omaBOT instalado como servicio (#1654): la puerta de vuelta se abre dentro
+/// del aislamiento y el navegador, que está fuera, llega a ella.
+#[test]
+fn the_browser_comes_back_to_the_service() {
+    let copies = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let daemon = copies.path().join("omabotd");
+    std::fs::copy(DAEMON, &daemon).unwrap();
+    // La aplicación instalada es la que está junto al daemon.
+    let app = copies.path().join("omabot-desktop");
+    std::fs::copy(std::env::current_exe().unwrap(), &app).unwrap();
+    let Some(service) = isolated_service(&daemon) else {
+        return;
+    };
+    let answers = Client::start(&service, &app, "google", 0, &[]).go();
+    assert!(
+        has_capability(&answers, omabot_proto::google::GOOGLE_CAPABILITY),
+        "{answers}"
+    );
+    let url = answers["url"].as_str().unwrap();
+    assert!(
+        url.starts_with("https://accounts.google.com/o/oauth2/v2/auth?"),
+        "{url}"
+    );
+    assert_eq!(answers["stranger"], "HTTP/1.1 400 Bad Request", "{answers}");
+    assert_eq!(answers["back"], "HTTP/1.1 200 OK", "{answers}");
+    assert_eq!(
+        answers["after"],
+        json!({"state": "failed", "problem": "cancelled"})
+    );
+    assert_eq!(answers["closed"], true, "{answers}");
+}
+
+#[test]
+fn the_service_identifies_its_clients() {
+    let Some(service) = isolated_service(Path::new(DAEMON)) else {
+        return;
     };
     let me = std::env::current_exe().unwrap();
     let copies = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();

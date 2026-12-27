@@ -94,9 +94,9 @@ async function ask(req: any): Promise<Reply> {
     return old;
   }
   if (script === 'hold') return answered(await new Promise<Reply>((resolve, reject) => { held = { finish, resolve, reject }; }));
-  if (script && 'fail' in script) throw (script as { fail: string }).fail;
   // El de verdad repite el listado antes de escribir: nunca es en el mismo instante.
   if (req.type === 'manager_link') await new Promise((resolve) => setTimeout(resolve, 5));
+  if (script && 'fail' in script) throw (script as { fail: string }).fail;
   return answered(script ?? finish());
 }
 

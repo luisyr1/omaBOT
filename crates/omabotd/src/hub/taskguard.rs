@@ -44,6 +44,116 @@ fn pr_open(task: &Task) -> bool {
 }
 
 impl Hub {
+    fn can_cancel_unassigned(task: &Task) -> bool {
+        task.assigned_bot_id.is_none()
+            && matches!(
+                task.state,
+                TaskState::Pending | TaskState::Failed | TaskState::Stopped
+            )
+    }
+
+    /// Cancelación humana acotada a tareas sin bot; conserva la fila y el historial.
+    pub(crate) fn cancel_unassigned_task(&self, id: TaskId) -> Result<Task, Failure> {
+        self.cancel_unassigned_task_with_store_hook(id, || {})
+    }
+
+    fn cancel_unassigned_task_with_store_hook(
+        &self,
+        id: TaskId,
+        before_store: impl FnOnce(),
+    ) -> Result<Task, Failure> {
+        let current = self.get_task_for_tool(id)?;
+        if !Self::can_cancel_unassigned(&current) {
+            return Err((
+                ErrorCode::Conflict,
+                "solo se pueden cancelar tareas sin bot en estado pendiente, fallido o parado"
+                    .into(),
+            ));
+        }
+        current
+            .state
+            .check_transition(TaskState::Cancelled)
+            .map_err(bad)?;
+        let blockers = self.close_blockers(&current, TaskState::Cancelled, BotId::nil());
+        if !blockers.is_empty() {
+            return Err((
+                ErrorCode::Conflict,
+                format!("no se puede cancelar: {}", blockers.join("; ")),
+            ));
+        }
+        // Revalida estado, asignación e intentos con el mismo cerrojo de SQLite que escribe la
+        // cancelación. Una asignación o un intento concurrente no puede colarse entre ambos.
+        // El alta de objetivos toma este mismo cerrojo antes de persistir. Las entradas de turno
+        // se adquieren después del almacén: use_task_grant usa ese mismo orden.
+        let linked_questions = self.questions_of_task(id);
+        let task = self.while_no_task_goal(id, || {
+            before_store();
+            self.dbx(|s| {
+                let latest = s.get_task(id)?.ok_or_else(|| {
+                    omabot_store::StoreError::Rejected("la tarea ya no existe".into())
+                })?;
+                if latest.state != current.state {
+                    return Err(omabot_store::StoreError::Rejected(
+                        "el estado de la tarea cambió mientras se cancelaba".into(),
+                    ));
+                }
+                if !Self::can_cancel_unassigned(&latest) {
+                    return Err(omabot_store::StoreError::Rejected(
+                        "solo se pueden cancelar tareas sin bot en estado pendiente, fallido o parado"
+                            .into(),
+                    ));
+                }
+                latest
+                    .state
+                    .check_transition(TaskState::Cancelled)
+                    .map_err(omabot_store::StoreError::Rejected)?;
+                if latest.pr_number.is_some() {
+                    let message = if latest.state == TaskState::Failed {
+                        "la tarea fallida conserva un PR; revisa el PR y recupera la tarea antes de volver a sincronizarla"
+                    } else {
+                        "la tarea conserva un PR; ciérralo y espera a que se sincronice antes de cancelar"
+                    };
+                    return Err(omabot_store::StoreError::Rejected(
+                        message.into(),
+                    ));
+                }
+                if !s.open_dispatches_of_task(id)?.is_empty() {
+                    return Err(omabot_store::StoreError::Rejected(
+                        "la tarea tiene un intento abierto".into(),
+                    ));
+                }
+                for question in &linked_questions {
+                    if s.get_question(*question)?
+                        .is_some_and(|question| question.state == QuestionState::Pending)
+                    {
+                        return Err(omabot_store::StoreError::Rejected(
+                            "la tarea tiene una pregunta pendiente de su trabajo".into(),
+                        ));
+                    }
+                }
+                let turns = super::lock(&self.turns);
+                if turns.values().any(|turn| {
+                    turn.task_scope == Some(Some(id)) && !turn.status.borrow().is_finished()
+                }) {
+                    return Err(omabot_store::StoreError::Rejected(
+                        "la tarea tiene un turno en marcha o en cola".into(),
+                    ));
+                }
+                let mut cancelled = latest;
+                cancelled.state = TaskState::Cancelled;
+                cancelled.updated_at_ms = now_ms();
+                s.update_task(&cancelled)?;
+                drop(turns);
+                Ok(cancelled)
+            })
+        })?;
+        self.publish_task_update(&task, current.state, None);
+        let hub = self.arc()?;
+        let _cleanup = hub.cleanup_task_worktree(&task);
+        hub.release_issue_label(&task);
+        Ok(task)
+    }
+
     /// Una tarea, o `not_found`.
     pub(crate) fn get_task_for_tool(&self, id: TaskId) -> Result<Task, Failure> {
         self.dbx(|s| s.get_task(id))?
@@ -403,7 +513,10 @@ mod tests {
 
     use super::*;
     use crate::tools::{err_result, ok_result};
-    use omabot_proto::{Author, CAP_COORDINATION, CAP_WORKER, Event, Reply};
+    use omabot_proto::{
+        Approval, Author, CAP_COORDINATION, CAP_WORKER, Event, Question, QuestionAudience,
+        QuestionState, Reply, Urgency,
+    };
     use serde_json::{Value, json};
 
     fn setup() -> (Arc<Hub>, Bot, Bot, Task) {
@@ -460,6 +573,317 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn cancel_unassigned_task_preserves_history_and_rejects_assigned_or_blocked_tasks() {
+        let (hub, _coordi, worker, assigned) = setup();
+        assert!(hub.cancel_unassigned_task(assigned.id).is_err());
+
+        let unassigned = hub
+            .create_task(Task {
+                id: TaskId::nil(),
+                title: "Tarea personal".into(),
+                description: None,
+                state: TaskState::Pending,
+                repo: None,
+                issue_number: None,
+                assigned_bot_id: None,
+                worktree_path: None,
+                branch: None,
+                pr_number: None,
+                head_sha: None,
+                created_by_bot_id: None,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                waiting_for_check: None,
+                note: None,
+            })
+            .unwrap();
+        let cancelled = hub.cancel_unassigned_task(unassigned.id).unwrap();
+        assert_eq!(cancelled.state, TaskState::Cancelled);
+        assert_eq!(
+            hub.get_task_for_tool(unassigned.id).unwrap().title,
+            "Tarea personal"
+        );
+        let Reply::Timeline { entries, .. } = hub
+            .timeline_page(None, Some(unassigned.id), Some(200), None)
+            .unwrap()
+        else {
+            panic!()
+        };
+        let task_events: Vec<_> = entries
+            .iter()
+            .filter_map(|entry| match &entry.item {
+                TimelineItem::Task { state, from, .. } => Some((*state, *from)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            task_events.len(),
+            2,
+            "se conserva el evento previo y se añade uno"
+        );
+        assert_eq!(task_events[0].0, TaskState::Pending);
+        assert_eq!(
+            task_events[1],
+            (TaskState::Cancelled, Some(TaskState::Pending))
+        );
+
+        // Los estados terminales no permiten una segunda transición de cierre.
+        assert!(
+            hub.update_task(unassigned.id, |task| task.state = TaskState::Merged)
+                .is_err()
+        );
+
+        let protected_pr = hub
+            .create_task(Task {
+                id: TaskId::nil(),
+                title: "Fallida con PR".into(),
+                description: None,
+                state: TaskState::Pending,
+                repo: Some("equipo/proyecto".into()),
+                issue_number: None,
+                assigned_bot_id: None,
+                worktree_path: None,
+                branch: None,
+                pr_number: None,
+                head_sha: None,
+                created_by_bot_id: None,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                waiting_for_check: None,
+                note: None,
+            })
+            .unwrap();
+        hub.update_task(protected_pr.id, |task| {
+            task.state = TaskState::Failed;
+            task.pr_number = Some(42);
+        })
+        .unwrap();
+        let (_, message) = hub.cancel_unassigned_task(protected_pr.id).unwrap_err();
+        assert!(message.contains("revisa el PR") && message.contains("recupera la tarea"));
+        hub.update_task(protected_pr.id, |task| {
+            task.state = TaskState::Pending;
+            task.pr_number = None;
+        })
+        .unwrap();
+        hub.update_task(protected_pr.id, |task| task.state = TaskState::InProgress)
+            .unwrap();
+        assert!(hub.cancel_unassigned_task(protected_pr.id).is_err());
+
+        // Si el propio bot devuelve la tarea, la reasignación deja vivo su turno actual.
+        let turn = hub.new_turn_with_id(worker.id, uuid::Uuid::now_v7(), None);
+        hub.bind_turn_task(turn, Some(assigned.id));
+        hub.set_turn(turn, super::super::TurnStatus::Running);
+        hub.reassign_task_within(assigned.id, None, &worker, None, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(hub.cancel_unassigned_task(assigned.id).is_err());
+        hub.set_turn(
+            turn,
+            super::super::TurnStatus::Done {
+                text: "terminado".into(),
+            },
+        );
+        assert_eq!(
+            hub.cancel_unassigned_task(assigned.id).unwrap().state,
+            TaskState::Cancelled
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_and_other_task_grant_lookup_use_a_deadlock_free_lock_order() {
+        let (hub, _coordi, bot_a, _assigned) = setup();
+        let bot_b = hub.test_bot("Otro bot", &[CAP_WORKER]);
+        let task_a = hub
+            .create_task(Task {
+                id: TaskId::nil(),
+                title: "Tarea cancelable".into(),
+                description: None,
+                state: TaskState::Pending,
+                repo: Some("equipo/proyecto".into()),
+                issue_number: None,
+                assigned_bot_id: None,
+                worktree_path: None,
+                branch: None,
+                pr_number: None,
+                head_sha: None,
+                created_by_bot_id: None,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                waiting_for_check: None,
+                note: None,
+            })
+            .unwrap();
+        let task_b = hub
+            .create_task(Task {
+                id: TaskId::nil(),
+                title: "Tarea del otro bot".into(),
+                description: None,
+                state: TaskState::Pending,
+                repo: Some("equipo/proyecto".into()),
+                issue_number: None,
+                assigned_bot_id: Some(bot_b.id),
+                worktree_path: None,
+                branch: None,
+                pr_number: None,
+                head_sha: None,
+                created_by_bot_id: None,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                waiting_for_check: None,
+                note: None,
+            })
+            .unwrap();
+        hub.update_task(task_b.id, |task| task.state = TaskState::InProgress)
+            .unwrap();
+        let turn_b = hub.new_turn_with_id(bot_b.id, uuid::Uuid::now_v7(), None);
+        hub.bind_turn_task(turn_b, Some(task_b.id));
+        hub.set_turn(turn_b, super::super::TurnStatus::Running);
+        hub.set_current_turn_for_tests(bot_b.id, turn_b);
+        hub.set_current_task_for_tests(bot_b.id, Some(task_b.id));
+        assert_eq!(hub.turn_of(bot_b.id), (Some(turn_b), Some(task_b.id)));
+        assert_eq!(hub.bound_turn_task(turn_b), Some(Some(task_b.id)));
+        assert!(
+            hub.close_blockers(&task_a, TaskState::Cancelled, BotId::nil())
+                .is_empty()
+        );
+
+        let approval = Approval {
+            action: "preview".into(),
+            scope: "equipo/proyecto".into(),
+        };
+        let mut question = Question {
+            id: uuid::Uuid::now_v7(),
+            bot_id: bot_b.id,
+            channel_id: None,
+            question: "¿Puedo consultar la vista previa?".into(),
+            options: vec!["Sí".into(), "No".into()],
+            urgency: Urgency::Normal,
+            state: QuestionState::Pending,
+            answer: None,
+            created_at_ms: now_ms(),
+            answered_at_ms: None,
+            expires_at_ms: None,
+            on_expiry: None,
+            approval: Some(approval.clone()),
+            grantable: true,
+            granted_by: None,
+            audience: QuestionAudience::Human,
+            secret: None,
+            origin: None,
+            explain: None,
+            form: None,
+        };
+        let (cancel_before_store, cancel_before_store_rx) = std::sync::mpsc::sync_channel(0);
+        let (release_cancel, release_cancel_rx) = std::sync::mpsc::sync_channel(0);
+        let (cancel_observed, cancel_observed_rx) = std::sync::mpsc::sync_channel(0);
+        let (grant_entered, grant_entered_rx) = std::sync::mpsc::sync_channel(0);
+        let (release_grant, release_grant_rx) = std::sync::mpsc::sync_channel(0);
+        let (finished, results) = std::sync::mpsc::channel();
+        let cancel_finished = finished.clone();
+        let cancel_hub = Arc::clone(&hub);
+        std::thread::spawn(move || {
+            let result = cancel_hub.cancel_unassigned_task_with_store_hook(task_a.id, || {
+                cancel_before_store.send(()).unwrap();
+                release_cancel_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                let store_busy = cancel_hub.store.try_lock().is_err();
+                let turns_free = cancel_hub.turns.try_lock().is_ok();
+                cancel_observed.send((store_busy, turns_free)).unwrap();
+            });
+            let _ = cancel_finished.send(("cancel", result.is_ok()));
+        });
+        cancel_before_store_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("A debe terminar las lecturas previas antes de entrar al almacén");
+
+        let grant_finished = finished.clone();
+        let grant_hub = Arc::clone(&hub);
+        std::thread::spawn(move || {
+            let result = grant_hub.use_task_grant_with_test_store_hook(
+                &mut question,
+                Some(turn_b),
+                Some(&approval),
+                None,
+                || {
+                    grant_entered.send(()).unwrap();
+                    release_grant_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                },
+            );
+            let _ = grant_finished.send(("grant", result.is_ok_and(|grant| grant.is_none())));
+        });
+        grant_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("B debe entrar en la consulta de turno con el almacén tomado");
+        release_cancel.send(()).unwrap();
+        assert_eq!(
+            cancel_observed_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("A debe observar ambos cerrojos antes de continuar"),
+            (true, true),
+            "A espera el almacén sin retener turnos"
+        );
+        release_grant.send(()).unwrap();
+        let first = results.recv_timeout(Duration::from_secs(5)).unwrap();
+        let second = results.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            [first, second].contains(&("cancel", true)),
+            "la cancelación elegible debe completar"
+        );
+        assert!(
+            [first, second].contains(&("grant", true)),
+            "la consulta de permiso del otro turno debe completar"
+        );
+        assert_eq!(
+            hub.get_task_for_tool(task_a.id).unwrap().state,
+            TaskState::Cancelled
+        );
+        assert_eq!(
+            hub.get_task_for_tool(task_b.id).unwrap().state,
+            TaskState::InProgress
+        );
+
+        let task_with_live_turn = hub
+            .create_task(Task {
+                id: TaskId::nil(),
+                title: "Tarea con turno vivo".into(),
+                description: None,
+                state: TaskState::Pending,
+                repo: Some("equipo/proyecto".into()),
+                issue_number: None,
+                assigned_bot_id: None,
+                worktree_path: None,
+                branch: None,
+                pr_number: None,
+                head_sha: None,
+                created_by_bot_id: None,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                waiting_for_check: None,
+                note: None,
+            })
+            .unwrap();
+        let turn_a = hub.new_turn_with_id(bot_a.id, uuid::Uuid::now_v7(), None);
+        hub.bind_turn_task(turn_a, Some(task_with_live_turn.id));
+        hub.set_turn(turn_a, super::super::TurnStatus::Running);
+        assert!(hub.cancel_unassigned_task(task_with_live_turn.id).is_err());
+        hub.set_turn(
+            turn_a,
+            super::super::TurnStatus::Done {
+                text: "terminado".into(),
+            },
+        );
+        assert_eq!(
+            hub.cancel_unassigned_task(task_with_live_turn.id)
+                .unwrap()
+                .state,
+            TaskState::Cancelled
+        );
     }
 
     #[tokio::test]

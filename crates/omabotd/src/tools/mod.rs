@@ -31,6 +31,7 @@ pub(crate) mod permissions;
 mod ping;
 mod plan;
 mod profile;
+mod quick_permission;
 mod registry;
 mod review;
 mod routines;
@@ -474,7 +475,11 @@ impl ToolHost {
                 let ruled = if name == APPROVAL_PROMPT_TOOL {
                     Ok(())
                 } else {
-                    hub.check_omabot_tool_rules(&bot, &name, &args, round).await
+                    // Y, si el turno ha leído algo de fuera, la tabla de salidas (#1653).
+                    match hub.check_omabot_tool_rules(&bot, &name, &args, round).await {
+                        Ok(()) => hub.check_outflow(&bot, &name, &args, round).await,
+                        denied => denied,
+                    }
                 };
                 let ctx = ToolCtx {
                     bot: bot.clone(),
@@ -492,7 +497,7 @@ impl ToolHost {
                     Ok(()) => {
                         // Las lecturas que contaminan siempre lo hacen desde que se inician.
                         hub.note_tool_for_taint(bot_id, &name);
-                        let call = (tool.handler)(ctx, args);
+                        let call = crate::hub::outflow::acting(turn, (tool.handler)(ctx, args));
                         // Estas dos herramientas dejan recibos específicos.
                         let executed = if name == APPROVAL_PROMPT_TOOL {
                             engine_approval::run_prompt(
@@ -530,7 +535,12 @@ impl ToolHost {
                 };
                 let known = crate::redact::KnownSecrets::known_secrets(hub.as_ref());
                 let redact = |s: &str| crate::redact::redact(s, &known).into_owned();
+                if let Ok(out) = &result {
+                    // Lo escrito en una tarea lleva lo leído por quien lo escribe (#1665).
+                    hub.seed_reading(&bot, &name, &call_args, out.data.as_ref());
+                }
                 let reply = match result {
+                    Ok(out) if name == "notes_read" => local_notes::safe_reply(out, &known),
                     Ok(out) => Reply::ToolResult {
                         text: redact(&out.text),
                         data: out.data.map(|v| crate::redact::model_json(v, &known)),

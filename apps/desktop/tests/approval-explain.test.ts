@@ -19,11 +19,16 @@ test('la tarjeta muestra primero el efecto y mantiene los avisos fuera del despl
       risk: 'low', effect: 'read', warnings: ['Aviso de prueba'],
     };
     const html = (explain: ApprovalExplain) => render(Card, { props: { explain } }).body;
-    const closed = html(low);
-    assert.match(closed, /<details>/);
-    assert.ok(closed.indexOf('Muestra el contenido') < closed.indexOf('Solo lee'));
-    assert.ok(closed.indexOf('Aviso de prueba') < closed.indexOf('<details'));
-    assert.ok(closed.indexOf('Ver la orden exacta') < closed.indexOf('cat notas.txt'));
+    const opened = html(low);
+    assert.match(opened, /<details open="">/);
+    for (const text of ['Muestra el contenido', 'Solo lee', 'Aviso de prueba', '<details', 'Ver la petición y sus parámetros', 'cat notas.txt']) {
+      assert.ok(opened.includes(text), text);
+    }
+    assert.ok(opened.indexOf('Muestra el contenido') < opened.indexOf('Solo lee'));
+    assert.ok(opened.indexOf('Aviso de prueba') < opened.indexOf('<details'));
+    assert.ok(opened.indexOf('Ver la petición y sus parámetros') < opened.indexOf('cat notas.txt'));
+    const withDetail = html({ ...low, detail: '{"command":"cat notas.txt","timeout":3}' });
+    assert.match(withDetail, /timeout/);
 
     const unknown: ApprovalExplain = {
       tool: 'Bash', request: 'programa-ficticio', summary: 'omaBOT no sabe explicar esta orden.',
@@ -91,13 +96,12 @@ test('el primer permiso conserva los avisos y la orden con rutas largas', async 
             el.scrollHeight > el.clientHeight || el.getBoundingClientRect().right > innerWidth)
           errors.push(selector);
       }
-      if (innerWidth !== ${width} || get('details').open) errors.push('inicio');
+      if (innerWidth !== ${width} || !get('details').open) errors.push('inicio');
       check('.head span', 'Solo lee');
       check('.risk', 'Riesgo bajo');
       check('.context', '${explain.task_title}');
       check('.warnings li', '⚠ ${explain.warnings![0]}');
       check('.warnings li:last-child', '⚠ ${explain.warnings![1]}');
-      get('summary').click();
       check('.request', '${explain.request}');
       check('.parts li', '${explain.parts![0]}');
       check('.touches code', '${path}');

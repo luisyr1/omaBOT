@@ -14,6 +14,7 @@
 //! [`SOURCE_LABEL`]. Notas, teléfonos, fotos y el resto de campos no se almacenan.
 
 use std::{
+    collections::{HashMap, HashSet},
     fmt,
     io::{self, Read},
     path::Path,
@@ -32,7 +33,7 @@ static NEXT_BOOK_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Referencia opaca a una ficha de un libro concreto. Solo se obtiene de
 /// [`VcardBook::search_by_name`] y solo sirve en ese mismo [`VcardBook`].
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct CardRef {
     book: u64,
     ordinal: usize,
@@ -53,7 +54,7 @@ pub struct ParseIssue {
 }
 
 /// Resultado de buscar por nombre. No es un destinatario: solo sirve para elegir después.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Candidate {
     pub reference: CardRef,
     pub display_name: String,
@@ -61,18 +62,192 @@ pub struct Candidate {
 }
 
 /// Cómo se identifica la ficha que se quiere elegir.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Selector {
     Reference(CardRef),
     Uid(String),
 }
 
 /// Destinatario elegido: el único tipo que sale de este módulo hacia el modelo.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Recipient {
     pub name: String,
     pub address: String,
     pub source: &'static str,
+}
+
+impl fmt::Debug for Candidate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Candidate")
+            .field("address_count", &self.address_count)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for Selector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Selector([opaco])")
+    }
+}
+
+impl fmt::Debug for Recipient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Recipient([oculto])")
+    }
+}
+
+/// Procedencia declarada por la persona, sin verificar la cuenta ni conectarse a ella.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    ICloud,
+    Other,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContactSource {
+    SuppliedVcard(Origin),
+    CardDav(Origin),
+    AppleContacts(Origin),
+}
+
+impl ContactSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SuppliedVcard(Origin::ICloud) => "vCard aportada (iCloud declarado)",
+            Self::SuppliedVcard(Origin::Other) => "vCard aportada (otra procedencia)",
+            Self::SuppliedVcard(Origin::Unknown) => SOURCE_LABEL,
+            Self::CardDav(_) => "Libreta remota CardDAV (no disponible)",
+            Self::AppleContacts(_) => "Contacts local de Apple (no disponible)",
+        }
+    }
+}
+
+/// Acceso local revocable. Solo se conservan las fichas concedidas, sin sincronización
+/// ni permisos de marketing. Una nueva concesión no reactiva elecciones anteriores.
+pub struct ContactAccess {
+    source: ContactSource,
+    account: crate::email::AccountId,
+    cards: Vec<GrantedCard>,
+}
+
+struct GrantedCard {
+    grant: uuid::Uuid,
+    card: Card,
+}
+
+impl fmt::Debug for ContactAccess {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ContactAccess([oculto])")
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ContactChoice {
+    grant: uuid::Uuid,
+    index: usize,
+    address: String,
+}
+
+impl fmt::Debug for ContactChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ContactChoice([oculta])")
+    }
+}
+
+impl ContactChoice {
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+}
+
+impl ContactAccess {
+    pub fn local(
+        book: VcardBook,
+        origin: Origin,
+        account: crate::email::AccountId,
+        allowed: &[CardRef],
+    ) -> Self {
+        Self {
+            source: ContactSource::SuppliedVcard(origin),
+            account,
+            cards: book
+                .granted_cards(allowed)
+                .map(|card| GrantedCard {
+                    grant: uuid::Uuid::now_v7(),
+                    card,
+                })
+                .collect(),
+        }
+    }
+
+    pub fn revoke(&mut self) {
+        self.cards.clear();
+    }
+
+    /// Sustituye la instantánea completa de esta agenda. Solo continúan fichas
+    /// concedidas en ambas lecturas con UID inequívoco. Nunca amplía el permiso.
+    pub fn refresh(
+        &mut self,
+        source: ContactSource,
+        account: &crate::email::AccountId,
+        book: VcardBook,
+        allowed: &[CardRef],
+    ) -> Result<(), ChooseError> {
+        if source != self.source || account != &self.account {
+            return Err(ChooseError::NotFound);
+        }
+        let previous: HashMap<_, _> = self
+            .cards
+            .iter()
+            .filter_map(|entry| Some((entry.card.uid.as_deref()?, entry)))
+            .collect();
+        self.cards = book
+            .granted_cards(allowed)
+            .filter_map(|card| {
+                let old = previous.get(card.uid.as_deref()?)?;
+                // Una vuelta a los valores anteriores tampoco restaura la revisión.
+                let grant = if old.card.addresses == card.addresses
+                    && old.card.display_name == card.display_name
+                {
+                    old.grant
+                } else {
+                    uuid::Uuid::now_v7()
+                };
+                Some(GrantedCard { grant, card })
+            })
+            .collect();
+        Ok(())
+    }
+
+    pub fn choose(
+        &self,
+        source: ContactSource,
+        account: &crate::email::AccountId,
+        card: &CardRef,
+        index: usize,
+    ) -> Result<ContactChoice, ChooseError> {
+        if source != self.source || account != &self.account {
+            return Err(ChooseError::NotFound);
+        }
+        let entry = self
+            .cards
+            .iter()
+            .find(|entry| &entry.card.reference == card)
+            .ok_or(ChooseError::NotFound)?;
+        Ok(ContactChoice {
+            grant: entry.grant,
+            index,
+            address: entry.card.address(index)?.to_owned(),
+        })
+    }
+
+    pub fn permits(&self, choice: &ContactChoice) -> bool {
+        self.cards.iter().any(|entry| {
+            entry.grant == choice.grant
+                && entry.card.addresses.get(choice.index) == Some(&choice.address)
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,6 +288,18 @@ struct Card {
     addresses: Vec<String>,
 }
 
+impl Card {
+    fn address(&self, index: usize) -> Result<&str, ChooseError> {
+        match self.addresses.get(index) {
+            Some(address) => Ok(address),
+            None if self.addresses.is_empty() => Err(ChooseError::NoAddress),
+            None => Err(ChooseError::AddressOutOfRange {
+                available: self.addresses.len(),
+            }),
+        }
+    }
+}
+
 /// Fichas bien formadas de un fichero aportado, más los problemas encontrados.
 #[derive(Clone, PartialEq, Eq)]
 pub struct VcardBook {
@@ -132,6 +319,23 @@ impl fmt::Debug for VcardBook {
 }
 
 impl VcardBook {
+    fn granted_cards(self, allowed: &[CardRef]) -> impl Iterator<Item = Card> {
+        let allowed: HashSet<_> = allowed.iter().cloned().collect();
+        // Contar antes de filtrar impide confundir un homónimo sin permiso.
+        let mut counts = HashMap::new();
+        for uid in self.cards.iter().filter_map(|card| card.uid.clone()) {
+            *counts.entry(uid).or_insert(0usize) += 1;
+        }
+        let clean = self.issues.is_empty();
+        self.cards.into_iter().filter_map(move |mut card| {
+            if !allowed.contains(&card.reference) {
+                return None;
+            }
+            card.uid = card.uid.filter(|uid| clean && counts.get(uid) == Some(&1));
+            Some(card)
+        })
+    }
+
     /// Interpreta el texto de un fichero vCard. Las fichas mal formadas no entran en la
     /// selección y se describen en [`VcardBook::issues`] con su número de línea.
     /// Rechaza un texto que supere [`MAX_BYTES`], también al llamarlo directamente.
@@ -224,7 +428,9 @@ impl VcardBook {
                 }
                 "UID" => {
                     let uid = unescape(value);
-                    if !uid.is_empty() && open.uid.is_none() {
+                    if uid.is_empty() || open.uid.is_some() {
+                        push_issue(&mut issues, Some(open), line, "UID vacío o repetido");
+                    } else {
                         open.uid = Some(uid);
                     }
                 }
@@ -307,18 +513,9 @@ impl VcardBook {
                 first
             }
         };
-        let address = match card.addresses.get(address_index) {
-            Some(address) => address,
-            None if card.addresses.is_empty() => return Err(ChooseError::NoAddress),
-            None => {
-                return Err(ChooseError::AddressOutOfRange {
-                    available: card.addresses.len(),
-                });
-            }
-        };
         Ok(Recipient {
             name: card.display_name.clone(),
-            address: address.clone(),
+            address: card.address(address_index)?.to_owned(),
             source: SOURCE_LABEL,
         })
     }
@@ -613,8 +810,70 @@ mod tests {
     }
 
     #[test]
-    fn expone_solo_nombre_y_direccion_elegida() {
-        let book = parse(&vcf(&[
+    fn refresh_never_extends_access_or_matches_by_name_or_position() {
+        let card = |uid: &str| {
+            format!("BEGIN:VCARD\nVERSION:4.0\nFN:Alias\n{uid}EMAIL:a@example.test\nEND:VCARD\n")
+        };
+        let first = card("UID:one\n");
+        let second = card("UID:two\n");
+        let book = parse(&format!("{first}{second}"));
+        let original = &book.search_by_name("Alias")[0].reference;
+        let account = crate::email::AccountId::new("agenda").unwrap();
+        let grant = || {
+            ContactAccess::local(
+                book.clone(),
+                Origin::Unknown,
+                account.clone(),
+                std::slice::from_ref(original),
+            )
+        };
+        let mut access = grant();
+        let source = ContactSource::SuppliedVcard(Origin::Unknown);
+        let choice = access.choose(source, &account, original, 0).unwrap();
+        let other = crate::email::AccountId::new("otra").unwrap();
+        assert!(access.refresh(source, &other, parse(""), &[]).is_err());
+        let reordered = parse(&format!("{second}{first}"));
+        let hits = reordered.search_by_name("Alias");
+        let refs = [hits[0].reference.clone(), hits[1].reference.clone()];
+        access.refresh(source, &account, reordered, &refs).unwrap();
+        assert!(access.permits(&choice));
+        assert!(access.choose(source, &account, &refs[0], 0).is_err());
+        assert_eq!(
+            access.choose(source, &account, &refs[1], 0).unwrap(),
+            choice
+        );
+        let mut restricted = grant();
+        let prior = restricted.choose(source, &account, original, 0).unwrap();
+        restricted
+            .refresh(source, &account, book.clone(), &[])
+            .unwrap();
+        assert!(!restricted.permits(&prior));
+        for text in [card(""), format!("{first}{first}"), second] {
+            let mut scoped = grant();
+            let prior = scoped.choose(source, &account, original, 0).unwrap();
+            let book = parse(&text);
+            let selected = &book.search_by_name("Alias")[0].reference;
+            scoped
+                .refresh(source, &account, book, std::slice::from_ref(selected))
+                .unwrap();
+            assert!(!scoped.permits(&prior));
+            assert!(scoped.choose(source, &account, selected, 0).is_err());
+        }
+        access.revoke();
+        access
+            .refresh(
+                source,
+                &account,
+                book.clone(),
+                std::slice::from_ref(original),
+            )
+            .unwrap();
+        assert!(access.choose(source, &account, original, 0).is_err());
+        assert!(!access.permits(&choice));
+    }
+
+    fn book_with_private_fields() -> VcardBook {
+        parse(&vcf(&[
             "BEGIN:VCARD",
             "VERSION:3.0",
             "FN:Ana García",
@@ -627,21 +886,56 @@ mod tests {
             "PHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQSkZJRgABAQ==",
             "UID:uid-ana-1",
             "END:VCARD",
-        ]));
+        ]))
+    }
+
+    #[test]
+    fn exposes_only_expected_contact_fields() {
+        let book = book_with_private_fields();
         let candidates = book.search_by_name("ana garcía");
         assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].display_name, "Ana García");
         assert_eq!(candidates[0].address_count, 2);
 
-        let recipient = book
+        let Recipient {
+            name,
+            address,
+            source,
+        } = book
             .choose(&Selector::Uid("uid-ana-1".into()), 1)
             .expect("la ficha existe y tiene dos direcciones");
-        assert_eq!(recipient.name, "Ana García");
-        assert_eq!(recipient.address, "ana.trabajo@example.test");
-        assert_eq!(recipient.source, SOURCE_LABEL);
+        assert_eq!(name, "Ana García");
+        assert_eq!(address, "ana.trabajo@example.test");
+        assert_eq!(source, SOURCE_LABEL);
+    }
 
-        // Nada de lo que sale hacia el modelo debe contener el resto de campos.
-        let exposed = format!("{candidates:?} {recipient:?}");
+    #[test]
+    fn debug_hides_contact_fields_and_uid() {
+        let book = book_with_private_fields();
+        let candidates = book.search_by_name("ana garcía");
+        let selector = Selector::Uid("uid-ana-1".into());
+        let recipient = book.choose(&selector, 1).unwrap();
+        let account = crate::email::AccountId::new("agenda-oculta").unwrap();
+        let card = &candidates[0].reference;
+        let mut access = ContactAccess::local(
+            book.clone(),
+            Origin::Other,
+            account.clone(),
+            std::slice::from_ref(card),
+        );
+        let source = ContactSource::SuppliedVcard(Origin::Other);
+        let updated = book_with_private_fields();
+        let reference = &updated.search_by_name("Ana")[0].reference;
+        access
+            .refresh(source, &account, updated, std::slice::from_ref(reference))
+            .unwrap();
+        let choice = access.choose(source, &account, reference, 1).unwrap();
+        let exposed =
+            format!("{book:?} {candidates:?} {recipient:?} {selector:?} {access:?} {choice:?}");
         for secreto in [
+            "agenda-oculta",
+            "Ana García",
+            "@example.test",
             "600 000",
             "nota privada",
             "Empresa Ficticia",

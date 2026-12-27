@@ -1,8 +1,8 @@
 <!-- Dónde está el bot de la tarea: en ella, en otra, en cola o parado, desde cuándo y en qué carpeta. -->
 <script lang="ts">
+  import { language, t } from './i18n';
   import { api } from './api';
   import { store } from './store.svelte';
-  import { nameOf } from './look';
   import { taskBotLine } from './tasks';
   import type { Task, TaskBot } from './types';
 
@@ -10,7 +10,10 @@
   let at = $state<TaskBot>();
   let now = $state(Date.now());
   const bot = $derived(store.botById(task.assigned_bot_id));
-  const line = $derived(at && taskBotLine(at, nameOf(bot), store.taskById(at.other_task_id ?? '')?.title, now));
+  const line = $derived(at && taskBotLine(
+    at, bot?.name ?? t('tasks.assistant', {}, $language),
+    store.taskById(at.other_task_id ?? '')?.title, now, $language,
+  ));
 
   $effect(() => {
     const id = task.id;
@@ -36,7 +39,7 @@
 {#if at && line && store.connected}
   <div class="where {line.tone}">
     <p>{line.text}</p>
-    {#if at.folder}<p class="folder" title={at.folder}>Carpeta: <span>{at.folder}</span></p>{/if}
+    {#if at.folder}<p class="folder" title={at.folder}>{t('tasks.where.folder', {}, $language)} <span>{at.folder}</span></p>{/if}
   </div>
 {/if}
 

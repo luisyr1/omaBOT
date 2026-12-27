@@ -60,8 +60,29 @@ bash scripts/check.sh --rapido   # omite npm si apps/desktop no cambió
 bash scripts/check.sh --ligero   # sin compilar: el resto lo pasa la CI
 ```
 
+El modo ligero ejecuta todos los ficheros de pruebas de escritorio que no
+lanzan Chromium. Los que lo lanzan, incluidos los mixtos, solo se ejecutan si
+el propio fichero cambia desde la base común con `origin/main`; se incluyen los
+cambios locales. La salida enumera y cuenta los omitidos: no son pruebas
+aprobadas. El control completo conserva las dos tandas completas.
+
 Si trabajas en un worktree propio, usa un `CARGO_TARGET_DIR` por worktree
 para no pisar compilaciones ajenas.
+
+### Suite completa de navegador en main
+
+En una copia de `main`, con Node y las dependencias de escritorio instaladas,
+Chromium y ChromeDriver disponibles y acceso a los puertos locales, ejecuta desde
+la raíz del repositorio:
+
+```sh
+(cd apps/desktop && npm run test:unit)
+```
+
+El comando ejecuta tanto los archivos `*.test.ts`, que incluyen casos de
+navegador, como todos los `*.browser.ts`. Revisa la salida y el resumen de cada
+tanda: los casos marcados como omitidos (`skip`) no se han comprobado, aunque
+el comando termine correctamente.
 
 ### Prueba manual de Landlock con systemd
 

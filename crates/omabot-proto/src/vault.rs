@@ -78,6 +78,10 @@ pub enum ManagerReply {
     Busy,
     NotInstalled,
     Locked,
+    RevalidationFailed,
+    Timeout,
+    SaveFailed,
+    WriteUnknown,
     Ambiguous,
     Unavailable,
     InvalidSelection,
@@ -99,3 +103,37 @@ private_debug!(
     ManagerChoice,
     PasswordManagerLink
 );
+
+#[cfg(test)]
+mod manager_tests {
+    use super::*;
+
+    #[test]
+    fn debug_hides_private_manager_content() {
+        let marker = "testigo_privado";
+        let choice = ManagerChoice {
+            account_name: Some(marker.into()),
+            choice: marker.into(),
+            account_id: marker.into(),
+            user_id: Some(marker.into()),
+            vault_id: marker.into(),
+            item_id: marker.into(),
+            title: marker.into(),
+        };
+        let request = ManagerRequest::Link {
+            choice: marker.into(),
+            alias: marker.into(),
+        };
+        let reply = ManagerReply::Choices {
+            items: vec![choice.clone()],
+            skipped: 0,
+        };
+        let link = PasswordManagerLink {
+            id: marker.into(),
+            site: marker.into(),
+            alias: marker.into(),
+            created_at_ms: 0,
+        };
+        assert!(!format!("{choice:?} {request:?} {reply:?} {link:?}").contains(marker));
+    }
+}

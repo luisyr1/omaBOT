@@ -71,18 +71,10 @@ impl Runner for Op<'_> {
             use crate::outside_run::Failure;
             return crate::outside_run::run(self.program, args, env.collect(), LIMIT as usize)
                 .await
-                .map(|output| {
-                    if output.complained {
-                        tracing::debug!(
-                            "el gestor de contraseñas ha escrito un aviso, que no se guarda"
-                        );
-                    }
-                    output.data
-                })
+                .map(|output| output.data)
                 .map_err(|failure| match failure {
                     Failure::NotInstalled => Reply::NotInstalled,
-                    Failure::Failed => Reply::Locked,
-                    Failure::Unavailable => Reply::Unavailable,
+                    Failure::Failed | Failure::Unavailable => Reply::Unavailable,
                 });
         }
         let mut cmd = Command::new(self.program);
@@ -114,7 +106,7 @@ impl Runner for Op<'_> {
             .map_err(|_| Reply::Unavailable)?
             .success()
         {
-            return Err(Reply::Locked);
+            return Err(Reply::Unavailable);
         }
         Ok(data)
     }
@@ -253,7 +245,9 @@ async fn catalog(hub: &Hub, runner: &impl Runner, site: &str) -> Result<Catalog,
                         account_name: account
                             .account_name
                             .as_ref()
-                            .filter(|name| label(name) && !name.contains(['@', '/', ':']))
+                            .filter(|name| {
+                                label(name) && !name.contains(['@', '/', ':', '.', '\\'])
+                            })
                             .cloned(),
                         user_id: user_id.clone(),
                         choice: Uuid::now_v7().to_string(),
@@ -335,7 +329,7 @@ impl Selector {
                         Reply::Choices { items, skipped }
                     }
                     Ok(Err(state)) => state,
-                    Err(_) => Reply::Unavailable,
+                    Err(_) => Reply::Timeout,
                 }
             }
             Request::Link { choice, alias } => {
@@ -352,15 +346,15 @@ impl Selector {
                 let current =
                     match timeout(Duration::from_secs(60), catalog(hub, runner, &site)).await {
                         Ok(Ok(items)) => items,
+                        Ok(Err(Reply::Unavailable)) => return Reply::RevalidationFailed,
                         Ok(Err(state)) => return state,
-                        Err(_) => return Reply::Unavailable,
+                        Err(_) => return Reply::Timeout,
                     };
                 let item = &selected.row;
                 if !current.entries.iter().any(|entry| {
                     let i = &entry.row;
                     i.account_id == item.account_id
                         && i.user_id == item.user_id
-                        && i.account_name == item.account_name
                         && i.vault_id == item.vault_id
                         && i.item_id == item.item_id
                         && i.title == item.title
@@ -387,10 +381,16 @@ impl Selector {
                         now_ms(),
                     )
                 })
-                .map_or(Reply::Unavailable, |(link, created)| Reply::Linked {
-                    link,
-                    created: Some(created),
-                })
+                .map_or_else(
+                    |error| match error {
+                        omabot_store::StoreError::Closed => Reply::SaveFailed,
+                        _ => Reply::WriteUnknown,
+                    },
+                    |(link, created)| Reply::Linked {
+                        link,
+                        created: Some(created),
+                    },
+                )
             }
         }
     }
@@ -615,7 +615,8 @@ mod tests {
                         json!([{"account_uuid":C,"user_uuid":A,"account_name":"Trabajo"},{"account_uuid":C,"user_uuid":B,"account_name":"a@b"}])
                     }
                     Double::Titles => json!([{"account_uuid":C}]),
-                    _ => json!([{"account_uuid":A}, {"url":MARKER,"email":MARKER,"user_uuid":B}]),
+                    _ => json!([{"account_uuid":A,"account_name":"EtiquetaFicticia"},
+                        {"url":MARKER,"email":MARKER,"user_uuid":B,"account_name":"portal.example"}]),
                 },
                 [
                     "item",
@@ -685,6 +686,7 @@ mod tests {
         tracing::info!("inicio_selector");
         let db = omabot_store::Store::open(dir.path()).unwrap();
         let hub = Hub::for_tests_owned_with(db, |_| {});
+        let events = hub.events_for_tests();
         let mut selector = Selector::default();
         for index in 0..2 {
             let result = selector.dispatch(&hub, select(), &Double::Normal).await;
@@ -694,6 +696,8 @@ mod tests {
                 panic!()
             };
             assert_eq!(items[0].title, items[1].title);
+            assert_eq!(items[0].account_name.as_deref(), Some("EtiquetaFicticia"));
+            assert!(items[1].account_name.is_none());
             assert_ne!(items[0].account_id, items[1].account_id);
             assert_eq!(items[1].user_id.as_deref(), Some(B));
             let key = &items[index].choice;
@@ -706,7 +710,7 @@ mod tests {
                     ..
                 }
             ));
-            for hidden in [MARKER, A, B, key.as_str(), "Portal"] {
+            for hidden in [MARKER, A, B, key.as_str(), "Portal", "EtiquetaFicticia"] {
                 assert!(!wire.contains(hidden));
                 assert!(!format!("{:?}", link(key)).contains(hidden));
             }
@@ -735,6 +739,7 @@ mod tests {
                 .len(),
             1
         );
+        assert!(events.is_empty());
         drop(hub);
         assert!(
             std::fs::read_to_string(log)
@@ -744,7 +749,7 @@ mod tests {
         for file in std::fs::read_dir(dir.path()).unwrap().flatten() {
             if file.path().is_file() {
                 let bytes = std::fs::read(file.path()).unwrap();
-                for hidden in [MARKER, "Portal"] {
+                for hidden in [MARKER, "Portal", "EtiquetaFicticia"] {
                     assert!(!bytes.windows(hidden.len()).any(|w| w == hidden.as_bytes()));
                 }
             }
@@ -781,7 +786,7 @@ mod tests {
                 (Double::Normal, Reply::InvalidSelection)
                     | (Double::Locked, Reply::Locked)
                     | (Double::Duplicate, Reply::Ambiguous)
-                    | (Double::Invalid, Reply::Unavailable)
+                    | (Double::Invalid, Reply::RevalidationFailed)
             ));
         }
         assert!(
@@ -886,7 +891,7 @@ mod tests {
             selector
                 .dispatch(&hub, select(), &Pending(tokio::sync::Notify::new()))
                 .await,
-            Reply::Unavailable
+            Reply::Timeout
         ));
         assert_eq!(start.elapsed(), Duration::from_secs(60));
     }
@@ -897,6 +902,68 @@ mod tests {
             self.0.notify_one();
             std::future::pending().await
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revalidation_timeout_and_closed_storage_are_distinct() {
+        let hub = Hub::for_tests_owned_with(omabot_store::Store::open_in_memory().unwrap(), |_| {});
+        let mut selector = Selector::default();
+        let Reply::Choices { items, .. } = selector.dispatch(&hub, select(), &Double::Normal).await
+        else {
+            panic!()
+        };
+        assert!(matches!(
+            selector
+                .dispatch(
+                    &hub,
+                    link(&items[0].choice),
+                    &Pending(tokio::sync::Notify::new())
+                )
+                .await,
+            Reply::Timeout
+        ));
+        let Reply::Choices { items, .. } = selector.dispatch(&hub, select(), &Double::Normal).await
+        else {
+            panic!()
+        };
+        hub.close_database().await;
+        assert!(matches!(
+            selector
+                .dispatch(&hub, link(&items[0].choice), &Double::Normal)
+                .await,
+            Reply::SaveFailed
+        ));
+    }
+
+    #[tokio::test]
+    async fn failed_confirmation_after_insert_keeps_the_write_uncertain() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = omabot_store::Store::open(dir.path()).unwrap();
+        let db = rusqlite::Connection::open(dir.path().join(omabot_store::DB_FILE)).unwrap();
+        // El INSERT termina, pero la lectura que confirma el vínculo no puede decodificar la fecha.
+        db.execute_batch(
+            "CREATE TRIGGER break_confirmation AFTER INSERT ON password_manager_links
+             BEGIN
+               UPDATE password_manager_links SET created_at_ms = 'ilegible' WHERE id = NEW.id;
+             END;",
+        )
+        .unwrap();
+        let hub = Hub::for_tests_owned_with(store, |_| {});
+        let mut selector = Selector::default();
+        let Reply::Choices { items, .. } = selector.dispatch(&hub, select(), &Double::Normal).await
+        else {
+            panic!()
+        };
+        let reply = selector
+            .dispatch(&hub, link(&items[0].choice), &Double::Normal)
+            .await;
+        assert!(matches!(reply, Reply::WriteUnknown));
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM password_manager_links", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 1);
     }
 
     #[tokio::test]
@@ -946,6 +1013,51 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    async fn start_fake_list<T>(
+        mut spawn: impl FnMut() -> std::io::Result<T>,
+    ) -> std::io::Result<(T, usize)> {
+        use std::io::ErrorKind::ExecutableFileBusy;
+
+        let mut retries = 0;
+        loop {
+            match spawn() {
+                Err(err) if err.kind() == ExecutableFileBusy && retries < 9 => {
+                    retries += 1;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                result => return result.map(|child| (child, retries)),
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn fake_list_retries_only_busy_starts() {
+        use std::io::ErrorKind::{ExecutableFileBusy, PermissionDenied};
+
+        let mut results = [Err(ExecutableFileBusy), Ok(())].into_iter();
+        let start = Instant::now();
+        let ((), retries) = start_fake_list(|| results.next().unwrap().map_err(Into::into))
+            .await
+            .unwrap();
+        assert_eq!(retries, 1);
+        assert_eq!(start.elapsed(), Duration::from_millis(20));
+
+        for (kind, expected, millis) in [(PermissionDenied, 1, 0), (ExecutableFileBusy, 10, 180)] {
+            let mut attempts = 0;
+            let start = Instant::now();
+            let result = start_fake_list::<()>(|| {
+                attempts += 1;
+                Err(kind.into())
+            })
+            .await;
+            assert_eq!(result.unwrap_err().kind(), kind);
+            assert_eq!(attempts, expected);
+            assert_eq!(start.elapsed(), Duration::from_millis(millis));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn fake_executable_limits_environment_output_and_group_lifetime() {
         use std::{fs, os::unix::fs::PermissionsExt};
@@ -955,6 +1067,7 @@ mod tests {
             &executable,
             r#"#!/bin/sh
 case "$1" in
+  ready) exit 0 ;;
   env) /usr/bin/env | /usr/bin/cut -d= -f1 ;;
   exact) /usr/bin/head -c 4194304 /dev/zero ;;
   overflow) /usr/bin/head -c 4194305 /dev/zero ;;
@@ -966,8 +1079,31 @@ esac
         )
         .unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        // Op traduce varios errores a Unavailable. Comprobar el arranque por separado
+        // permite distinguir ETXTBSY sin repetir ninguna operación bajo prueba.
+        let mut probe = Command::new(&executable);
+        probe.env_clear().arg("ready");
+        let (mut child, retries) = start_fake_list(|| probe.spawn())
+            .await
+            .expect("No arrancó fake-list");
+        if retries > 0 {
+            eprintln!("fake-list ready: ETXTBSY={retries}");
+        }
+        let status = child.wait().await.unwrap();
+        assert!(status.success(), "Comprobación de fake-list: {status}");
+        fn failure(reply: Reply) -> &'static str {
+            match reply {
+                Reply::Unavailable => "Unavailable",
+                Reply::NotInstalled => "NotInstalled",
+                _ => "respuesta inesperada",
+            }
+        }
+        fn summary(result: Result<Vec<u8>, Reply>) -> Result<usize, &'static str> {
+            result.map(|data| data.len()).map_err(failure)
+        }
         let op = Op::fake(&executable);
-        let names = String::from_utf8(op.run(&["env"]).await.unwrap()).unwrap();
+        let output = op.run(&["env"]).await.map_err(failure).expect("env");
+        let names = std::str::from_utf8(&output).unwrap();
         assert!(names.lines().any(|name| name == "PWD"));
         assert!(names.lines().all(|n| matches!(
             n,
@@ -979,12 +1115,10 @@ esac
                 | "SHLVL"
                 | "_"
         )));
-        assert_eq!(op.run(&["exact"]).await.unwrap().len(), 4 * 1024 * 1024);
-        assert!(matches!(
-            op.run(&["overflow"]).await,
-            Err(Reply::Unavailable)
-        ));
-        assert!(matches!(op.run(&["fail"]).await, Err(Reply::Locked)));
+        assert_eq!(summary(op.run(&["exact"]).await), Ok(4 * 1024 * 1024));
+        for case in ["overflow", "fail"] {
+            assert_eq!(summary(op.run(&[case]).await), Err("Unavailable"), "{case}");
+        }
         let pidfile = dir.path().join("child");
         let args = ["wait", pidfile.to_str().unwrap()];
         let pid = {
@@ -1002,7 +1136,9 @@ esac
                 }
             };
             let pid = tokio::select! {
-                _ = &mut run => panic!("salida prematura"),
+                result = &mut run => {
+                    panic!("Salida prematura de fake-list en wait: {:?}", summary(result));
+                }
                 pid = timeout(Duration::from_secs(5), ready) => pid.unwrap(),
             };
             assert!(timeout(Duration::from_millis(50), run).await.is_err());

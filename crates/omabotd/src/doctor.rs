@@ -13,7 +13,7 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -30,6 +30,7 @@ use crate::logging::SinkStatus;
 use crate::peer_process::SelfTest;
 use crate::redact::clip;
 use crate::secrets;
+use crate::worktrees::{CloneSupport, clone_support};
 
 const DEADLINE: Duration = Duration::from_secs(2);
 const LOW_SPACE_BYTES: u64 = 512 * 1024 * 1024;
@@ -799,13 +800,14 @@ pub(crate) async fn service_checks(scripts: Vec<std::path::PathBuf>) -> Vec<Doct
 
 // ───────────────────── Git, llavero, disco y reflink ─────────────────────
 
-/// Git, llavero, espacio en disco y reflink en la ruta de worktrees.
-pub(crate) async fn host_checks(config: &crate::Config) -> Vec<DoctorCheck> {
+/// Git, llavero, espacio en disco y reflink en la ruta de worktrees. `repos`: los
+/// repositorios de los que salen los worktrees.
+pub(crate) async fn host_checks(config: &crate::Config, repos: Vec<PathBuf>) -> Vec<DoctorCheck> {
     let (git, keyring, disk, reflink) = tokio::join!(
         version(Path::new("git")),
         secrets::probe(config.secrets),
         disk_probe(&config.data_dir),
-        reflink_probe(&config.data_dir),
+        reflink_probe(&config.data_dir, repos),
     );
     vec![
         version_check("git", true, git),
@@ -1080,11 +1082,16 @@ pub(crate) fn forge_cache_check(stats: omabot_forge::CacheStats) -> DoctorCheck 
 enum Reflink {
     Supported,
     Unsupported,
+    /// Los worktrees están en otro disco que `other` de los `total` repositorios (#1690).
+    OtherDisk {
+        other: usize,
+        total: usize,
+    },
     PathMissing,
     Unverified,
 }
 
-async fn reflink_probe(data_dir: &Path) -> Reflink {
+async fn reflink_probe(data_dir: &Path, repos: Vec<PathBuf>) -> Reflink {
     let Ok(data_dir) = std::path::absolute(data_dir) else {
         return Reflink::Unverified;
     };
@@ -1092,6 +1099,14 @@ async fn reflink_probe(data_dir: &Path) -> Reflink {
     let temp = tokio::task::spawn_blocking(move || -> Result<_, Reflink> {
         if !worktrees.is_dir() {
             return Err(Reflink::PathMissing);
+        }
+        let other = repos
+            .iter()
+            .filter(|repo| clone_support(repo, &worktrees) == CloneSupport::OtherDisk)
+            .count();
+        if other > 0 {
+            let total = repos.len();
+            return Err(Reflink::OtherDisk { other, total });
         }
         let temp = tempfile::Builder::new()
             .prefix(".doctor-")
@@ -1129,18 +1144,46 @@ async fn reflink_probe(data_dir: &Path) -> Reflink {
 
 fn reflink_check(result: Reflink) -> DoctorCheck {
     let (status, detail, suggestion) = match result {
+        Reflink::OtherDisk { other, total } => {
+            use omabot_proto::fmt_bytes;
+            let detail = format!(
+                "Las copias de trabajo están en otro disco que {other} de {total} repositorios: \
+                 desde ellos no se puede clonar por reflink. node_modules se copia de forma \
+                 normal (hasta {} por carpeta y dejando {} libres) y target no se copia: la \
+                 primera compilación empieza desde cero.",
+                fmt_bytes(crate::worktrees::MAX_PLAIN_COPY_BYTES),
+                fmt_bytes(omabot_store::daily::RESERVE_BYTES),
+            );
+            return check(
+                "reflink",
+                DoctorStatus::Warning,
+                false,
+                detail,
+                Some(
+                    "Funciona, pero más lento. Para clonar al instante, ten los datos de omaBOT y los repositorios en el mismo disco.",
+                ),
+            );
+        }
         Reflink::Supported => (
             DoctorStatus::Ok,
             "La ruta de worktrees admite reflink.",
             None,
         ),
-        Reflink::Unsupported => (
-            DoctorStatus::Warning,
-            "No se pudo clonar por reflink en la ruta de worktrees.",
-            Some(
-                "Revisa permisos y soporte del sistema de archivos. Sin reflink, las cachés no se clonan.",
-            ),
-        ),
+        Reflink::Unsupported => {
+            return check(
+                "reflink",
+                DoctorStatus::Warning,
+                false,
+                format!(
+                    "No se pudo confirmar el reflink en la ruta de worktrees. Si el sistema no lo admite, node_modules se intentará copiar de forma normal (hasta {} por carpeta y dejando {} libres); target no se copia.",
+                    omabot_proto::fmt_bytes(crate::worktrees::MAX_PLAIN_COPY_BYTES),
+                    omabot_proto::fmt_bytes(omabot_store::daily::RESERVE_BYTES),
+                ),
+                Some(
+                    "Revisa los permisos y el soporte del sistema de archivos. Si no hay reflink, la copia de node_modules puede tardar más.",
+                ),
+            );
+        }
         Reflink::PathMissing => (
             DoctorStatus::Unavailable,
             "Aún no existe la ruta de worktrees.",
@@ -1607,9 +1650,43 @@ mod tests {
         ));
         let temp = tempfile::tempdir().unwrap();
         assert!(matches!(
-            reflink_probe(temp.path()).await,
+            reflink_probe(temp.path(), Vec::new()).await,
             Reflink::PathMissing
         ));
         assert!(!temp.path().join("worktrees").exists());
+    }
+
+    #[tokio::test]
+    async fn reflink_says_when_worktrees_are_on_another_disk() {
+        use std::os::unix::fs::MetadataExt;
+        let result = reflink_check(Reflink::OtherDisk { other: 1, total: 2 });
+        assert_eq!(result.status, DoctorStatus::Warning);
+        assert!(!result.critical);
+        for text in [
+            "otro disco que 1 de 2",
+            "node_modules",
+            "target no se copia",
+        ] {
+            assert!(result.detail.contains(text), "{}", result.detail);
+        }
+
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let shm = Path::new("/dev/shm");
+        if !shm
+            .metadata()
+            .is_ok_and(|m| m.dev() != here.metadata().unwrap().dev())
+        {
+            eprintln!("/dev/shm no es otro disco: prueba omitida");
+            return;
+        }
+        let data = tempfile::tempdir_in(shm).unwrap();
+        std::fs::create_dir(data.path().join("worktrees")).unwrap();
+        let near = tempfile::tempdir_in(shm).unwrap();
+        std::fs::write(near.path().join("a"), "x").unwrap();
+        let repos = vec![here.to_path_buf(), near.path().to_path_buf()];
+        assert!(matches!(
+            reflink_probe(data.path(), repos).await,
+            Reflink::OtherDisk { other: 1, total: 2 }
+        ));
     }
 }

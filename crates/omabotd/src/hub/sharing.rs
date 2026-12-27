@@ -118,7 +118,7 @@ fn routine_spec(r: SharedRoutine) -> RoutineSpec {
     }
 }
 
-fn paused(r: RoutineSpec, now: i64) -> Routine {
+pub(super) fn paused(r: RoutineSpec, now: i64) -> Routine {
     Routine {
         id: Uuid::now_v7(),
         bot_id: r.bot_id,
@@ -219,7 +219,9 @@ impl Hub {
                         current_hashes.push((
                             item.kind.clone(),
                             item.reference.clone(),
-                            omabot_store::pack_bot_hash(&bot),
+                            // Un agente traído también cambia por sus ficheros y su memoria.
+                            self.import_changed(pack, "bot", &item.reference)
+                                .unwrap_or_else(|| omabot_store::pack_bot_hash(&bot)),
                         ));
                         names.insert((item.kind.clone(), item.reference.clone()), bot.name);
                     }
@@ -242,11 +244,14 @@ impl Hub {
                         current_hashes.push((
                             item.kind.clone(),
                             item.reference.clone(),
-                            omabot_store::pack_skill_hash(
-                                &skill.info.name,
-                                &skill.info.description,
-                                &skill.body,
-                            ),
+                            self.import_changed(pack, "skill", &item.reference)
+                                .unwrap_or_else(|| {
+                                    omabot_store::pack_skill_hash(
+                                        &skill.info.name,
+                                        &skill.info.description,
+                                        &skill.body,
+                                    )
+                                }),
                         ));
                         names.insert((item.kind.clone(), item.reference.clone()), skill.info.name);
                     } else if self
@@ -341,6 +346,11 @@ impl Hub {
             ));
         }
 
+        // En un agente traído, el bot y su canal van juntos: mientras se comprueba y se retira nadie
+        // le apunta recuerdos, decide sus propuestas ni escribe en la base.
+        let imported = super::agent_import::is_import(pack);
+        let _memory = imported.then(|| lock(&self.memory_lock));
+        let _profile = imported.then(|| lock(&self.profile_lock));
         let mut removed = Vec::new();
         let mut failed = Vec::new();
         let mut eligible = snapshot
@@ -354,7 +364,24 @@ impl Hub {
             "skill" => 2,
             _ => 3,
         });
+        let own_channel = eligible
+            .iter()
+            .find(|item| imported && item.kind == "channel")
+            .map(|item| item.reference.clone());
         for item in eligible {
+            if imported && item.kind == "channel" {
+                continue; // Con su bot.
+            }
+            if imported && let Some(reason) = self.import_changed(pack, &item.kind, &item.reference)
+            {
+                failed.push(PackRemovalFailure {
+                    kind: item.kind,
+                    reference: item.reference,
+                    name: item.name,
+                    reason,
+                });
+                continue;
+            }
             if item.kind == "skill" {
                 let result = self.skills.remove_with_record(&item.reference, || {
                     self.dbx(|store| {
@@ -392,6 +419,15 @@ impl Hub {
             }
 
             let result = match item.kind.as_str() {
+                "bot" if imported => self
+                    .remove_imported_bot(
+                        pack,
+                        &item.reference,
+                        own_channel.as_deref(),
+                        preview_id,
+                        &current_hashes,
+                    )
+                    .map(|()| true),
                 "bot" => self
                     .dbx(|store| store.remove_pack_bot(pack, &item.reference, preview_id))
                     .map_err(|(_, reason)| reason)
@@ -879,6 +915,33 @@ impl Hub {
         })
     }
 
+    /// Escribe la identidad de un bot recién importado y lo anuncia.
+    pub(super) fn publish_imported_bot(
+        &self,
+        bot: &Bot,
+        channel: omabot_proto::Channel,
+        warnings: &mut Vec<String>,
+    ) {
+        for (file, content) in [
+            (BOT_FILE_SOUL, &bot.soul),
+            (BOT_FILE_AGENTS, &bot.instructions),
+        ] {
+            if self
+                .identity
+                .write_bot_file(bot.id, file, content.as_deref().unwrap_or_default())
+                .is_err()
+            {
+                warnings.push(format!(
+                    "No se pudo escribir {file}; se conserva la copia en SQLite."
+                ));
+            }
+        }
+        self.record_version_logged(bot.id, omabot_proto::BotVersionSource::Initial);
+        self.emit(Event::ChannelCreated { channel });
+        self.reactions.register(bot.id);
+        self.emit(Event::BotCreated { bot: bot.clone() });
+    }
+
     pub(super) fn import_template(
         &self,
         raw: &str,
@@ -952,25 +1015,8 @@ impl Hub {
         let mut warnings = Vec::new();
         let mut ids = Vec::new();
         for (bot, channel) in copies.bots {
-            for (file, content) in [
-                (BOT_FILE_SOUL, &bot.soul),
-                (BOT_FILE_AGENTS, &bot.instructions),
-            ] {
-                if self
-                    .identity
-                    .write_bot_file(bot.id, file, content.as_deref().unwrap_or_default())
-                    .is_err()
-                {
-                    warnings.push(format!(
-                        "No se pudo escribir {file}; se conserva la copia en SQLite."
-                    ));
-                }
-            }
             ids.push(bot.id);
-            self.record_version_logged(bot.id, omabot_proto::BotVersionSource::Initial);
-            self.emit(Event::ChannelCreated { channel });
-            self.reactions.register(bot.id);
-            self.emit(Event::BotCreated { bot });
+            self.publish_imported_bot(&bot, channel, &mut warnings);
         }
         let channel = copies.team.map(|channel| {
             let id = channel.id;

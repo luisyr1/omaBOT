@@ -1,5 +1,6 @@
 //! Estado compartido del daemon y enrutado de mensajes a los bots.
 
+mod agent_import;
 pub(crate) mod approval_description;
 pub(crate) mod approval_mode;
 pub(crate) mod approval_review;
@@ -36,6 +37,7 @@ mod fallback;
 pub(crate) mod feedback;
 pub(crate) mod gateways;
 mod goals;
+mod google;
 mod groups;
 mod injection;
 mod jobs;
@@ -51,9 +53,11 @@ pub(crate) mod merge;
 mod merge_info;
 mod minutes;
 mod noreply;
+mod notices;
 mod office_export;
 mod openai_api;
 pub(crate) mod origin;
+pub(crate) mod outflow;
 mod pages;
 pub(crate) mod permissions;
 #[cfg(test)]
@@ -63,6 +67,7 @@ mod pptx_export;
 mod procs;
 mod profile;
 mod prsync;
+mod quick_answer;
 mod quiet;
 mod reactions;
 pub(crate) mod receipts;
@@ -116,6 +121,7 @@ pub(crate) use self::approvals::{AskOptions, AskOutcome};
 pub(crate) use self::botsecrets::saved_answer as secret_saved_answer;
 pub(crate) use self::botversions::BotPatch;
 pub(crate) use self::dispatch::WorkerTurnEnd;
+use self::notices::Notice;
 pub(crate) use self::rounds::NewSuggestion;
 pub(crate) use self::routines::Creator;
 pub(crate) use self::taskguard::MAX_NOTE as MAX_TASK_NOTE;
@@ -277,6 +283,8 @@ struct TurnEntry {
     status: watch::Sender<TurnStatus>,
     /// Pasa a `true` para pedir al turno que se cancele.
     cancel: watch::Sender<bool>,
+    /// Cancelación explícita de la persona, incluso si enseguida empieza el apagado.
+    discard_notices: bool,
     check_pause: watch::Sender<check_queue::CheckPause>,
     finished_at: Option<Instant>,
     /// Cadena de respuestas del chat de grupo a la que pertenece (límite de respuestas
@@ -331,6 +339,17 @@ enum TurnEnd {
     /// repetir con otra (#1643).
     LostSession(String),
 }
+
+/// Configuración principal capturada al iniciar el turno y relevos aún no publicados.
+struct ReplyAttempt<'a> {
+    snapshot: Option<&'a omabot_store::PrimaryEngineSnapshot>,
+    primary_engine: &'a str,
+    primary_model: Option<&'a str>,
+    fallback: bool,
+    notices: &'a [Message],
+}
+
+type TurnIdentity = (Option<String>, Option<String>);
 
 impl From<String> for TurnEnd {
     fn from(error: String) -> Self {
@@ -418,6 +437,7 @@ const USAGE_LIMIT_RESUME: &str = "(Aviso de omaBOT: se agotó el límite de uso 
 /// `restart::USAGE_WAIT_SHUTDOWN`).
 const USAGE_WAIT_DONE: &str = "Reiniciado el límite: sigue el turno.";
 const USAGE_WAIT_CANCELLED: &str = "Turno cancelado mientras esperaba.";
+const USAGE_WAIT_DISCARDED: &str = "La persona descartó los avisos durante la espera.";
 /// Marca con la que se guarda el texto parcial de un turno cancelado.
 const CANCELLED_MARK: &str = "*(turno cancelado)*";
 
@@ -496,6 +516,7 @@ pub struct Hub {
     /// Origen y contaminación de los turnos en marcha y modo desatendido (#342).
     origins: origin::Origins,
     openai_api: openai_api::ApiRuntime,
+    google: google::Runtime,
     webhooks: webhooks::Runtime,
     approval_review: approval_review::ReviewState,
     bot_drafts: bot_draft::Active,
@@ -513,6 +534,8 @@ pub struct Hub {
     /// Turno en curso de cada bot (id de su respuesta) y los ficheros que ha adjuntado en él
     /// con `attach_file`.
     turn_files: Mutex<HashMap<BotId, TurnFileSlot>>,
+    /// Identidad del intento en curso, también si se cancela antes del primer fragmento.
+    turn_identity: Mutex<HashMap<MessageId, TurnIdentity>>,
     /// Época de las sesiones del motor por (bot, canal): la sube una conversación nueva (#378).
     session_epochs: conversation::SessionEpochs,
     /// Ficheros de identidad: `<datos>/bots/<id>/{SOUL,AGENTS,MEMORY}.md` y `<datos>/USER.md`.
@@ -583,6 +606,16 @@ pub struct Hub {
     /// espera (`hub/restart.rs`).
     /// El valor pasa a `true` cuando lo corta el apagado (su espera se retoma al arrancar).
     sleeping: Mutex<HashMap<TurnId, bool>>,
+    #[cfg(test)]
+    cancel_before_sleeping: std::sync::OnceLock<tokio::sync::Notify>,
+    #[cfg(test)]
+    pause_after_grouping: std::sync::OnceLock<tokio::sync::Notify>,
+    #[cfg(test)]
+    remove_before_absorb: std::sync::OnceLock<TurnId>,
+    #[cfg(test)]
+    cancel_before_absorb: std::sync::OnceLock<(TurnId, tokio::sync::Notify)>,
+    #[cfg(test)]
+    pause_before_notes_ack: std::sync::OnceLock<tokio::sync::Notify>,
     /// Bandeja «Te necesita» (ver `hub/attention.rs`).
     attention: attention::AttentionState,
     /// Envíos idempotentes de la conversación (ver `hub/chat.rs`).
@@ -792,6 +825,7 @@ impl Hub {
             config_lock: Mutex::new(()),
             files,
             turn_files: Mutex::new(HashMap::new()),
+            turn_identity: Mutex::new(HashMap::new()),
             session_epochs: Default::default(),
             fake: Arc::new(FakeEngine::with_delay(config.fake_delay)),
             claude: Arc::new(ClaudeCodeEngine::new(config.claude.clone())),
@@ -821,6 +855,7 @@ impl Hub {
             approvals: approvals::ApprovalSettings::from_env(),
             origins: origin::Origins::new(unattended),
             openai_api: openai_api::ApiRuntime::default(),
+            google: google::Runtime::default(),
             webhooks: webhooks::Runtime::default(),
             approval_review: Default::default(),
             bot_drafts: Default::default(),
@@ -860,6 +895,16 @@ impl Hub {
             goals: Default::default(),
             recovery: Mutex::new(None),
             sleeping: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            cancel_before_sleeping: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            pause_after_grouping: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            remove_before_absorb: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            cancel_before_absorb: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            pause_before_notes_ack: std::sync::OnceLock::new(),
             attention: Default::default(),
             chat: Default::default(),
             terminal: terminal::TerminalState::from_env(),
@@ -2988,6 +3033,12 @@ impl Hub {
                     "dismiss_onboarding requiere el contexto de la conexión de cliente".into(),
                 ));
             }
+            Request::CancelUnassignedTask { .. } => {
+                return Err((
+                    ErrorCode::Forbidden,
+                    "cancel_unassigned_task requiere el contexto de la conexión de cliente".into(),
+                ));
+            }
             Request::DeleteBot { id, new_front } => self.delete_bot(id, new_front)?,
             Request::SetFront {
                 bot_id,
@@ -3140,17 +3191,24 @@ impl Hub {
                     active_replies: Some(self.active_replies(channel_id)),
                 }
             }
-            Request::LastBotMessage { bot_id } => {
+            Request::LastBotMessage { bot_id, recent } => {
                 // Lectura del socket local (UID del par, no identidad de hello).
                 // No permite elegir canal ni leer a otro bot desde el widget.
-                let (authorized, text) = self.dbx(|s| {
+                let recent = recent
+                    .unwrap_or(0)
+                    .min(omabot_proto::MAX_RECENT_BOT_MESSAGES);
+                let (authorized, text, recent) = self.dbx(|s| {
                     if !s.front_bot()?.is_some_and(|bot| bot.id == bot_id) {
-                        return Ok((false, None));
+                        return Ok((false, None, Vec::new()));
                     }
                     let Some(channel) = s.find_channel(DEFAULT_CHANNEL)? else {
-                        return Ok((true, None));
+                        return Ok((true, None, Vec::new()));
                     };
-                    Ok((true, s.last_bot_message(bot_id, channel.id)?))
+                    let recent = match recent {
+                        0 => Vec::new(),
+                        n => s.recent_bot_messages(bot_id, channel.id, n)?,
+                    };
+                    Ok((true, s.last_bot_message(bot_id, channel.id)?, recent))
                 })?;
                 if !authorized {
                     return Err((
@@ -3158,8 +3216,16 @@ impl Hub {
                         "la vista del widget solo admite al bot principal".into(),
                     ));
                 }
+                let brief = |text: &str| crate::redact::clip(&self.redact(text), 160).0;
                 Reply::LastBotMessage {
-                    text: text.map(|text| crate::redact::clip(&self.redact(&text), 160).0),
+                    text: text.as_deref().map(brief),
+                    recent: recent
+                        .iter()
+                        .map(|(text, created_at_ms)| omabot_proto::BotMessagePreview {
+                            text: brief(text),
+                            created_at_ms: *created_at_ms,
+                        })
+                        .collect(),
                 }
             }
             Request::ListMessagesAround { message_id, before } => {
@@ -4138,6 +4204,9 @@ impl Hub {
                 author: Author::Human,
                 text,
                 client_id: context.client_id,
+                engine: None,
+                model: None,
+                notice_for: None,
                 recipient_bot_id: None,
                 in_reply_to,
                 replies_to: None,
@@ -4218,6 +4287,9 @@ impl Hub {
             author: Author::Human,
             text,
             client_id: context.client_id,
+            engine: None,
+            model: None,
+            notice_for: None,
             recipient_bot_id: None,
             in_reply_to: context.in_reply_to,
             replies_to: None,
@@ -4283,10 +4355,22 @@ impl Hub {
         };
         // Quién lo lanza (#342): lo miran el puente de permisos y la línea de tiempo.
         self.begin_origin(reply_id, origin);
+        // Responde a un mensaje o trabaja una tarea que escribió un bot que había leído algo
+        // de fuera: lo hereda (#1665), lo cree el turno quien lo cree.
+        self.set_turn_channel(reply_id, channel.id);
+        self.inherit_stored(prompt.id, reply_id);
+        if let Some(Some(task)) = self.bound_turn_task(reply_id) {
+            self.inherit_stored(task, reply_id);
+        }
         if origin == omabot_proto::TurnOrigin::Person && prompt.author == Author::Human {
             self.track_chat_reply(reply_id, channel.id);
         }
-        self.set_approval_request_message(reply_id, prompt.id);
+        // Igual que en la cola, el juez no puede evaluar un lote con solo su último mensaje.
+        if !(matches!(prompt.author, Author::Human)
+            && prompt.replies_to.as_ref().is_some_and(|ids| ids.len() > 1))
+        {
+            self.set_approval_request_message(reply_id, prompt.id);
+        }
         let _origin = origin::OriginGuard {
             hub: &self,
             turn: reply_id,
@@ -4309,6 +4393,10 @@ impl Hub {
             .turn_slot(bot.id, channel.id, reply_id, &prompt, &mut cancel)
             .await
         else {
+            // Se lo ha llevado otro turno con los demás avisos (#1649): lo termina él.
+            if self.busy.take_absorbed(reply_id) {
+                return;
+            }
             // Cancelado en la cola: el turno en curso del bot (si lo hay) sigue igual.
             let busy = self.bot_has_running_turn(bot.id);
             self.release_prompt(reply_id);
@@ -4316,11 +4404,12 @@ impl Hub {
             return;
         };
         self.clone()
-            .run_locked(bot, channel, prompt, reply_id, cancel, guard)
+            .run_notice(bot, channel, prompt, reply_id, cancel, guard)
             .await;
     }
 
     /// El turno, ya con el cerrojo del bot (`_turn`).
+    #[allow(clippy::too_many_arguments)]
     async fn run_locked(
         self: Arc<Self>,
         bot: Bot,
@@ -4329,11 +4418,12 @@ impl Hub {
         reply_id: TurnId,
         mut cancel: watch::Receiver<bool>,
         _turn: tokio::sync::OwnedMutexGuard<()>,
+        reservation: Result<bool, TurnEnd>,
     ) {
         let _work = self.update.track();
         // Si la persona tiene la sesión del bot en la terminal (#313), espera a que vuelva
         // con el cerrojo cogido: los demás turnos del bot siguen en cola, en su orden.
-        if self.wait_terminal(bot.id, &mut cancel).await {
+        if reservation.is_ok() && self.wait_terminal(bot.id, &mut cancel).await {
             let settle = !self.in_terminal(bot.id);
             self.release_prompt(reply_id);
             self.finish_cancelled(&bot, &channel, reply_id, String::new(), settle);
@@ -4354,6 +4444,7 @@ impl Hub {
         let bot = self.bot_for_turn(reply_id, bot);
         // La tarea se cerró mientras el aviso esperaba: ya no hay nada que hacer con él.
         if self.notice_outlived_its_task(reply_id, &prompt) {
+            self.finish_pending_notices(bot.id, reply_id);
             tracing::info!(bot = %bot.id, turn = %reply_id, "aviso de una tarea ya cerrada: sin turno");
             self.post_channel_note(
                 &channel,
@@ -4392,6 +4483,10 @@ impl Hub {
         self.bind_turn_task(reply_id, task_id);
         self.trace_turn_with_task(bot.id, reply_id, &prompt, task_id);
         if let Some(over) = self.turn_override(reply_id) {
+            let safe_model = over
+                .model
+                .as_deref()
+                .and_then(|m| self.safe_response_model(m));
             let tools = match &over.capabilities {
                 None => "las del bot".to_owned(),
                 Some(_) if bot.capabilities.is_empty() => "ninguna".to_owned(),
@@ -4401,8 +4496,8 @@ impl Hub {
                 bot.id,
                 &format!(
                     "motor: {} · modelo: {} · herramientas: {tools}",
-                    over.engine,
-                    over.model.as_deref().unwrap_or("el del motor")
+                    fallback::label(&over.engine, None),
+                    safe_model.as_deref().unwrap_or("el del motor")
                 ),
             );
         }
@@ -4416,16 +4511,25 @@ impl Hub {
         // Por qué el turno terminó sin respuesta, para avisar en el canal (#360).
         let mut failed: Option<String> = None;
         let mut from_account = false;
-        let end = match self
-            .drive_with_usage_waits(&bot, &channel, &prompt, reply_id, &mut cancel)
-            .await
-        {
+        let result = match reservation {
+            Ok(parked) => {
+                self.drive_with_usage_waits(&bot, &channel, &prompt, reply_id, &mut cancel, parked)
+                    .await
+            }
+            Err(end) => Err(end),
+        };
+        let end = match result {
             Ok(text) => {
+                self.finish_pending_notices(bot.id, reply_id);
                 self.set_turn(reply_id, TurnStatus::Done { text });
                 WorkerTurnEnd::Done
             }
             Err(TurnEnd::Cancelled(partial)) => {
                 self.release_prompt(reply_id);
+                // Cortado sin decir nada y sin tarea que retomar (#1649): se puede reintentar.
+                if self.silent_stall(reply_id, &partial) {
+                    failed = Some(stall::CUT_REASON.to_owned());
+                }
                 self.finish_cancelled(&bot, &channel, reply_id, partial, true);
                 if self.stop_cause(reply_id).is_some() {
                     WorkerTurnEnd::Stopped
@@ -4494,6 +4598,7 @@ impl Hub {
                 end
             }
         };
+        lock(&self.turn_identity).remove(&reply_id);
         self.untrace_turn(bot.id, reply_id);
         if self.is_round_turn(reply_id) {
             // Una ronda no es trabajo de la tarea: ni controles ni informe de intento.
@@ -4598,21 +4703,43 @@ impl Hub {
             tracing::warn!(bot = %bot.id, "no se pudo avisar al bot atascado: {e}");
         }
         let front = self.db(|s| s.front_bot()).ok().flatten();
-        if let Some(front) = front.filter(|f| f.id != bot.id)
-            && let Err(e) = self.post_task_notice(
-                &front,
-                format!(
-                    "Aviso de omaBOT: {} se ha atascado y le he cortado el turno. {msg}",
-                    bot.name
-                ),
-                false,
-                omabot_proto::TurnOrigin::System,
-                Some(turn),
-                // Es el turno de otro: no se atiende en una tarea propia.
-                Some(None),
-            )
-        {
+        if let Some(front) = front.filter(|f| f.id != bot.id) {
+            let notice = Notice::new(format!(
+                "Aviso de omaBOT: {} se ha atascado y le he cortado el turno. {msg}",
+                bot.name
+            ))
+            .parent(Some(turn))
+            .scope(Some(None));
+            // Con un intento abierto, su cierre ya le pide que decida: esto solo informa.
+            let notice = if self.open_dispatch(bot.id).is_some() {
+                notice.info()
+            } else {
+                notice
+            };
+            let Err(e) = self.post(&front, notice) else {
+                return;
+            };
             tracing::warn!(bot = %front.id, "no se pudo avisar al Coordinador: {e}");
+        }
+    }
+
+    /// Solo identificadores acotados, sin rutas ni secretos reconocidos.
+    fn safe_response_model(&self, value: &str) -> Option<String> {
+        if value.is_empty()
+            || value.len() > 96
+            || value.contains("..")
+            || !value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+            || crate::redact::KnownSecrets::known_secrets(self)
+                .iter()
+                .any(|secret| !secret.is_empty() && value.contains(secret))
+            || self.redact(value) != value
+            || self.mask_live_secrets(value) != value
+        {
+            None
+        } else {
+            Some(value.to_owned())
         }
     }
 
@@ -4627,6 +4754,7 @@ impl Hub {
         prompt: &Message,
         reply_id: MessageId,
         cancel: &mut watch::Receiver<bool>,
+        parked: bool,
     ) -> Result<String, TurnEnd> {
         let policy = self.config.usage_limit;
         let round = self.is_round_turn(reply_id);
@@ -4634,10 +4762,26 @@ impl Hub {
         let fallback = self.fallback_of(bot.id);
         let quota_only = fallback.quota_only && !fallback.engines.is_empty();
         let primary_id = self.resolve_engine(&bot.engine).to_owned();
-        let primary = fallback::label(&primary_id, bot.model.as_deref());
+        let snapshot = self
+            .db(|s| s.primary_engine_snapshot(bot.id))
+            .map_err(|_| TurnEnd::Failed("no se pudo leer la configuración del principal".into()))?
+            .filter(|s| {
+                s.engine == bot.engine
+                    && s.model == bot.model
+                    && s.personal_config == bot.personal_config
+            });
+        let primary_model = bot
+            .model
+            .as_deref()
+            .and_then(|model| self.safe_response_model(model));
+        let primary = format!(
+            "{} (principal)",
+            fallback::label(&primary_id, bot.model.as_deref())
+        );
         let mut tried = vec![fallback::key(&primary_id, bot.model.as_deref())];
         let mut active: Option<fallback::ActiveEngine> = None;
         let mut pending_switch: Option<(fallback::ActiveEngine, fallback::SwitchReason)> = None;
+        let mut switch_notices: Vec<Message> = Vec::new();
         let mut current = prompt.clone();
         let mut waits = 0;
         let mut warned_attachment_secrets = false;
@@ -4669,7 +4813,14 @@ impl Hub {
                     if let Some((next, reason)) = pending_switch.take() {
                         let from = active.as_ref().map_or(primary.clone(), |a| a.label.clone());
                         self.reset_engine_authority(reply_id);
-                        self.announce_fallback(bot, channel, reply_id, &from, &next.label, reason);
+                        switch_notices.push(self.fallback_notice(
+                            bot,
+                            channel,
+                            reply_id,
+                            &from,
+                            &next.label,
+                            reason,
+                        ));
                         current.text = fallback::handoff(&prompt.text, &from, &next.label, reason);
                         active = Some(next);
                     }
@@ -4683,6 +4834,13 @@ impl Hub {
                         quota_only,
                         &mut warned_attachment_secrets,
                         None,
+                        Some(&ReplyAttempt {
+                            snapshot: snapshot.as_ref(),
+                            primary_engine: &primary_id,
+                            primary_model: primary_model.as_deref(),
+                            fallback: active.is_some(),
+                            notices: &switch_notices,
+                        }),
                     )
                     .await
                 }
@@ -4724,6 +4882,9 @@ impl Hub {
             {
                 retried_session = true;
                 tracing::info!(bot = %bot.id, turn = %reply_id, "la sesión del motor ya no existe: se abre otra");
+                // Sigue siendo el mismo turno, con lo que ya había leído; y el resumen de la
+                // conversación que se le pasa trae lo que leyeron sus turnos anteriores (#1665).
+                self.inherit_recent(channel.id, reply_id);
                 current.text = format!(
                     "{}\n\n{}",
                     self.session_handoff_context(
@@ -4845,7 +5006,13 @@ impl Hub {
                 wait.as_secs().div_ceil(60)
             );
             tracing::info!(bot = %bot.id, secs = wait.as_secs(), "límite de uso: esperando al reinicio");
-            let (detail, entry) = self.record_usage_wait(bot.id, USAGE_LIMIT_TOOL, &detail, wait);
+            let (detail, entry) = self.record_usage_wait(
+                bot.id,
+                USAGE_LIMIT_TOOL,
+                &detail,
+                wait,
+                parked.then_some(restart::USAGE_WAIT_NOTICES),
+            );
             self.emit(Event::ToolActivity {
                 message_id: reply_id,
                 bot_id: bot.id,
@@ -4853,7 +5020,12 @@ impl Hub {
                 detail,
                 task_id: self.turn_of(bot.id).1,
             });
-            // Dormido: el apagado no espera a este turno, lo corta y lo retoma al arrancar (#25).
+            #[cfg(test)]
+            if let Some(registered) = self.cancel_before_sleeping.get() {
+                registered.notify_one();
+                cancel_requested(cancel).await;
+            }
+            // Dormido: el apagado no espera a este turno (#25).
             lock(&self.sleeping).insert(reply_id, false);
             // Dormido tampoco mantiene despierto el equipo, salvo los últimos minutos antes
             // del reinicio (#386).
@@ -4873,13 +5045,19 @@ impl Hub {
                     () = tokio::time::sleep(awake) => true,
                 };
             }
-            // Solo se retoma lo que cortó el apagado; una cancelación de otro tipo (la persona,
-            // una rutina borrada, #336) la deja cerrada aunque coincida con el apagado.
+            // El apagado puede haber señalado los dormidos justo antes del alta.
+            // Para descartar el lote hace falta la intervención de la persona.
             let cut = lock(&self.sleeping).remove(&reply_id) == Some(true);
             if let Some(entry) = &entry {
                 let result = if woke {
                     USAGE_WAIT_DONE
-                } else if cut {
+                } else if parked {
+                    if self.notice_discarded(reply_id) {
+                        USAGE_WAIT_DISCARDED
+                    } else {
+                        restart::USAGE_WAIT_NOTICES
+                    }
+                } else if cut && !self.notice_discarded(reply_id) {
                     restart::USAGE_WAIT_SHUTDOWN
                 } else {
                     USAGE_WAIT_CANCELLED
@@ -4906,6 +5084,7 @@ impl Hub {
         quota_only: bool,
         warned_attachment_secrets: &mut bool,
         goal: Option<&goals::Charge>,
+        attempt: Option<&ReplyAttempt<'_>>,
     ) -> Result<String, TurnEnd> {
         // En un motor de respaldo (#40), sesión nueva que no se guarda.
         let over = self.turn_override(reply_id);
@@ -4936,6 +5115,9 @@ impl Hub {
             }
             None => self.engine_for(bot).await?,
         };
+        let response_engine = crate::config::KNOWN_ENGINES
+            .contains(&engine.name())
+            .then(|| engine.name().to_owned());
         let landlock = Self::engine_landlock_preflight(
             engine_landlock_enabled(),
             engine.as_ref(),
@@ -5170,21 +5352,13 @@ impl Hub {
         };
         // Reglas de permisos del bot que Claude Code entiende tal cual (#69), las que valen
         // para el origen de este turno (#342).
-        let mut lists = self.claude_rule_lists_for(bot.id, origin);
-        if from_api || managed_developer_permissions {
-            // El puente comprueba el contexto (incluso para las reglas exactas y la
-            // configuración de Claude). Las reglas deny siguen vigentes.
-            for tool in
-                std::iter::once("Bash").chain(omabot_proto::permissions::EDIT_TOOLS.iter().copied())
-            {
-                lists
-                    .allow
-                    .retain(|rule| rule.split('(').next() != Some(tool));
-                if !lists.ask.iter().any(|rule| rule == tool) {
-                    lists.ask.push(tool.to_owned());
-                }
-            }
-        }
+        let mut lists = self.claude_lists_for_turn(
+            bot.id,
+            origin,
+            reply_id,
+            bridge,
+            from_api || managed_developer_permissions,
+        );
         // Las rutas protegidas (#343) llegan siempre al puente, aunque `acceptEdits` o un
         // `allow` las dejaran pasar.
         if !round {
@@ -5395,6 +5569,7 @@ impl Hub {
             .map(|s| self.steerable(bot.id, reply_id, channel.id, s));
         // Lo que lleva escrito el bot, por si se cancela el turno.
         let mut partial = String::new();
+        let attempt_id = omabot_store::new_id();
 
         let mut working = false;
         let to_working = |hub: &Self, working: &mut bool| {
@@ -5406,6 +5581,8 @@ impl Hub {
         // Límite de uso de la suscripción anunciado por el motor antes de su error (#39).
         let mut usage_limit: Option<Option<u64>> = None;
         let mut context_usage = None;
+        let mut response_model: Option<String> = None;
+        lock(&self.turn_identity).insert(reply_id, (response_engine.clone(), None));
         // El turno ha usado herramientas: ya no se repite en otro motor (#40).
         let mut effects = false;
         // Ha hecho algo que la persona ve sin texto (publicar, adjuntar, preguntar…; #360).
@@ -5441,7 +5618,7 @@ impl Hub {
                 }
                 ev = stream.next() => ev,
                 tick = stall.next() => {
-                    stall.handle(tick);
+                    stall.handle(tick).await;
                     continue;
                 }
             };
@@ -5619,10 +5796,13 @@ impl Hub {
                         delta
                     };
                     self.emit(Event::MessageDelta {
+                        engine: response_engine.clone(),
+                        model: response_model.clone(),
                         message_id: reply_id,
                         channel_id: channel.id,
                         bot_id: bot.id,
                         delta,
+                        attempt_id: Some(attempt_id),
                     });
                 }
                 EngineEvent::Done { text, session_id } => {
@@ -5661,6 +5841,9 @@ impl Hub {
                         tracing::info!(bot = %bot.id, turn = %reply_id, effects, "turno sin respuesta");
                         return Err(TurnEnd::Empty { effects });
                     }
+                    if *cancel.borrow() {
+                        return Err(TurnEnd::Cancelled(partial));
+                    }
                     self.release_prompt(reply_id);
                     let attachments = lock(&self.turn_files)
                         .remove(&bot.id)
@@ -5672,6 +5855,9 @@ impl Hub {
                         author: Author::Bot { bot_id: bot.id },
                         text: text.clone(),
                         client_id: None,
+                        engine: response_engine.clone(),
+                        model: response_model.clone(),
+                        notice_for: None,
                         recipient_bot_id: None,
                         in_reply_to: Some(prompt.id),
                         replies_to: Some({
@@ -5690,8 +5876,69 @@ impl Hub {
                         created_at_ms: now_ms(),
                         attachments: attachments.clone(),
                     };
-                    self.db(|s| s.insert_message(&msg))
-                        .map_err(|e| e.to_string())?;
+                    let mut return_notice = Message {
+                        id: omabot_store::new_id(),
+                        channel_id: channel.id,
+                        author: Author::System,
+                        text: format!(
+                            "{}: ha vuelto a responder el motor principal {}.",
+                            bot.name,
+                            attempt
+                                .map(|a| fallback::label(a.primary_engine, None))
+                                .unwrap_or_default()
+                        ),
+                        client_id: None,
+                        engine: None,
+                        model: None,
+                        notice_for: Some(reply_id),
+                        recipient_bot_id: None,
+                        in_reply_to: None,
+                        replies_to: None,
+                        created_at_ms: now_ms(),
+                        attachments: vec![],
+                    };
+                    let role = match attempt.and_then(|a| a.snapshot.map(|s| (a, s))) {
+                        Some((a, snapshot)) if !own_engine && goal.is_none() && a.fallback => {
+                            omabot_store::VisibleReplyRole::Fallback {
+                                revision: snapshot.revision,
+                                primary_engine: a.primary_engine,
+                                primary_model: a.primary_model,
+                            }
+                        }
+                        Some((a, snapshot)) if !own_engine && goal.is_none() => {
+                            omabot_store::VisibleReplyRole::Primary {
+                                revision: snapshot.revision,
+                                primary_engine: a.primary_engine,
+                                primary_model: a.primary_model,
+                                notice: &return_notice,
+                            }
+                        }
+                        _ => omabot_store::VisibleReplyRole::Other,
+                    };
+                    let notices = attempt.map_or(&[][..], |a| a.notices);
+                    let returned = self
+                        .db(|s| s.insert_visible_reply_with_notices(&msg, role, notices))
+                        .map_err(|_| "no se pudo guardar la respuesta y sus avisos".to_owned())?;
+                    for notice in notices {
+                        let detail =
+                            self.record_engine_tool(bot.id, fallback::FALLBACK_TOOL, &notice.text);
+                        self.emit(Event::ToolActivity {
+                            message_id: reply_id,
+                            bot_id: bot.id,
+                            tool: fallback::FALLBACK_TOOL.into(),
+                            detail,
+                            task_id: self.turn_of(bot.id).1,
+                        });
+                        self.emit(Event::MessageCreated {
+                            message: notice.clone(),
+                        });
+                    }
+                    if returned {
+                        return_notice.notice_for = Some(reply_id);
+                        self.emit(Event::MessageCreated {
+                            message: return_notice,
+                        });
+                    }
                     // Los que llegaron mientras se guardaba la respuesta.
                     for target in self.busy.take_directed_messages(reply_id) {
                         if let Err(error) = self.db(|s| s.add_reply_target(reply_id, target)) {
@@ -5700,6 +5947,8 @@ impl Hub {
                     }
                     self.record_message(bot.id, &msg);
                     self.emit(Event::MessageDone {
+                        engine: response_engine.clone(),
+                        model: response_model.clone(),
                         message_id: reply_id,
                         channel_id: channel.id,
                         bot_id: bot.id,
@@ -5748,6 +5997,13 @@ impl Hub {
                     usage_limit = Some(resets_at_ms);
                 }
                 EngineEvent::Usage(mut usage) => {
+                    if let Some(model) = usage.model.as_deref() {
+                        response_model = response_engine
+                            .as_ref()
+                            .and_then(|_| self.safe_response_model(model));
+                        lock(&self.turn_identity)
+                            .insert(reply_id, (response_engine.clone(), response_model.clone()));
+                    }
                     // Las llamadas aisladas (incluido el modo objetivo) no
                     // sustituyen la referencia de la conversación principal.
                     if mode.fresh_session {
@@ -6132,6 +6388,11 @@ impl Hub {
         signal: Option<watch::Sender<bool>>,
         tracker: Option<Arc<ci::RunTracker>>,
     ) -> TurnId {
+        // Lo abre la herramienta de un bot (un encargo, un aviso, una respuesta): hereda lo
+        // que ese bot había leído (#1665).
+        if let Some(by) = outflow::acting_turn() {
+            self.inherit_read(by, id);
+        }
         let (status, _) = watch::channel(TurnStatus::Queued);
         let cancel = signal.unwrap_or_else(|| watch::channel(false).0);
         let mut turns = lock(&self.turns);
@@ -6154,6 +6415,7 @@ impl Hub {
                 orientations: Vec::new(),
                 status,
                 cancel,
+                discard_notices: false,
                 check_pause: watch::Sender::new(Default::default()),
                 finished_at: None,
                 chain,
@@ -6208,6 +6470,9 @@ impl Hub {
         settle: bool,
     ) {
         tracing::info!(bot = %bot.id, turn = %reply_id, "turno cancelado");
+        let (engine, model) = lock(&self.turn_identity)
+            .remove(&reply_id)
+            .unwrap_or_default();
         if !partial.trim().is_empty() {
             let msg = Message {
                 id: reply_id,
@@ -6215,6 +6480,9 @@ impl Hub {
                 author: Author::Bot { bot_id: bot.id },
                 text: format!("{}\n\n{CANCELLED_MARK}", partial.trim_end()),
                 client_id: None,
+                engine: engine.clone(),
+                model: model.clone(),
+                notice_for: None,
                 recipient_bot_id: None,
                 in_reply_to: None,
                 replies_to: None,
@@ -6226,12 +6494,18 @@ impl Hub {
                 tracing::error!("no se pudo guardar el texto del turno cancelado: {e}");
             }
         }
+        // El apagado puede cerrar la base en cuanto se publique el estado final.
+        self.settle_cancelled_notices(bot.id, reply_id);
         self.set_turn(reply_id, TurnStatus::Cancelled);
         self.record_cancelled(bot.id, reply_id, &partial);
-        if let Some(cause) = self.stop_cause(reply_id) {
+        if let Some(cause) = self.stop_cause(reply_id)
+            && !self.silent_stall(reply_id, &partial)
+        {
             self.post_stopped(bot, channel, cause);
         }
         self.emit(Event::TurnCancelled {
+            engine,
+            model,
             message_id: reply_id,
             channel_id: channel.id,
             bot_id: bot.id,
@@ -6251,14 +6525,11 @@ impl Hub {
         bot_id: Option<BotId>,
         turn_id: Option<TurnId>,
     ) -> Result<Vec<TurnId>, Failure> {
-        if bot_id.is_none() && turn_id.is_none() {
-            return Err(bad("indica bot_id o turn_id"));
-        }
         if let Some(b) = bot_id {
             self.dbx(|s| s.get_bot(b))?
                 .ok_or_else(|| not_found(format!("no existe el bot {b}")))?;
         }
-        if let Some(id) = turn_id {
+        let owner = if let Some(id) = turn_id {
             let found = lock(&self.turns)
                 .get(&id)
                 .map(|t| (t.bot_id, t.status.borrow().is_finished()));
@@ -6268,12 +6539,44 @@ impl Hub {
                     return Err(bad(format!("el turno {id} no es de ese bot")));
                 }
                 Some((_, true)) => return Ok(vec![]),
-                Some(_) => {}
+                Some((owner, false)) => owner,
             }
-        }
-        let ids = self.request_cancel(|id, t| {
-            turn_id.is_none_or(|x| x == id) && bot_id.is_none_or(|b| b == t.bot_id)
-        });
+        } else {
+            bot_id.ok_or_else(|| bad("indica bot_id o turn_id"))?
+        };
+        let (ids, discarded) = {
+            let _gate = self.task_message_gate();
+            let _registration = lock(&self.quiet.recovery);
+            // Una escritura fallida deja intactos tanto la cola como sus ejecutores.
+            let selected: std::collections::HashSet<_> = lock(&self.turns)
+                .iter()
+                .filter(|(id, t)| {
+                    t.bot_id == owner
+                        && turn_id.is_none_or(|x| x == **id)
+                        && !t.status.borrow().is_finished()
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            let removed = self.busy.remove_items(owner, |id| selected.contains(&id))?;
+            let ids = self.signal_cancel(true, |id, _| selected.contains(&id));
+            self.finish_removed_items(owner, removed);
+            // Un id absorbido cancela el mismo motor que el id del grupo.
+            // Guardar también sus acciones antes de esperar al ejecutor.
+            let affected = if let Some(id) = turn_id {
+                let turns = lock(&self.turns);
+                turns.get(&id).map(|first| {
+                    turns
+                        .iter()
+                        .filter(|(_, t)| t.bot_id == owner && t.cancel.same_channel(&first.cancel))
+                        .map(|(id, _)| *id)
+                        .collect::<Vec<_>>()
+                })
+            } else {
+                None
+            };
+            let discarded = self.discard_queued_notices(owner, affected.as_deref().unwrap_or(&ids));
+            (ids, discarded)
+        };
         // Las peticiones de permiso que esperaban esos turnos ya no las espera nadie (#358).
         let running: std::collections::HashSet<BotId> = {
             let turns = lock(&self.turns);
@@ -6284,17 +6587,32 @@ impl Hub {
                 .collect()
         };
         self.close_turn_permissions(&running);
-        self.wait_finished(&ids, CANCEL_WAIT).await;
+        discarded?;
+        if !self.wait_all(&ids, CANCEL_WAIT).await {
+            return Err((
+                ErrorCode::Conflict,
+                "Se pidió cancelar, pero el turno aún no ha terminado.".into(),
+            ));
+        }
         Ok(ids)
     }
 
     /// Pide cancelar los turnos sin terminar que cumplan `pred`. Devuelve sus ids.
     fn request_cancel(&self, pred: impl Fn(TurnId, &TurnEntry) -> bool) -> Vec<TurnId> {
-        let turns = lock(&self.turns);
+        self.signal_cancel(false, pred)
+    }
+
+    fn signal_cancel(
+        &self,
+        discard_notices: bool,
+        pred: impl Fn(TurnId, &TurnEntry) -> bool,
+    ) -> Vec<TurnId> {
+        let mut turns = lock(&self.turns);
         turns
-            .iter()
+            .iter_mut()
             .filter(|(id, t)| !t.status.borrow().is_finished() && pred(**id, t))
             .map(|(id, t)| {
+                t.discard_notices |= discard_notices;
                 t.cancel.send_replace(true);
                 *id
             })
@@ -6330,6 +6648,9 @@ impl Hub {
         self.draining
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.stop_goals(|_| true);
+        lock(&self.sleeping)
+            .values_mut()
+            .for_each(|cut| *cut = true);
         let ids = self.request_cancel(|_, _| true);
         if !ids.is_empty() {
             tracing::info!(turnos = ids.len(), "cancelando los turnos en curso");
@@ -6410,6 +6731,9 @@ impl Hub {
             author: Author::Bot { bot_id: from.id },
             text,
             client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
             recipient_bot_id: Some(to),
             in_reply_to: None,
             replies_to: None,
@@ -6424,6 +6748,10 @@ impl Hub {
         self.emit(Event::MessageCreated {
             message: prompt.clone(),
         });
+        // Lo que ha leído quien encarga lo hereda quien recibe el encargo (#1665).
+        if let Some(parent) = parent {
+            self.inherit_read(parent, reply_id);
+        }
         tracing::info!(from = %from.id, to = %bot.id, turn = %reply_id, "mensaje entre bots");
         tokio::spawn(self.clone().run_turn(Box::new(TurnJob {
             bot,
@@ -6724,6 +7052,9 @@ impl Hub {
             self.record_task(task, Some(from));
         }
         if task.state != from {
+            if from == TaskState::Stopped {
+                self.forget_stalled(task.id);
+            }
             if task.state == TaskState::Merged
                 && let Some(bot) = task.assigned_bot_id
             {
@@ -6919,6 +7250,26 @@ impl Hub {
                 _ = status.wait_for(TurnStatus::is_finished) => {}
             }
         }
+    }
+
+    /// El primer turno dado de alta para `bot` (tests).
+    #[cfg(test)]
+    pub(crate) fn first_turn_for_tests(&self, bot: BotId) -> Option<TurnId> {
+        lock(&self.turns)
+            .iter()
+            .filter(|(_, t)| t.bot_id == bot)
+            .min_by_key(|(_, t)| t.seq)
+            .map(|(id, _)| *id)
+    }
+
+    /// El último turno dado de alta para `bot` (tests).
+    #[cfg(test)]
+    pub(crate) fn last_turn_for_tests(&self, bot: BotId) -> Option<TurnId> {
+        lock(&self.turns)
+            .iter()
+            .filter(|(_, t)| t.bot_id == bot)
+            .max_by_key(|(_, t)| t.seq)
+            .map(|(id, _)| *id)
     }
 
     /// Da de alta un turno y pone a `bot` en él (tests).
@@ -7195,7 +7546,15 @@ impl Hub {
         if q.approval.is_some() {
             crate::ntfy::approval_pending();
         }
-        let seat = self.pause_turn_seat(bot.id);
+        let seat = (!opts.seat_held)
+            .then(|| self.pause_turn_seat(bot.id))
+            .flatten();
+        // Esperar un buen rato a la persona no mantiene despierto el equipo (#1649); una espera
+        // corta (la de un turno desatendido, p. ej.) sí, o moriría lo que queda del trabajo.
+        let long = !crate::awake::split_wait(timeout.min(expires_in))
+            .0
+            .is_zero();
+        let _asleep = (long && !is_coordinator).then(|| self.awake.rest(bot.id));
         self.set_state(bot.id, BotState::WaitingApproval);
         if q.audience == omabot_proto::QuestionAudience::Coordinator {
             self.dispatch.asks.notify_waiters();
@@ -7204,14 +7563,12 @@ impl Hub {
             let text = text.replace("{question_id}", &q.id.to_string());
             // Con turno (el aviso pide una respuesta y la pregunta caduca), salvo que quien
             // lo recibe ya esté esperando a este bot (`announce_quiet`).
-            if let Err(e) = self.post_task_notice_after(
-                &to,
-                text,
-                !opts.announce_quiet,
-                omabot_proto::TurnOrigin::System,
-                self.turn_of(bot.id).0,
-                Some(None),
-            ) {
+            let notice = Notice::new(text)
+                .wakes(!opts.announce_quiet)
+                .parent(self.turn_of(bot.id).0)
+                .scope(Some(None))
+                .question(q.id);
+            if let Err(e) = self.post(&to, notice) {
                 tracing::warn!(bot = %to.id, question = %q.id, "no se pudo avisar: {e}");
             }
         }
@@ -7369,6 +7726,7 @@ impl Hub {
             )));
         }
         let mut first: Option<omabot_proto::Approval> = None;
+        let mut first_request = None;
         let me = self.arc()?;
         let mut eligible = Vec::with_capacity(ids.len());
         for id in &ids {
@@ -7441,6 +7799,16 @@ impl Hub {
                      ninguna",
                     q.question.chars().take(120).collect::<String>()
                 )));
+            }
+            if affirmative && let Some(e) = q.explain {
+                let request = (e.request, e.detail);
+                match &first_request {
+                    None => first_request = Some(request),
+                    Some(first) if *first != request => {
+                        return Err(bad("los parámetros difieren: no se ha respondido ninguna"));
+                    }
+                    Some(_) => {}
+                }
             }
             eligible.push(*id);
         }
@@ -7734,6 +8102,29 @@ impl Hub {
             );
             return self.deliver_question_message(q, Author::System, text);
         }
+        // Una salida que se negó sin nadie delante (#1653): un «sí» tardío vale para cuando el
+        // bot la repita, y se le dice.
+        if let Some(a) = q
+            .approval
+            .as_ref()
+            .filter(|a| a.action.starts_with(outflow::ACTION_PREFIX))
+        {
+            if !approvals::is_affirmative(answer) {
+                return Ok(After::Nothing);
+            }
+            let text = format!(
+                "La persona ha permitido, tarde, lo que no se hizo porque no había nadie \
+                 delante: «{}». Si sigue haciendo falta, repítelo en este turno: vale para ese \
+                 destino y solo ahora.",
+                q.question
+            );
+            let after = self.deliver_question_message(q, Author::Human, text)?;
+            // Vale en el turno que abre este «sí», para esa acción y ese destino, y nada más.
+            if let After::RunTurn(job) = &after {
+                self.permit_in_turn(job.reply_id, a.clone());
+            }
+            return Ok(after);
+        }
         // Una petición de permiso del motor que ya se denegó (un turno desatendido, #342):
         // un «no» tardío no despierta al bot; un «sí» le dice que lo puede reintentar.
         if q.approval
@@ -7783,6 +8174,9 @@ impl Hub {
             author,
             text,
             client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
             recipient_bot_id: None,
             in_reply_to: None,
             replies_to: None,
@@ -8508,6 +8902,9 @@ impl Hub {
             author: Author::Human,
             text: text.into(),
             client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
             recipient_bot_id: None,
             in_reply_to: None,
             replies_to: None,
@@ -9006,6 +9403,9 @@ mod tests {
             author,
             text: "hola".into(),
             client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
             recipient_bot_id: None,
             in_reply_to: None,
             replies_to: None,
@@ -9808,6 +10208,9 @@ mod tests {
                     author: Author::Bot { bot_id },
                     text,
                     client_id: None,
+                    engine: None,
+                    model: None,
+                    notice_for: None,
                     recipient_bot_id: None,
                     in_reply_to: None,
                     replies_to: None,
@@ -9822,21 +10225,58 @@ mod tests {
         save(front.id, private.id, "mensaje privado posterior".into());
         save(other.id, general.id, "mensaje de otro bot".into());
         assert!(matches!(
-            hub.handle(Request::LastBotMessage { bot_id: other.id })
-                .await
-                .0,
+            hub.handle(Request::LastBotMessage {
+                bot_id: other.id,
+                recent: Some(3),
+            })
+            .await
+            .0,
             Reply::Error {
                 code: ErrorCode::Forbidden,
                 ..
             }
         ));
-        let Reply::LastBotMessage { text: Some(text) } = hub
-            .handle(Request::LastBotMessage { bot_id: front.id })
+        let Reply::LastBotMessage {
+            text: Some(text),
+            recent,
+        } = hub
+            .handle(Request::LastBotMessage {
+                bot_id: front.id,
+                recent: Some(3),
+            })
             .await
             .0
         else {
             panic!("falta la vista del principal");
         };
         assert_eq!(text, format!("{prefix}[reda…"));
+        assert_eq!(recent.len(), 1, "solo los suyos de #general: {recent:?}");
+        assert_eq!(recent[0].text, text);
+
+        // Los últimos, en orden, sin los vacíos y con tope aunque se pidan más.
+        for n in 1..=8 {
+            save(front.id, general.id, format!("mensaje {n}"));
+        }
+        save(front.id, general.id, " ".into());
+        let recent = |n| {
+            let request = Request::LastBotMessage {
+                bot_id: front.id,
+                recent: n,
+            };
+            async {
+                match hub.handle(request).await.0 {
+                    Reply::LastBotMessage { recent, .. } => {
+                        recent.into_iter().map(|m| m.text).collect::<Vec<_>>()
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+        };
+        assert_eq!(recent(Some(2)).await, ["mensaje 7", "mensaje 8"]);
+        assert_eq!(
+            recent(Some(500)).await.len(),
+            omabot_proto::MAX_RECENT_BOT_MESSAGES as usize
+        );
+        assert!(recent(None).await.is_empty());
     }
 }

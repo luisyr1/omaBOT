@@ -354,7 +354,9 @@ impl Hub {
         };
         let mut changed = self.approval_review.changed.subscribe();
         let info = self.turn_info(bot.id);
-        if info.origin != Some(TurnOrigin::Person) || info.tainted.is_some() {
+        if info.origin != Some(TurnOrigin::Person)
+            || info.verdict(&super::outflow::Act::Judge) != super::outflow::Verdict::Continue
+        {
             return ReviewOutcome::Human("solo se revisan turnos de la persona sin contaminación");
         }
         let mut cancel = self.cancel_signal(turn);

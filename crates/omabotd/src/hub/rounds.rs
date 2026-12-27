@@ -33,6 +33,7 @@ use omabot_store::StoredRound;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+use super::notices::Notice;
 use super::{Failure, Hub, TurnId, TurnJob, TurnStatus, bad, lock, not_found};
 use crate::memory::clean_text;
 use crate::rounds::{
@@ -611,6 +612,9 @@ impl Hub {
             author: Author::System,
             text,
             client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
             recipient_bot_id: None,
             in_reply_to: None,
             replies_to: None,
@@ -1072,8 +1076,8 @@ impl Hub {
         scope: Option<Option<omabot_proto::TaskId>>,
         text: String,
     ) {
-        let origin = omabot_proto::TurnOrigin::System;
-        if let Err(e) = self.post_task_notice_after(bot, text, true, origin, None, scope) {
+        let notice = Notice::new(text).wakes(true).alone().scope(scope);
+        if let Err(e) = self.post(bot, notice) {
             tracing::warn!(bot = %bot.id, "no se pudo avisar de la sugerencia aceptada: {e}");
         }
     }
@@ -1340,6 +1344,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn silent_round_does_not_consume_pending_engine_return() {
+        let (hub, bot) = hub("[fake] /say NO_REPLY");
+        let channel = bot.channel_id.unwrap();
+        let snapshot = hub
+            .db(|s| s.primary_engine_snapshot(bot.id))
+            .unwrap()
+            .unwrap();
+        let reply = Message {
+            id: Uuid::now_v7(),
+            channel_id: channel,
+            author: Author::Bot { bot_id: bot.id },
+            text: "respuesta de respaldo".into(),
+            client_id: None,
+            engine: Some("fake".into()),
+            model: None,
+            notice_for: None,
+            recipient_bot_id: None,
+            in_reply_to: None,
+            replies_to: None,
+            created_at_ms: now_ms(),
+            attachments: vec![],
+        };
+        hub.db(|s| {
+            s.insert_visible_reply(
+                &reply,
+                omabot_store::VisibleReplyRole::Fallback {
+                    revision: snapshot.revision,
+                    primary_engine: "fake",
+                    primary_model: None,
+                },
+            )
+        })
+        .unwrap();
+        let before = hub.db(|s| s.recent_messages(channel, 100)).unwrap().len();
+        let mut events = hub.subscribe();
+        let (_, turn) = hub
+            .check_round(&bot, utc_ms("2026-12-04T12:00"), true)
+            .await
+            .unwrap();
+        hub.await_turn(turn.unwrap(), Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(settled(&hub, &bot).await, RoundOutcome::Silent);
+        assert_eq!(
+            hub.db(|s| s.recent_messages(channel, 100)).unwrap().len(),
+            before
+        );
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(
+                event,
+                Event::MessageCreated { .. } | Event::MessageDone { .. }
+            ));
+        }
+        let mut next = reply.clone();
+        next.id = Uuid::now_v7();
+        let mut notice = next.clone();
+        notice.id = Uuid::now_v7();
+        notice.author = Author::System;
+        notice.engine = None;
+        assert!(
+            hub.db(|s| s.insert_visible_reply(
+                &next,
+                omabot_store::VisibleReplyRole::Primary {
+                    revision: snapshot.revision,
+                    primary_engine: "fake",
+                    primary_model: None,
+                    notice: &notice,
+                }
+            ))
+            .unwrap()
+        );
+    }
+
+    #[tokio::test]
     async fn busy_or_talking_bots_are_left_alone() {
         let (hub, coordi) = hub("");
         let now = utc_ms("2026-12-04T10:00");
@@ -1351,6 +1429,9 @@ mod tests {
                 author: Author::Human,
                 text: "¿cómo vamos?".into(),
                 client_id: None,
+                engine: None,
+                model: None,
+                notice_for: None,
                 recipient_bot_id: None,
                 in_reply_to: None,
                 replies_to: None,

@@ -118,11 +118,12 @@ pub(super) fn unfit(engine: &dyn Engine, needs: Needs) -> Option<&'static str> {
     }
 }
 
-/// `codex` o `ollama (qwen3)`.
-pub(super) fn label(engine: &str, model: Option<&str>) -> String {
-    match model {
-        Some(m) => format!("{engine} ({m})"),
-        None => engine.to_owned(),
+/// Etiqueta pública: el modelo configurado es texto libre y podría contener datos privados.
+pub(super) fn label(engine: &str, _model: Option<&str>) -> String {
+    if KNOWN_ENGINES.contains(&engine) {
+        engine.to_owned()
+    } else {
+        "motor desconocido".into()
     }
 }
 
@@ -146,7 +147,10 @@ pub(super) fn handoff(prompt: &str, from: &str, to: &str, reason: SwitchReason) 
 
 /// Aviso en el canal.
 pub(super) fn notice(from: &str, to: &str, reason: SwitchReason) -> String {
-    format!("Continuado en {to} porque {from} {}.", reason.text())
+    format!(
+        "Continuado en {to} porque {from} {}. En el próximo turno normal se intentará de nuevo el principal.",
+        reason.text()
+    )
 }
 
 /// Normaliza y valida una configuración de respaldo.
@@ -158,10 +162,10 @@ pub(super) fn normalize(cfg: FallbackConfig) -> Result<FallbackConfig, Failure> 
             continue;
         }
         if engine == ENGINE_DEFAULT || !KNOWN_ENGINES.contains(&engine) {
-            return Err(bad(format!("motor de respaldo desconocido: {engine}")));
+            return Err(bad("motor de respaldo desconocido"));
         }
         if model.is_some_and(|m| m.contains(['\n', '\r']) || m.chars().count() > 200) {
-            return Err(bad(format!("modelo inválido en «{entry}»")));
+            return Err(bad("modelo de respaldo inválido"));
         }
         let k = key(engine, model);
         if !engines.contains(&k) {
@@ -209,7 +213,7 @@ impl Hub {
         if !self.dbx(|s| s.set_bot_fallback(bot.id, &fallback))? {
             return Err(not_found(format!("no existe el bot {bot_id}")));
         }
-        tracing::info!(bot = %bot.id, engines = ?fallback.engines,
+        tracing::info!(bot = %bot.id, count = fallback.engines.len(),
             wait_for_reset = fallback.wait_for_reset, "motores de respaldo cambiados");
         Ok(Reply::Fallback {
             bot_id: bot.id,
@@ -252,7 +256,7 @@ impl Hub {
             read_only: round,
             rules: !self.permission_rules(bot.id).ok()?.is_empty(),
         };
-        for entry in &list.engines {
+        for (index, entry) in list.engines.iter().enumerate() {
             let (id, model) = FallbackConfig::split_entry(entry);
             let k = key(id, model);
             // Cambiar solo el modelo del mismo proveedor reutilizaría su cuenta.
@@ -263,7 +267,7 @@ impl Hub {
                 continue;
             }
             tried.push(k);
-            let name = label(id, model);
+            let name = format!("{} (respaldo {})", label(id, model), index + 1);
             // El sondeo de las API alojadas desconoce la configuración del llavero.
             // Para el relevo usamos la misma ficha que el selector de la app.
             let ready = if list.quota_only && crate::engines::api_engine(id).is_some() {
@@ -280,8 +284,8 @@ impl Hub {
             }
             let engine = match self.build_engine_for_bot(bot, id, model).await {
                 Ok(e) => e,
-                Err(e) => {
-                    tracing::info!(bot = %bot.id, engine = %name, "respaldo: no se puede usar: {e}");
+                Err(_) => {
+                    tracing::info!(bot = %bot.id, engine = %name, "respaldo: no se puede usar");
                     continue;
                 }
             };
@@ -301,9 +305,8 @@ impl Hub {
         None
     }
 
-    /// El turno pasa de `from` a `to`: log, línea de tiempo, actividad y aviso en el canal
-    /// (salvo en las rondas, que pueden acabar en silencio).
-    pub(super) fn announce_fallback(
+    /// Prepara el aviso sin publicarlo: una ronda o un intento pueden terminar en silencio.
+    pub(super) fn fallback_notice(
         &self,
         bot: &Bot,
         channel: &Channel,
@@ -311,21 +314,22 @@ impl Hub {
         from: &str,
         to: &str,
         reason: SwitchReason,
-    ) {
-        let round = self.is_round_turn(reply_id);
+    ) -> Message {
         let text = notice(from, to, reason);
-        tracing::warn!(bot = %bot.id, turn = %reply_id, from, to, ?reason,
-            "respaldo: el turno sigue en otro motor");
-        let detail = self.record_engine_tool(bot.id, FALLBACK_TOOL, &text);
-        self.emit(Event::ToolActivity {
-            message_id: reply_id,
-            bot_id: bot.id,
-            tool: FALLBACK_TOOL.into(),
-            detail,
-            task_id: self.turn_of(bot.id).1,
-        });
-        if !round {
-            self.post_channel_note(channel, &format!("{}: {text}", bot.name));
+        Message {
+            id: omabot_store::new_id(),
+            channel_id: channel.id,
+            author: Author::System,
+            text: format!("{}: {text}", bot.name),
+            client_id: None,
+            engine: None,
+            model: None,
+            notice_for: Some(reply_id),
+            recipient_bot_id: None,
+            in_reply_to: None,
+            replies_to: None,
+            created_at_ms: now_ms(),
+            attachments: vec![],
         }
     }
 
@@ -337,6 +341,9 @@ impl Hub {
             author: Author::System,
             text: text.to_owned(),
             client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
             recipient_bot_id: None,
             in_reply_to: None,
             replies_to: None,
@@ -403,6 +410,22 @@ mod tests {
         };
         assert!(unfit(&plain, rules).unwrap().contains("reglas de permisos"));
         assert_eq!(unfit(&strict, rules), None);
+    }
+
+    #[test]
+    fn labels_do_not_expose_untrusted_identifiers() {
+        assert_eq!(label("fake", Some("https://ejemplo.invalid/clave")), "fake");
+        assert_eq!(label("fake", Some("/ruta/privada")), "fake");
+        assert_eq!(
+            label("https://ejemplo.invalid/clave", None),
+            "motor desconocido"
+        );
+        let error = normalize(FallbackConfig {
+            engines: vec!["https://ejemplo.invalid/clave".into()],
+            ..FallbackConfig::default()
+        })
+        .unwrap_err();
+        assert!(!error.1.contains("ejemplo"));
     }
 
     #[test]
@@ -477,6 +500,34 @@ mod tests {
         assert!(!same_account("claude", "codex-app"));
     }
 
+    #[tokio::test]
+    async fn repeated_provider_labels_use_order_without_model_values() {
+        let hub = Hub::for_tests();
+        let bot = hub.test_front();
+        let config = FallbackConfig {
+            engines: vec!["fake:modelo-uno".into(), "fake:modelo-dos".into()],
+            ..FallbackConfig::default()
+        };
+        let mut tried = vec![key("fake", None)];
+        let first = hub
+            .next_fallback(&bot, false, &config, &mut tried)
+            .await
+            .unwrap();
+        let second = hub
+            .next_fallback(&bot, false, &config, &mut tried)
+            .await
+            .unwrap();
+        assert_eq!(first.label, "fake (respaldo 1)");
+        assert_eq!(second.label, "fake (respaldo 2)");
+        let first_notice = notice("fake (principal)", &first.label, SwitchReason::UsageLimit);
+        let second_notice = notice(&first.label, &second.label, SwitchReason::UsageLimit);
+        assert!(first_notice.contains("fake (principal)"));
+        assert!(second_notice.contains("fake (respaldo 1)"));
+        assert!(second_notice.contains("fake (respaldo 2)"));
+        assert!(!first_notice.contains("modelo-uno"));
+        assert!(!second_notice.contains("modelo-dos"));
+    }
+
     #[test]
     fn handoff_drops_adapter_authority_but_keeps_origin_and_taint() {
         let hub = Hub::for_tests();
@@ -521,9 +572,7 @@ mod tests {
         hub.db(|s| s.recent_messages(bot.channel_id.unwrap(), 100))
             .unwrap()
             .iter()
-            .filter(|m| {
-                m.author == Author::System && m.text.contains("Continuado en fake (auxiliar)")
-            })
+            .filter(|m| m.author == Author::System && m.text.contains("Continuado en fake"))
             .count()
     }
 
@@ -553,11 +602,39 @@ mod tests {
         hub.secrets.set("ref-ficticia", "prueba", value).unwrap();
         hub.db(|s| s.upsert_bot_secret(bot.id, &secret, "ref-ficticia"))
             .unwrap();
+        hub.timeline.remember_secret(value);
+        assert_eq!(hub.safe_response_model(value), None);
+        assert_eq!(hub.safe_response_model("modelo-1"), Some("modelo-1".into()));
+        assert_eq!(
+            hub.safe_response_model("https://ejemplo.invalid/modelo"),
+            None
+        );
+        assert_eq!(hub.safe_response_model("/ruta/modelo"), None);
         assert!(hub.secrets_section(&bot).contains("DATO_PRINCIPAL"));
         hub.test_message(
             bot.channel_id.unwrap(),
             &format!("Proyecto Alondra. {value}"),
         );
+        let mut events = hub.subscribe();
+        // Consumir durante el turno evita perder el final si el texto produce muchos deltas.
+        let terminal = tokio::spawn(async move {
+            tokio::time::timeout(std::time::Duration::from_secs(30), async move {
+                loop {
+                    match events.recv().await {
+                        Ok(Event::MessageDone {
+                            message_id, engine, ..
+                        }) => {
+                            break Some((message_id, engine));
+                        }
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            continue;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break None,
+                    }
+                }
+            })
+            .await
+        });
         let TurnStatus::Done { text } = attempt(&hub, &bot, "/limite 0 /system").await else {
             panic!("falta el relevo");
         };
@@ -574,6 +651,41 @@ mod tests {
             2
         );
         assert_eq!(switches(&hub, &bot), 1);
+        let response = messages
+            .iter()
+            .rev()
+            .find(|m| matches!(m.author, Author::Bot { .. }))
+            .unwrap();
+        let (message_id, engine) = terminal
+            .await
+            .unwrap()
+            .expect("no llegó el evento final a tiempo")
+            .expect("se cerró el bus de eventos");
+        assert_eq!(message_id, response.id);
+        assert_eq!(engine.as_deref(), Some("fake"));
+        assert_eq!(response.engine.as_deref(), Some("fake"));
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.author == Author::System && m.notice_for == Some(response.id))
+        );
+        assert!(matches!(
+            attempt(&hub, &bot, "Turno principal").await,
+            TurnStatus::Done { .. }
+        ));
+        let messages = hub
+            .db(|s| s.recent_messages(bot.channel_id.unwrap(), 100))
+            .unwrap();
+        let response = messages
+            .iter()
+            .rev()
+            .find(|m| matches!(m.author, Author::Bot { .. }))
+            .unwrap();
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.notice_for == Some(response.id) && m.text.contains("ha vuelto"))
+        );
         assert_eq!(
             session(),
             prior,
@@ -678,12 +790,15 @@ mod tests {
             attempt(&hub, &bot, "[fake] /cuota").await,
             TurnStatus::Failed { .. }
         ));
-        assert_eq!(switches(&hub, &bot), 1);
+        assert_eq!(switches(&hub, &bot), 0);
         let TurnStatus::Done { text } = attempt(&hub, &bot, "/cuota").await else {
             panic!("sin respuesta");
         };
-        assert!(text.contains("porque fake se quedó sin cuota"), "{text}");
-        assert_eq!(switches(&hub, &bot), 2);
+        assert!(
+            text.contains("porque fake (principal) se quedó sin cuota"),
+            "{text}"
+        );
+        assert_eq!(switches(&hub, &bot), 1);
     }
 
     #[test]
@@ -698,7 +813,7 @@ mod tests {
                 SwitchReason::Provider(ProviderFailure::Auth)
             ),
             "Continuado en ollama (qwen3) porque claude rechazó la cuenta (error de \
-             autenticación)."
+             autenticación). En el próximo turno normal se intentará de nuevo el principal."
         );
     }
 }

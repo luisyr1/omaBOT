@@ -13,7 +13,7 @@
     unknown: 'M9.2 9a3 3 0 1 1 4.3 2.7c-.9.5-1.5 1-1.5 2.1M12 17.5v.01',
   };
   const lead = $derived(approvalLead(explain));
-  const request = $derived(hiddenParts(explain.request));
+  const request = $derived(hiddenParts(explain.detail ?? explain.request));
   /** Lo de dentro, solo si dice algo que la petición entera no dice ya. */
   const parts = $derived(
     (explain.parts ?? []).length > 1 || (explain.parts ?? []).some((p) => p !== explain.request)
@@ -41,10 +41,10 @@
       {/each}
     </ul>
   {/if}
-  <details open={risk !== 'low'}>
-    <summary>Ver la orden exacta</summary>
+  <details open>
+    <summary>Ver la petición y sus parámetros</summary>
   {#if explain.request}
-    <pre class="request" aria-label="Petición entera">{#each request as part, i (i)}{#if part.hidden}<mark class="hidden-char" title="Carácter oculto o de dirección: en la orden real no se ve">{part.text}</mark>{:else}{part.text}{/if}{/each}</pre>
+    <pre class="request" aria-label="Detalle de la petición">{#each request as part, i (i)}{#if part.hidden}<mark class="hidden-char" title="Carácter oculto o de dirección: en la orden real no se ve">{part.text}</mark>{:else}{part.text}{/if}{/each}</pre>
   {/if}
   {#if parts.length}
     <p class="label">Lo que se ejecuta de verdad</p>

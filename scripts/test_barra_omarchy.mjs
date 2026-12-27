@@ -138,6 +138,98 @@ test('el código de `omabot say` dice en qué ha quedado el mensaje', () => {
   assert.ok(Modelo.MAX_ENVIANDO > limite * 1000);
 });
 
+// ── Decidir ──
+
+const uuid = (n) => `018f0000-0000-7000-8000-${String(n).padStart(12, '0')}`;
+const LINCE = uuid(2);
+/** Una tarjeta como las de `omabot watch --json --detalle`. */
+const carta = (n, mas = {}) => ({
+  id: uuid(100 + n), bot_id: LINCE, kind: 'approval', can: 'decide', action: `ls docs/${n}`, clipped: false,
+  summary: 'Enumera el contenido de «docs».', risk: 'low', effect: 'read', why: 'ninguna regla lo permite',
+  view: String(n).padStart(64, '0'), ...mas,
+});
+const conCartas = (cards, mas = {}) => marco({
+  bots: [{ id: uuid(1), name: 'Coordi', state: 'idle' }, { id: LINCE, name: 'Lince', state: 'working' }],
+  front_bot_id: uuid(1), front_mascot: null,
+  approvals: { count: cards.filter((c) => c.kind === 'approval').length, items: [] },
+  questions: { count: cards.filter((c) => c.kind !== 'approval').length, items: [] },
+  cards, recent_messages: [], ...mas,
+});
+const una = (mas) => plano(Modelo.leer(conCartas([carta(1, mas)])).tarjetas[0]);
+
+test('qué se puede decidir lo dice el daemon, y aquí solo se puede quitar', () => {
+  assert.equal(una().puede, 'decide');
+  assert.equal(una({ risk: 'medium' }).puede, 'decide');
+  assert.equal(una({ can: 'deny' }).puede, 'deny');
+  for (const mas of [
+    { can: 'open' }, { can: 'siempre' }, { can: undefined }, { risk: undefined }, { risk: 'enorme' },
+    { kind: 'merge' }, { can: true },
+  ]) assert.equal(una(mas).puede, 'open', JSON.stringify(mas));
+  // Riesgo alto: denegar no es peligroso; permitirlo, nunca, aunque el daemon dijera que sí.
+  assert.equal(una({ risk: 'high' }).puede, 'deny');
+  assert.equal(una({ risk: 'high', can: 'open' }).puede, 'open');
+  // Recortada, vacía, con algo escondido o sin decir si está entera: como mucho, denegar.
+  for (const mas of [
+    { clipped: true }, { clipped: undefined }, { action: '' }, { action: ' \n' }, { action: 7 }, { action: 'x'.repeat(1301) },
+    { action: `rm ${String.fromCodePoint(0x202e)}txt` }, { why: `a${String.fromCodePoint(0x200b)}` }, { warnings: ['y'.repeat(400)] },
+    { action: 'ls \u05d0\u05d1' }, { action: 'ls\u00a0docs' }, { warnings: Array(13).fill('a') },
+  ]) assert.deepEqual([una(mas).puede, una(mas).incompleta], ['deny', true], JSON.stringify(mas));
+  // Las preguntas de los bots se leen aquí y se contestan en la app, diga lo que diga el campo.
+  for (const can of ['decide', 'deny', 'open'])
+    for (const risk of [undefined, 'low']) assert.equal(una({ kind: 'question', can, risk, options: ['Permitir'] }).puede, 'open');
+  // Sin un id y una huella como es debido no hay tarjeta.
+  for (const mas of [{ id: '--siempre' }, { view: 'x' }, { id: undefined }]) assert.equal(Modelo.leer(conCartas([carta(1, mas)])).tarjetas.length, 0);
+  assert.equal(una({ bot_id: '../x' }).bot, '');
+});
+
+test('la acción sale entera, con sus líneas, y lo escondido a la vista', () => {
+  const ve = (t) => plano(Modelo.aLaVista(t, 100));
+  assert.deepEqual(ve('a\n\tb <b>c</b> && $(id)'), { texto: 'a\n    b <b>c</b> && $(id)', oculto: false, corto: false });
+  for (const c of [0x202e, 0x2066, 0x200b, 0x200d, 0xfeff, 0xad, 0x0d, 0x1b, 0x2028, 0x3164, 0xa0, 0x3000, 0xe0041, 0xfe0f]) {
+    const v = ve(`a${String.fromCodePoint(c)}b`);
+    assert.deepEqual([v.texto, v.oculto], [`a⟦U+${c.toString(16).toUpperCase().padStart(4, '0')}⟧b`, true]);
+  }
+  for (const bueno of ['❤️ ñ', '👩‍💻', '1️⃣']) assert.equal(ve(bueno).oculto, false, bueno);
+  assert.equal(ve('😀'.repeat(100)).corto, false);
+  assert.equal(ve('😀'.repeat(101)).corto, true);
+});
+
+test('una pulsación vale si lo que se veía lleva medio segundo quieto', () => {
+  const g = new Modelo.Guardia();
+  assert.equal(g.vale(1e6, false), false);
+  g.cambia('a', 1000);
+  assert.equal(g.vale(1499, false), false);
+  assert.equal(g.vale(1500, false), true);
+  // Con el ratón, tiene que haber empezado sobre lo mismo y cuando ya valía.
+  g.aprieta(1400);
+  assert.equal(g.vale(1600, true), false);
+  g.aprieta(1700);
+  g.cambia('b', 1750);
+  assert.equal(g.vale(9000, true), false);
+  g.aprieta(9000);
+  assert.equal(g.vale(9050, true), true);
+  assert.equal(g.vale(9060, true), false, 'una pulsación no vale dos veces');
+  g.cambia('b', 9100);
+  assert.equal(g.vale(9101, false), true, 'lo mismo no es un cambio');
+});
+
+test('con un omabot anterior no hay tarjetas, y una respuesta rara es «no se sabe»', () => {
+  const v = Modelo.leer(marco({ approvals: { count: 1, items: [{ id: '1', bot_id: 'b' }] } }));
+  assert.deepEqual(plano([v.decide, v.tarjetas, v.total, v.recientes]), [false, [], 1, []]);
+  assert.equal(Modelo.leer(conCartas([])).decide, true);
+  for (const s of ['', 'hola', 'null', '[]', '{"result":"otra"}', undefined]) assert.equal(Modelo.desenlace(s).que, 'unknown');
+  assert.deepEqual(plano(Modelo.desenlace('{"result":"gone","answer":"Denegar\\u202e"}')), { que: 'gone', respuesta: 'Denegar' });
+});
+
+test('los últimos mensajes van sin repetir el que ya se ve, planos y con tope', () => {
+  const m = (text, created_at_ms = 1) => ({ text, created_at_ms });
+  const de = (recent_messages) => plano(Modelo.leer(marco({ last_message: 'fin', recent_messages })).recientes).map((r) => r.texto);
+  assert.deepEqual(de([m('uno'), m('dos\ntres'), m('fin')]), ['uno', 'dos tres']);
+  assert.deepEqual(de([m('a'), m('b'), m('c')]), ['b', 'c']);
+  assert.deepEqual(de([null, 3, m('  '), { text: 'sin fecha' }, m('x'.repeat(900))]), [`${'x'.repeat(199)}…`]);
+  assert.deepEqual(de('no'), []);
+});
+
 // ── Movimiento ──
 
 /** Avanza a 30 fps hasta que se asienta. Devuelve los segundos. */
@@ -180,6 +272,24 @@ test('pensando y trabajando descansan entre golpes; «te espera» avisa tres vec
     avisos++;
   }
   assert.equal(avisos, 3);
+});
+
+test('al resolver algo suspira, vuelve a su postura y no deja nada en marcha', () => {
+  for (const p of ['espera', 'reposo', 'trabajando']) {
+    const c = new Dibujo.Cuerpo(p);
+    asienta(c);
+    const pausa = c.pausa();
+    c.alivia();
+    let arco = 0;
+    for (let i = 0; i < 20; i++) { c.paso(1 / 30); arco = Math.max(arco, c.pose.joy); }
+    assert.ok(arco > 0.8, p);
+    assert.ok(asienta(c) < 2, p);
+    assert.ok(Math.abs(c.pose.joy) < 0.05, p);
+    assert.equal(c.pausa(), pausa);
+  }
+  const c = new Dibujo.Cuerpo('apagada');
+  c.alivia();
+  assert.equal(c.quieta(), true);
 });
 
 test('al abrir el panel lo mira, se asienta, sigue lo que se escribe y al cerrar vuelve', () => {
@@ -379,6 +489,11 @@ test('sin shell, sin red, sin rutas personales y con todo el texto plano', () =>
   // El texto de ayuda de un campo de Qt admite HTML y no se puede cambiar: aquí no se usa.
   for (const f of qml) assert.doesNotMatch(lee(f), /placeholderText:/, f);
   // Lo que escribe la persona nunca es un argumento.
+  assert.deepEqual(plano(Modelo.argumentos({ id: 'i', huella: 'h' }, 'denegar')), ['decidir', 'i', '--vista', 'h', 'denegar']);
+  // Ni en el registro del shell ni en disco.
+  // Mantener una tecla repite la pulsación: no puede decidir.
+  assert.equal(lee('Tarjeta.qml').match(/isAutoRepeat/g).length, 1);
+  for (const f of [...qml, 'modelo.js']) assert.doesNotMatch(lee(f), /console\.|FileView|setText|LocalStorage|Settings/, f);
   assert.match(lee('Service.qml'), /orden\.concat\(sinEsperar \? \["say", "--sin-esperar"\] : \["say"\]\)/);
 });
 
@@ -389,6 +504,10 @@ test('los idiomas tienen las mismas claves, y están todas las que se usan', () 
   const fuente = qml.map(lee).join('\n');
   for (const [, clave] of fuente.matchAll(/\btn?\("([\w.]+)"[,)]/g)) assert.ok(es[clave], clave);
   for (const p of Object.values(Modelo.POSTURAS)) assert.ok(es[`estado.${p}`], p);
+  for (const r of ['low', 'medium', 'high', 'sin']) assert.ok(es[`riesgo.${r}`], r);
+  for (const e of Modelo.EFECTOS) assert.ok(es[`efecto.${e}`], e);
+  for (const f of ['permitir', 'denegar', 'otroCon', 'gone', 'expired', 'unknown']) assert.ok(es[`fin.${f}`], f);
+  for (const a of ['pronto', 'cambiada', 'changed', 'app', 'offline']) assert.ok(es[`tarjeta.aviso.${a}`], a);
   for (const a of ['enviando', 'enviado', 'lleno', 'rechazado', 'incierto', 'fallido']) assert.ok(es[`aviso.${a}`], a);
 });
 
@@ -479,7 +598,11 @@ say) shift; printf '%s:' "$*" > "$HOME/dicho"; cat >> "$HOME/dicho" ;;`, `
 
 const kit = '/usr/share/omarchy/shell';
 
-test('un nombre o un mensaje con HTML no se interpretan ni piden nada a la red', {
+for (const [que, tarjeta] of [
+  ['un nombre o un mensaje', null],
+  ['una petición', (mal) => ({ action: mal('accion'), summary: mal('resumen'), why: mal('porque'), said: mal('dice'), task: mal('tarea'), warnings: [mal('aviso')] })],
+  ['una pregunta', (mal) => ({ kind: 'question', action: mal('pregunta'), options: [mal('opcion')] })],
+]) test(`${que} con HTML no se interpretan ni piden nada a la red`, {
   skip: !(hayQuickshell && existsSync(join(kit, 'Ui/TextField.qml'))) && 'sin Quickshell o sin el shell de Omarchy', timeout: 40000,
 }, async () => {
   const pedidas = [];
@@ -512,6 +635,7 @@ ShellRoot {
       vista: Modelo.leer(${JSON.stringify(marco({
         bots: [{ id: 'a', name: 'x', state: 'idle' }, { id: 'b', name: mal('fila'), state: 'working' }],
         approvals: { count: 1, items: [{ id: '1', bot_id: 'b' }] }, last_message: mal('mensaje'),
+        cards: tarjeta ? [carta(1, { bot_id: 'b', ...tarjeta(mal) })] : undefined,
       }))})
       strings: textos
       nombre: ${JSON.stringify(mal('titulo'))}
@@ -544,6 +668,225 @@ ShellRoot {
   }
 });
 
+/**
+ * El panel de verdad con pulsaciones de verdad (QtTest), sin pantalla, y un servicio de mentira que
+ * apunta lo que se decide. `guion` es JavaScript asíncrono por pasos: [ms, código].
+ */
+async function conPanel(cards, guion, alto = 900) {
+  const dir = mkdtempSync('/tmp/ob-barra-');
+  let qs;
+  try {
+    for (const d of ['Commons', 'Ui', 'services']) if (existsSync(join(kit, d))) cpSync(join(kit, d), join(dir, 'shell', d), { recursive: true });
+    cpSync(raiz, join(dir, 'shell/barra'), { recursive: true });
+    mkdirSync(join(dir, 'run'), { mode: 0o700 });
+    writeFileSync(join(dir, 'idioma'), 'es\n');
+    writeFileSync(join(dir, 'shell/shell.qml'), `import QtQuick
+import QtTest
+import Quickshell
+import qs.Commons
+import "barra"
+import "barra/modelo.js" as Modelo
+ShellRoot {
+  FloatingWindow {
+    id: ventana
+    implicitWidth: 340
+    implicitHeight: ${alto}
+    visible: true
+    Translations { id: textos; directory: Qt.resolvedUrl("barra/i18n") }
+    QtObject {
+      id: servicio
+      property string decidiendo: ""
+      property bool sinInstalar: false
+      signal decidido(string id, var fin)
+      signal entregado()
+      signal noEntregado(string que, string texto)
+      function decide(t, que) { console.log("DECIDE " + [t.accion, que].join("/")); decidiendo = t.id; return true }
+      function envia(texto) { return "" }
+      function abre(bot) { console.log("ABRE " + bot) }
+    }
+    Contenido {
+      id: panel
+      width: 340
+      height: Math.min(implicitHeight, ${alto})
+      altoMaximo: ${alto}
+      servicio: servicio
+      strings: textos
+      abierto: true
+      viva: false
+      aspecto: Modelo.COORDI
+      fondo: "#101315"
+      vista: Modelo.leer(${JSON.stringify(conCartas(cards))})
+    }
+    TestCase { id: qt; when: false }
+  }
+  function todos(i, lista) {
+    if (!i.visible) return lista
+    lista.push(i)
+    for (var n = 0; n < i.children.length; n++) todos(i.children[n], lista)
+    return lista
+  }
+  function boton(texto) { return todos(panel, []).filter(function(i) { return i.decisivo !== undefined && i.text === texto })[0] }
+  function dice() { return todos(panel, []).filter(function(i) { return i.textFormat !== undefined && i.text }).map(function(i) { return i.text }).join(" | ") }
+  function pulsa(texto) { var b = boton(texto); if (b) qt.mouseClick(b); else console.log("NO HAY " + texto) }
+  function pon(linea) { panel.vista = Modelo.leer(linea) }
+  function termina(id, que, respuesta) { servicio.decidiendo = ""; servicio.decidido(id, { que: que, respuesta: respuesta || "" }) }
+  property var pasos: [${guion.map(([ms, js]) => `[${ms}, function() { ${js} }]`).join(', ')}]
+  Timer {
+    id: reloj
+    interval: pasos[0][0]
+    running: true
+    onTriggered: {
+      pasos.shift()[1]()
+      if (!pasos.length) return Qt.quit()
+      interval = pasos[0][0]
+      start()
+    }
+  }
+}
+`);
+    qs = spawn('quickshell', ['-p', join(dir, 'shell'), '--no-color'], {
+      env: { PATH: '/usr/bin:/bin', HOME: dir, XDG_RUNTIME_DIR: join(dir, 'run'), QT_QPA_PLATFORM: 'offscreen', LANG: 'C.UTF-8', OMARCHY_LANGUAGE_FILE: join(dir, 'idioma') },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let log = '';
+    qs.stdout.on('data', (d) => (log += d));
+    qs.stderr.on('data', (d) => (log += d));
+    await new Promise((f) => { qs.on('close', f); setTimeout(() => qs.kill(), 25000).unref(); });
+    assert.doesNotMatch(log, /TypeError|ReferenceError|Binding loop|NO HAY/, log);
+    return { log, hechos: [...log.matchAll(/(?:DECIDE|ABRE|VE) .*/g)].map((m) => m[0].trim()) };
+  } finally {
+    qs?.kill();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+const linea = (cards) => JSON.stringify(conCartas(cards));
+const conKit = {
+  skip: !(hayQuickshell && existsSync(join(kit, 'Ui/TextField.qml')) && existsSync('/usr/lib/qt6/qml/QtTest')) && 'sin Quickshell, sin el shell de Omarchy o sin QtTest',
+  timeout: 40000,
+};
+
+test('una pulsación decide una vez, sobre lo que se ve, y nada pasa solo a la siguiente', conKit, async () => {
+  const { hechos, log } = await conPanel([carta(1), carta(2)], [
+    // Nada más abrir, ni el ratón ni Intro.
+    [150, 'pulsa("Permitir una vez"); qt.keyClick(Qt.Key_Return)'],
+    [700, 'console.log("VE " + /muy seguida/.test(dice()))'],
+    [10, 'pulsa("Permitir una vez"); pulsa("Permitir una vez"); pulsa("Denegar")'],
+    // Se resuelve: la otra no ocupa su sitio hasta que se pide, y entonces hay que verla.
+    [100, `pon(${linea([carta(2)])}); termina("${uuid(101)}", "done", "Permitir")`],
+    [100, 'console.log("VE " + /Permitido a Lince, solo esta vez/.test(dice()) + !!boton("Permitir una vez")); pulsa("Queda 1: verla")'],
+    [50, 'pulsa("Denegar")'],
+    [700, 'pulsa("Denegar")'],
+    [100, `pon(${linea([])}); termina("${uuid(102)}", "done", "Denegar")`],
+    [50, 'console.log("VE " + /Denegado a Lince/.test(dice()))'],
+  ]);
+  assert.deepEqual(hechos, ['VE true', 'DECIDE ls docs/1/permitir', 'VE truefalse', 'DECIDE ls docs/2/denegar', 'VE true'], log);
+});
+
+test('si cambia, se mueve, caduca o la decide otro, la pulsación no cuenta', conKit, async () => {
+  const otra = carta(1, { action: 'cat notas.txt', view: 'f'.repeat(64) });
+  const { hechos, log } = await conPanel([carta(1)], [
+    // El ratón baja sobre una y sube sobre otra.
+    [900, `var b = boton("Permitir una vez"); qt.mousePress(b); pon(${linea([otra])}); qt.mouseRelease(boton("Permitir una vez"))`],
+    [50, 'console.log("VE " + /Ha cambiado|muy seguida/.test(dice()) + /cat notas/.test(dice()))'],
+    [700, `pon(${linea([])})`],
+    [50, 'console.log("VE " + /resuelto en otro sitio/.test(dice()) + !!boton("Permitir una vez"))'],
+    [50, `panel.abierto = false`],
+    [50, `pon(${linea([carta(3, { expires_at_ms: 1 })])}); panel.abierto = true`],
+    [900, 'pulsa("Permitir una vez")'],
+    [50, 'console.log("VE " + /caducado sin que/.test(dice()))'],
+    // El otro la decide mientras sale la de aquí.
+    [50, `panel.abierto = false; pon(${linea([carta(4)])})`],
+    [50, 'panel.abierto = true'],
+    [900, 'pulsa("Denegar")'],
+    [50, `pon(${linea([])}); termina("${uuid(104)}", "gone", "Permitir")`],
+    [50, 'console.log("VE " + /otro sitio: «Permitir»/.test(dice()))'],
+  ]);
+  assert.deepEqual(hechos, ['VE truetrue', 'VE truefalse', 'VE true', 'DECIDE ls docs/4/denegar', 'VE true'], log);
+});
+
+test('perder la conexión no es resolverla, y un dato nuevo no corta la pulsación', conKit, async () => {
+  const { hechos, log } = await conPanel([carta(1)], [
+    [900, 'pon(\'{"version":1,"connected":false,"state":null}\')'],
+    [50, 'console.log("VE " + /otro sitio/.test(dice()) + !!boton("Denegar"))'],
+    [50, `pon(${linea([carta(1)])})`],
+    [900, `var b = boton("Permitir una vez"); qt.mousePress(b); pon(${linea([carta(1), carta(2)])}); pon(${linea([carta(1)])}); console.log("VE " + (b === boton("Permitir una vez")))`],
+    [10, 'qt.mouseRelease(boton("Permitir una vez"))'],
+    [900, `qt.mousePress(boton("Permitir una vez")); pon(${linea([carta(1)])}); qt.mouseRelease(boton("Permitir una vez"))`],
+  ]);
+  // La primera no cuenta: al llegar otra, la tarjeta se ha movido. La segunda, sí.
+  assert.deepEqual(hechos, ['VE falsefalse', 'VE true', 'DECIDE ls docs/1/permitir'], log);
+});
+
+test('lo de riesgo alto, lo recortado y lo que no cabe no se pueden permitir', conKit, async () => {
+  const hay = 'console.log("VE " + ["Denegar", "Permitir una vez", "Verla en omaBOT"].map(function(t) { return +!!boton(t) }).join(""))';
+  const larga = Array.from({ length: 17 }, (_, i) => `cat ${i}`).join('\n');
+  const { hechos, log } = await conPanel([carta(1, { risk: 'high' })], [
+    [900, hay],
+    [10, 'pulsa("Denegar")'],
+    [10, `termina("${uuid(101)}", "offline")`],
+    [700, 'pulsa("Verla en omaBOT")'],
+    ...[carta(6, { risk: undefined, can: 'open' }), carta(2, { clipped: true, can: 'deny' }), carta(3, { action: larga }), carta(4, { action: 'rm ‮txt.x' }), carta(5)].flatMap((c) => [
+      [20, `panel.abierto = false; pon(${linea([c])})`], [20, 'panel.abierto = true'], [700, hay],
+    ]),
+    [10, 'console.log("VE " + /<b>/.test(dice()))'],
+  ]);
+  assert.deepEqual(hechos, ['VE 101', 'DECIDE ls docs/1/denegar', `ABRE ${LINCE}`, 'VE 001', 'VE 101', 'VE 101', 'VE 101', 'VE 110', 'VE false'], log);
+});
+
+test('una pantalla en la que no cabe entera no deja permitirla', conKit, async () => {
+  const { hechos, log } = await conPanel([carta(1, { action: 'cat a\ncat b\ncat c\ncat d\ncat e\ncat f' })], [
+    [900, 'console.log("VE " + !!boton("Permitir una vez") + !!boton("Denegar"))'],
+  ], 260);
+  assert.deepEqual(hechos, ['VE falsetrue'], log);
+});
+
+test('Tab da la vuelta entera al panel en los dos sentidos', conKit, async () => {
+  const foco = 'ventana.contentItem.Window.window.activeFocusItem';
+  const { hechos, log } = await conPanel([carta(1), carta(2)], [
+    [900, 'panel.campo.forceActiveFocus()'],
+    [10, `var v = []; for (var n = 0; n < 7; n++) { qt.keyClick(Qt.Key_Tab); v.push(${foco}.text || (panel.campo.activeFocus ? "campo" : "tarjeta")) } console.log("VE " + v.join(","))`],
+    [10, `var v = []; for (var n = 0; n < 7; n++) { qt.keyClick(Qt.Key_Backtab); v.push(${foco}.text || (panel.campo.activeFocus ? "campo" : "tarjeta")) } console.log("VE " + v.join(","))`],
+  ]);
+  assert.deepEqual(hechos, [
+    'VE Abrir omaBOT,tarjeta,‹,›,Denegar,Permitir una vez,campo',
+    'VE Permitir una vez,Denegar,›,‹,tarjeta,Abrir omaBOT,campo',
+  ], log);
+});
+
+test('con el teclado se decide, pero Intro nada más llegar no', conKit, async () => {
+  const { hechos, log } = await conPanel([carta(1)], [
+    [900, 'panel.campo.forceActiveFocus(); qt.keyClick(Qt.Key_Backtab); console.log("VE " + boton("Permitir una vez").activeFocus)'],
+    [10, 'qt.keyClick(Qt.Key_Space)'],
+    [50, `pon(${linea([carta(2)])}); termina("${uuid(101)}", "done", "Permitir")`],
+    [20, 'qt.keyClick(Qt.Key_Return)'],
+    [20, 'pulsa("Queda 1: verla")'],
+    // El foco está en la tarjeta: Intro no hace nada, y en un botón, tan pronto, tampoco.
+    [20, 'qt.keyClick(Qt.Key_Return); qt.keyClick(Qt.Key_Down); console.log("VE " + boton("Denegar").activeFocus); qt.keyClick(Qt.Key_Return)'],
+    [700, 'qt.keyClick(Qt.Key_Return)'],
+  ]);
+  assert.deepEqual(hechos, ['VE true', 'DECIDE ls docs/1/permitir', 'VE true', 'DECIDE ls docs/2/denegar'], log);
+});
+
+test('una pregunta se lee entera, con sus opciones, y se contesta en omaBOT', conKit, async () => {
+  const duda = { kind: 'question', risk: undefined, effect: undefined, summary: undefined, why: undefined };
+  const { hechos, log } = await conPanel([carta(1, { ...duda, action: '¿Qué color?', options: ['Azul', 'Permitir una vez'] })], [
+    [900, 'console.log("VE " + ["¿Qué color?", "· Azul", "· Permitir una vez", "Se contesta en omaBOT"].every(function(t) { return dice().indexOf(t) >= 0 }) + [boton("Azul"), boton("Permitir una vez"), boton("Denegar")].some(Boolean))'],
+    [10, 'pulsa("Verla en omaBOT")'],
+  ]);
+  assert.deepEqual(hechos, ['VE truefalse', `ABRE ${LINCE}`], log);
+});
+
+test('con la tarjeta a medio desplazar no se decide: primero se enseña entera', conKit, async () => {
+  const rollo = 'todos(panel, []).filter(function(i) { return i.contentY !== undefined && i.boundsBehavior !== undefined && i.contentHeight > i.height })[0]';
+  const { hechos, log } = await conPanel([carta(1)], [
+    [900, `${rollo}.contentY = 130`],
+    [900, `console.log("VE " + (${rollo}.contentY === 130)); pulsa("Permitir una vez")`],
+    [50, `console.log("VE " + /muy seguida/.test(dice()) + (${rollo}.contentY < 130))`],
+    [900, 'pulsa("Permitir una vez")'],
+  ], 360);
+  assert.deepEqual(hechos, ['VE true', 'VE truetrue', 'DECIDE ls docs/1/permitir'], log);
+});
+
 test('un omabot que da un estado y muere cada vez se relanza con calma', conQuickshell, async () => {
   await conServicio(`watch) echo . >> "$HOME/vigias"; printf '%s\\n' '${marco()}'; exit 1 ;;`,
     'property Timer fin: Timer { interval: 9000; running: true; onTriggered: Qt.quit() }',
@@ -572,4 +915,126 @@ say) read -r t; case "$t" in cuelga*) echo "$$" >> "$HOME/colgados"; exec sleep 
     assert.match(log, /PONE enviando$/m);
     for (const pid of readFileSync(join(dir, 'colgados'), 'utf8').trim().split('\n')) assert.throws(() => process.kill(Number(pid), 0));
   });
+});
+
+// ── De punta a punta, con un omaBOT de verdad ──
+
+// La carpeta con `omabotd` y `omabot` compilados. Sin ella se omite: compilarlos no es cosa de esta prueba.
+const binarios = process.env.OMABOT_BIN;
+
+test('con el daemon de verdad: se ve la orden, se decide y el bot sigue', {
+  skip: !(binarios && conKit.skip === false) && 'sin OMABOT_BIN, Quickshell o el shell de Omarchy', timeout: 120000,
+}, async () => {
+  const dir = mkdtempSync('/tmp/ob-barra-');
+  const entorno = {
+    PATH: `${binarios}:/usr/bin:/bin`, HOME: dir, XDG_RUNTIME_DIR: join(dir, 'run'), LANG: 'C.UTF-8',
+    OMABOT_ENGINE: 'fake', OMABOT_DATA_DIR: join(dir, 'datos'), OMABOT_SOCKET: join(dir, 'd.sock'), OMABOT_WELCOME: '0', OMABOT_SECRETS: 'memory',
+  };
+  const omabot = (...a) => spawnSync(join(binarios, 'omabot'), a, { env: entorno, encoding: 'utf8', timeout: 20000 });
+  const espera = async (que, prueba) => {
+    for (let i = 0; i < 150; i++) {
+      const v = prueba();
+      if (v) return v;
+      await new Promise((f) => setTimeout(f, 100));
+    }
+    assert.fail(`no llega: ${que}`);
+  };
+  mkdirSync(join(dir, 'run'), { mode: 0o700 });
+  const daemon = spawn(join(binarios, 'omabotd'), [], { env: entorno, stdio: 'ignore' });
+  let qs;
+  try {
+    await espera('el daemon', () => omabot('status').status === 0);
+    for (const d of ['Commons', 'Ui', 'services']) if (existsSync(join(kit, d))) cpSync(join(kit, d), join(dir, 'shell', d), { recursive: true });
+    cpSync(raiz, join(dir, 'shell/barra'), { recursive: true });
+    writeFileSync(join(dir, 'idioma'), 'es\n');
+    // Cada tarjeta se decide según su orden, con el ratón; lo que se dice, por la salida.
+    writeFileSync(join(dir, 'shell/shell.qml'), `import QtQuick
+import QtTest
+import Quickshell
+import qs.Commons
+import "barra"
+import "barra/modelo.js" as Modelo
+ShellRoot {
+  Service {
+    id: servicio
+    onDecidido: function(id, fin) { console.log("FIN " + fin.que + " " + fin.respuesta); siguiente.start() }
+  }
+  FloatingWindow {
+    implicitWidth: 340
+    implicitHeight: 900
+    visible: true
+    Translations { id: textos; directory: Qt.resolvedUrl("barra/i18n") }
+    Contenido {
+      id: panel
+      width: 340
+      height: Math.min(implicitHeight, 900)
+      altoMaximo: 900
+      servicio: servicio
+      vista: servicio.vista
+      strings: textos
+      abierto: true
+      viva: false
+      aspecto: Modelo.COORDI
+      fondo: "#101315"
+    }
+    TestCase { id: qt; when: false }
+  }
+  function todos(i, lista) {
+    if (!i.visible) return lista
+    lista.push(i)
+    for (var n = 0; n < i.children.length; n++) todos(i.children[n], lista)
+    return lista
+  }
+  function boton(texto) { return todos(panel, []).filter(function(i) { return i.decisivo !== undefined && i.text === texto })[0] }
+  property string vista: ""
+  Timer {
+    id: siguiente
+    interval: 700
+    running: true
+    onTriggered: {
+      var t = servicio.vista.tarjetas[0]
+      if (!t || servicio.decidiendo !== "") return start()
+      var pasa = todos(panel, []).filter(function(i) { return i.decisivo === false && /^Queda/.test(i.text || "") })[0]
+      if (pasa) { qt.mouseClick(pasa); return start() }
+      if (t.id !== vista) { vista = t.id; console.log("TARJETA " + t.puede + " " + t.riesgo + " " + t.accion + (t.pide ? " " + t.pide : "")) }
+      var b = boton(t.accion.indexOf("tarifas") >= 0 ? "Permitir una vez" : t.riesgo === "high" ? "" : "Denegar")
+      if (b) qt.mouseClick(b)
+      start()
+    }
+  }
+}
+`);
+    qs = spawn('quickshell', ['-p', join(dir, 'shell'), '--no-color'], {
+      env: { ...entorno, QT_QPA_PLATFORM: 'offscreen', OMARCHY_LANGUAGE_FILE: join(dir, 'idioma') }, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let log = '';
+    qs.stdout.on('data', (d) => (log += d));
+    qs.stderr.on('data', (d) => (log += d));
+    const pide = (que, entrada) => omabot('say', '--sin-esperar', `/permiso ${que} ${JSON.stringify(entrada)}`);
+    const hechos = () => [...log.matchAll(/(?:TARJETA|FIN) .*/g)].map((m) => m[0].trim());
+
+    assert.equal(pide('WebFetch', { url: 'https://ejemplo.org/tarifas', prompt: 'Resume las tarifas' }).status, 0);
+    await espera('permitir', () => hechos().includes('FIN done Permitir'));
+    await espera('que el bot siga', () => /Permiso para WebFetch/.test(omabot('buscar', '--json', 'allow').stdout));
+    assert.equal(pide('Bash', { command: 'cargo check' }).status, 0);
+    await espera('denegar', () => hechos().includes('FIN done Denegar'));
+    assert.equal(pide('Bash', { command: 'git push origin limpieza' }).status, 0);
+    await espera('la de riesgo alto', () => hechos().some((h) => h.startsWith('TARJETA deny high')));
+    await new Promise((f) => setTimeout(f, 2000));
+
+    assert.deepEqual(hechos(), [
+      'TARJETA decide medium https://ejemplo.org/tarifas Resume las tarifas', 'FIN done Permitir',
+      'TARJETA deny low cargo check', 'FIN done Denegar',
+      'TARJETA deny high git push origin limpieza',
+    ], log);
+    const preguntas = omabot('questions', '--all', '--json').stdout.trim().split('\n').map((l) => JSON.parse(l));
+    assert.deepEqual(preguntas.map((q) => [q.state, q.answer]), [['answered', 'Permitir'], ['answered', 'Denegar'], ['pending', undefined]]);
+    // Ninguna orden queda en el registro del shell de Omarchy (salvo lo que apunta esta prueba).
+    assert.doesNotMatch(log.replace(/^.*TARJETA .*$/gm, ''), /ejemplo\.org|limpieza/);
+  } finally {
+    qs?.kill();
+    daemon.kill();
+    await new Promise((f) => (daemon.exitCode !== null ? f() : daemon.on('close', f)));
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

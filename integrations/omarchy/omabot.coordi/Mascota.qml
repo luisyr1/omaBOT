@@ -96,6 +96,13 @@ Item {
     despierta()
   }
 
+  /** Has resuelto algo que esperaba: un suspiro. */
+  function alivia() {
+    if (!cuerpo || apagada || !viva) return
+    cuerpo.alivia()
+    despierta()
+  }
+
   // Sin animaciones no sigue nada con la mirada: se queda en su postura.
   function mira() {
     return !!cuerpo && cuerpo.atiende(viva ? foco : null)

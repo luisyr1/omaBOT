@@ -245,6 +245,74 @@ fn boot_time_ms() -> Option<i64> {
     Some(secs * 1000)
 }
 
+/// Fracción de un núcleo a partir de la cual un proceso está trabajando: un servidor o una CLI
+/// que solo espera gasta bastante menos.
+const WORKING_CPU: f64 = 0.02;
+/// Bytes por segundo leídos o escritos (también por la red) a partir de los cuales trabaja.
+const WORKING_IO: f64 = 16.0 * 1024.0;
+
+/// Lo que llevan gastado los procesos de un lanzamiento en un momento dado (#1649).
+#[derive(Debug, Clone)]
+pub(crate) struct Activity {
+    at: Instant,
+    /// Por PID y arranque: segundos de CPU y bytes leídos y escritos, con los de sus hijos ya
+    /// terminados.
+    spent: std::collections::HashMap<(u32, u64), (f64, f64)>,
+}
+
+impl Activity {
+    /// ¿Han trabajado de verdad desde `before`?
+    pub(crate) fn worked_since(&self, before: &Self) -> bool {
+        let secs = self
+            .at
+            .saturating_duration_since(before.at)
+            .as_secs_f64()
+            .max(0.001);
+        let (cpu, io) = self.spent.iter().fold((0.0, 0.0), |(cpu, io), (id, now)| {
+            let then = before.spent.get(id).copied().unwrap_or_default();
+            (
+                cpu + (now.0 - then.0).max(0.0),
+                io + (now.1 - then.1).max(0.0),
+            )
+        });
+        cpu / secs >= WORKING_CPU || io / secs >= WORKING_IO
+    }
+}
+
+/// Mide los procesos de `instance` lanzados por `ref_id`. Bloquea (recorre `/proc`).
+pub(crate) fn activity(instance: &str, ref_id: &str) -> Activity {
+    let at = Instant::now();
+    let spent = scan(instance)
+        .into_iter()
+        .filter(|f| f.tag.ref_id.as_deref() == Some(ref_id))
+        .filter_map(|f| {
+            let dir = PathBuf::from(format!("/proc/{}", f.pid));
+            let stat = std::fs::read_to_string(dir.join("stat")).ok()?;
+            let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+            let start = fields.get(19)?.parse().ok()?;
+            // utime, stime, cutime y cstime, en centésimas (ver `probe_with`).
+            let ticks: u64 = fields
+                .get(11..15)?
+                .iter()
+                .filter_map(|v| v.parse::<u64>().ok())
+                .sum();
+            let io: u64 = std::fs::read_to_string(dir.join("io"))
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| {
+                    l.strip_prefix("rchar:")
+                        .or_else(|| l.strip_prefix("wchar:"))?
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                })
+                .sum();
+            Some(((f.pid, start), (ticks as f64 / 100.0, io as f64)))
+        })
+        .collect();
+    Activity { at, spent }
+}
+
 /// Para los procesos `pids` de `instance`: SIGTERM, espera hasta `grace` y SIGKILL a los que
 /// sigan. Antes de cada señal se comprueba otra vez la etiqueta (el PID puede haberse
 /// reutilizado). Bloquea: desde async, en `spawn_blocking`.
@@ -312,6 +380,59 @@ pub(crate) fn stop(pids: &[u32], instance: &str, grace: Duration) -> Vec<Stopped
 mod tests {
     use super::*;
     use std::process::{Command, Stdio};
+
+    /// Una orden que compila o descarga se distingue de una que solo espera.
+    #[test]
+    fn activity_tells_work_from_waiting() {
+        struct Children {
+            instance: String,
+            processes: Vec<std::process::Child>,
+        }
+        impl Drop for Children {
+            fn drop(&mut self) {
+                for child in &mut self.processes {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                for child in scan(&self.instance) {
+                    let _ = omabot_engines::signal_process(child.pid, omabot_engines::Signal::Kill);
+                }
+            }
+        }
+        let mut children = Children {
+            instance: uuid::Uuid::now_v7().to_string(),
+            processes: Vec::new(),
+        };
+        let mut run = |script: &str, ref_id: &str| {
+            let tag = Tag {
+                instance: children.instance.clone(),
+                bot: None,
+                kind: ProcessKind::Turn,
+                ref_id: Some(ref_id.into()),
+            };
+            let child = Command::new("sh")
+                .args(["-c", script])
+                .env(ENV_PROCESS_TAG, tag.value())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            children.processes.push(child);
+        };
+        run("while :; do :; done", "calcula");
+        run("while :; do head -c 300000 /dev/zero; done", "copia");
+        run("sleep 30; true", "espera");
+        let measure = || ["calcula", "copia", "espera"].map(|r| activity(&children.instance, r));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while measure().iter().any(|a| a.spent.is_empty()) {
+            assert!(Instant::now() < deadline, "los procesos no llegan a /proc");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let before = measure();
+        std::thread::sleep(Duration::from_millis(700));
+        let after = measure();
+        let worked = [0, 1, 2].map(|i| after[i].worked_since(&before[i]));
+        assert_eq!(worked, [true, true, false]);
+    }
 
     #[test]
     fn tag_round_trip() {

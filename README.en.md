@@ -3,6 +3,8 @@
 omaBOT is a team of bots for Omarchy. You talk to a main bot, **Coordi**, which can hand out work to the other bots on your team. The desktop app lets you chat with them and follow their progress.
 
 > **Status: alpha.** It can break and change without notice. Bots run as your user and can read and change your files; see [SECURITY.md](SECURITY.md). omaBOT is an independent project, not affiliated with Omarchy. You build it from source. The documentation is written in Spanish; this page is a short English overview. Read this page in Spanish: [README.md](README.md).
+>
+> **Known issue (27 December 2026):** the `zbus` 6.6.0 library has a medium-severity security advisory, [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724.html). Another program on your own computer can cut omaBOT off from the keyring and notifications until you restart it; it does not expose your data. The fixed version will land from 2 January, once it meets our seven-day wait for any new dependency.
 
 ## What works today
 

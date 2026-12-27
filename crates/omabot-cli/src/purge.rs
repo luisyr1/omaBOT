@@ -1,10 +1,12 @@
-//! `omabot uninstall --purge`: lleva los datos de omaBOT a la papelera, solo si la persona lo
-//! confirma (#105).
+//! `omabot uninstall --purge`: retira credenciales seleccionadas y lleva los datos acreditados a
+//! la papelera solo después de confirmación (#105).
 //!
 //! Reglas de este módulo:
 //!
-//! - No borra nada. Mueve la carpeta de datos entera con cambios de nombre, nunca copiando. Si no se
-//!   puede, no hay plan B: ni copia ni borra.
+//! - Mueve la carpeta de datos entera con cambios de nombre, nunca copiando. Si no se puede, no hay
+//!   plan B: ni copia ni borra.
+//! - Las credenciales se identifican por referencia en la base de este perfil, se seleccionan una a
+//!   una y se borran antes de mover los datos; un fallo conserva la base para reintentar.
 //! - Solo mueve la carpeta que acredita su marca, sin seguir enlaces y sin montajes dentro: vaciar
 //!   la papelera se llevaría lo montado.
 //! - Un cambio de nombre no puede exigir qué carpeta mueve. Por eso va en dos pasos: primero a una
@@ -36,7 +38,10 @@ use rustix::io::Errno;
 
 use super::{Res, human_size, program::quoted};
 
-const CONFIRM: &str = "mover mis datos";
+#[path = "purge/keyring.rs"]
+mod keyring;
+
+const CONFIRM: &str = "desinstalar omaBOT";
 const NAME_ATTEMPTS: u32 = 1000;
 
 /// Lo que depende del entorno.
@@ -48,6 +53,8 @@ pub(crate) struct World {
     pub protected: Result<Vec<PathBuf>, ()>,
     pub socket: PathBuf,
     pub proc_root: PathBuf,
+    /// Rutas auxiliares que esta versión no acredita para borrado; se enseñan antes de confirmar.
+    pub retained: Vec<(PathBuf, String)>,
     /// Cómo escribir `omabot` en las órdenes ([`crate::program::name`]).
     pub omabot: String,
 }
@@ -1098,11 +1105,10 @@ fn nothing(world: &World) -> String {
 
 const KEPT: &str = "\
 Queda fuera, y no se toca:
-  - Las claves del llavero. Varias instalaciones usan el mismo nombre, «omabot», y esta orden no
-    puede saber con certeza cuáles son de esta. Quítalas antes en los ajustes de omaBOT. Después
-    solo podrás hacerlo a mano, en la aplicación de contraseñas de tu escritorio: busca «omabot» y
-    no toques las de otra instalación.
-  - La configuración, los registros y el socket.
+  - Las entradas del llavero fuera de la colección o target que reconoce omaBOT, con atribución
+    ambigua o sin una etiqueta segura y única. Se muestran sus metadatos, nunca sus valores.
+  - La configuración, los registros y el socket cuando no tienen una marca que acredite su
+    propiedad; se conservan y se enumeran para que puedas revisarlos.
   - Los programas y el lanzador: scripts/install.sh --uninstall
   - Tus repositorios, con sus ramas bot/…
   - Los datos de otros perfiles y de cualquier otra carpeta.";
@@ -1134,7 +1140,7 @@ fn describe(world: &World) -> String {
     }
     let _ = writeln!(
         out,
-        "\n{WORK}\n\nNo se borra nada: hasta que vacíes la papelera, los datos siguen ocupando \
+        "\n{WORK}\n\nLa carpeta de datos no se borra todavía: hasta que vacíes la papelera, sigue ocupando \
          espacio y los puedes restaurar con tu gestor de archivos.\nVaciarla, a mano o porque tu \
          escritorio lo haga solo, SÍ los borra para siempre, incluido el trabajo de los bots.\n"
     );
@@ -1145,35 +1151,98 @@ fn describe(world: &World) -> String {
              {reserve:?}, o repite la orden y te dirá dónde están.\n"
         );
     }
+    for (path, reason) in &world.retained {
+        let _ = writeln!(
+            out,
+            "\nSe conserva el recurso adicional {path:?} ({reason})."
+        );
+    }
     out.push_str(KEPT);
     out
 }
 
 /// El plan real, sin tocar nada.
+#[cfg(test)]
 pub(crate) fn preview(world: &World) -> String {
-    let plan = check_interrupted(world).and_then(|()| accredit(world));
-    let plan = plan.and_then(|opened| match opened {
-        None => Ok(nothing(world)),
-        Some(opened) => {
-            open_trash(world, opened.directory(), false)?;
-            Ok(describe(world))
-        }
-    });
-    plan.unwrap_or_else(|why| why)
+    match preview_data(world) {
+        Ok(None) => nothing(world),
+        Ok(Some(_)) => describe(world),
+        Err(why) => why,
+    }
 }
 
+/// Simulación con metadatos del llavero. No desbloquea ni modifica entradas.
+pub(crate) fn preview_with(world: &World, keyring: &mut dyn keyring::Keyring) -> String {
+    let opened = match preview_data(world) {
+        Ok(Some(opened)) => opened,
+        Ok(None) => return nothing(world),
+        Err(why) => return why,
+    };
+    let _ = opened;
+    let mut out = describe(world);
+    match keyring::plan(&world.data, keyring) {
+        Ok(entries) => out.push_str(&format!("\n{}", describe_credentials(&entries))),
+        Err(why) => out.push_str(&format!(
+            "\nCredenciales del llavero: no se pudo comprobar ({why}); se conservan todas."
+        )),
+    }
+    out
+}
+
+fn preview_data(world: &World) -> Res<Option<OpenedDataDir>> {
+    check_interrupted(world)?;
+    let Some(opened) = accredit(world)? else {
+        return Ok(None);
+    };
+    open_trash(world, opened.directory(), false)?;
+    Ok(Some(opened))
+}
+
+#[cfg(test)]
+pub(crate) fn preview_system(world: &World) -> String {
+    preview_with(world, &mut keyring::EmptyKeyring)
+}
+
+#[cfg(not(test))]
+pub(crate) fn preview_system(world: &World) -> String {
+    preview_with(world, &mut keyring::SystemKeyring)
+}
+
+#[cfg(test)]
 pub(crate) fn run(
     world: &World,
     console: &mut dyn Console,
     service: &mut dyn Service,
 ) -> Res<String> {
-    run_with(world, console, service, &mut |_| Ok(()))
+    run_with(
+        world,
+        console,
+        service,
+        &mut keyring::EmptyKeyring,
+        &mut |_| Ok(()),
+    )
+}
+
+#[cfg(not(test))]
+pub(crate) fn run(
+    world: &World,
+    console: &mut dyn Console,
+    service: &mut dyn Service,
+) -> Res<String> {
+    run_with(
+        world,
+        console,
+        service,
+        &mut keyring::SystemKeyring,
+        &mut |_| Ok(()),
+    )
 }
 
 fn run_with(
     world: &World,
     console: &mut dyn Console,
     service: &mut dyn Service,
+    keyring: &mut dyn keyring::Keyring,
     hook: Hook,
 ) -> Res<String> {
     if !console.is_terminal() {
@@ -1200,9 +1269,27 @@ fn run_with(
     stopped.hold_data(root)?;
     check_processes(world, root)?;
     open_trash(world, root, false)?;
-    console.say(&format!("{}\n", describe(world)));
+    let credentials = keyring::plan(&world.data, keyring)?;
+    console.say(&format!(
+        "{}\n{}\n",
+        describe(world),
+        describe_credentials(&credentials)
+    ));
+    let mut selected = Vec::new();
+    for planned in &credentials {
+        if let keyring::Ownership::Profile(label) = &planned.ownership
+            && console
+                .ask(&format!(
+                    "¿Borrar «{label}»? Si la usa otro programa o perfil, también perderá acceso. Escribe «borrar» para seleccionarla; otra respuesta la conserva: "
+                ))?
+                .as_deref()
+                == Some("borrar")
+        {
+            selected.push(planned.entry.clone());
+        }
+    }
     let answer = console.ask(&format!(
-        "Para mover los datos a la papelera escribe «{CONFIRM}»: "
+        "Para confirmar la desinstalación escribe «{CONFIRM}»: "
     ))?;
     if answer.as_deref() != Some(CONFIRM) {
         return Err("cancelado: no se ha movido nada".into());
@@ -1218,18 +1305,41 @@ fn run_with(
             world.data
         ));
     }
-    let trash = open_trash(world, root, true)?
-        .ok_or("no se pudo preparar la papelera: no se ha movido nada")?;
-    let (place, reserve) = trash.take(world, &opened, hook)?;
+    let mut deleted = 0usize;
+    for entry in &selected {
+        if let Err(why) = keyring.delete(entry) {
+            return Err(format!(
+                "fallo parcial del llavero: se confirmaron {deleted} credenciales retiradas; no se pudo confirmar la siguiente operación ({why}), que quizá sí se completó. Los datos siguen en su sitio y puedes repetir `omabot uninstall --purge` para reintentar."
+            ));
+        }
+        deleted += 1;
+    }
+    let trash = open_trash(world, root, true)
+        .map_err(|why| partial_credentials_before_move(&why, deleted))?
+        .ok_or_else(|| {
+            partial_credentials_before_move("no se pudo preparar la papelera", deleted)
+        })?;
+    let (place, reserve) = trash
+        .take(world, &opened, hook)
+        .map_err(|why| partial_credentials_take(&why, deleted))?;
     let unit = service.remove().map_err(|e| {
         format!(
-            "Los datos ya se han movido, pero no se ha podido quitar el servicio: {e}\n{}",
+            "Los datos ya se han movido y se retiraron {deleted} credenciales seleccionadas, pero no se ha podido quitar el servicio: {e}\n{}",
             in_trash(reserve.id, &place, &world.data, &reserve.path)
         )
     })?;
     let left = reserve.discard();
+    let kept_credentials = credentials
+        .iter()
+        .filter(|item| !matches!(&item.ownership, keyring::Ownership::Profile(_)))
+        .count()
+        + credentials
+            .iter()
+            .filter(|item| matches!(&item.ownership, keyring::Ownership::Profile(_)))
+            .count()
+            .saturating_sub(selected.len());
     Ok(format!(
-        "{unit}{left}\nDatos movidos a la papelera: {place:?}\n\nPara recuperarlos y volver a usarlos con \
+        "{unit}{left}\nDatos movidos a la papelera: {place:?}\nCredenciales retiradas: {deleted}; credenciales conservadas o ambiguas: {kept_credentials}.\n\nPara recuperarlos y volver a usarlos con \
          omaBOT:\n  1. No arranques omaBOT todavía: crearía una carpeta vacía en el sitio de la \
          tuya. Si ya\n     ha pasado, páralo y cambia de nombre esa carpeta.\n  2. Abre la papelera \
          en tu gestor de archivos y restaura la carpeta. Volverá a\n     {0:?}\n  3. Vuelve a poner \
@@ -1242,6 +1352,46 @@ fn run_with(
         world.data,
         omabot = world.omabot
     ))
+}
+
+fn partial_credentials_before_move(why: &str, deleted: usize) -> String {
+    if deleted == 0 {
+        format!("{why}: no se ha movido nada")
+    } else {
+        format!(
+            "{why}. Fallo parcial: ya se retiraron {deleted} credenciales; los datos siguen en su sitio y puedes repetir `omabot uninstall --purge`."
+        )
+    }
+}
+
+fn partial_credentials_take(why: &str, deleted: usize) -> String {
+    if deleted == 0 {
+        why.to_owned()
+    } else {
+        format!("{why}\nCredenciales retiradas antes del fallo: {deleted}.")
+    }
+}
+
+fn describe_credentials(entries: &[keyring::PlannedEntry]) -> String {
+    let mut out =
+        String::from("Credenciales del llavero (solo metadatos; nunca se leen los valores):\n");
+    if entries.is_empty() {
+        out.push_str("  No se encontraron entradas del servicio de omaBOT.\n");
+    }
+    for (index, entry) in entries.iter().enumerate() {
+        match &entry.ownership {
+            keyring::Ownership::Profile(label) => {
+                let _ = writeln!(
+                    out,
+                    "  {label}: asociada a este perfil; requiere selección individual."
+                );
+            }
+            keyring::Ownership::Ambiguous(reason) => {
+                let _ = writeln!(out, "  entrada #{}: se conserva ({reason}).", index + 1);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

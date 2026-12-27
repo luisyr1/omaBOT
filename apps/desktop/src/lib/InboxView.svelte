@@ -32,6 +32,7 @@
     detailIsProse,
     failedTaskGuide,
     failedTaskTitle,
+    isStalledTask,
     groupApprovals,
     hasSessionDetail,
     isAnswerable,
@@ -54,6 +55,9 @@
   import { decisionGuard, decisionIgnored, guardDecisions } from './decision-guard';
   import { lookFor, nameOf } from './look';
   import { renderMarkdown } from './markdown';
+  import { handoffSite } from './browser-handoff';
+  import HandoffText from './HandoffText.svelte';
+  import HandoffTime from './HandoffTime.svelte';
   import Mascot from './Mascot.svelte';
   import { headMoved } from './merge';
   import { ago, compactChips, forHead, keepFocus, verifiedFiles, withPostponedLast } from './pr-card';
@@ -909,9 +913,9 @@
         {:else}
         <button class="main" onclick={() => select(i)} ondblclick={() => open(item)}>
           {@render who(item, bot)}
-          <span class="kind">{item.source === 'task_stopped' ? 'Parado' : KIND_LABEL[item.kind] ?? KIND_LABEL.other}{item.source === 'engine' ? ' · motor' : item.source === 'worktree_setup' ? ' · setup' : item.source === 'stuck_turn' ? ' · sin respuesta' : item.source === 'secret_request' ? ' · secreto' : ''}{#if item.urgency === 'high'}{' · '}<span class="urgent">Urgente</span>{/if}</span>
+          <span class="kind">{isBrowserHandoff(item) ? 'Te pasa el navegador' : isStalledTask(item) ? 'Tarea parada' : item.source === 'task_stopped' ? 'Parado' : KIND_LABEL[item.kind] ?? KIND_LABEL.other}{item.source === 'engine' ? ' · motor' : item.source === 'worktree_setup' ? ' · setup' : item.source === 'stuck_turn' ? ' · sin respuesta' : item.source === 'secret_request' ? ' · secreto' : ''}{#if item.urgency === 'high' && !isBrowserHandoff(item)}{' · '}<span class="urgent">Urgente</span>{/if}</span>
           <span class="title" class:explained={!!q?.explain}
-            >{bot ? `${nameOf(bot)}: ` : ''}{lead?.text ?? (item.kind === 'task_failed' ? failedTaskTitle(item.title) : item.title)}{#if lead?.caption}<small class="ai-caption">{lead.caption}</small>{/if}{#if rest.length}<span class="count" title="Peticiones iguales pendientes (mismo permiso y alcance)"> ×{rest.length + 1}</span>{/if}</span
+            >{bot && !isBrowserHandoff(item) ? `${nameOf(bot)}: ` : ''}{lead?.text ?? (item.kind === 'task_failed' ? failedTaskTitle(item.title) : isBrowserHandoff(item) && q ? `${nameOf(bot)} te necesita en ${handoffSite(q)}` : item.title)}{#if lead?.caption}<small class="ai-caption">{lead.caption}</small>{/if}{#if rest.length}<span class="count" title="Peticiones iguales pendientes (mismo permiso y alcance)"> ×{rest.length + 1}</span>{/if}</span
           >
           <span class="when">{ago(item.created_at_ms)}</span>
         </button>
@@ -922,7 +926,7 @@
           {@const guide = permissionGuide(item, q, bot ? nameOf(bot) : 'El bot',
             (item.task_id && store.taskById(item.task_id)?.title) || q?.explain?.task_title,
             rest.length ? groupSnapshot : undefined)}
-          {@const failed = item.kind === 'task_failed' && item.task_id
+          {@const failed = item.kind === 'task_failed' && item.task_id && !isStalledTask(item)
             ? failedTaskGuide(
               bot ? nameOf(bot) : 'El bot',
               item.bot_id,
@@ -946,6 +950,9 @@
                 <input class="draft-title" bind:value={draftTitle} aria-label="Título" disabled={busy} />
               {/if}
               <textarea class="draft-body" bind:value={draftBody} rows="12" aria-label="Texto" disabled={busy}></textarea>
+            {:else if isBrowserHandoff(item) && q}
+              <HandoffText question={q} />
+              <HandoffTime question={q} />
             {:else if item.detail && item.detail !== item.title}
               {#if detailIsProse(item)}
                 <div class="md prose">{@html renderMarkdown(item.detail, { filePaths: false, diagrams: false })}</div>
@@ -1103,6 +1110,9 @@
                   onclick={() => sendDraft(draft)}>Enviar</button
                 >
                 <button class="btn" disabled={busy || !store.connected} onclick={() => discardDraft(draft)}>Descartar</button>
+              {:else if isStalledTask(item)}
+                <button class="btn primary" disabled={busy || !store.connected}
+                  onclick={() => void act(() => api.resumeTask(item.task_id ?? ''), [item.key])}>Retomar</button>
               {:else if failed && store.front}
                 <!-- Solo prepara el mensaje: no envía, no reintenta y no necesita conexión. -->
                 <button class="btn primary" type="button" onclick={() => void askCoordinator(failed.prompt)}

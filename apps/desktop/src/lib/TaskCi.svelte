@@ -4,6 +4,7 @@
 </script>
 
 <script lang="ts">
+  import { language, t } from './i18n';
   import { api } from './api';
   import { store } from './store.svelte';
   import { taskCiLabel, taskReadiness } from './tasks';
@@ -13,13 +14,13 @@
   let result = $state<'loading' | 'error' | MergeReadiness>('loading');
   let retry = $state(0);
   const status = $derived.by((): { label: string; canRetry?: boolean; tone?: string } => {
-    if (!store.connected) return { label: 'Sin conexión. Se consultarán los controles al reconectar.' };
-    if (!task.head_sha) return { label: 'Esperando la versión del PR' };
-    if (result === 'loading') return { label: 'Consultando controles…' };
-    if (result === 'error') return { label: 'No se pudieron consultar los controles', canRetry: true };
+    if (!store.connected) return { label: t('tasks.checks.offline', {}, $language) };
+    if (!task.head_sha) return { label: t('tasks.checks.waiting', {}, $language) };
+    if (result === 'loading') return { label: t('tasks.checks.loading', {}, $language) };
+    if (result === 'error') return { label: t('tasks.checks.error', {}, $language), canRetry: true };
     const current = taskReadiness(task, result);
-    if (!current || current.ci === 'unknown') return { label: 'Sin datos para esta versión', canRetry: true };
-    return { label: taskCiLabel(task, current), tone: { success: 'ok', failure: 'bad', pending: 'wait' }[current.ci as string] };
+    if (!current || current.ci === 'unknown') return { label: t('tasks.checks.missing', {}, $language), canRetry: true };
+    return { label: taskCiLabel(task, current, $language), tone: { success: 'ok', failure: 'bad', pending: 'wait' }[current.ci as string] };
   });
 
   $effect(() => {
@@ -45,10 +46,10 @@
 </script>
 
 {#if task.pr_number}
-  <span class="ci {status.tone ?? ''}" role="status">Comprobaciones · {status.label}</span>
+  <span class="ci {status.tone ?? ''}" role="status">{t('tasks.checks.title', { status: status.label }, $language)}</span>
   {#if status.canRetry}
-    <button type="button" class="btn" aria-label={`Reintentar consulta de controles del PR #${task.pr_number}`}
-      onclick={() => retry++}>Reintentar</button>
+    <button type="button" class="btn" aria-label={t('tasks.checks.retry', { number: task.pr_number }, $language)}
+      onclick={() => retry++}>{t('activity.retry', {}, $language)}</button>
   {/if}
 {/if}
 

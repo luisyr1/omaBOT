@@ -115,10 +115,25 @@
     }
   }
 
-  async function openComplement(id: string) {
+  async function openComplement(id: string, pack: Pack) {
+    finder.packageEntry = id;
+    finder.packageContext = null;
     finder.opened[id] = true;
     await tick();
-    document.querySelector<HTMLElement>(`[data-complement="${id}"] summary`)?.focus();
+    const summary = document.querySelector<HTMLElement>(`[data-complement="${id}"] summary`);
+    if (!summary) {
+      finder.packageEntry = null;
+      return;
+    }
+    finder.packageContext = { packId: pack.id, complementId: id };
+    summary.focus();
+  }
+
+  /** Recupera el paquete que inició una consulta de conexión cancelada. */
+  export function focusPack(id: string) {
+    const card = document.querySelector<HTMLElement>(`[data-pack="${id}"]`);
+    card?.querySelector<HTMLElement>('h3')?.focus({ preventScroll: true });
+    card?.scrollIntoView({ block: 'start' });
   }
 
   function tryInChat(pack: Pack, trial: Pack['trials'][number]) {
@@ -146,7 +161,7 @@
             {/each}
           </span>
           <div>
-            <h3>{pack.title}</h3>
+            <h3 tabindex="-1">{pack.title}</h3>
             <p class="hint">{pack.blurb}</p>
           </div>
         </header>
@@ -238,7 +253,7 @@
             <ul class="related">
               {#each relatedComplements(pack) as entry (entry.id)}
                 <li>
-                  <button type="button" class="link" onclick={() => openComplement(entry.id)}>{entry.title}</button>
+                  <button type="button" class="link" onclick={() => openComplement(entry.id, pack)}>{entry.title}</button>
                   · {entry.target.type === 'pending' ? `${AVAILABILITIES.pending} (#${entry.target.issue})` : 'Ver su ficha'}
                 </li>
               {/each}

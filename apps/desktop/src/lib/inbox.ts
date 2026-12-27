@@ -1,5 +1,6 @@
 // Bandeja «Te necesita» (#83) y avisos de escritorio (#93): la lógica sin interfaz.
 
+import { MORE } from './browser-handoff.ts';
 import type { Approval, ApprovalExplain, AttentionItem, Dispatch, Question } from './types';
 
 /** Un evento tardío solo cambia la frase y solo en una tarjeta pendiente. */
@@ -126,6 +127,9 @@ export const KIND_LABEL: Record<string, string> = {
   other: 'Otro',
 };
 
+/** Un bot que acaba su turno: no es un elemento de la bandeja, pero sigue sus mismos ajustes. */
+export const BOT_DONE_KIND = 'bot_done';
+
 /** Tipos que pueden avisar en el escritorio, con su nombre en los ajustes. */
 export const NOTIFY_KINDS: { kind: string; label: string }[] = [
   { kind: 'approval', label: 'Aprobaciones' },
@@ -140,6 +144,7 @@ export const NOTIFY_KINDS: { kind: string; label: string }[] = [
   { kind: 'gateway_delivery', label: 'Entrega externa' },
   { kind: 'proposal', label: 'Propuestas' },
   { kind: 'suggestion', label: 'Sugerencias de los bots' },
+  { kind: BOT_DONE_KIND, label: 'Bots que terminan' },
 ];
 
 export interface NotifySettings {
@@ -189,7 +194,66 @@ export interface Notice {
 /** Elementos que merecen aviso: nuevos, de un tipo encendido. */
 export function noticeable(fresh: AttentionItem[], settings: NotifySettings): AttentionItem[] {
   if (!settings.enabled) return [];
-  return fresh.filter((i) => NOTIFY_KINDS.some((k) => k.kind === i.kind) && !settings.off.includes(i.kind));
+  // Con la ventana del navegador delante no hace falta decirle que la tiene.
+  const inControl = (i: AttentionItem) => isBrowserHandoff(i) && !!i.options?.includes(MORE);
+  return fresh.filter((i) => !inControl(i) && NOTIFY_KINDS.some((k) => k.kind === i.kind) && !settings.off.includes(i.kind));
+}
+
+/** Un bot que ha terminado su turno, a la espera del límite de avisos. */
+export interface DoneItem {
+  key: string;
+  botId: string;
+  channelId?: string;
+}
+
+/** Avisa de un fin de turno solo si los ajustes lo permiten y la ventana no está enfocada:
+ * con la ventana delante, la respuesta ya se ve en el chat. */
+export function finishedNoticeable(settings: NotifySettings, focused: boolean): boolean {
+  return settings.enabled && !focused && !settings.off.includes(BOT_DONE_KIND);
+}
+
+/** Entrada de la línea de tiempo que este cálculo necesita (un subconjunto de `TimelineEntry`). */
+export interface TurnEntry {
+  kind: string;
+  turn_id?: string;
+  bot_id?: string;
+  origin?: string;
+  state?: string;
+}
+
+/** Sigue el origen de cada turno (el mensaje que lo abre lo dice) y devuelve el bot cuando
+ * termina un turno lanzado por la persona. Los encargos entre bots, rutinas, rondas, avisos
+ * del daemon o la forja no avisan. */
+export class TurnOrigins {
+  #byTurn = new Map<string, string>();
+
+  /** Con una entrada de la línea de tiempo, devuelve el id del bot si su turno de persona acaba. */
+  note(entry: TurnEntry): string | undefined {
+    if (!entry.turn_id) return undefined;
+    if (entry.kind === 'message' && entry.origin) {
+      if (this.#byTurn.size > 200) this.#byTurn.clear();
+      this.#byTurn.set(entry.turn_id, entry.origin);
+      return undefined;
+    }
+    if (entry.kind === 'state' && entry.state === 'idle') {
+      const origin = this.#byTurn.get(entry.turn_id);
+      this.#byTurn.delete(entry.turn_id);
+      return origin === 'person' && entry.bot_id ? entry.bot_id : undefined;
+    }
+    return undefined;
+  }
+}
+
+/** Texto del aviso de fin de turno: uno solo con el nombre del bot, o un resumen de varios. */
+export function doneNoticeFor(items: DoneItem[], botName: (id: string) => string): Notice | null {
+  if (!items.length) return null;
+  const firstChannel = items[0].channelId;
+  const channelId = firstChannel && items.every((i) => i.channelId === firstChannel) ? firstChannel : undefined;
+  if (items.length === 1) {
+    return { title: `omaBOT · ${botName(items[0].botId)} ha terminado`, body: 'Ha terminado su turno.', key: items[0].key, channelId, urgency: 'normal' };
+  }
+  const names = [...new Set(items.map((i) => botName(i.botId)))].join(', ');
+  return { title: `omaBOT · ${items.length} bots han terminado`, body: names, key: items[0].key, channelId, urgency: 'normal' };
 }
 
 /** La prioridad alta por riesgo no equivale a una caducidad inminente. */
@@ -210,6 +274,9 @@ export function noticeFor(items: AttentionItem[], botName: (id?: string) => stri
   );
   if (items.length === 1) {
     const i = items[0];
+    if (isBrowserHandoff(i)) {
+      return { title: `omaBOT · ${botName(i.bot_id)} te necesita`, body: i.title, key: i.key, channelId, urgency: urgent ? 'critical' : 'normal' };
+    }
     const who = i.bot_id ? `${botName(i.bot_id)} · ` : '';
     return {
       title: `omaBOT · ${KIND_LABEL[i.kind] ?? KIND_LABEL.other}`,
@@ -230,22 +297,22 @@ export function noticeFor(items: AttentionItem[], botName: (id?: string) => stri
 }
 
 /** Limitador de avisos: deja pasar uno cada `interval` y acumula el resto para el siguiente. */
-export class NoticeLimiter {
+export class NoticeLimiter<T extends { key: string } = AttentionItem> {
   #last = -Infinity;
-  #queue: AttentionItem[] = [];
+  #queue: T[] = [];
   #timer: ReturnType<typeof setTimeout> | null = null;
 
-  #send: (items: AttentionItem[]) => void;
+  #send: (items: T[]) => void;
   #interval: number;
   #now: () => number;
 
-  constructor(send: (items: AttentionItem[]) => void, interval = NOTIFY_INTERVAL_MS, now: () => number = Date.now) {
+  constructor(send: (items: T[]) => void, interval = NOTIFY_INTERVAL_MS, now: () => number = Date.now) {
     this.#send = send;
     this.#interval = interval;
     this.#now = now;
   }
 
-  push(items: AttentionItem[]) {
+  push(items: T[]) {
     if (!items.length) return;
     for (const i of items) if (!this.#queue.some((q) => q.key === i.key)) this.#queue.push(i);
     const wait = this.#last + this.#interval - this.#now();
@@ -270,7 +337,7 @@ export class NoticeLimiter {
 }
 
 const YES = /^(s[ií]|permitir|aprobar|aprob[oó]|vale|ok|adelante|yes|allow|approve)(?=$|[\s,.!:;])/i;
-const NO = /^(no|denegar|rechazar|deny|cancelar)(?=$|[\s,.!:;])/i;
+const NO = /^(ahora no|no|denegar|rechazar|deny|cancelar)(?=$|[\s,.!:;])/i;
 
 /** Respuesta de «aprobar» para una pregunta: la primera opción afirmativa que no sea la
  * segura; si no hay ninguna, la primera opción que no sea la segura. */
@@ -454,10 +521,11 @@ export function approvalGroupKey(item: AttentionItem, q?: Question): string | nu
   const turnId = q?.explain?.turn_id;
   if (
     item.kind !== 'approval' || !item.bot_id || !hasSessionDetail(item, q) || !turnId || q.explain?.unclassified ||
-    !isAnswerable(item) || isBrowserHandoff(item)
+    !isAnswerable(item) || isBrowserHandoff(item) ||
+    q.explain?.warnings?.includes('La petición está truncada; no se muestra completa')
   ) return null;
   // El alcance se normaliza en minúsculas. Dos rutas originales distintas no son la misma orden.
-  return JSON.stringify([q.bot_id, turnId, item.task_id, q.approval.action, q.approval.scope, q.explain?.request, item.options, q.on_expiry]);
+  return JSON.stringify([q.bot_id, turnId, item.task_id, q.approval.action, q.approval.scope, q.explain?.request, q.explain?.detail, item.options, q.on_expiry]);
 }
 
 /** Agrupa las aprobaciones pendientes iguales, en el orden de la bandeja: cada grupo va donde
@@ -566,7 +634,12 @@ export function composerBusy(
 
 /** Título de una tarea fallida sin el «Tarea fallida: » del daemon: el tipo ya lo dice. */
 export function failedTaskTitle(title: string): string {
-  return title.replace(/^Tarea fallida:\s*/, '');
+  return title.replace(/^Tarea (fallida|parada):\s*/, '');
+}
+
+/** ¿Es una tarea que omaBOT paró porque su turno no daba señales (#1649)? Se retoma tal cual. */
+export function isStalledTask(item: Pick<AttentionItem, 'kind' | 'source' | 'task_id'>): boolean {
+  return item.kind === 'task_failed' && item.source === 'stuck_turn' && !!item.task_id;
 }
 
 /** Lo que cuenta «Te necesita» de una tarea fallida (#760): quién, por qué, qué queda y cómo seguir. */

@@ -301,11 +301,18 @@ case "$*" in
     fi
     ;;
   'service renovar --salida '*|'service renovar --simular')
+    if [[ ${3:-} == --salida && $(cat "$SIM_FAILURE" 2>/dev/null || true) == nueva-atascada ]]; then
+      # Deja en su sitio una unidad nueva que no se puede borrar con rm.
+      mkdir -p -- "$4"
+      touch -- "$4/dentro"
+      exit 1
+    fi
     # Como la CLI real: conserva el programa y la identidad, y no pisa la que lleva cambios.
     if grep -q '^Nice=' "$SIM_UNIT"; then
       printf 'Le faltan estas líneas de la de omaBOT:\n  %s\n' "${SIM_UNIT_LINE:-PrivateTmp=yes}" >&2
-      printf 'mv -n -- %q %q && "$HOME/.local/bin/omabot" service install --bin "$HOME/.local/bin/omabotd" --perfil-nuevo %s && systemctl --user daemon-reload\n' \
-        "$SIM_UNIT" "$SIM_UNIT.mia" "$(sed -n 's/^Environment=OMABOT_INSTALLATION_ID=//p' "$SIM_UNIT")" >&2
+      printf 'ln -T -- %q %q && rm -- %q && { "$HOME/.local/bin/omabot" service install --bin "$HOME/.local/bin/omabotd" --perfil-nuevo %s || { mv -fT -- %q %q; false; }; } && systemctl --user daemon-reload\n' \
+        "$SIM_UNIT" "$SIM_UNIT.mia" "$SIM_UNIT" "$(sed -n 's/^Environment=OMABOT_INSTALLATION_ID=//p' "$SIM_UNIT")" \
+        "$SIM_UNIT.mia" "$SIM_UNIT" >&2
       exit 1
     fi
     if [[ ${3:-} == --salida && -n ${SIM_UNIT_LINE:-} ]] && ! grep -Fxq "$SIM_UNIT_LINE" "$SIM_UNIT"; then
@@ -951,13 +958,15 @@ mkdir -p -- "${folders_dropin%/*}"
 printf '%s\n' "$folders_dropin" > "$SIM_DROPINS"
 for bad in 'Environment=LD_PRELOAD=/x' 'ReadWritePaths=' 'ReadWritePaths=%h/x' 'ExecStart=/x' \
   'ReadWritePaths=/' 'ReadWritePaths=-/usr' 'ReadWritePaths="/etc/x"' 'ReadWritePaths=/mnt/../etc' \
-  'ReadWritePaths=//etc' 'ReadWritePaths=/mnt/x /etc'; do
-  printf '[Service]\nReadWritePaths=/mnt/datos\n%s\n' "$bad" > "$folders_dropin"
+  'ReadWritePaths=//etc' 'ReadWritePaths=/mnt/x /etc' \
+  'ReadWritePaths=/mnt/x\0ExecStart=/x' 'ReadWritePaths="/mnt/x\rExecStart=/x"'; do
+  # %b: el byte nulo y el retorno de carro, que pueden esconder otra directiva, no caben en $bad.
+  printf '[Service]\nReadWritePaths=/mnt/datos\n%b\n' "$bad" > "$folders_dropin"
   if "${other[@]}" --yes > "$tmp/ajuste-carpetas.log" 2>&1; then exit 1; fi
   check_rejected_dropin "$folders_dropin" "$tmp/ajuste-carpetas.log"
   [[ $(installed_state) == "$state_before" ]]
 done
-printf '# mío\n\n[Service]\nReadWritePaths=-/mnt/datos\nReadWritePaths="-/mnt/mis datos"\n' > "$folders_dropin"
+printf '# mío\n\t# con tabulador\n[Service]\nReadWritePaths=-/mnt/datos\nReadWritePaths="-/mnt/mis datos"\n' > "$folders_dropin"
 reject_install "${other[@]}" > "$tmp/ajuste-carpetas.log" 2>&1 || { cat "$tmp/ajuste-carpetas.log"; exit 1; }
 [[ $(installed_state) == "$state_before" ]]
 mv -- "$folders_dropin" "$tmp/carpetas.conf"
@@ -975,7 +984,7 @@ grep -Fxq '  NoNewPrivileges=yes' "$tmp/unidad-editada.log"
 grep -q 'no coincide con la original' "$tmp/unidad-editada.log"
 [[ $(sha256sum "$SIM_UNIT") == "$edited" && $(cat "$SIM_STATE") == "$pid" ]]
 # Tras la orden sugerida, el instalador ya ofrece actualizar.
-bash -c "$(grep '^mv -n -- ' "$tmp/unidad-editada.log")"
+bash -c "$(grep '^ln -T -- ' "$tmp/unidad-editada.log")"
 rm -- "$SIM_UNIT.mia"
 reject_install "${other[@]}" > "$tmp/unidad-repuesta.log" 2>&1 || { cat "$tmp/unidad-repuesta.log"; exit 1; }
 [[ $(installed_state) == "$state_before" ]]
@@ -1346,6 +1355,17 @@ for failure in antes-de-migrar corte-unidad; do
 done
 grep -q 'Se ha renovado la configuración de arranque' "$tmp/antes-de-migrar.log"
 rm -- "$SIM_FAILURE"
+
+phase copia-atascada
+# Si no se puede borrar la unidad nueva, el aviso nombra esa y no la anterior, que sí se borró.
+printf 'nueva-atascada\n' > "$SIM_FAILURE"
+if "${b[@]}" --yes > "$tmp/copia-atascada.log" 2>&1; then exit 1; fi
+stuck=("${SIM_UNIT%/*}"/.omabotd.service.*.nueva)
+[[ -d "${stuck[0]}" && ! -e "${stuck[0]%.nueva}.anterior" ]] || { cat "$tmp/copia-atascada.log"; exit 1; }
+grep -Fxq "No se pudo borrar la copia de la configuración de arranque: ${stuck[0]}" "$tmp/copia-atascada.log" ||
+  { cat "$tmp/copia-atascada.log"; exit 1; }
+[[ $(sha256sum "$SIM_UNIT") == "$unit_before" ]]
+rm -r -- "${stuck[0]}" "$SIM_FAILURE"
 
 phase corte-actualizando
 # Corte entre dos reemplazos. Se conserva el registro y no se arranca una mezcla.

@@ -153,6 +153,33 @@ mod tests {
     }
 
     #[test]
+    fn readings_add_up_and_old_ones_are_forgotten() {
+        let store = Store::open_in_memory().unwrap();
+        let (old, new) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
+        assert_eq!(store.reading(new).unwrap(), None);
+        store.add_reading(old, 2, None, 1_000, 0).unwrap();
+        store
+            .add_reading(new, 4, Some("leyó una web"), 5_000, 0)
+            .unwrap();
+        // Suma lo leído y no pisa la primera razón.
+        store
+            .add_reading(new, 8, Some("otra"), 6_000, 2_000)
+            .unwrap();
+        assert_eq!(
+            store.reading(new).unwrap(),
+            Some((12, Some("leyó una web".into())))
+        );
+        assert_eq!(store.reading(old).unwrap(), None);
+        // Sumar a una marca la renueva: no caduca mientras se siga usando.
+        store.add_reading(new, 0x0400, None, 9_000, 0).unwrap();
+        store.add_reading(old, 1, None, 9_500, 8_000).unwrap();
+        assert_eq!(
+            store.reading(new).unwrap(),
+            Some((0x040c, Some("leyó una web".into())))
+        );
+    }
+
+    #[test]
     fn turn_notices_keep_their_bot() {
         use omabot_proto::{Author, Message};
         let store = Store::open_in_memory().unwrap();
@@ -164,6 +191,9 @@ mod tests {
             author: Author::Human,
             text: "hola".into(),
             client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
             recipient_bot_id: None,
             in_reply_to: None,
             replies_to: None,
@@ -190,5 +220,14 @@ mod tests {
         assert_eq!(back.author, Author::System);
         assert_eq!(back.in_reply_to, Some(prompt.id));
         assert_eq!(back.replies_to, Some(vec![prompt.id]));
+        // De dónde venía el turno (#1665): nada hasta que se apunta, y solo en avisos.
+        assert_eq!(store.turn_notice_origin(notice.id).unwrap(), None);
+        store.set_turn_notice_origin(notice.id, "dato").unwrap();
+        store.set_turn_notice_origin(prompt.id, "dato").unwrap();
+        assert_eq!(
+            store.turn_notice_origin(notice.id).unwrap().as_deref(),
+            Some("dato")
+        );
+        assert_eq!(store.turn_notice_origin(prompt.id).unwrap(), None);
     }
 }

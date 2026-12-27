@@ -47,6 +47,9 @@ use crate::tools::engine_approval::ACTION_PREFIX as ENGINE_ACTION;
 /// el siguiente arranque la retoma.
 pub(super) const USAGE_WAIT_SHUTDOWN: &str =
     "omaBOT se apagó durante la espera: se retoma al arrancar.";
+pub(super) const USAGE_WAIT_NOTICES: &str =
+    "Lote de avisos en espera. Si se interrumpe, requiere reintento manual.";
+const LEGACY_WAIT_NOTICES: &str = "Se retoma el lote de avisos al vencer la espera de cuota.";
 /// Resultado de la espera de un turno de rutina cortada por un reinicio: no se retoma.
 const USAGE_WAIT_ROUTINE: &str =
     "No se retoma tras el reinicio: era el turno de una rutina (su ejecución queda interrupted).";
@@ -246,6 +249,7 @@ impl Hub {
         // bots conservan la tarea y el intento abierto. Los de una rutina no: su ejecución ya
         // queda `interrupted` y la rutina vuelve a dispararse a su hora (si se borró, nada).
         let resumes = self.usage_waits_to_resume(now, &routine_turns);
+        self.report_interrupted_notices();
         let resuming: Vec<BotId> = resumes.iter().map(|r| r.bot_id).collect();
         for r in &resumes {
             let at = jiff::Timestamp::from_millisecond(r.at_ms)
@@ -485,12 +489,27 @@ impl Hub {
             else {
                 continue;
             };
-            if result.as_deref().is_some_and(|r| r != USAGE_WAIT_SHUTDOWN) {
-                continue;
-            }
             let (Some(turn), Some(bot_id)) = (entry.turn_id, entry.bot_id) else {
                 continue;
             };
+            // No sobrescribir una cancelación ya persistida. El arranque necesita
+            // distinguirla de una interrupción aunque quede una reserva.
+            if !matches!(
+                result.as_deref(),
+                None | Some(USAGE_WAIT_SHUTDOWN | USAGE_WAIT_NOTICES | LEGACY_WAIT_NOTICES)
+            ) {
+                continue;
+            }
+            // Un lote reservado solo vuelve por «Reintentar», incluso tras una caída
+            // entre la reserva y la escritura del resultado de la espera.
+            if matches!(
+                result.as_deref(),
+                Some(USAGE_WAIT_NOTICES | LEGACY_WAIT_NOTICES)
+            ) || !self.sleeping_notice_ids(bot_id, turn).is_empty()
+            {
+                self.settle_usage_wait(&entry, "Lote interrumpido. Sin reanudación automática.");
+                continue;
+            }
             if routine_turns.contains(&turn) {
                 self.settle_usage_wait(&entry, USAGE_WAIT_ROUTINE);
                 continue;
@@ -550,6 +569,9 @@ impl Hub {
             author: Author::System,
             text: USAGE_RESUME_NOTICE.to_owned(),
             client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
             recipient_bot_id: None,
             in_reply_to: None,
             replies_to: None,
@@ -562,23 +584,32 @@ impl Hub {
         }
         self.settle_usage_wait(&r.entry, USAGE_WAIT_RESUMED);
         let reply_id = self.new_turn(bot.id);
+        // Sigue con lo que el turno cortado había leído (#1665).
+        if let Some(old) = r.entry.turn_id {
+            self.restore_reading(old, reply_id);
+        }
         self.bind_turn_task(reply_id, self.recovered_task_scope(bot.id, &r.entry));
         self.emit(Event::MessageCreated {
             message: prompt.clone(),
         });
         tracing::info!(bot = %bot.id, turn = %reply_id, "turno dormido retomado tras el reinicio");
-        tokio::spawn(self.clone().run_turn(Box::new(TurnJob {
+        let job = Box::new(TurnJob {
             bot,
             channel,
             prompt,
             reply_id,
             origin: omabot_proto::TurnOrigin::Resume,
-        })));
+        });
+        let hub = self.clone();
+        tokio::spawn(async move {
+            hub.run_turn(job).await;
+        });
     }
 
     /// Al empezar a servir: avisa al Coordinador (el bot principal) de lo recuperado al
     /// arrancar, una sola vez. Lanza su turno según `OMABOT_NOTICE_TURNS`.
     pub(crate) fn announce_recovery(self: &Arc<Self>) {
+        self.resume_kept_notices();
         let Some(recovery) = lock(&self.recovery).take() else {
             return;
         };
@@ -588,16 +619,17 @@ impl Hub {
         for r in recovery.resumes {
             self.set_state(r.bot_id, BotState::Sleeping);
             let hub = self.clone();
+            let left = Duration::from_millis((r.at_ms - now_ms()).max(0) as u64);
+            let deadline = tokio::time::Instant::now() + left;
             tokio::spawn(async move {
-                let left = Duration::from_millis((r.at_ms - now_ms()).max(0) as u64);
                 // Como en el turno dormido: el equipo se mantiene despierto solo los últimos
                 // minutos antes del reinicio (#386).
-                let (asleep, awake) = crate::awake::split_wait(left);
-                tokio::time::sleep(asleep).await;
+                let (_, awake) = crate::awake::split_wait(left);
+                tokio::time::sleep_until(deadline - awake).await;
                 let _awake = hub
                     .awake
                     .hold_for(crate::awake::Work::Turn, Some(r.bot_id), None);
-                tokio::time::sleep(awake).await;
+                tokio::time::sleep_until(deadline).await;
                 // Apagándose: la espera sigue marcada y la retoma el siguiente arranque.
                 let _admission = hub.update.wait().await;
                 if !hub.is_draining() {
@@ -668,6 +700,13 @@ mod tests {
     /// Primer arranque: Coordi, un trabajador con una tarea en curso y su intento abierto, y
     /// una petición de permiso del motor pendiente. El daemon «muere» sin cerrar nada.
     fn first_run(dir: &std::path::Path) -> (TaskId, Uuid, omabot_proto::QuestionId) {
+        first_run_with_notice(dir, false)
+    }
+
+    fn first_run_with_notice(
+        dir: &std::path::Path,
+        pending: bool,
+    ) -> (TaskId, Uuid, omabot_proto::QuestionId) {
         let store = omabot_store::Store::open(dir).unwrap();
         let hub = Hub::for_tests_in(dir.to_path_buf(), store);
         let coordi = hub.test_front();
@@ -724,7 +763,13 @@ mod tests {
             form: None,
         };
         hub.db(|s| s.insert_question(&q)).unwrap();
-        // Nada en la cola de avisos: el primer arranque estaba limpio.
+        if pending {
+            let notice = super::super::notices::Notice::new("trabajo pendiente".into())
+                .wakes(true)
+                .scope(Some(Some(t.id)));
+            hub.seed_legacy_notice(&worker, notice);
+        }
+        // El primer arranque no tenía trabajo interrumpido.
         assert!(lock(&hub.recovery).is_none());
         (t.id, d.id, q.id)
     }
@@ -795,6 +840,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restart_resumes_notices_alongside_interrupted_work() {
+        let tmp = Hub::test_tempdir("omabot-restart-");
+        let dir = tmp.path();
+        let (task_id, _, _) = first_run_with_notice(dir, true);
+        let hub = Hub::for_tests_in(dir.to_path_buf(), omabot_store::Store::open(dir).unwrap());
+        let worker = hub
+            .db(|s| s.get_task(task_id))
+            .unwrap()
+            .unwrap()
+            .assigned_bot_id
+            .unwrap();
+        let bot = hub.db(|s| s.get_bot(worker)).unwrap().unwrap();
+        assert!(lock(&hub.recovery).is_some());
+        hub.announce_recovery();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !hub
+                .db(|s| s.recent_messages(bot.channel_id.unwrap(), 10))
+                .unwrap()
+                .iter()
+                .any(|m| {
+                    m.author == Author::Bot { bot_id: worker }
+                        && m.text.contains("trabajo pendiente")
+                })
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn restart_requeues_the_task_closes_the_attempt_and_tells_the_coordinator_once() {
         // Antes y fuera de los hubs: sobrevive a los dos y se borra también si falla (#455).
         let tmp = Hub::test_tempdir("omabot-restart-");
@@ -853,6 +930,16 @@ mod tests {
         assert!(notice.contains("Intento 1"), "{notice}");
         assert!(notice.contains("pasa a assigned"), "{notice}");
         assert!(notice.contains("Petición de permiso de Pixel"), "{notice}");
+
+        // El propio resumen abre un turno. Si se corta antes de terminar,
+        // el siguiente arranque debe ofrecer «Reintentar» por esa interrupción.
+        let turn = hub
+            .first_turn_for_tests(coordi.id)
+            .expect("turno del resumen");
+        assert_eq!(hub.last_turn_for_tests(coordi.id), Some(turn));
+        let (_, status) = hub.await_turn(turn, Duration::from_secs(10)).await.unwrap();
+        assert!(matches!(status, TurnStatus::Done { .. }), "{status:?}");
+        hub.close_database().await;
 
         // Otro reinicio sin nada a medias: ningún aviso más.
         drop(hub);
@@ -934,6 +1021,12 @@ mod tests {
             hub.new_turn_with_id(worker.id, turn, None);
             hub.bind_turn_task(turn, Some(task_id));
             hub.save_sleeping_task_scope(worker.id, turn).unwrap();
+            // El turno había leído una web antes de dormirse.
+            hub.save_reading(
+                turn,
+                crate::hub::outflow::Read::direct(crate::hub::outflow::Source::Web),
+                Some("leyó una web"),
+            );
             hub.db(|s| {
                 s.insert_timeline(
                     now_ms(),
@@ -999,6 +1092,15 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), resumed)
             .await
             .expect("no se retomó el turno dormido");
+        // El turno que lo retoma sigue igual de contaminado (#1665).
+        let resumed = hub.first_turn_for_tests(worker.id).expect("turno retomado");
+        let (read, strict) = hub
+            .reading_for_tests(resumed)
+            .or_else(|| hub.stored_reading(resumed))
+            .expect("conserva lo leído");
+        // Lo leyó él: sigue contando como suyo, no como algo que le pasó otro bot.
+        assert!(read.has(crate::hub::outflow::Source::Web) && read.exports_strict());
+        assert!(strict.is_some());
         let waits = hub.db(|s| s.timeline_of_turn(turn)).unwrap();
         assert!(waits.iter().any(|e| matches!(
             &e.item,

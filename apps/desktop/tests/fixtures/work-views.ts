@@ -3,6 +3,7 @@
 // y las capturas a mano.
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { mount, tick } from 'svelte';
+import { campaignPage } from './page-campaign.ts';
 import '../../src/app.css';
 import type { AttentionItem, Dispatch, Routine, Task, UsageReport, UsageTotals } from '../../src/lib/types';
 
@@ -31,6 +32,10 @@ const attention: AttentionItem[] = [
   { key: 'proposal:r1', kind: 'proposal', source: 'routine', title: 'Rutina propuesta: repasar la agenda cada mañana a las 8:30', detail: 'Cada mañana leería tu agenda y te dejaría aquí un resumen corto.', bot_id: 'nora', ref_id: 'r1', urgency: 'normal', created_at_ms: now - 2 * HOUR },
   { key: 'disk_low', kind: 'disk_low', title: 'Quedan 4 GB libres en la carpeta de datos', urgency: 'normal', created_at_ms: now - 5 * HOUR },
 ];
+/** Tarea que omaBOT paró porque su turno no daba señales (#1649). */
+const stalled: AttentionItem = { key: 'task_failed:t1:1', kind: 'task_failed', source: 'stuck_turn', title: 'Tarea parada: Preparar el informe de ventas de noviembre',
+  detail: 'omaBOT cortó el turno: el modelo no daba señales y nadie contestó a los dos avisos de omaBOT. Lo hecho se conserva; puedes retomarla.',
+  bot_id: 'bruno', task_id: 't1', ref_id: 't1', urgency: 'normal', created_at_ms: now - 6 * MIN };
 const questions = [
   { id: 'q1', bot_id: 'bruno', kind: 'approval', state: 'pending', text: attention[0].title, options: attention[0].options, created_at_ms: now - 3 * MIN },
   { id: 'q2', bot_id: 'nora', kind: 'question', state: 'pending', text: attention[1].title, options: attention[1].options, created_at_ms: now - 12 * MIN },
@@ -86,6 +91,11 @@ function usage(range: 'day' | 'week' | 'month', group: 'engine' | 'bot' | 'day')
     budgets: [{ budget: { engine: 'claude', window: range, max_tokens: 1_200_000 }, label: 'claude', window_start_ms: now - 14 * HOUR, window_end_ms: now + 10 * HOUR,
       used: totals(48, 820_000, 96_000), used_fraction: 0.76, elapsed_fraction: 0.58 }],
     limits: [],
+    ...(group === 'bot' && { origins: [
+      { bot_id: 'nora', origin: 'person', turns: 14 }, { bot_id: 'nora', origin: 'system', turns: 16 }, { bot_id: 'nora', origin: 'event', turns: 6 },
+      { bot_id: 'iris', origin: 'bot', turns: 27 }, { bot_id: 'iris', origin: 'system', turns: 4 },
+      { bot_id: 'bruno', origin: 'person', turns: 12 }, { bot_id: 'lupa', origin: 'bot', turns: 9 },
+    ] }),
   };
 }
 const approvalDays = Array.from({ length: 7 }, (_, i) => ({
@@ -108,19 +118,27 @@ Revisión mensual, copias de seguridad diarias y respuesta en menos de un día l
 Si os encaja, firmamos antes del 15 de enero y empezamos el lunes siguiente.
 `;
 const SHEET = '```csv\nConcepto,Unidades,Precio,Total\nMantenimiento web,12,240,=B2*C2\nCorreo y copias,12,60,=B3*C3\nFormación,2,350,=B4*C4\nDescuento,1,-200,=B5*C5\n```';
-const pages = [
+const campaignVersions = [
+  campaignPage(),
+  campaignPage('1.000', '50', '5', 'Fuente: muestra-febrero.csv, fila 3. Fecha: 2026-02-02. Unidad: impresiones y clics diarios.'),
+  campaignPage('0', '0', '5', 'Fuente: muestra-marzo.csv, fila 4. Fecha: 2026-03-03. Unidad: impresiones y clics semanales.'),
+];
+const pages = state === 'campaign' ? [
+  { id: 'winter', title: 'Campaña Invierno', version: 1, markdown: campaignVersions[0] },
+] : [
   { id: 'p1', title: 'Propuesta para Ejemplo S. L.', version: 3, markdown: DOC },
   { id: 'p2', title: 'Presupuesto 2027', version: 1, markdown: SHEET },
 ];
 
 const calls: { type: string; [key: string]: unknown }[] = [];
-let pendingAttention = [...attention];
+let pendingAttention = state === 'parada' ? [stalled] : [...attention];
 mockIPC(async (command, args) => {
   const req = (args as { req?: { type: string } & Record<string, any> })?.req;
   const type = req?.type ?? command;
   calls.push({ ...(req ?? {}), type });
   switch (type) {
     case 'plugin:event|listen': return 1;
+    case 'open_url': throw 'E42 {error} || ??';
     case 'attention':
       if (state === 'carga') return never;
       if (state === 'error') throw new Error('fallo ficticio');
@@ -128,6 +146,7 @@ mockIPC(async (command, args) => {
     case 'answer_questions': pendingAttention = pendingAttention.filter((item) => !req!.ids.includes(item.ref_id)); return { questions: questions.filter((q) => req!.ids.includes(q.id)).map((q) => ({ ...q, state: 'answered' })) };
     case 'answer_question': pendingAttention = pendingAttention.filter((item) => item.ref_id !== req!.id); return { question: { id: req!.id, state: 'answered' } };
     case 'reject_routine_proposal': case 'accept_routine_proposal': pendingAttention = pendingAttention.filter((item) => item.key !== 'proposal:r1'); return { type: 'ok' };
+    case 'resume_task': pendingAttention = pendingAttention.filter((item) => item.task_id !== req!.task_id); return { task: { ...tasks.find((t) => t.id === req!.task_id), state: 'in_progress' } };
     case 'dismiss_attention': pendingAttention = pendingAttention.filter((item) => item.key !== req!.key); return { type: 'ok' };
     case 'list_dispatches': return { dispatches: dispatches[req!.task_id] ?? [] };
     case 'list_task_bots': return { tasks: [
@@ -150,7 +169,14 @@ mockIPC(async (command, args) => {
       { const report = usage(req!.range, req!.group_by); return { report: state === 'vacio' ? { ...report, rows: [], budgets: [] } : report }; }
     case 'get_approval_stats': return { days: approvalDays };
     case 'list_channel_pages': return { pages: pages.map(({ markdown: _, ...page }) => page) };
-    case 'get_channel_page': return { page: pages.find((page) => page.id === (req!.page_id ?? req!.id)) };
+    case 'get_channel_page': {
+      const page = pages.find((page) => page.id === (req!.page_id ?? req!.id));
+      if (page?.id === 'winter') {
+        const version = calls.filter((call) => call.type === 'get_channel_page').length;
+        return { page: { ...page, version, markdown: campaignVersions[version - 1] } };
+      }
+      return { page };
+    }
     case 'get_task_goal': return { goal: null };
     case 'task_timeline': case 'bot_timeline': return { entries: [] };
     case 'list_plugins': return { plugins: [] };
@@ -160,13 +186,14 @@ mockIPC(async (command, args) => {
 });
 
 const { store } = await import('../../src/lib/store.svelte');
+const { languagePreference } = await import('../../src/lib/i18n');
 store.connection = { state: state === 'corte' ? 'disconnected' : 'connected', socket: '', capabilities: ['set_routine_enabled', 'routine_expected_version'] } as never;
 store.notify.enabled = false;
 store.bots = bots as never;
 store.channels = bots.map((bot) => ({ id: bot.channel_id, name: bot.is_front ? 'general' : bot.name, bot_id: bot.id })) as never;
 store.questions = questions as never;
 store.openBot = async () => {};
-if (view === 'inbox' && !state) { store.attention = pendingAttention; store.attentionLoad = { kind: 'ready' }; }
+if (view === 'inbox' && (!state || state === 'parada')) { store.attention = pendingAttention; store.attentionLoad = { kind: 'ready' }; }
 if (state === 'vacio') { pendingAttention = []; }
 store.taskLoadState = state === 'carga' ? 'loading' : state === 'error' ? 'error' : 'ready';
 store.tasks = state ? [] : tasks;
@@ -193,7 +220,7 @@ const load: Record<string, () => Promise<unknown>> = {
 await load[view]();
 await tick();
 Object.assign(window, { __work: {
-  store, calls,
+  store, calls, languagePreference,
   setTask: (id: string, patch: Partial<Task>) => { store.tasks = store.tasks.map((t) => (t.id === id ? { ...t, ...patch } : t)); },
   ready: true,
 } });

@@ -19,6 +19,7 @@
   (reviewrules.ts), que se meten o se quitan del texto y se guardan con el resto.
 -->
 <script lang="ts">
+  import { AGENT_IMPORT_CAPABILITY } from './agent-import';
   import { onDestroy, tick, untrack } from 'svelte';
   import Mascot from './Mascot.svelte';
   import MascotEditor from './MascotEditor.svelte';
@@ -39,7 +40,7 @@
   import { lookFor, nameOf } from './look';
   import { normalizeShape } from './mascot';
   import { editable, mascotToSave, sameLook, type EditedLook } from './mascotEdit';
-  import { quotaMode, quotaCandidates, fallbackSettings } from './quotaFallback';
+  import { quotaMode, quotaCandidates, fallbackSettings, moveFallback } from './quotaFallback';
   import { engineOption, engineStatus } from './status';
   import { store, type View } from './store.svelte';
   import { templateById, templates } from './templates.svelte';
@@ -237,6 +238,9 @@
       .catch(() => (fallback = null));
   });
   const desired = $derived(fallbackSettings(quotaOnly, auxiliary, fallbackText, fallbackWait));
+  function moveFallbackAt(index: number, direction: -1 | 1) {
+    fallbackText = moveFallback(desired.engines, index, direction).join(', ');
+  }
   const fallbackDirty = $derived(
     !!fallback &&
       (quotaOnly !== quotaMode(fallback) ||
@@ -851,6 +855,13 @@
             <span class="tname">En blanco</span>
             <span class="tblurb">Sin alma ni instrucciones: lo escribes tú</span>
           </button>
+          {#if !onReturn && store.connection.capabilities?.includes(AGENT_IMPORT_CAPABILITY)}
+            <button type="button" class="tcard blank" data-import onclick={() => (store.view = { kind: 'import' })}>
+              <svg class="bring" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H5v16h5M20 12H10m4-4-4 4 4 4" /></svg>
+              <span class="tname">Traer un agente</span>
+              <span class="tblurb">Ya lo tienes en OpenClaw o en Hermes</span>
+            </button>
+          {/if}
         </div>
       </div>
       {#each templates.groups as g (g.id)}
@@ -1158,6 +1169,7 @@
         {#if fallback}
           <section class="card">
             {@render sectionHead('Si se agota la cuota', 'Qué hace cuando su IA no puede seguir.')}
+            <p>Primero se intenta {engineEntry?.display_name ?? engine}{model ? ` (${model})` : ''}. Los respaldos se prueban en el orden indicado.</p>
             {#if fallback.quota_only !== undefined}
               <div class="caps">
                 {@render toggle(
@@ -1202,6 +1214,17 @@
                   avisa en el canal. Nunca después de usar herramientas.
                 </small>
               </label>
+              {#if desired.engines.length}
+                <ol aria-label="Orden de los motores de respaldo">
+                  {#each desired.engines as entry, index (index)}
+                    <li>
+                      <span>{entry}</span>
+                      <button type="button" disabled={index === 0} aria-label={`Subir ${entry}`} onclick={() => moveFallbackAt(index, -1)}>Subir</button>
+                      <button type="button" disabled={index === desired.engines.length - 1} aria-label={`Bajar ${entry}`} onclick={() => moveFallbackAt(index, 1)}>Bajar</button>
+                    </li>
+                  {/each}
+                </ol>
+              {/if}
               <div class="caps">
                 {@render toggle(
                   fallbackWait,
@@ -1772,6 +1795,15 @@
     border: 2px dashed var(--line);
     background: transparent;
     box-shadow: none;
+  }
+  .bring {
+    width: 44px;
+    margin: 20px;
+    fill: none;
+    stroke: var(--soft);
+    stroke-width: 1.6;
+    stroke-linecap: round;
+    stroke-linejoin: round;
   }
   .tname {
     font-weight: 900;

@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use omabot_proto::AppLink;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 /// Etiqueta de la ventana del chat rápido.
 pub const LABEL: &str = "rapido";
@@ -26,6 +26,7 @@ pub const WIDTH: f64 = 600.0;
 pub const HEIGHT: f64 = 440.0;
 /// Evento para el chat rápido: se acaba de enseñar (y quizá hay texto que recoger).
 pub const EVENT_SHOWN: &str = "omabot:rapido";
+const EVENT_CLEAR: &str = "omabot:rapido-limpiar";
 /// Evento para la ventana principal: hay un enlace que abrir (`take_link`).
 pub const EVENT_LINK: &str = "omabot:link";
 
@@ -44,6 +45,33 @@ pub struct Prefill {
 pub struct Pending {
     prefill: Mutex<Option<Prefill>>,
     link: Mutex<Option<AppLink>>,
+    opening: Mutex<Opening>,
+}
+
+#[derive(Default)]
+struct Opening {
+    generation: u64,
+    pending: Option<u64>,
+}
+
+impl Opening {
+    fn cancel(&mut self) {
+        self.pending = None;
+    }
+
+    fn request(&mut self) -> Option<u64> {
+        self.generation = self.generation.checked_add(1)?;
+        self.pending = Some(self.generation);
+        Some(self.generation)
+    }
+
+    fn consume(&mut self, label: &str, generation: u64) -> bool {
+        if label != LABEL || self.pending != Some(generation) {
+            return false;
+        }
+        self.pending = None;
+        true
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -90,21 +118,25 @@ fn toggle(app: &AppHandle) -> Result<(), String> {
         && w.is_visible().unwrap_or(false)
         && w.is_focused().unwrap_or(false)
     {
-        return w.hide().map_err(|e| e.to_string());
+        return quick_hide(app.clone());
     }
     show(app)
 }
 
 /// Enseña el chat rápido (lo crea la primera vez) y le pide el foco.
 fn show(app: &AppHandle) -> Result<(), String> {
+    let pending = app.state::<Arc<Pending>>();
+    let mut opening = lock(&pending.opening);
+    opening.cancel();
     let w = match app.get_webview_window(LABEL) {
         // A la vista pero sin foco (en otro workspace): se esconde y se vuelve a enseñar,
         // así Hyprland la pone en el workspace de ahora en vez de llevarte al suyo.
         Some(w) => {
-            if w.is_visible().unwrap_or(false) {
-                let _ = w.hide();
-            }
-            w
+            w.hide().map_err(|e| e.to_string())?;
+            let generation = opening.request().ok_or("generación de apertura agotada")?;
+            app.emit_to(LABEL, EVENT_CLEAR, Some(generation.to_string()))
+                .map_err(|e| e.to_string())?;
+            return Ok(());
         }
         None => WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("index.html".into()))
             .title(TITLE)
@@ -154,10 +186,37 @@ pub fn quick_take(pending: State<'_, Arc<Pending>>) -> Option<Prefill> {
 /// Esconde el chat rápido (Esc, foco perdido o tras enviar «abrir en la app»).
 #[tauri::command]
 pub fn quick_hide(app: AppHandle) -> Result<(), String> {
+    let pending = app.state::<Arc<Pending>>();
+    let mut opening = lock(&pending.opening);
+    opening.cancel();
     match app.get_webview_window(LABEL) {
-        Some(w) => w.hide().map_err(|e| e.to_string()),
+        Some(w) => {
+            w.hide().map_err(|e| e.to_string())?;
+            let _ = app.emit_to(LABEL, EVENT_CLEAR, None::<String>);
+            Ok(())
+        }
         None => Ok(()),
     }
+}
+
+/// Completa únicamente una apertura pendiente de la ventana rápida tras limpiar su vista.
+#[tauri::command]
+pub fn quick_cleaned(
+    window: WebviewWindow,
+    generation: String,
+    pending: State<'_, Arc<Pending>>,
+) -> Result<(), String> {
+    let generation = generation.parse::<u64>().map_err(|e| e.to_string())?;
+    let mut opening = lock(&pending.opening);
+    if !opening.consume(window.label(), generation) {
+        return Ok(());
+    }
+    window.unminimize().map_err(|e| e.to_string())?;
+    window.show().map_err(|e| e.to_string())?;
+    let _ = window.set_focus();
+    let _ = window.emit(EVENT_SHOWN, ());
+    tauri::async_runtime::spawn(crate::hypr::bring_window(TITLE, true));
+    Ok(())
 }
 
 /// «Abrir en la app»: esconde el chat rápido y abre la conversación con ese bot en la
@@ -176,4 +235,41 @@ pub fn quick_open_in_app(app: AppHandle, bot: Option<String>) -> Result<(), Stri
 #[tauri::command]
 pub fn take_link(pending: State<'_, Arc<Pending>>) -> Option<AppLink> {
     lock(&pending.link).take()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LABEL, Opening};
+
+    #[test]
+    fn opening_requires_current_single_use_ack_from_quick_window() {
+        let mut opening = Opening::default();
+        let first = opening.request().unwrap();
+        assert!(!opening.consume("main", first));
+        assert_eq!(opening.pending, Some(first));
+        assert!(opening.consume(LABEL, first));
+        assert!(!opening.consume(LABEL, first));
+    }
+
+    #[test]
+    fn closing_or_reopening_invalidates_old_ack() {
+        let mut opening = Opening::default();
+        let first = opening.request().unwrap();
+        opening.cancel();
+        assert!(!opening.consume(LABEL, first));
+        let second = opening.request().unwrap();
+        let third = opening.request().unwrap();
+        assert!(!opening.consume(LABEL, second));
+        assert_eq!(opening.pending, Some(third));
+        assert!(opening.consume(LABEL, third));
+    }
+
+    #[test]
+    fn missing_ack_does_not_consume_request() {
+        let mut opening = Opening::default();
+        let generation = opening.request().unwrap();
+        assert_eq!(opening.pending, Some(generation));
+        opening.cancel();
+        assert!(!opening.consume(LABEL, generation));
+    }
 }

@@ -94,6 +94,22 @@
     }
   }
 
+  let manualConfirmation = $state<{ id: string; command: string; method: string; action: string } | null>(null);
+  const confirmationCurrent = $derived(manualConfirmation && cli.some((e) =>
+    e.id === manualConfirmation?.id && e.install?.command === manualConfirmation.command &&
+    e.install.method === manualConfirmation.method && e.install.action === manualConfirmation.action
+  ));
+
+  $effect(() => {
+    if (manualConfirmation && !confirmationCurrent) manualConfirmation = null;
+  });
+
+  async function finishManualInstall() {
+    if (!manualConfirmation || !confirmationCurrent || store.enginesLoading || !store.connected) return;
+    manualConfirmation = null;
+    await store.loadEngines(true);
+  }
+
   /** Resultado de la última copia iniciada; las respuestas antiguas no lo cambian. */
   let copyAttempt = $state(0);
   let copyState = $state<{
@@ -209,6 +225,20 @@
                 {/if}
                 {#if hint.note}<p class="hint">{hint.note}</p>{/if}
                 <p class="hint small">{INSTALL_DISCLAIMER}</p>
+                <button class="btn" onclick={() => manualConfirmation = { id: e.id, command: hint.command, method: hint.method, action: hint.action }}>
+                  Ya he terminado
+                </button>
+                {#if manualConfirmation?.id === e.id && confirmationCurrent}
+                  <div class="confirmation" role="group" aria-label="Confirmar paso manual">
+                    <p>Confirma que has terminado el paso manual para volver a detectar el motor.</p>
+                    <p>{installLead(hint)}</p>
+                    <code class="mono">{manualConfirmation.command}</code>
+                    <div class="row">
+                      <button class="btn" onclick={() => manualConfirmation = null}>Cancelar</button>
+                      <button class="btn primary" onclick={finishManualInstall} disabled={store.enginesLoading || !store.connected}>Confirmar y volver a detectar</button>
+                    </div>
+                  </div>
+                {/if}
               </div>
             {/if}
             {@render models(e)}
@@ -357,6 +387,24 @@
     display: flex;
     align-items: center;
     gap: 8px;
+  }
+  .confirmation {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .confirmation p {
+    margin: 0;
+  }
+  .confirmation code {
+    overflow-wrap: anywhere;
+  }
+  .confirmation .row {
+    flex-wrap: wrap;
+  }
+  .confirmation button {
+    max-width: 100%;
+    white-space: normal;
   }
   .cmd code {
     flex: 1;

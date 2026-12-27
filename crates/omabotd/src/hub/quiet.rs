@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use omabot_proto::{Author, Bot, Event, Message, TurnOrigin, now_ms};
 
+use super::notices::WaitingNotice;
 use super::{Hub, TurnId, TurnJob, lock};
 use crate::silence::TurnMode;
 
@@ -33,6 +34,9 @@ struct QuietTurn {
     held: Option<Message>,
     /// Motor, modelo y herramientas propios del turno (rutinas, #354).
     over: Option<TurnOverride>,
+    /// El aviso que abrió el turno, para juntarlo con otros mientras espera (#1649).
+    notice: Option<WaitingNotice>,
+    pending: Vec<omabot_proto::MessageId>,
 }
 
 /// Cómo corre el turno de una rutina (#354): con qué motor y modelo, y con qué herramientas
@@ -53,6 +57,8 @@ pub(crate) struct TurnOverride {
 #[derive(Default)]
 pub(crate) struct QuietTurns {
     turns: Mutex<HashMap<TurnId, QuietTurn>>,
+    /// Serializa el alta de una tanda con «Parar todo».
+    pub(super) recovery: Mutex<u64>,
 }
 
 /// Olvida el modo de un turno al terminar `run_turn` (también si se aborta).
@@ -81,8 +87,46 @@ impl Hub {
                 },
                 held: None,
                 over: None,
+                notice: None,
+                pending: Vec::new(),
             },
         );
+    }
+
+    /// Como [`Self::mark_published_notice`], guardando el aviso mientras espera su turno.
+    pub(super) fn mark_waiting_notice(&self, turn: TurnId, notice: WaitingNotice) {
+        self.mark_published_notice(turn);
+        if let Some(t) = lock(&self.quiet.turns).get_mut(&turn) {
+            t.notice = Some(notice);
+        }
+    }
+
+    pub(super) fn link_pending(&self, turn: TurnId, ids: Vec<omabot_proto::MessageId>) {
+        if let Some(t) = lock(&self.quiet.turns).get_mut(&turn) {
+            t.pending = ids;
+        }
+    }
+
+    pub(super) fn pending_ids(&self, turns: &[TurnId]) -> Vec<omabot_proto::MessageId> {
+        let entries = lock(&self.quiet.turns);
+        turns
+            .iter()
+            .filter_map(|id| entries.get(id))
+            .flat_map(|entry| entry.pending.iter().copied())
+            .collect()
+    }
+
+    pub(super) fn take_pending(&self, turn: TurnId) -> Vec<omabot_proto::MessageId> {
+        lock(&self.quiet.turns)
+            .get_mut(&turn)
+            .map(|t| std::mem::take(&mut t.pending))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn waiting_notice(&self, turn: TurnId) -> Option<WaitingNotice> {
+        lock(&self.quiet.turns)
+            .get(&turn)
+            .and_then(|t| t.notice.clone())
     }
 
     pub(super) fn is_published_notice(&self, turn: TurnId) -> bool {
@@ -241,6 +285,9 @@ impl Hub {
             author: Author::System,
             text,
             client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
             recipient_bot_id: None,
             in_reply_to: None,
             replies_to: None,
@@ -264,6 +311,8 @@ impl Hub {
                 mode,
                 held: (publish && mode.may_be_silent).then(|| prompt.clone()),
                 over,
+                notice: None,
+                pending: Vec::new(),
             },
         );
         if publish && !mode.may_be_silent {

@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex};
 use omabot_forge::{Forge, PullRequest, RepoRef, ResourceState};
 use omabot_proto::{Bot, BotId, CAP_DEV, Task, TaskId, TaskState};
 
+use super::notices::Notice;
 use super::prsync::forge_call;
 use super::{Hub, TurnId};
 use crate::devgit;
@@ -595,9 +596,11 @@ impl Hub {
                  {action}\n\nFinal de la salida:\n```\n{output}\n```",
                 task.title, task.id, bot.name
             );
-            let scope = self.notice_scope(front.id, task.id);
-            let origin = omabot_proto::TurnOrigin::System;
-            if let Err(e) = self.post_task_notice(&front, text, false, origin, parent, scope) {
+            let notice = Notice::new(text)
+                .parent(parent)
+                .about(task.id)
+                .scope(self.notice_scope(front.id, task.id));
+            if let Err(e) = self.post(&front, notice) {
                 tracing::warn!(bot = %front.id, "no se pudo avisar al Coordinador: {e}");
             }
         }

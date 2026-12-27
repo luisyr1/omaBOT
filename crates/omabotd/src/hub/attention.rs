@@ -273,8 +273,18 @@ impl Hub {
             .collect()
     }
 
-    /// Tarea a la que la bandeja puede atribuir la pregunta: la de su vínculo, mientras ese
-    /// mismo intento siga abierto y en marcha. Un vínculo que ya no vale se borra.
+    /// Preguntas cuyo turno de trabajo quedó ligado a una tarea, incluso si su intento ya cerró.
+    pub(super) fn questions_of_task(&self, task: TaskId) -> Vec<QuestionId> {
+        lock(&self.attention.work)
+            .iter()
+            .filter(|(_, (_, linked_task))| *linked_task == task)
+            .map(|(question, _)| *question)
+            .collect()
+    }
+
+    /// Tarea que la bandeja puede atribuir visualmente a la pregunta, mientras ese mismo
+    /// intento siga abierto y en marcha. El vínculo de seguridad se conserva hasta que la
+    /// pregunta se responda o caduque, aunque deje de ser atribuible en la bandeja.
     fn linked_task(
         &self,
         id: QuestionId,
@@ -289,7 +299,6 @@ impl Hub {
         {
             Some(task)
         } else {
-            lock(&self.attention.work).remove(&id);
             None
         }
     }
@@ -313,7 +322,7 @@ impl Hub {
                 // Las fallidas, solo mientras salen en la bandeja. Las cerradas, nunca.
                 s.tasks_in_or_since(
                     None,
-                    super::review::reviewable,
+                    |state| state == TaskState::Stopped || super::review::reviewable(state),
                     |state| state == TaskState::Failed,
                     now - FAILED_TASK_WINDOW_MS,
                 )?,
@@ -383,6 +392,7 @@ impl Hub {
             item.urgency = q.urgency;
             item.options = q.options.clone();
             item.grantable = q.grantable;
+            item.quick = super::quick_answer::quick_answer(&q, source);
             item.expires_at_ms = q.expires_at_ms;
             items.push(item);
         }
@@ -405,6 +415,34 @@ impl Hub {
                     AttentionKind::TaskFailed,
                     format!("Tarea fallida: {}", t.title),
                 ),
+                // La cortó omaBOT por no dar señales y nadie contestó (#1649): se retoma tal cual.
+                TaskState::Stopped => {
+                    if let Some(at) = self.stalled_since(&t) {
+                        let mut item = AttentionItem::new(
+                            format!("task_failed:{}:{at}", t.id),
+                            AttentionKind::TaskFailed,
+                            one_line(
+                                self,
+                                &format!("Tarea parada: {}", t.title),
+                                MAX_ATTENTION_TITLE_CHARS,
+                            ),
+                            at,
+                        );
+                        item.source = super::stall::SOURCE_STUCK_TURN.into();
+                        item.detail = Some(format!(
+                            "omaBOT cortó el turno: {}. Lo hecho se conserva; puedes retomarla.",
+                            super::stall::CUT_REASON
+                        ));
+                        item.bot_id = t.assigned_bot_id;
+                        item.channel_id = t
+                            .assigned_bot_id
+                            .and_then(|b| bot_channel.get(&b).copied().flatten());
+                        item.task_id = Some(t.id);
+                        item.ref_id = Some(t.id.to_string());
+                        items.push(item);
+                    }
+                    continue;
+                }
                 _ => continue,
             };
             let key = if kind == AttentionKind::TaskFailed {
@@ -1198,6 +1236,9 @@ mod tests {
             author: omabot_proto::Author::Bot { bot_id: bot.id },
             text: "Listo: añade el saludo y sus pruebas.".into(),
             client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
             recipient_bot_id: None,
             in_reply_to: None,
             replies_to: None,
@@ -1382,6 +1423,11 @@ mod tests {
             question: hub.db(|s| s.get_question(linked_q)).unwrap().unwrap(),
         });
         assert!(!lock(&hub.attention.work).contains_key(&linked_q));
+        let expired = ask(&hub, &worker, "¿También expira?", Some(turn)).await;
+        hub.note_attention_event(&Event::QuestionExpired {
+            question: hub.db(|s| s.get_question(expired)).unwrap().unwrap(),
+        });
+        assert!(!lock(&hub.attention.work).contains_key(&expired));
 
         // Cerrado el intento y encargada otra tarea al mismo bot, la pregunta del primero no
         // pasa al segundo; tampoco la del segundo turno al primero.
@@ -1400,8 +1446,8 @@ mod tests {
         );
         assert_eq!(now[&second.to_string()], Some(agenda.id));
         assert!(
-            !lock(&hub.attention.work).contains_key(&pending),
-            "un vínculo caducado se borra"
+            lock(&hub.attention.work).contains_key(&pending),
+            "la relación de seguridad sobrevive al fin del intento"
         );
 
         // Reasignada a otro bot: Redactor ya no tiene intento y su pregunta queda sin atribuir.
@@ -1452,6 +1498,65 @@ mod tests {
         assert!(
             announced(&mut rx),
             "la pregunta perdió su vínculo y no se anunció"
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_work_question_still_blocks_cancel_after_dispatch_and_inbox_read() {
+        let hub = hub();
+        let worker = hub.test_bot("Redactor", &[]);
+        let mut assigned = task(TaskState::InProgress, "Resumen", now_ms());
+        assigned.assigned_bot_id = Some(worker.id);
+        assigned.pr_number = None;
+        hub.dbx(|s| s.insert_task(&assigned)).unwrap();
+        let turn = hub.fake_turn(&worker, omabot_proto::TurnOrigin::Bot);
+        let dispatch = running(&hub, worker.id, assigned.id, Some(turn));
+        let question = ask(&hub, &worker, "¿Incluyo la lista?", Some(turn)).await;
+        hub.db(|s| s.settle_dispatch(dispatch.id, DispatchState::Done, None, None, now_ms()))
+            .unwrap();
+        hub.set_turn(
+            turn,
+            super::super::TurnStatus::Done {
+                text: "terminado".into(),
+            },
+        );
+        hub.update_task(assigned.id, |task| {
+            task.state = TaskState::Stopped;
+            task.assigned_bot_id = None;
+        })
+        .unwrap();
+
+        assert!(hub.cancel_unassigned_task(assigned.id).is_err());
+        let (items, _) = hub.attention().unwrap();
+        let item = items
+            .iter()
+            .find(|item| item.ref_id == Some(question.to_string()))
+            .unwrap();
+        assert_eq!(
+            item.task_id, None,
+            "el vínculo visual ya no se atribuye al intento cerrado"
+        );
+        assert!(hub.cancel_unassigned_task(assigned.id).is_err());
+        assert!(lock(&hub.attention.work).contains_key(&question));
+    }
+
+    #[tokio::test]
+    async fn assigned_task_update_ignores_human_only_turn_and_question_guards() {
+        let hub = hub();
+        let worker = hub.test_bot("Redactor", &[]);
+        let other = hub.test_bot("Otro", &[]);
+        let mut assigned = task(TaskState::InProgress, "Resumen", now_ms());
+        assigned.assigned_bot_id = Some(worker.id);
+        hub.dbx(|s| s.insert_task(&assigned)).unwrap();
+        let turn = hub.new_turn_with_id(other.id, Uuid::now_v7(), None);
+        hub.bind_turn_task(turn, Some(assigned.id));
+        hub.set_turn(turn, super::super::TurnStatus::Running);
+        let question = ask(&hub, &other, "¿Incluyo la lista?", None).await;
+        lock(&hub.attention.work).insert(question, (Uuid::now_v7(), assigned.id));
+        assert!(
+            hub.close_blockers(&assigned, TaskState::Cancelled, worker.id)
+                .is_empty(),
+            "los turnos y preguntas nuevos solo deben bloquear la cancelación humana"
         );
     }
 
@@ -1883,6 +1988,9 @@ mod tests {
                 author: omabot_proto::Author::System,
                 text: "aviso".into(),
                 client_id: None,
+                engine: None,
+                model: None,
+                notice_for: None,
                 recipient_bot_id: None,
                 in_reply_to: None,
                 replies_to: None,

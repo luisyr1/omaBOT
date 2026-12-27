@@ -9,7 +9,7 @@ use tokio::{
 };
 
 const MAX_MESSAGE: usize = 8 * 1024 * 1024;
-const PIPE_ERROR: &str = "se perdió la conexión privada con Chromium";
+pub(super) const PIPE_ERROR: &str = "se perdió la conexión privada con Chromium";
 
 pub(super) struct Cdp {
     child: Child,
@@ -21,7 +21,13 @@ pub(super) struct Cdp {
 }
 
 impl Cdp {
-    pub async fn start(program: &Path, profile: &Path, visible: bool) -> Result<Self, String> {
+    /// Con `screen`, una ventana en el escritorio de la persona; sin él, aislado y sin ventana.
+    pub async fn start(
+        program: &Path,
+        profile: &Path,
+        screen: Option<super::desktop::Environment>,
+    ) -> Result<Self, String> {
+        let visible = screen.is_some();
         // CDP espera fd 3 (entrada) y fd 4 (salida). Nunca abre un puerto.
         let mut profile_arg = OsString::from("--user-data-dir=");
         profile_arg.push(profile);
@@ -38,29 +44,20 @@ impl Cdp {
             .env("XDG_CONFIG_HOME", profile.join("config"))
             .env("XDG_CACHE_HOME", profile.join("cache"))
             .env("XDG_DATA_HOME", profile.join("data"));
-        if visible {
+        if let Some(screen) = &screen {
             // Solo la ventana humana usa la red normal y recibe el entorno gráfico.
-            // Se lee ahora: el compositor puede haberlo publicado después de arrancar el daemon.
-            if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
-                command.env("XDG_RUNTIME_DIR", runtime);
-            }
-            if let Some(home) = std::env::var_os("HOME") {
-                command.env("XAUTHORITY", Path::new(&home).join(".Xauthority"));
-            }
-            for (key, value) in crate::service_view::graphical_environment().await {
-                command.env(key, value);
-                if key == "WAYLAND_DISPLAY" {
-                    command.env("XDG_SESSION_TYPE", "wayland");
-                }
-            }
+            command.envs(screen.iter().map(|(key, value)| (key, value)));
         } else {
             // Ni las pestañas no controladas ni los servicios de fondo pueden usar la red.
             command.args(["unshare", "--user", "--map-current-user", "--net", "--"]);
         }
         command.arg(program);
-        if !visible {
-            command.arg("--headless");
-        }
+        // Clase propia: el escritorio la distingue del navegador de la persona.
+        command.arg(if visible {
+            "--class=omabot-navegador"
+        } else {
+            "--headless"
+        });
         command
             .args([
                 "--remote-debugging-pipe",
@@ -123,10 +120,6 @@ impl Cdp {
                 return Self::result(message, method);
             }
         }
-    }
-
-    pub async fn exited(&mut self) {
-        let _ = self.wait().await;
     }
 
     async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {

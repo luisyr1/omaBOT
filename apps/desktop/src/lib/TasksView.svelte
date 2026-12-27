@@ -17,15 +17,18 @@
   import Mascot from './Mascot.svelte';
   import TaskBot from './TaskBot.svelte';
   import TaskCi from './TaskCi.svelte';
+  import { language, t as tr } from './i18n';
   import { api } from './api';
   import { isWeb } from './transport';
-  import { lookFor, nameOf } from './look';
-  import { STATE_COLORS, STATE_SHORT } from './mascot';
+  import { lookFor } from './look';
+  import { STATE_COLORS } from './mascot';
   import { store } from './store.svelte';
-  import { CLOSED_PAGE, COLUMNS, DISPATCH_LABELS, closedTaskPage, taskBoardColumn, taskColumn, taskLinks, taskStatus, when } from './tasks';
+  import { CLOSED_PAGE, COLUMNS, closedTaskPage, taskActionFailureMessage, taskBoardColumn, taskColumn, taskLinks, taskStatus, when } from './tasks';
   import { flipList, reveal } from './work-motion';
   import './work-views.css';
-  import type { Task } from './types';
+  import type { Bot, Task } from './types';
+
+  const nameOf = (bot?: Bot) => bot?.name ?? tr('tasks.assistant', {}, $language);
 
   interface Props {
     taskId: string | null;
@@ -47,6 +50,9 @@
     });
   });
   let showClosed = $state(false);
+  let cancellation = $state.raw<{ title: string; error?: unknown } | null>(null);
+  let linkError = $state<string | null>(null);
+  let taskActionBusy = $state(false);
   let closedLimit = $state(CLOSED_PAGE);
   const closed = $derived(closedTaskPage(store.tasks, closedLimit, taskId));
 
@@ -65,6 +71,26 @@
     followed = key;
   });
   const unknown = $derived(store.tasks.filter((task) => taskBoardColumn(task.state) === 'other'));
+
+  async function cancelUnassignedTask(task: Task) {
+    if (
+      isWeb() || task.assigned_bot_id || task.pr_number
+      || !['pending', 'failed', 'stopped'].includes(task.state)
+      || taskActionBusy || !store.connected
+    ) return;
+    if (!window.confirm(tr('tasks.confirm', { title: task.title }, $language))) return;
+    taskActionBusy = true;
+    cancellation = null;
+    try {
+      await api.cancelUnassignedTask(task.id);
+      cancellation = { title: task.title };
+      await store.loadTasks();
+    } catch (error) {
+      cancellation = { title: task.title, error };
+    } finally {
+      taskActionBusy = false;
+    }
+  }
 
   let resumable = $state<Record<string, boolean>>({});
   $effect(() => {
@@ -88,7 +114,7 @@
   /** Estado de la tarjeta teniendo en cuenta el último informe del bot (tareas sin PR). */
   function statusOf(t: Task) {
     const work = store.workDispatchOf(t.id);
-    return taskStatus(t.state, work && { state: work.state, pr: !!t.pr_number, seen: store.seenResults.includes(work.id) });
+    return taskStatus(t.state, work && { state: work.state, pr: !!t.pr_number, seen: store.seenResults.includes(work.id) }, $language);
   }
   /** Columna de la tarjeta: las entregadas sin PR salen de «En curso» (solo presentación). */
   const columnOf = (t: Task) => taskColumn(t, store.workDispatchOf(t.id));
@@ -112,10 +138,13 @@
   });
 
   /** Recorrido de una tarea. Sin PR no hay revisión ni aprobación: se entrega y ya está. */
-  const STEPS = ['Pendiente', 'En curso', 'Revisión', 'Tu visto bueno', 'Hecha'];
+  const STEPS = $derived([
+    tr('tasks.column.todo', {}, $language), tr('tasks.column.doing', {}, $language),
+    tr('tasks.step.review', {}, $language), tr('tasks.step.approval', {}, $language), tr('tasks.step.done', {}, $language),
+  ]);
   function progressOf(t: Task): { step: number; of: string[]; tone: 'go' | 'you' | 'fix' | 'bad' | 'done' } {
     const column = columnOf(t);
-    if (column === 'delivered') return { step: 3, of: ['Pendiente', 'En curso', 'Entregada'], tone: 'done' };
+    if (column === 'delivered') return { step: 3, of: [STEPS[0], STEPS[1], tr('tasks.step.delivered', {}, $language)], tone: 'done' };
     if (t.state === 'merged') return { step: 5, of: STEPS, tone: 'done' };
     if (t.state === 'failed' || t.state === 'cancelled') return { step: t.pr_number ? 3 : 2, of: STEPS, tone: 'bad' };
     const step = { todo: 1, doing: 2, review: 3, changes: 3, merge: 4 }[column] ?? 1;
@@ -153,13 +182,12 @@
   let hasTaskSnapshot = false;
   $effect(() => {
     const current = store.tasks.map((task) => {
-      const status = statusOf(task);
       const work = store.workDispatchOf(task.id);
+      // Cambiar de idioma no debe anunciar otra vez todas las tarjetas.
       return {
         task,
         column: columnOf(task),
-        signature: `${task.state}:${work?.state ?? ''}:${status.label}:${status.guidance}`,
-        status,
+        signature: `${task.state}:${work?.state ?? ''}:${statusOf(task).key}`,
       };
     });
     const nextStates = new Map(current.map(({ task, signature, column }) => [task.id, { signature, column }]));
@@ -304,10 +332,6 @@
     tab === 'merge' && !selectedTask?.pr_number ? 'activity' :
     tab === 'terminal' && (isWeb() || !(selectedTask?.worktree_path || selectedBot)) ? 'activity' : tab,
   );
-  const titles: Record<Tab, string> = {
-    activity: 'Actividad de la tarea', files: 'Ficheros de la tarea', diff: 'Cambios de la tarea', checkpoints: 'Puntos de control de la tarea',
-    terminal: 'Terminal de la tarea', merge: 'PR de la tarea',
-  };
 
   /** Abre la tarjeta «PR listo» de la tarea. */
   function openMerge(id: string, e: Event) {
@@ -318,7 +342,8 @@
 
   function open(url: string | undefined, e: Event) {
     e.preventDefault();
-    if (url) api.openUrl(url).catch((err) => (store.notice = `No se pudo abrir el enlace: ${err}`));
+    linkError = null;
+    if (url) api.openUrl(url).catch((err) => { linkError = String(err); });
   }
 
   function pickBot(id: string | undefined, e?: Event) {
@@ -347,27 +372,37 @@
     </div>
     <header>
       <div>
-        <h1>Tareas</h1>
-        <p class="lede">Lo que tiene entre manos el equipo. Pulsa una tarea o un bot para ver su actividad.</p>
+        <h1>{tr('tasks.title', {}, $language)}</h1>
+        <p class="lede">{tr('tasks.lede', {}, $language)}</p>
       </div>
       <div class="actions">
         <button class="btn quiet" onclick={() => store.loadTasks()} disabled={!store.connected || store.taskLoadState === 'loading'}>
-          {store.taskLoadState === 'loading' ? 'Actualizando…' : 'Recargar'}
+          {store.taskLoadState === 'loading' ? tr('tasks.updating', {}, $language) : tr('tasks.reload', {}, $language)}
         </button>
-        <button class="btn quiet" type="button" onclick={() => { store.view = { kind: 'minutes' }; }}>Revisar acta</button>
+        <button class="btn quiet" type="button" onclick={() => { store.view = { kind: 'minutes' }; }}>{tr('tasks.minutes', {}, $language)}</button>
       </div>
     </header>
 
-    <div class="team" aria-label="Actividad por bot">
+    <div class="team" role="group" aria-label={tr('tasks.byBot', {}, $language)}>
       {#each store.bots as b (b.id)}
         {@const st = store.stateOf(b.id)}
-        <button class="chip" aria-pressed={botId === b.id} onclick={() => pickBot(b.id)} title="Actividad de {nameOf(b)}">
+        <button class="chip" aria-pressed={botId === b.id} onclick={() => pickBot(b.id)} title={tr('tasks.botTitle', { name: nameOf(b) }, $language)}>
           <Mascot {...lookFor(b)} state={store.connected ? st : 'sleeping'} size={30} pad={0} still />
           <span>{nameOf(b)}</span>
-          <span class="st" style:color={STATE_COLORS[st]}>{STATE_SHORT[st]}</span>
+          <span class="st" style:color={STATE_COLORS[st]}>{tr(`tasks.bot.${st}`, {}, $language)}</span>
         </button>
       {/each}
     </div>
+    {#if linkError !== null}
+      <p class="board-message" role="alert">{tr('tasks.linkError', { error: linkError }, $language)}</p>
+    {/if}
+    {#if cancellation}
+      <p class="board-message" role="status">
+        {'error' in cancellation
+          ? tr('tasks.cancelError', { title: cancellation.title, error: taskActionFailureMessage(cancellation.error, $language) }, $language)
+          : tr('tasks.cancelled', { title: cancellation.title }, $language)}
+      </p>
+    {/if}
 
     {#snippet cards(items: Task[])}
           {#each items as t (t.id)}
@@ -388,13 +423,13 @@
               <div class="refs">
                 {#if t.issue_number}
                   {#if links.issue}
-                    <a href={links.issue} aria-label="Issue #{t.issue_number}" onclick={(e) => open(links.issue, e)}>#{t.issue_number}</a>
+                    <a href={links.issue} aria-label={tr('tasks.issue', { number: t.issue_number }, $language)} onclick={(e) => open(links.issue, e)}>#{t.issue_number}</a>
                   {:else}<span>#{t.issue_number}</span>{/if}
                 {/if}
                 {#if t.pr_number}
                   {#if links.pr}
-                    <a href={links.pr} onclick={(e) => open(links.pr, e)}>PR #{t.pr_number}</a>
-                  {:else}<span>PR #{t.pr_number}</span>{/if}
+                    <a href={links.pr} onclick={(e) => open(links.pr, e)}>{tr('tasks.prNumber', { number: t.pr_number }, $language)}</a>
+                  {:else}<span>{tr('tasks.prNumber', { number: t.pr_number }, $language)}</span>{/if}
                 {/if}
                 {#if t.repo}<span class="repo">{t.repo}</span>{/if}
               </div>
@@ -402,69 +437,78 @@
               <TaskCi task={t} />
               {#if t.branch && taskId === t.id}<span class="branch" title={t.branch}>{t.branch}</span>{/if}
               {#if t.waiting_for_check}
-                <span class="check-wait" role="status">Esperando turno de compilación</span>
+                <span class="check-wait" role="status">{tr('tasks.waiting', {}, $language)}</span>
               {/if}
               {#if t.note}
                 <!-- Nota de progreso (#363): la deja el bot sin despertar a nadie. -->
-                <span class="note" title="Nota de progreso · {when(t.note.at_ms)}">{t.note.text}</span>
+                <span class="note" title={tr('tasks.note', { time: when(t.note.at_ms, $language) }, $language)}>{t.note.text}</span>
               {/if}
               {#if t.state === 'awaiting_merge' && t.pr_number}
-                <button class="ready" onclick={(e) => openMerge(t.id, e)}>Ver «PR listo» en Te necesita</button>
+                <button class="ready" onclick={(e) => openMerge(t.id, e)}>{tr('tasks.ready', {}, $language)}</button>
               {/if}
               {#if t.state === 'stopped' || (t.state === 'failed' && resumable[t.id])}
                 <!-- Parada por la persona (#358): el worktree sigue como estaba. -->
                 <button
                   class="ready"
                   title={t.state === 'failed'
-                    ? 'Conserva el PR y la carpeta de trabajo, reinicia los intentos y avisa al bot'
-                    : 'Vuelve a «en curso» y su bot sigue donde lo dejó'}
+                    ? tr('tasks.resumeFailed', {}, $language)
+                    : tr('tasks.resumeStopped', {}, $language)}
                   disabled={!store.connected}
                   onclick={(e) => {
                     e.stopPropagation();
                     void store.resumeTask(t);
-                  }}>Retomar</button
+                  }}>{tr('tasks.resume', {}, $language)}</button
                 >
               {/if}
               <div class="foot">
                 {#if bot}
-                  <button class="who" onclick={(e) => pickBot(bot.id, e)} title="Actividad de {nameOf(bot)}">
+                  <button class="who" onclick={(e) => pickBot(bot.id, e)} title={tr('tasks.botTitle', { name: nameOf(bot) }, $language)}>
                     <Mascot {...lookFor(bot)} state={t.state === 'in_progress' && !(work && work.state !== 'running') && store.connected ? store.stateOf(bot.id) : 'idle'} size={24} pad={0} still />
                     {nameOf(bot)}
                   </button>
                 {:else}
-                  <span class="nobody">sin bot</span>
+                  <span class="nobody">{tr('tasks.noBot', {}, $language)}</span>
                 {/if}
-                <time>{when(t.updated_at_ms)}</time>
+                <time>{when(t.updated_at_ms, $language)}</time>
               </div>
+              {#if !isWeb() && !t.assigned_bot_id && !t.pr_number && ['pending', 'failed', 'stopped'].includes(t.state)}
+                <button
+                  class="ready"
+                  type="button"
+                  title={tr('tasks.cancelHint', {}, $language)}
+                  disabled={!store.connected || taskActionBusy}
+                  onclick={(e) => { e.stopPropagation(); void cancelUnassignedTask(t); }}
+                >{tr('tasks.cancel', {}, $language)}</button>
+              {/if}
             </article>
           {:else}
-            {#if store.tasks.length}<p class="none">Sin tareas</p>{/if}
+            {#if store.tasks.length}<p class="none">{tr('tasks.none', {}, $language)}</p>{/if}
           {/each}
     {/snippet}
     {#if !store.connected && !store.tasks.length}
-      <p class="board-message" role="status">Conéctate con el servicio de omaBOT para cargar las tareas del equipo.</p>
+      <p class="board-message" role="status">{tr('tasks.offline', {}, $language)}</p>
     {:else if (store.taskLoadState === 'loading' || (store.taskLoadState === 'idle' && store.connected)) && !store.tasks.length}
-      <p class="board-message plain" role="status">Cargando las tareas del equipo…</p>
+      <p class="board-message plain" role="status">{tr('tasks.loading', {}, $language)}</p>
       <div class="skeleton ghosts" aria-hidden="true"><span></span><span></span><span></span></div>
     {:else if store.taskLoadState === 'error' && !store.tasks.length}
       <div class="board-message" role="alert">
-        <p>No se pudieron cargar las tareas. Comprueba la conexión e inténtalo de nuevo.</p>
-        <button class="btn" type="button" disabled={!store.connected} onclick={() => store.loadTasks()}>Volver a intentarlo</button>
+        <p>{tr('tasks.loadError', {}, $language)}</p>
+        <button class="btn" type="button" disabled={!store.connected} onclick={() => store.loadTasks()}>{tr('tasks.retry', {}, $language)}</button>
       </div>
     {:else}
       {#if store.taskLoadState === 'error'}
         <div class="board-message" role="alert">
-          No se pudo actualizar la lista. Se conservan las tareas que ya estaban cargadas.
-          <button class="btn" type="button" disabled={!store.connected} onclick={() => store.loadTasks()}>Volver a intentarlo</button>
+          {tr('tasks.refreshError', {}, $language)}
+          <button class="btn" type="button" disabled={!store.connected} onclick={() => store.loadTasks()}>{tr('tasks.retry', {}, $language)}</button>
         </div>
       {/if}
       {#if store.taskLoadState === 'ready' && !store.tasks.length}
         <section class="calm empty-state" aria-labelledby="tasks-empty-title">
           <Mascot {...lookFor(frontBot)} state={store.connected ? 'idle' : 'sleeping'} size={96} pad={10} />
-          <h2 id="tasks-empty-title">Todavía no hay tareas</h2>
-          <p>Encarga un trabajo desde el chat. Cuando un bot lo tome, podrás seguir aquí su avance y resultado.</p>
+          <h2 id="tasks-empty-title">{tr('tasks.empty', {}, $language)}</h2>
+          <p>{tr('tasks.emptyHint', {}, $language)}</p>
           {#if frontBot}
-            <button class="btn" type="button" onclick={() => store.openBot(frontBot)}>Ir al chat de {nameOf(frontBot)}</button>
+            <button class="btn" type="button" onclick={() => store.openBot(frontBot)}>{tr('tasks.goChat', { name: nameOf(frontBot) }, $language)}</button>
           {/if}
         </section>
       {/if}
@@ -472,12 +516,12 @@
       {#each COLUMNS as col (col.id)}
         {#if col.closed}
           <details class="col closed" bind:open={showClosed}>
-            <summary>{col.title} <span class="count">{closed.total}</span></summary>
+            <summary>{tr(`tasks.column.${col.id}`, {}, $language)} <span class="count">{closed.total}</span></summary>
             {#if showClosed}
               {@render cards(closed.items)}
               {#if closed.items.length < closed.total}
                 <button class="btn" type="button" onclick={() => (closedLimit += CLOSED_PAGE)}>
-                  Mostrar más · {closed.total - closed.items.length} restantes
+                  {tr('tasks.more', { count: closed.total - closed.items.length }, $language)}
                 </button>
               {/if}
             {/if}
@@ -487,8 +531,8 @@
           {#if col.id !== 'delivered' || items.length}
             {@const unseen = col.id === 'delivered' ? items.filter((t) => unseenDelivered.has(t.id)).length : 0}
             <section class="col" aria-labelledby={`tasks-${col.id}`}>
-              <h2 id={`tasks-${col.id}`}>{col.title} <span class="count">{items.length}</span>{#if col.id === 'delivered'}{' · '}<span class="review" class:pending={unseen > 0}
-                  >{unseen ? `${unseen} por revisar` : 'Todo visto'}</span>{/if}</h2>
+              <h2 id={`tasks-${col.id}`}>{tr(`tasks.column.${col.id}`, {}, $language)} <span class="count">{items.length}</span>{#if col.id === 'delivered'}{' · '}<span class="review" class:pending={unseen > 0}
+                  >{unseen ? tr('tasks.unseen', { count: unseen }, $language) : tr('tasks.seen', {}, $language)}</span>{/if}</h2>
               {@render cards(items)}
             </section>
           {/if}
@@ -496,7 +540,7 @@
       {/each}
       {#if unknown.length}
         <section class="col closed" aria-labelledby="tasks-unknown">
-          <h2 id="tasks-unknown">Otros estados <span class="count">{unknown.length}</span></h2>
+          <h2 id="tasks-unknown">{tr('tasks.other', {}, $language)} <span class="count">{unknown.length}</span></h2>
           {@render cards(unknown)}
         </section>
       {/if}
@@ -506,12 +550,12 @@
 
   <!-- Al cambiar de tarea, ni el panel ni el informe deben heredar el desplazamiento anterior. -->
   {#key taskId}
-  <aside aria-label="Panel de tareas y bots">
+  <aside aria-label={tr('tasks.panel', {}, $language)}>
     {#if target}
       <div class="ahead">
         {#if selectedTask}
           <span class="kicker"
-            >{titles[panel]}</span
+            >{tr(`tasks.panel.${panel}`, {}, $language)}</span
           >
           <span class="atitle">{selectedTask.title}</span>
           {@render steps(selectedTask, true)}
@@ -529,50 +573,50 @@
               class="btn"
               disabled={!store.connected || !!store.learningSkill}
               onclick={() => store.learnSkill({ kind: 'task', task_id: selectedTask.id })}
-            >{store.learningSkill === selectedTask.id ? 'Redactando…' : 'Guardar como skill'}</button>
+            >{store.learningSkill === selectedTask.id ? tr('tasks.drafting', {}, $language) : tr('tasks.saveSkill', {}, $language)}</button>
           {/if}
           {#if store.notice}<p role="status">{store.notice}</p>{/if}
         {:else if selectedBot}
-          <span class="kicker">{panel === 'terminal' ? 'Terminal del bot' : 'Actividad del bot'}</span>
+          <span class="kicker">{panel === 'terminal' ? tr('tasks.botTerminal', {}, $language) : tr('tasks.botActivity', {}, $language)}</span>
           <span class="atitle">{nameOf(selectedBot)}</span>
           <span class="asub">
-            <button class="link" onclick={() => store.openBot(selectedBot)}>Abrir su chat</button>
+            <button class="link" onclick={() => store.openBot(selectedBot)}>{tr('tasks.openChat', {}, $language)}</button>
           </span>
         {:else}
-          <span class="kicker">Actividad</span>
+          <span class="kicker">{tr('tasks.activity', {}, $language)}</span>
         {/if}
       </div>
       {#if selectedTask && result && resultReady}
         <!-- El informe del último intento: lo que la persona viene a buscar al terminar. -->
         <section class="result" aria-labelledby="task-result-title" tabindex="-1" bind:this={resultSection}>
-          <h2 id="task-result-title">Resultado</h2>
+          <h2 id="task-result-title">{tr('tasks.result', {}, $language)}</h2>
           <p class="rmeta">
-            {nameOf(store.botById(result.bot_id))} · {DISPATCH_LABELS[result.state]}{result.attempt > 1 ? ` · intento ${result.attempt}` : ''}{result.ended_at_ms ? ` · ${when(result.ended_at_ms)}` : ''}
+            {nameOf(store.botById(result.bot_id))} · {tr(`tasks.dispatch.${result.state}`, {}, $language)}{result.attempt > 1 ? ` · ${tr('tasks.attempt', { count: result.attempt }, $language)}` : ''}{result.ended_at_ms ? ` · ${when(result.ended_at_ms, $language)}` : ''}
           </p>
           {#if result.summary}
             <p class="rtext">{result.summary}</p>
           {:else}
-            <p class="rtext">El bot no dejó un informe escrito; consulta su actividad.</p>
+            <p class="rtext">{tr('tasks.noReport', {}, $language)}</p>
           {/if}
-          {#if result.next}<p class="rtext next">Siguiente paso que propone: {result.next}</p>{/if}
+          {#if result.next}<p class="rtext next">{tr('tasks.next', { next: result.next }, $language)}</p>{/if}
           {#if frontBot}
-            <button class="link" type="button" onclick={() => store.openBot(frontBot)}>Abrir el chat de {nameOf(frontBot)}</button>
+            <button class="link" type="button" onclick={() => store.openBot(frontBot)}>{tr('tasks.chat', { name: nameOf(frontBot) }, $language)}</button>
           {/if}
         </section>
       {:else if selectedTask && resultRead}
         {#await resultRead}
           <section class="result" role="status" tabindex="-1" bind:this={readingSection}>
-            <h2>Resultado</h2>
-            <p class="rmeta">Leyendo el informe…</p>
+            <h2>{tr('tasks.result', {}, $language)}</h2>
+            <p class="rmeta">{tr('tasks.reading', {}, $language)}</p>
           </section>
         {:then loaded}
           {#if !loaded}
             <section class="result" aria-labelledby="task-result-title" tabindex="-1" bind:this={errorSection}
               data-task-id={selectedTask.id}>
-              <h2 id="task-result-title">Resultado</h2>
-              <p class="rtext" role="alert">No se pudo leer el informe. Puedes volver a consultarlo sin repetir el encargo.</p>
+              <h2 id="task-result-title">{tr('tasks.result', {}, $language)}</h2>
+              <p class="rtext" role="alert">{tr('tasks.readError', {}, $language)}</p>
               <button class="btn" type="button" onclick={() => retryResult(selectedTask.id)}>
-                Volver a intentar
+                {tr('tasks.retryRead', {}, $language)}
               </button>
             </section>
           {/if}
@@ -580,18 +624,18 @@
       {/if}
       {#if selectedTask?.worktree_path || selectedTask?.pr_number || selectedBot}
         <div class="tabs" role="tablist">
-          <button role="tab" aria-selected={panel === 'activity'} onclick={() => (tab = 'activity')}>Actividad</button>
+          <button role="tab" aria-selected={panel === 'activity'} onclick={() => (tab = 'activity')}>{tr('tasks.activity', {}, $language)}</button>
           {#if selectedTask?.worktree_path}
-            <button role="tab" aria-selected={panel === 'files'} onclick={() => (tab = 'files')}>Ficheros</button>
-            <button role="tab" aria-selected={panel === 'diff'} onclick={() => (tab = 'diff')}>Cambios</button>
-            <button role="tab" aria-selected={panel === 'checkpoints'} onclick={() => (tab = 'checkpoints')}>Puntos de control</button>
+            <button role="tab" aria-selected={panel === 'files'} onclick={() => (tab = 'files')}>{tr('tasks.files', {}, $language)}</button>
+            <button role="tab" aria-selected={panel === 'diff'} onclick={() => (tab = 'diff')}>{tr('tasks.diff', {}, $language)}</button>
+            <button role="tab" aria-selected={panel === 'checkpoints'} onclick={() => (tab = 'checkpoints')}>{tr('tasks.checkpoints', {}, $language)}</button>
           {/if}
           {#if (selectedTask?.worktree_path || selectedBot) && !isWeb()}
-            <button role="tab" aria-selected={panel === 'terminal'} onclick={() => (tab = 'terminal')}>Terminal</button>
+            <button role="tab" aria-selected={panel === 'terminal'} onclick={() => (tab = 'terminal')}>{tr('tasks.terminal', {}, $language)}</button>
           {/if}
           {#if selectedTask?.pr_number}
             <button role="tab" aria-selected={panel === 'merge'} onclick={() => (tab = 'merge')}
-              >{selectedTask.state === 'awaiting_merge' ? 'PR listo' : 'PR'}</button
+              >{selectedTask.state === 'awaiting_merge' ? tr('tasks.prReady', {}, $language) : tr('tasks.pr', {}, $language)}</button
             >
           {/if}
         </div>
@@ -626,14 +670,14 @@
           {#await import('./ActivityPanel.svelte') then { default: ActivityPanel }}
             <ActivityPanel {target} />
           {:catch}
-            <p role="alert">No se pudo cargar la línea de tiempo.</p>
+            <p role="alert">{tr('tasks.timelineError', {}, $language)}</p>
           {/await}
         {/key}
       {/if}
     {:else}
       <div class="calm">
       <Mascot {...lookFor(frontBot)} state={store.connected ? 'idle' : 'sleeping'} size={64} pad={6} />
-      <p class="hint">Elige una tarea o un bot para ver su línea de tiempo: mensajes, herramientas con sus argumentos y resultados (con los secretos tapados), errores y cambios de estado.</p>
+      <p class="hint">{tr('tasks.hint', {}, $language)}</p>
       </div>
     {/if}
   </aside>

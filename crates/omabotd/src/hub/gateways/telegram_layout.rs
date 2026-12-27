@@ -105,7 +105,7 @@ impl Hub {
         max: usize,
     ) -> Outbound {
         let heading = format!("{} · Permiso", self.telegram_heading(q.bot_id));
-        let command = self.redact(&explain.request);
+        let command = self.redact(explain.detail.as_deref().unwrap_or(&explain.request));
         let abstract_text = explain.ai_summary.as_deref().unwrap_or(&explain.summary);
         let request = explain.request.trim();
         let abstract_text = if abstract_text.trim() == request {

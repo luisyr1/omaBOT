@@ -22,6 +22,10 @@ Scope {
 
   /** Ha entrado algo nuevo en «Te espera». */
   signal nuevoPendiente()
+  /** Lo que se está decidiendo: el id de su tarjeta, o "". Uno a la vez, sea cual sea la pantalla. */
+  readonly property string decidiendo: decision.running ? decision.tarjeta : ""
+  /** En qué ha quedado una decisión (ver Modelo.desenlace). */
+  signal decidido(string id, var fin)
   /** El daemon ha aceptado el mensaje. */
   signal entregado()
   /** «rechazado», «incierto» o «fallido» (ver Modelo.resultado), con lo que se escribió. */
@@ -52,14 +56,49 @@ Scope {
     return "enviando"
   }
 
-  function abre() {
-    Quickshell.execDetached({ command: orden.concat(["abrir"]), environment: entorno })
+  /** Abre omaBOT; con el id de un bot, en su conversación, donde están sus tarjetas. */
+  function abre(bot) {
+    Quickshell.execDetached({ command: orden.concat(["abrir"], bot ? ["omabot://bot/" + bot] : []), environment: entorno })
+  }
+
+  /**
+   * Decide la tarjeta `t`: "permitir" o "denegar". Devuelve si ha salido. `omabot decidir`
+   * comprueba que siga esperando y que sea la que se veía.
+   */
+  function decide(t, que) {
+    if (decision.running || !vista.conectado) return false
+    decision.tarjeta = t.id
+    decision.salida = ""
+    decision.command = orden.concat(Modelo.argumentos(t, que))
+    decision.running = true
+    return true
+  }
+
+  Process {
+    id: decision
+    property string tarjeta: ""
+    property string salida: ""
+    environment: servicio.entorno
+    stdout: SplitParser { onRead: function(linea) { decision.salida = linea } }
+    onExited: {
+      var fin = Modelo.desenlace(salida)
+      salida = ""
+      servicio.decidido(tarjeta, fin)
+    }
+  }
+
+  // Por si `omabot` se quedara colgado.
+  Timer {
+    interval: Modelo.MAX_DECIDIENDO
+    running: decision.running
+    onTriggered: decision.signal(9)
   }
 
   Process {
     id: vigia
     running: true
-    command: servicio.orden.concat(["watch", "--json"])
+    // Un `omabot` anterior no conoce --detalle y manda lo de siempre.
+    command: servicio.orden.concat(["watch", "--json", "--detalle"])
     environment: servicio.entorno
     onStarted: servicio.nacido = Date.now()
     stdout: SplitParser {

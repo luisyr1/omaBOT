@@ -645,6 +645,8 @@ export const api = {
     }),
   /** Tareas del tablero, de la más reciente a la más antigua. */
   listTasks: async (state?: TaskState) => (await request<{ tasks: Task[] }>({ type: 'list_tasks', state })).tasks,
+  cancelUnassignedTask: (taskId: string) =>
+    request<{ task: Task }>({ type: 'cancel_unassigned_task', task_id: taskId }).then((r) => r.task),
   /** Intentos de una tarea, del primero al último, con el informe de cada bot. */
   listDispatches: async (taskId: string) =>
     (await request<{ dispatches: Dispatch[] }>({ type: 'list_dispatches', task_id: taskId })).dispatches,

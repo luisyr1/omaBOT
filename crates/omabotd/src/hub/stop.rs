@@ -48,6 +48,9 @@ pub(crate) enum StopCause {
     Person,
     /// Lo había puesto en marcha un turno de `by` que la persona paró.
     Cascade { by: BotId },
+    /// No la persona: lo cortó omaBOT, porque el modelo no daba señales y nadie contestó a los
+    /// avisos (#1649, `stall.rs`).
+    Stalled,
 }
 
 /// A quién se para.
@@ -116,6 +119,11 @@ const STOPPABLE: [TaskState; 3] = [
     TaskState::ChangesRequested,
 ];
 
+/// Clave de `daemon_settings` con la hora a la que omaBOT cortó el turno de una tarea.
+fn stalled_key(task: TaskId) -> String {
+    format!("task-stalled:{task}")
+}
+
 impl Hub {
     /// ¿Se ha pedido cancelar el turno `id`?
     pub(crate) fn turn_stopping(&self, id: TurnId) -> bool {
@@ -152,6 +160,9 @@ impl Hub {
     /// Para a `target` al momento, en cascada (ver el módulo), sin esperar a los procesos.
     pub(crate) fn stop(&self, target: &StopTarget) -> StopSummary {
         let human = self.busy.human_queued();
+        // No separar la retirada de las acciones de la marca de sus turnos:
+        // una espera de cuota podría volver a guardarlas entre ambos pasos.
+        let recovery = matches!(target, StopTarget::All).then(|| self.stop_notice_recovery());
         let exact = matches!(target, StopTarget::Turns(_));
         let mut summary = StopSummary {
             kept: human
@@ -226,7 +237,8 @@ impl Hub {
                         }
                         running.push((t.bot_id, *id));
                     }
-                    (true, StopCause::Cascade { .. }) => {
+                    // `Stalled` no sale de aquí: lo pone solo `stop_stalled`.
+                    (true, StopCause::Cascade { .. } | StopCause::Stalled) => {
                         summary.cascaded += 1;
                         running.push((t.bot_id, *id));
                     }
@@ -234,6 +246,7 @@ impl Hub {
                 }
             }
         }
+        drop(recovery);
         self.stop_goals(|bot| target.covers_bot(bot));
         for (bot, turn) in &running {
             if let Some(task) = self.stop_task_of(*bot, *turn) {
@@ -302,15 +315,66 @@ impl Hub {
         true
     }
 
+    /// Corta el turno atascado `turn` de `bot` (#1649) como lo haría la persona: se guarda lo
+    /// que llevara escrito y su tarea queda `stopped`, con su aviso en «Te necesita». No toca
+    /// lo que hubiera encargado a otros: ese trabajo puede ir bien.
+    pub(super) fn stop_stalled(&self, bot: BotId, turn: TurnId) {
+        {
+            let mut turns = lock(&self.turns);
+            let Some(t) = turns.get_mut(&turn) else {
+                return;
+            };
+            if *t.cancel.borrow() || t.status.borrow().is_finished() {
+                return;
+            }
+            t.stop = Some(StopCause::Stalled);
+            t.cancel.send_replace(true);
+        }
+        let task = self.stop_task_with(bot, turn, |task| {
+            Some((stalled_key(task), now_ms().to_string()))
+        });
+        self.close_turn_permissions(&HashSet::from([bot]));
+        tracing::warn!(%bot, %turn, ?task, "turno atascado: cortado por falta de respuesta");
+    }
+
+    /// Cuándo cortó omaBOT el turno de una tarea que sigue parada por eso.
+    pub(super) fn stalled_since(&self, task: &Task) -> Option<i64> {
+        (task.state == TaskState::Stopped)
+            .then(|| self.db(|s| s.get_setting(&stalled_key(task.id))).ok()?)
+            .flatten()
+            .and_then(|at| at.parse().ok())
+    }
+
+    /// La tarea ya no está parada: su corte deja de contar.
+    pub(super) fn forget_stalled(&self, task: TaskId) {
+        let key = stalled_key(task);
+        let clear = self.db(|s| match s.get_setting(&key)? {
+            Some(at) if !at.is_empty() => s.put_setting(&key, ""),
+            _ => Ok(()),
+        });
+        if let Err(e) = clear {
+            tracing::warn!(%task, "no se pudo olvidar el corte de la tarea: {e}");
+        }
+    }
+
     /// La tarea que movía el turno `turn` de `bot`, si la había, queda `stopped`.
     fn stop_task_of(&self, bot: BotId, turn: TurnId) -> Option<TaskId> {
+        self.stop_task_with(bot, turn, |_| None)
+    }
+
+    fn stop_task_with(
+        &self,
+        bot: BotId,
+        turn: TurnId,
+        setting: impl FnOnce(TaskId) -> Option<(String, String)>,
+    ) -> Option<TaskId> {
         let (traced, task) = self.turn_of(bot);
         let task = task.filter(|_| traced == Some(turn))?;
         let current = self.db(|s| s.get_task(task)).ok().flatten()?;
         if !STOPPABLE.contains(&current.state) {
             return None;
         }
-        match self.update_task(task, |t| t.state = TaskState::Stopped) {
+        match self.update_task_with_setting(task, setting(task), |t| t.state = TaskState::Stopped) {
             Ok(_) => Some(task),
             Err((_, e)) => {
                 tracing::warn!(task = %task, "no se pudo dejar la tarea parada: {e}");
@@ -362,6 +426,12 @@ impl Hub {
                 bot.name,
                 self.bot_name(by)
             ),
+            StopCause::Stalled => format!(
+                "Turno de {} cortado: {}. Lo que llevaba hecho se conserva y, si era de una \
+                 tarea, queda parada: puedes retomarla cuando quieras.",
+                bot.name,
+                super::stall::CUT_REASON
+            ),
         };
         let notice = Message {
             id: omabot_store::new_id(),
@@ -369,6 +439,9 @@ impl Hub {
             author: Author::System,
             text,
             client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
             recipient_bot_id: None,
             in_reply_to: None,
             replies_to: None,
@@ -526,7 +599,8 @@ impl Hub {
         let reason = if was_failed {
             "que había fallado. El PR sigue abierto y las rondas de CI y de controles vuelven a cero."
         } else {
-            "que había parado."
+            // La paró ella o la cortó omaBOT por no dar señales (#1649).
+            "que estaba parada."
         };
         let mut text = format!(
             "(Aviso de omaBOT: la persona ha retomado la tarea «{}» ({}), {reason} Sigue donde lo dejaste",
@@ -538,13 +612,13 @@ impl Hub {
             ));
         }
         text.push_str(". Repasa el estado antes de seguir.)");
-        self.post_task_notice_after(
+        self.post(
             &bot,
-            text,
-            true,
-            omabot_proto::TurnOrigin::System,
-            None,
-            Some(Some(task.id)),
+            // Lo ha pedido la persona: no se mezcla con otros avisos.
+            super::notices::Notice::new(text)
+                .wakes(true)
+                .scope(Some(Some(task.id)))
+                .alone(),
         )
         .map_err(|e| (ErrorCode::Internal, e))?;
         tracing::info!(task = %id, bot = %bot.id, "tarea retomada");

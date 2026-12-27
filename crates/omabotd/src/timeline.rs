@@ -355,10 +355,14 @@ impl Hub {
     /// `tool_activity`).
     pub(crate) fn record_engine_tool(&self, bot_id: BotId, tool: &str, detail: &str) -> String {
         // Una web o una búsqueda traen texto de fuera: el turno queda contaminado (#342).
-        if tool == "mcp_tool_call" && !is_omabot_tool(tool, detail) {
-            self.taint_turn(bot_id, "solicitó contenido externo con MCP");
-        } else {
-            self.note_tool_for_taint(bot_id, tool);
+        // Las de omaBOT se apuntan al llamarlas, después de decidir si salen (#1653): aquí
+        // se contaminarían a sí mismas antes de esa decisión.
+        if !is_omabot_tool(tool, detail) {
+            if tool == "mcp_tool_call" {
+                self.taint_turn(bot_id, "solicitó contenido externo con MCP");
+            } else {
+                self.note_engine_tool_for_taint(bot_id, tool, detail);
+            }
         }
         let (args, _) = self.summarize(detail, MAX_ARGS);
         if is_omabot_tool(tool, detail) {
@@ -392,8 +396,8 @@ impl Hub {
     }
 
     /// Espera al reinicio del límite de uso del motor (#39) que empieza ahora y dura `wait`:
-    /// una herramienta del motor con `duration_ms` = la espera prevista y sin resultado hasta
-    /// que acaba ([`Hub::settle_usage_wait`]). Al arrancar, una sin resultado (o con la marca
+    /// una herramienta del motor con `duration_ms` = la espera prevista y la reserva del lote
+    /// si la hay ([`Hub::settle_usage_wait`]). Al arrancar, una sin resultado (o con la marca
     /// del apagado) es una espera que se quedó a medias y se retoma (#25). Devuelve los
     /// argumentos redactados y la entrada.
     pub(crate) fn record_usage_wait(
@@ -402,6 +406,7 @@ impl Hub {
         tool: &str,
         detail: &str,
         wait: Duration,
+        reservation: Option<&str>,
     ) -> (String, Option<TimelineEntry>) {
         let (args, _) = self.summarize(detail, MAX_ARGS);
         let (turn, task) = self.turn_of(bot_id);
@@ -413,7 +418,7 @@ impl Hub {
                 tool: tool.to_owned(),
                 source: ToolSource::Engine,
                 args: args.clone(),
-                result: None,
+                result: reservation.map(str::to_owned),
                 is_error: false,
                 duration_ms: Some(wait.as_millis() as u64),
             },

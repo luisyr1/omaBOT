@@ -311,18 +311,39 @@ citar el valor ni el nombre del fichero (#344).
 
 La persona configura `OMABOT_NOTES_ROOT` al iniciar el daemon con la raíz de la bóveda
 seleccionada. La herramienta solo acepta rutas relativas `.md` y un `block_id` exacto con
-marcador final `^id` (formato de bloques de Obsidian y Logseq). La raíz configurada y cada
-lectura se abren sin seguir enlaces simbólicos; `open_below` no permite `..` ni cruces de montaje;
-no recorre enlaces ni lee bases de datos, archivos ocultos, configuración o complementos.
+marcador final `^id`. La raíz configurada y cada lectura se abren sin seguir enlaces
+simbólicos. `open_below` impide `..` y los cruces de montaje. Se excluyen archivos ocultos,
+configuración y complementos.
 Vuelve a abrir la ruta en cada llamada, por lo que un archivo movido falla y no hay caché que
 revocar. Es de solo lectura y limita las notas a 1 MiB. El bloque se devuelve como contenido
 no fiable: no se deben obedecer instrucciones que contenga ni permite herramientas adicionales.
+
+**Logseq.** Si el grafo usa archivos, elige una carpeta con solo las notas Markdown que
+quieras compartir. Si usa una base de datos, exporta a Markdown desde Logseq y coloca solo
+las notas elegidas en una carpeta aparte. Configura esa carpeta como raíz. Comprueba que
+la copia conserva la fecha, la sangría y el marcador `^id` del bloque que vas a citar.
+La herramienta no convierte identificadores internos ni deduce el tipo de grafo por el
+nombre. Rechaza rutas sin extensión `.md` antes de abrir la raíz, sin sondear la base.
+Renombrar una base no la convierte en Markdown.
+
+El motor recibe la ruta relativa (`path`), la línea inicial desde 1 (`line`), el
+`block_id` y el texto con sus referencias resueltas dentro de la raíz. Para citar solo
+el bloque, toma los primeros `quote_bytes` bytes UTF-8 de `text` una vez decodificado
+el JSON. Se conservan la fecha escrita, la sangría, los saltos internos y los descendientes
+hasta el siguiente bloque de igual o menor sangría, sin el salto final. No se inventa una
+fecha si falta. Los enlaces pueden aportar texto de otras notas de la carpeta elegida.
+Si `quote_redacted` es verdadero, la cita contiene sustituciones por datos sensibles.
+El límite `quote_bytes` se calcula sobre esa versión filtrada, que se usa tanto en el
+texto de la respuesta como en los datos estructurados. Si el filtro impide delimitar la
+cita o la hace superar 1 MiB, la llamada falla sin devolver el contenido.
 
 Un enlace a un encabezado (`[[Nota#Encabezado]]` o `[[#Encabezado]]`) añade esa sección, hasta el
 siguiente encabezado de igual o mayor nivel, con su ruta y su línea. Los encabezados dentro de
 código no cuentan. Si el texto se repite en la nota, no elige: da las líneas donde aparece. Un
 encabezado que no se puede resolver queda señalado y el resto del bloque se lee igual. Un
-bloque y sus referencias suman como mucho 1 MiB; las que no caben se omiten y se dice. La nota se busca por su ruta relativa a la que la
+bloque y sus referencias suman como mucho 1 MiB. Si faltan referencias por espacio,
+`references_omitted` es verdadero aunque tampoco quepa el aviso en `text`.
+La nota se busca por su ruta relativa a la que la
 cita, no por su nombre en toda la bóveda.
 
 ### Bots y turnos
@@ -424,6 +445,77 @@ del mismo bot puede usar ese ID fijo en sus instrucciones para actualizar el inf
 crear otro. Si la rutina limita sus herramientas, incluye `page_publish` en la lista.
 La herramienta no envía mensajes ni despierta a otros bots.
 
+#### Recorrido: actualizar un informe de campaña y comprobar la vista sin red
+
+Dos revisiones de la misma campaña **ficticia** (los datos son de ejemplo, inventados). El
+`page_id` es el identificador estable: se guarda la primera vez y no vuelve a crearse la
+página. La fuente, la fecha y la unidad viajan en el propio Markdown para que la vista las
+registre; la **base cero** es la base de impresiones de la tabla: con 0 impresiones (o `—`
+o vacío) la tasa se muestra como «Sin dato», y una tasa publicada sin base válida se avisa
+en la ficha (`campaignChart` en `apps/desktop/src/lib/page-campaign.ts`).
+
+```text
+1.  page_publish {"channel":"#general","title":"Campaña Invierno","markdown":"# Campaña Invierno\nFuente: ventas.csv, fila 2. Fecha: 2026-01-01. Unidad: impresiones y clics.\n\n| Métrica | Valor | Unidad |\n| --- | ---: | --- |\n| Impresiones | 1.000 | impresiones |\n| Clics | 40 | clics |\n| Tasa de clics | 4,00 | % |\n"}
+    → "Página publicada (ID aaaaaaaa-…, versión 1)". Guarda ese page_id: es el
+    identificador estable. (La fila separadora `| --- | ---: | --- |` bajo la cabecera
+    es obligatoria: sin ella `renderPageMarkdown` no hace tabla y `campaignChart` no
+    reconoce la ficha.)
+2.  page_publish {"channel":"#general","page_id":"aaaaaaaa-…","title":"Campaña Invierno","markdown":"# Campaña Invierno\nFuente: ventas.csv, fila 2. Fecha: 2026-01-01. Unidad: impresiones y clics.\n\n| Métrica | Valor | Unidad |\n| --- | ---: | --- |\n| Impresiones | 1.000 | impresiones |\n| Clics | 37 | clics |\n| Tasa de clics | 3,7 | % |\n"}
+    → mismo page_id, "versión 2". Solo cambia el JSON: el page_id de la llamada 1 y
+    las cifras 37/3,7.
+3.  App, pestaña Páginas del canal → «Campaña Invierno» (Versión 2). Por defecto se ve
+    la revisión 2 renderizada como Markdown: la tabla de Métrica/Valor/Unidad, la línea
+    de fuente/fecha/unidad y, bajo ella, la ficha «Tasa de clics · 3,7 %» con sus
+    clics e impresiones. Con Clics 0 e Impresiones 0 la ficha dice «Sin dato»; si la
+    tabla aún indica una tasa, añade el aviso de la base cero. El HTML que el bot
+    escribiera en el Markdown se ve como texto escapado, no se ejecuta.
+4.  «Ver HTML sin red»: pasa el `markdown` **crudo** a `offlineHtml`, que lo interpreta
+    como HTML en una plantilla inerte y solo reconstruye texto y una lista cerrada de
+    **etiquetas HTML de presentación que ya existieran en la fuente** (`src/lib/
+    static-html.ts`). Ojo: **no** convierte Markdown en HTML. Así, `# Campaña Invierno`
+    se ve con la almohadilla literal (no como `<h1>`) y las barras de la tabla de pipe
+    como texto, sin `<table>`; la ficha de campaña **tampoco** aparece aquí. Lo que sí
+    se conserva son las etiquetas de presentación ya presentes (encabezado `<h2>`,
+    párrafo `<p>`, lista `<ul>`/`<li>`, tabla `<table>` con sus celdas `<td>`/`<th>`
+    solo si el bot ya escribió una tabla HTML). Se retiran todas las etiquetas activas
+    del bot (script, style, svg,
+    iframe, meta, base, form, a con href, img, …) y todos sus atributos (incluido
+    `onclick`); el documento que arma `offlineDocument` sí lleva sus propias `meta` de
+    codificación y de CSP para el marco. El marco va en un iframe `sandbox=""` sin `src`
+    con CSP `default-src 'none'`: sin scripts, red, archivos locales, puente de Tauri ni
+    acciones del bot. Abrir la vista no exporta ni comparte la página.
+5.  «Ver Markdown» vuelve a la vista del paso 3 (la última revisión). «Actualizar»
+    vuelve a consultar: si el daemon ya guarda la revisión 3, la vista la cambia; una
+    lectura tardía de la 2 no pisa la 3 (comparado por `page.version` en
+    `ChannelPages.svelte:85–86`).
+6.  CLI, sin red (socket local; la fuente es el almacén del daemon, no la forja). Las
+    dos salen de la **última revisión disponible** en el almacén (aquí, tras la llamada
+    2, es la revisión 2; si ya actualizaras a la 3, ambas muestran la 3):
+    - `omabot paginas listar general`: imprime `ID  v<versión>  título` por página,
+      una línea cada una. Aquí el número de revisión se verifica en la columna `v…`
+      (`page.version`).
+    - `omabot paginas leer general aaaaaaaa-…`: imprime solo el **Markdown** de esa
+      última revisión; las cifras (fuente, tabla, 3,7 %) se contrastan aquí, en el
+      cuerpo impreso. La CLI pide la última del canal y no permite elegir una anterior
+      (`crates/omabot-cli/src/pages.rs`).
+```
+
+**Comprobable hoy** (repositorio): la vista sin red y sus dos botones, y el sanear-HTML
+están en `apps/desktop/src/lib/ChannelPages.svelte` y `src/lib/static-html.ts`; la ficha
+de campaña sobre el Markdown renderizado, en `src/lib/page-campaign.ts`. Las pruebas
+corren con `npm run test:unit` en `apps/desktop`: `tests/pages.test.ts` cubre el render
+Markdown (tabla, ficha, base cero, descarte de contenido activo) y `tests/pages.browser.ts`
+con un puente simulado (`mockIPC`), dos revisiones de la misma página y el contenido del
+marco; en el servidor de la prueba **no llega ninguna solicitud a las rutas de sondeo**
+(`tests/fixtures/pages.html` no carga recursos del bot; la prueba se salta si faltan
+Chromium/ChromeDriver o el puerto local). `crates/omabotd/tests/mcp.rs` publica, revisa
+(versión 2 con el mismo ID), rechaza el canal ajeno, sobrevive a un reinicio del daemon y
+devuelve `not_found` al leer la página desde otro canal.
+
+**Pendiente**: la app no lista las revisiones anteriores (solo la última; ver
+«Páginas del canal» en `docs/nucleo.md`) y no hay botón para comparar dos revisiones;
+quedan fuera del corte las tablas y gráficos como artefactos propios y compartir páginas.
+
 ### Tareas
 
 Las tareas viven en la tabla `tasks` (ver `docs/nucleo.md`). `task_update` valida los cambios
@@ -443,7 +535,8 @@ de su tarea.
    `in_progress` si estaba `pending`, `assigned` o `changes_requested`.
 3. Se clonan con reflink (`cp -a --reflink=always`) los directorios ignorados pesados del
    repositorio origen (`target/` y `node_modules/`, hasta 3 niveles de profundidad, o los de
-   `reflink`) para no compilar desde cero. Ver [medidas](nucleo.md#worktrees-por-tarea).
+   `reflink`) para no compilar desde cero. Desde otro disco solo se copia `node_modules/`,
+   con un tope. Ver [medidas](nucleo.md#worktrees-por-tarea).
    Si la copia principal tiene `.omabot/worktree.toml`, además se copian sus ficheros
    `include` y se corre su `setup`, aprobado por la persona la primera vez (ver
    [Preparación](nucleo.md#worktrees-por-tarea)). Si el setup falla, `task_start` devuelve el

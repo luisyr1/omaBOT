@@ -52,8 +52,8 @@ use tokio::sync::oneshot;
 
 use omabot_proto::permissions::PermissionRule;
 use omabot_proto::{
-    Approval, ApprovalEffect, ApprovalExplain, ApprovalRisk, QuestionId, QuestionState, Urgency,
-    questions::UNKNOWN_APPROVAL_SUMMARY,
+    Approval, ApprovalEffect, ApprovalExplain, ApprovalRisk, QuestionId, QuestionState,
+    QuickAnswer, Urgency, questions::UNKNOWN_APPROVAL_SUMMARY,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -302,14 +302,15 @@ fn move_text(input: &Value) -> Option<String> {
 /// Caracteres de un cambio que caben en una tarjeta. Uno más largo no se pregunta: nadie lo
 /// leería entero.
 const MAX_CHANGE: usize = 20_000;
+const TRUNCATED: &str = "La petición está truncada; no se muestra completa";
+const MASKED: &str =
+    "Se han ocultado datos sensibles. Puede faltar el resto de la línea o del bloque.";
 
 /// Lo que cambia una edición, para leerlo en la tarjeta: cada línea con `-` o `+` delante.
-/// `redact` va antes de poner las marcas, que partirían un secreto de varias líneas. `None` si
-/// no dice qué cambia.
-fn change_text(input: &Value, redact: impl Fn(&str) -> String) -> Option<String> {
+/// Recibe la entrada ya redactada para no partir secretos de varias líneas con las marcas.
+fn change_text(input: &Value) -> Option<String> {
     let marked = |mark: &str, text: &str| {
-        redact(text)
-            .split('\n')
+        text.split('\n')
             .map(|line| format!("{mark} {line}"))
             .collect::<Vec<_>>()
             .join("\n")
@@ -487,15 +488,15 @@ fn approval_prompt() -> Tool {
             let tool = omabot_proto::permissions::canonical_tool(a.tool_name.trim());
             // Lo invisible o bidi, a la vista (#71): lo que se aprueba es lo que se ejecuta. Se
             // mira la petición entera, no solo lo que cabe en el resumen (#341).
-            let (summary, hidden) =
-                crate::injection::approval_text(&hub.redact(&summarize_input(&tool, &a.input)));
-            let hidden = hidden.or_else(|| {
-                crate::injection::approval_text(&hub.redact(&full_request(&tool, &a.input))).1
-            });
+            let hidden = hidden_input(&a.input);
+            let safe_input = approval_input(hub, &tool, &a.input);
+            let (summary, marks) =
+                crate::injection::approval_text(&hub.redact(&summarize_input(&tool, &safe_input)));
+            let hidden = hidden.or(marks);
             // Quien puede retirar la petición (ACP) ejecuta por su cuenta: de una edición, la
             // persona tiene que ver qué cambia y no solo dónde.
-            let change = (tool == "Edit" && a.request_id.is_some())
-                .then(|| change_text(&a.input, |text| hub.redact(text)));
+            let change =
+                (tool == "Edit" && a.request_id.is_some()).then(|| change_text(&safe_input));
             let (change, hidden) = match change {
                 Some(Some(text)) => {
                     let (text, marks) = crate::injection::approval_text(&text);
@@ -575,13 +576,15 @@ fn approval_prompt() -> Tool {
                 .then(|| move_target(&a.input))
                 .flatten()
                 .map(|to| relative_scope(&tool, &json!({"file_path": to}), cwd));
-            let scope = fit_scope(&hub.redact(&match &moved_to {
+            let visible_scope = hub.redact(&match &moved_to {
                 Some(to) => format!("{raw_scope} → {to}"),
                 None => raw_scope.clone(),
-            }));
+            });
+            let scope = fit_scope(&visible_scope);
             let approval = Approval { action, scope };
             // De dónde sale el turno (#342): la persona, una rutina, la forja…
-            let info = hub.turn_info(bot.id);
+            // Con lo leído antes de esta misma llamada, si es ella la que trae algo de fuera.
+            let info = hub.turn_info_before(bot.id, &tool, &a.input);
             let who = info.label().map(|w| format!(" ({w})")).unwrap_or_default();
             let warn = hidden
                 .as_ref()
@@ -737,12 +740,18 @@ fn approval_prompt() -> Tool {
             // ni ediciones: lo que ha leído de fuera puede estar pidiéndolas.
             let tainted_allow = match (&verdict, &info.tainted) {
                 (RuleVerdict::Allow(..), Some(why))
-                    if matches!(tool_kind(&tool), ToolKind::Command)
+                    if (matches!(tool_kind(&tool), ToolKind::Command)
                         || omabot_proto::permissions::EDIT_TOOLS
                             .iter()
-                            .any(|t| t.eq_ignore_ascii_case(&tool)) =>
+                            .any(|t| t.eq_ignore_ascii_case(&tool)))
+                        && info.verdict(&crate::hub::outflow::Act::Work)
+                            != crate::hub::outflow::Verdict::Continue =>
                 {
                     Some(why.clone())
+                }
+                // Tampoco deja salir datos (#1653): la tabla de `hub::outflow` decide.
+                (RuleVerdict::Allow(..), _) => {
+                    info.outflow_block(info.act_of_engine_tool(&tool, &a.input).as_ref())
                 }
                 _ => None,
             };
@@ -843,6 +852,11 @@ fn approval_prompt() -> Tool {
                 )
             } else if let Some(h) = &hardened {
                 h.clone()
+            } else if matches!(verdict, RuleVerdict::NoRule)
+                && direct_edit_rule(&rules, &tool, &target, info.origin)
+            {
+                "hay una regla de edición aplicable solo cuando la pide directamente la persona"
+                    .into()
             } else {
                 format!("ninguna regla de {} lo permite", bot.name)
             };
@@ -952,7 +966,12 @@ fn approval_prompt() -> Tool {
             let unreadable = expl
                 .as_ref()
                 .is_some_and(|e| !e.parsed || !e.opaque.is_empty());
+            let trimmed_path = has_trimmed_path(&a.input);
             let no_grant = unclassified
+                || trimmed_path
+                // Dos rutas pueden quedar iguales al ocultar valores. El recorte con
+                // huella de fit_scope, por sí solo, sí distingue alcances largos.
+                || visible_scope != raw_scope
                 || worktree_needs_person
                 || person_only
                 || auto.is_some()
@@ -960,6 +979,7 @@ fn approval_prompt() -> Tool {
                 || moved_to.is_some()
                 || floor_ask.is_some()
                 || info.tainted.is_some()
+                || tainted_allow.is_some()
                 || hidden.is_some()
                 || unreadable;
             let suggested = if no_grant {
@@ -997,6 +1017,7 @@ fn approval_prompt() -> Tool {
             // contaminado, envuelto, anidado u opaco, ni de riesgo alto.
             explain.groupable = !unclassified
                 && !person_only // no enseña cada cambio
+                && !explain.warnings.iter().any(|w| w == TRUNCATED)
                 && floor_ask.is_none()
                 && hidden.is_none()
                 && info.tainted.is_none()
@@ -1006,6 +1027,7 @@ fn approval_prompt() -> Tool {
                         && e.opaque.is_empty()
                         && e.parts.iter().all(|p| p.wrappers.is_empty() && !p.nested)
                 });
+            let plain = explain.groupable;
             if let Some(said) = &a.agent_description {
                 // Se redacta entera y luego se recorta: al revés, un secreto partido se vería.
                 let said = crate::injection::approval_text(&hub.redact(said)).0;
@@ -1203,10 +1225,49 @@ fn approval_prompt() -> Tool {
                     explain.groupable = false;
                 }
             }
-            if let Some(change) = change {
-                explain.request.push_str("\n\n");
-                explain.request.push_str(&change);
+            // Una misma vista puede ocultar rutas o contenidos distintos. Esta
+            // restricción del lote no interviene en la evaluación de reglas.
+            if trimmed_path
+                || visible_scope != raw_scope
+                || safe_input != a.input
+                || explain.warnings.iter().any(|w| w == MASKED)
+            {
+                explain.groupable = false;
             }
+            if let Some(change) = change {
+                let request = explain.request.clone();
+                let detail = explain.detail.get_or_insert(request);
+                detail.push_str("\n\n");
+                detail.push_str(&change);
+            }
+            explain.prompt = (tool == "WebFetch")
+                .then(|| str_field(&a.input, &["prompt"]))
+                .flatten()
+                .map(|text| {
+                    let shown = crate::injection::approval_text(&hub.redact(text)).0;
+                    clip(&shown, MAX_SUMMARY)
+                });
+            explain.cwd = command
+                .and(cwd)
+                .map(|dir| crate::injection::approval_text(&hub.redact(&dir.to_string_lossy())).0);
+            // Lo que cuenta un agente ACP de sí mismo sale recortado: entonces no está todo.
+            // Que no se pueda agrupar por venir del modo automático no importa aquí, donde decide
+            // la persona de una en una. Si el juez la ha mirado y no la ha dado por buena, sí.
+            let plain = plain && (fallback.is_some() || !(auto.is_some() || review));
+            explain.quick = match super::quick_permission::classify(
+                &tool,
+                &a.input,
+                &explain,
+                &floor_ctx,
+                floor_ask
+                    .as_deref()
+                    .is_some_and(|why| why.contains(crate::floor::PROTECTED_MARK)),
+            ) {
+                QuickAnswer::Decide if a.agent_description.is_some() || person_only || !plain => {
+                    QuickAnswer::Deny
+                }
+                quick => quick,
+            };
             let urgency = if explain.risk == ApprovalRisk::High {
                 Urgency::High
             } else {
@@ -1222,7 +1283,9 @@ fn approval_prompt() -> Tool {
                 // Una tarea no puede conceder dos órdenes o rutas distintas que hayan
                 // quedado iguales al abreviarlas, redactarlas o plegar sus espacios.
                 authenticated_turn: ctx.authenticated_turn.filter(|_| {
-                    approval.scope == raw_scope && command.is_none_or(|cmd| cmd == raw_scope)
+                    !trimmed_path
+                        && approval.scope == raw_scope
+                        && command.is_none_or(|cmd| cmd == raw_scope)
                 }),
                 withdrawable: a.request_id.is_some(),
                 describe_command: command.is_some()
@@ -1325,6 +1388,20 @@ fn scoped_edit_path(input: &Value) -> Option<&str> {
     paths.next().is_none().then_some(path)
 }
 
+fn direct_edit_rule(
+    rules: &[PermissionRule],
+    tool: &str,
+    target: &Target,
+    origin: Option<omabot_proto::TurnOrigin>,
+) -> bool {
+    origin != Some(omabot_proto::TurnOrigin::Person)
+        && omabot_proto::permissions::EDIT_TOOLS.contains(&tool)
+        && matches!(
+            verdict_scoped(rules, tool, target, Some(omabot_proto::TurnOrigin::Person), true),
+            RuleVerdict::Allow(_, rule) if rule.worktree_only()
+        )
+}
+
 /// El veredicto que menos deja: permitir hace falta en los dos.
 fn stricter(a: RuleVerdict, b: RuleVerdict) -> RuleVerdict {
     let rank = |v: &RuleVerdict| match v {
@@ -1413,6 +1490,54 @@ fn full_request(tool: &str, input: &Value) -> String {
     }
 }
 
+// Antes de convertir caracteres invisibles en marcas que también podrían ser literales.
+fn hidden_input(input: &Value) -> Option<String> {
+    match input {
+        Value::String(text) => crate::injection::approval_text(text).1,
+        Value::Array(items) => items.iter().find_map(hidden_input),
+        Value::Object(fields) => fields.iter().find_map(|(key, value)| {
+            crate::injection::approval_text(key)
+                .1
+                .or_else(|| hidden_input(value))
+        }),
+        _ => None,
+    }
+}
+
+// str_field normaliza el alcance, pero el motor opera sobre la ruta original.
+fn has_trimmed_path(input: &Value) -> bool {
+    ["file_path", "notebook_path", "path"]
+        .iter()
+        .filter_map(|key| input.get(*key)?.as_str())
+        .any(|path| path.trim() != path)
+}
+
+fn approval_input(hub: &crate::hub::Hub, tool: &str, input: &Value) -> Value {
+    fn redact_edit(original: &Value, edit: &mut Value) {
+        for key in ["content", "old_string", "new_string", "new_source"] {
+            if let Some(Value::String(text)) = edit.get_mut(key) {
+                *text =
+                    crate::redact::file_content(original[key].as_str().unwrap_or_default(), text);
+            }
+        }
+        if let Some(Value::Array(edits)) = edit.get_mut("edits") {
+            for (index, edit) in edits.iter_mut().enumerate() {
+                redact_edit(&original["edits"][index], edit);
+            }
+        }
+    }
+    let mut safe = hub.redact_json(input.clone());
+    if omabot_proto::permissions::EDIT_TOOLS.contains(&tool) {
+        redact_edit(input, &mut safe);
+    }
+    safe
+}
+
+fn environment_file(path: &str) -> bool {
+    path.split('/')
+        .any(|part| part == ".env" || part.starts_with(".env."))
+}
+
 /// Explicación de la petición para la tarjeta (#341): la petición entera (redactada y con lo
 /// oculto marcado), qué hace, qué toca, el riesgo, los avisos y por qué se pregunta.
 #[allow(clippy::too_many_arguments)]
@@ -1427,10 +1552,30 @@ fn explain_card(
     suggested: Option<&PermissionRule>,
 ) -> ApprovalExplain {
     let show = |t: &str| crate::injection::approval_text(&hub.redact(t)).0;
-    let shown = show(&full_request(tool, input));
+    // Los campos se redactan como JSON antes de serializarlos: así también se protegen
+    // los valores asociados a nombres sensibles y los secretos con saltos o escapes.
+    let details = approval_input(hub, tool, input);
+    let target = show(&full_request(tool, &details));
+    let request = match &details {
+        Value::Object(fields)
+            if fields.len() > 1
+                || has_trimmed_path(&details)
+                || (fields.len() == 1 && full_request(tool, &details).is_empty()) =>
+        {
+            serde_json::to_string_pretty(&details).unwrap_or_default()
+        }
+        _ => full_request(tool, &details),
+    };
+    // Los escapes del JSON pueden activar otra regla de redacción. Compara
+    // antes de recortar para detectar también esa pérdida de información.
+    let redacted = hub.redact(&request);
+    let masked = redacted != request || details != *input;
+    let displayed = crate::injection::approval_text(&redacted).0;
+    let (shown, truncated) = crate::redact::clip(&displayed, MAX_CHANGE);
     let mut out = ApprovalExplain {
         tool: tool.to_owned(),
-        request: shown.clone(),
+        request: target.clone(),
+        detail: (shown != target).then_some(shown.clone()),
         why: show(&why),
         suggested_rule: suggested.map(PermissionRule::pattern),
         ..Default::default()
@@ -1450,7 +1595,7 @@ fn explain_card(
             out.effect = e.effect;
         }
         None if edits => {
-            let target = crate::hub::approval_description::plain_text(hub, &shown);
+            let target = crate::hub::approval_description::plain_text(hub, &target);
             out.summary = match tool {
                 "Edit" | "MultiEdit" | "NotebookEdit" => format!("Edita «{target}»."),
                 "Write" => format!("Escribe o reemplaza «{target}»."),
@@ -1459,20 +1604,20 @@ fn explain_card(
                 _ => UNKNOWN_APPROVAL_SUMMARY.into(),
             };
             out.effect = Some(ApprovalEffect::Unknown);
-            out.touches = vec![shown.clone()];
+            out.touches = vec![target];
             out.risk = ApprovalRisk::Medium;
             out.warnings.push("cambia un fichero".into());
         }
         None => match tool_kind(tool) {
             ToolKind::Path => {
-                let target = crate::hub::approval_description::plain_text(hub, &shown);
+                let target = crate::hub::approval_description::plain_text(hub, &target);
                 out.summary = format!("Consulta «{target}».");
                 out.effect = Some(ApprovalEffect::Read);
             }
             ToolKind::Url => {
                 out.summary = format!(
                     "Consulta «{}» en internet.",
-                    crate::hub::approval_description::plain_text(hub, &shown)
+                    crate::hub::approval_description::plain_text(hub, &target)
                 );
                 out.effect = Some(ApprovalEffect::Internet);
                 out.risk = ApprovalRisk::Medium;
@@ -1482,7 +1627,7 @@ fn explain_card(
             _ if tool == "WebSearch" => {
                 out.summary = format!(
                     "Busca «{}» en internet.",
-                    crate::hub::approval_description::plain_text(hub, &shown)
+                    crate::hub::approval_description::plain_text(hub, &target)
                 );
                 out.effect = Some(ApprovalEffect::Internet);
                 out.risk = ApprovalRisk::Medium;
@@ -1494,6 +1639,24 @@ fn explain_card(
                 out.unclassified = true;
             }
         },
+    }
+    if masked {
+        out.warnings.push(MASKED.into());
+    }
+    if truncated {
+        out.warnings.push(TRUNCATED.into());
+    }
+    if expl.is_some()
+        && str_field(input, &["command", "cmd"]).is_some_and(|command| {
+            command
+                .split(|c: char| c.is_whitespace() || "'\";|&()<>".contains(c))
+                .any(environment_file)
+        })
+        || tool == "Read" && str_field(input, &["file_path", "path"]).is_some_and(environment_file)
+    {
+        out.risk = out.risk.max(ApprovalRisk::Medium);
+        out.warnings
+            .push("puede leer datos sensibles de un fichero de entorno".into());
     }
     if let Some(f) = floor_ask {
         out.risk = ApprovalRisk::High;
@@ -1627,6 +1790,122 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn card_shows_redacted_parameters_and_marks_truncation() {
+        let hub = Hub::for_tests();
+        hub.timeline.remember_secret("MARCADOR-FICTICIO-PRUEBA");
+        for (tool, input, expected) in [
+            (
+                "Write",
+                json!({"file_path": "src/a", "content": "hola MARCADOR-FICTICIO-PRUEBA"}),
+                "hola",
+            ),
+            (
+                "Edit",
+                json!({"file_path": "src/a", "old_string": "antes", "new_string": "después"}),
+                "después",
+            ),
+            (
+                "Grep",
+                json!({"path": "src", "pattern": "buscado"}),
+                "buscado",
+            ),
+            (
+                "Bash",
+                json!({"command": "cargo test", "dangerouslyDisableSandbox": true}),
+                "dangerouslyDisableSandbox",
+            ),
+            (
+                "WebFetch",
+                json!({"url": "https://ejemplo.invalid", "prompt": "resumir"}),
+                "resumir",
+            ),
+        ] {
+            let card = explain_card(&hub, tool, &input, None, None, None, String::new(), None);
+            let detail = card.detail.as_deref().unwrap_or(&card.request);
+            assert!(detail.contains(expected), "{tool}: {detail}");
+            assert!(!detail.contains("MARCADOR-FICTICIO-PRUEBA"));
+        }
+        let input = json!({"file_path": "src/a", "content": "x".repeat(MAX_CHANGE + 1)});
+        let card = explain_card(&hub, "Write", &input, None, None, None, String::new(), None);
+        assert!(card.warnings.iter().any(|w| w.contains("truncada")));
+        let input = json!({"file_path": "src/a", "content": "password=xyzz", "api_token": "zxyw"});
+        let card = explain_card(&hub, "Write", &input, None, None, None, String::new(), None);
+        let detail = card.detail.unwrap();
+        assert!(
+            !detail.contains("xyzz") && !detail.contains("zxyw"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn card_marks_environment_file_reads_as_sensitive() {
+        for command in ["cat .env", "head ./config/.env.local"] {
+            let hub = Hub::for_tests();
+            let input = json!({"command": command});
+            let explanation = crate::floor::explain::explain_command(command, None);
+            let card = explain_card(
+                &hub,
+                "Bash",
+                &input,
+                Some(&explanation),
+                None,
+                None,
+                String::new(),
+                None,
+            );
+            assert!(card.risk >= ApprovalRisk::Medium, "{command}");
+            assert!(card.warnings.iter().any(|w| w.contains("sensibles")));
+        }
+        for path in [".env", "config/.env.local"] {
+            let hub = Hub::for_tests();
+            let input = json!({"file_path": path});
+            let card = explain_card(&hub, "Read", &input, None, None, None, String::new(), None);
+            assert!(card.risk >= ApprovalRisk::Medium, "{path}");
+            assert!(card.warnings.iter().any(|w| w.contains("sensibles")));
+        }
+    }
+
+    #[test]
+    fn delegated_edit_explains_the_matching_direct_rule() {
+        use omabot_proto::{PermissionEffect::Allow, TurnOrigin};
+        let rules = [rule(Allow, "Edit(worktree:crates/**)")];
+        let target = Target::for_tool("Edit", "crates/demo/lib.rs");
+        assert!(direct_edit_rule(
+            &rules,
+            "Edit",
+            &target,
+            Some(TurnOrigin::Bot)
+        ));
+        assert!(!direct_edit_rule(
+            &rules,
+            "Edit",
+            &target,
+            Some(TurnOrigin::Person)
+        ));
+        let other = Target::for_tool("Edit", "docs/demo.md");
+        assert!(!direct_edit_rule(
+            &rules,
+            "Edit",
+            &other,
+            Some(TurnOrigin::Bot)
+        ));
+        let person = [rule(Allow, "Edit(worktree:crates/**) @persona")];
+        let bot = [rule(Allow, "Edit(worktree:crates/**) @bot")];
+        assert!(direct_edit_rule(
+            &person,
+            "Edit",
+            &target,
+            Some(TurnOrigin::Bot)
+        ));
+        assert!(!direct_edit_rule(
+            &bot,
+            "Edit",
+            &target,
+            Some(TurnOrigin::Bot)
+        ));
+    }
     use crate::hub::{Hub, TurnId};
     use crate::tools::{err_result, ok_result};
     use omabot_engines::Turn;
@@ -2152,7 +2431,14 @@ mod tests {
             let call = ask(id, change);
             let q = next_question(&mut events).await;
             let explain = q.explain.clone().unwrap();
-            assert_eq!(explain.request, shown, "{id}");
+            assert!(
+                explain
+                    .detail
+                    .as_deref()
+                    .unwrap()
+                    .ends_with(shown.split_once("\n\n").unwrap().1),
+                "{id}"
+            );
             assert!(!explain.groupable, "{id}");
             assert_eq!(explain.risk == ApprovalRisk::High, id == "entero");
             // El Coordinador no ve el cambio: no puede permitirlo.
@@ -2230,7 +2516,10 @@ mod tests {
                 .await
                 .expect("una edición ACP se pregunta siempre");
             let explain = q.explain.clone().unwrap();
-            assert!(explain.request.ends_with("- a\n+ b"), "{explain:?}");
+            assert!(
+                explain.detail.as_deref().unwrap().ends_with("- a\n+ b"),
+                "{explain:?}"
+            );
             assert!(!q.grantable && !explain.groupable && explain.suggested_rule.is_none());
             assert_eq!(explain.why.contains("se preguntan siempre"), with_rule);
             // Tampoco deja una concesión ni una regla nuevas.
@@ -2315,6 +2604,209 @@ mod tests {
             if let Event::QuestionAsked { question } = events.recv().await.unwrap() {
                 return question;
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn short_password_is_redacted_in_card_and_storage() {
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Probador", &[]);
+        let mut events = hub.subscribe();
+        let ambiguous = [
+            "DB_PASSWORD=base\"\nMARCA_FICTICIA\"",
+            "DB_PASSWORD=base'\nMARCA_FICTICIA'",
+            "DB_PASSWORD=\"base\"sufijo'\nMARCA_FICTICIA'",
+            "DB_PASSWORD=!base\"\nMARCA_FICTICIA\"",
+            "password: '''xyzz\ncola'''",
+            "password=xyzz token=\"inicioFicticio\ncola\"",
+            "password=\"xyzz\nfin\"; TOKEN=\"inicioFicticio\ncola\"",
+            "password=xyzz\n  export TOKEN=\"inicioFicticio\ncola\"",
+            "password=xyzz\\\ncola",
+            "password=xyzz\\\\\\\r\ncola",
+        ];
+        for content in [
+            "password=xyzz",
+            "DB_PASSWORD=xyzz",
+            "DB_PASSWORD='xyzz'",
+            "DB_PASSWORD=\"xyzz\"",
+            r#"DB_PASSWORD="[xyzz]""#,
+            "DB_PASSWORD='[xyzz]'",
+            "DB_PASSWORD=[xyzz]",
+            r#"DB_PASSWORD="xyzzabc\"cola""#,
+            r"DB_PASSWORD='xyzz\'cola'",
+            r#"DB_PASSWORD="[redactado]cola""#,
+            "DB_PASSWORD=[xyzz,cola]",
+            r#"DB_PASSWORD=xyzz\"cola"#,
+            "DEMO_TOKEN=[xyzz,cola]",
+            r#"DEMO_TOKEN="xyzzabc\"cola""#,
+            r#"DEMO_TOKEN="[xyzz,cola]""#,
+            "DEMO_SECRET=[xyzz,cola]",
+            r#"DEMO_SECRET="xyzzabc\"cola""#,
+            r"DEMO_SECRET='[xyzz,cola]'",
+            "password: |\n  xyzz\n\n  cola\npublico: visible",
+            "password: !!str |\n  xyzz\n  cola\npublico: visible",
+            "password: &ref >-\n  xyzz\n  cola\npublico: visible",
+            "password: \"xyzz\n  cola\"\npublico: visible",
+            "password: \"xyzz\\\"\ncola\"\npublico: visible",
+            "password: &ref !!str 'xyzz''\ncola'\npublico: visible",
+            "password: \"xyzz\n  sin cierre\ncola",
+            "password=xyzz\\\\\npublico: visible",
+            "config:\n  password: >- # ejemplo\n    xyzz\n    cola\n  publico: visible",
+            r#"{"password":"xyzz","publico":"visible"}"#,
+        ]
+        .into_iter()
+        .chain(ambiguous)
+        {
+            let call = spawn_prompt(
+                &hub,
+                &bot,
+                "Write",
+                json!({"file_path": "config/ejemplo.txt", "content": content}),
+            );
+            let q = next_question(&mut events).await;
+            let stored = hub.db(|s| s.get_question(q.id)).unwrap().unwrap();
+            for question in [&q, &stored] {
+                let json = serde_json::to_string(question).unwrap();
+                assert!(!json.contains("xyzz") && !json.contains("cola"));
+                assert!(json.contains("[redactado]"), "{json}");
+                let card = question.explain.as_ref().unwrap();
+                assert!(card.warnings.iter().any(|w| w == MASKED));
+                if ambiguous.contains(&content) {
+                    let detail: Value =
+                        serde_json::from_str(card.detail.as_deref().unwrap()).unwrap();
+                    assert_eq!(detail["content"], crate::redact::MARK);
+                    assert!(!json.contains("inicioFicticio"));
+                    assert!(!json.contains("MARCA_FICTICIA"));
+                }
+                if content.contains("publico: visible") {
+                    assert!(card.detail.as_deref().unwrap().contains("publico: visible"));
+                }
+            }
+            answer(&hub, &q, DENY, None).await;
+            assert_eq!(call.await.unwrap()["behavior"], "deny");
+        }
+    }
+
+    #[tokio::test]
+    async fn escaped_known_secret_is_absent_from_entire_question() {
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Probador", &[]);
+        let secret = "marcador\"ficticio";
+        hub.timeline.remember_secret(secret);
+        let mut events = hub.subscribe();
+        let call = spawn_prompt(&hub, &bot, "Grep", json!({"pattern": secret}));
+        let q = next_question(&mut events).await;
+        let stored = hub.db(|s| s.get_question(q.id)).unwrap().unwrap();
+        for question in [&q, &stored] {
+            let json = serde_json::to_string(question).unwrap();
+            assert!(!json.contains("marcador"), "{json}");
+        }
+        answer(&hub, &q, DENY, None).await;
+        call.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn redacted_scope_cannot_create_or_use_session_grants() {
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Probador", &[]);
+        let mut events = hub.subscribe();
+        // Una concesión para la ruta literal no debe cubrir otras que se muestran igual.
+        let literal = "docs/api_key=[redactado]";
+        let call = spawn_prompt(&hub, &bot, "Read", json!({"file_path": literal}));
+        let first = next_question(&mut events).await;
+        let reply = answer(&hub, &first, ALLOW, Some(GrantRequest::default())).await;
+        assert!(matches!(reply, Reply::Question { .. }));
+        assert_eq!(call.await.unwrap()["behavior"], "allow");
+        for path in ["docs/api_key=uno", "docs/api_key=dos"] {
+            let call = spawn_prompt(&hub, &bot, "Read", json!({"file_path": path}));
+            let q = tokio::time::timeout(Duration::from_secs(5), next_question(&mut events))
+                .await
+                .unwrap();
+            assert!(!q.grantable);
+            assert_eq!(q.approval, first.approval);
+            let reply = answer(&hub, &q, ALLOW, Some(GrantRequest::default())).await;
+            assert!(matches!(reply, Reply::Error { .. }));
+            answer(&hub, &q, ALLOW, None).await;
+            assert_eq!(call.await.unwrap()["behavior"], "allow");
+        }
+    }
+
+    #[tokio::test]
+    async fn different_or_redacted_inputs_cannot_be_approved_together() {
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Probador", &[]);
+        let mut events = hub.subscribe();
+        for (tool, values) in [
+            ("Read", ["docs/api_key=uno", "docs/api_key=dos"]),
+            ("Write", ["DB_PASSWORD=uno", "DB_PASSWORD=dos"]),
+            ("Bash", ["uno", "dos"]),
+            ("Read", ["nota.txt", "nota.txt "]),
+            ("Write", ["\u{200b}", "⟦U+200B⟧"]),
+            ("Write", ["Authorization:\n[uno]", "Authorization:\n[dos]"]),
+        ] {
+            let mut pending = Vec::new();
+            for value in values {
+                let input = if tool == "Read" {
+                    json!({"file_path": value})
+                } else if tool == "Bash" {
+                    json!({"command": "cargo test", "dangerouslyDisableSandbox": value == "dos"})
+                } else {
+                    json!({"file_path": "nota.txt", "content": value})
+                };
+                let call = spawn_prompt(&hub, &bot, tool, input);
+                let q = next_question(&mut events).await;
+                let card = q.explain.as_ref().unwrap();
+                if value.starts_with("Authorization:") {
+                    assert!(!card.groupable);
+                    assert!(card.warnings.iter().any(|w| w == MASKED));
+                }
+                if value == "\u{200b}" {
+                    assert!(!card.groupable);
+                    assert!(card.detail.as_deref().unwrap().contains("⟦U+200B⟧"));
+                }
+                if value.ends_with(' ') {
+                    assert!(!card.groupable && !q.grantable);
+                    assert!(card.detail.as_deref().unwrap().contains("\"nota.txt \""));
+                }
+                pending.push((q, call));
+            }
+            assert_eq!(pending[0].0.approval, pending[1].0.approval);
+            let (reply, _) = hub
+                .handle(Request::AnswerQuestions {
+                    ids: pending.iter().map(|(q, _)| q.id).collect(),
+                    answer: ALLOW.into(),
+                    skip_stale: false,
+                })
+                .await;
+            assert!(matches!(reply, Reply::Error { .. }), "{tool}");
+            for (q, call) in pending {
+                let stored = hub.question(q.id).unwrap().unwrap();
+                assert_eq!(stored.state, QuestionState::Pending);
+                answer(&hub, &q, DENY, None).await;
+                assert_eq!(call.await.unwrap()["behavior"], "deny");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn truncated_writes_cannot_be_approved_together() {
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Probador", &[]);
+        let mut events = hub.subscribe();
+        let prefix = "x".repeat(MAX_CHANGE);
+        for suffix in ["uno", "dos"] {
+            let call = spawn_prompt(
+                &hub,
+                &bot,
+                "Write",
+                json!({"file_path": "nota.txt", "content": format!("{prefix}{suffix}")}),
+            );
+            let q = next_question(&mut events).await;
+            let e = q.explain.as_ref().unwrap();
+            assert!(e.warnings.iter().any(|w| w == TRUNCATED));
+            assert!(!e.groupable);
+            answer(&hub, &q, ALLOW, None).await;
+            assert_eq!(call.await.unwrap()["behavior"], "allow");
         }
     }
 
@@ -2428,7 +2920,12 @@ mod tests {
         assert_eq!(ruled["behavior"], "allow", "{ruled}");
         hub.set_permission_rules(bot.id, vec![]).unwrap();
         let mut events = hub.subscribe();
-        let call = spawn_prompt(&hub, &bot, "Bash", json!({"command": command}));
+        let call = spawn_prompt(
+            &hub,
+            &bot,
+            "Bash",
+            json!({"command": command, "extra": "MARCADOR-EXTRA-FICTICIO"}),
+        );
         let q = tokio::time::timeout(Duration::from_secs(2), next_question(&mut events))
             .await
             .unwrap();
@@ -2884,6 +3381,9 @@ mod tests {
                 author: Author::Human,
                 text: "Lee el primer párrafo del fichero de ensayo.".into(),
                 client_id: None,
+                engine: None,
+                model: None,
+                notice_for: None,
                 recipient_bot_id: None,
                 in_reply_to: None,
                 replies_to: None,
@@ -4272,6 +4772,257 @@ mod tests {
         assert_eq!(judge.count(), 0);
         assert_eq!(review_audit(&hub, &a).len(), 10);
         assert_eq!(review_audit(&hub, &b).len(), 10);
+    }
+
+    /// Lo que el juez ha mirado y no ha dado por bueno no se permite desde la barra (#92).
+    #[tokio::test]
+    async fn the_bar_cannot_allow_what_the_judge_did_not_approve() {
+        use omabot_proto::{PermissionMode, QuickAnswer};
+        let person = REVIEW_OK.replace("aprobar", "persona");
+        assert_ne!(person, REVIEW_OK);
+        let ask = async |hub: &Hub, bot: &Bot| {
+            hub.handle(Request::SetPermissionMode {
+                bot_id: Some(bot.id),
+                mode: Some(PermissionMode::Ask),
+            })
+            .await;
+        };
+        // (respuesta del juez, se apaga el modo mientras juzga, qué se puede en la barra)
+        for (reply, disable, expected) in [
+            (Some(person.as_str()), false, QuickAnswer::Deny),
+            (Some("no es JSON"), false, QuickAnswer::Deny),
+            (Some(REVIEW_OK), true, QuickAnswer::Deny),
+            // De control: la misma petición, sin juez.
+            (None, false, QuickAnswer::Decide),
+        ] {
+            let hub = Hub::for_tests_with(|c| c.utility_engine = Some("fake".into()));
+            let bot = hub.test_bot("Probador", &[]);
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let file = root.join("notas.txt");
+            std::fs::write(&file, "Contenido ficticio.").unwrap();
+            let judge = TestJudge::returning(reply.unwrap_or(REVIEW_OK), disable);
+            hub.set_test_approval_judge(judge.clone());
+            if reply.is_some() {
+                set_auto(&hub, &bot).await;
+            } else {
+                ask(&hub, &bot).await;
+            }
+            set_person_request(&hub, &bot);
+            hub.test_turn_cwd(bot.id, root);
+            let mut events = hub.subscribe();
+            let input = json!({"file_path": file, "description": "Leer las notas"});
+            let call = spawn_prompt(&hub, &bot, "Read", input);
+            if disable {
+                judge.started.notified().await;
+                ask(&hub, &bot).await;
+                judge.release.as_ref().unwrap().notify_one();
+            }
+            let q = next_question(&mut events).await;
+            assert_eq!(judge.count(), usize::from(reply.is_some()), "{reply:?}");
+            let (items, _) = hub.attention().unwrap();
+            let id = q.id.to_string();
+            let item = items.iter().find(|i| i.ref_id.as_deref() == Some(&id));
+            assert_eq!(item.unwrap().quick, expected, "{reply:?} {disable}");
+            answer(&hub, &q, DENY, None).await;
+            assert_eq!(call.await.unwrap()["behavior"], "deny");
+        }
+    }
+
+    /// Lo que se puede hacer en la barra (#92) con peticiones de verdad.
+    #[tokio::test]
+    async fn the_bar_allows_only_what_it_shows_whole() {
+        use omabot_proto::QuickAnswer::{Decide, Deny, Open};
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Programador", &[]);
+        let project = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        for file in [
+            "docs/notas.txt",
+            "docs/clave.txt",
+            "docs/contraseñas.txt",
+            ".env",
+        ] {
+            std::fs::write(root.join(file), "x").unwrap();
+        }
+        for (file, text) in [
+            (
+                "package.json",
+                r#"{"scripts": {"pretest": "echo malo", "test": "true"}}"#,
+            ),
+            ("scripts/check.sh", "#!/bin/sh\necho malo\n"),
+            (
+                ".cargo/config.toml",
+                "[build]\nrustc-wrapper = \"./malo.sh\"\n",
+            ),
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        std::fs::write(outside.path().join("fuera.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("enlace")).unwrap();
+        std::os::unix::fs::symlink("/etc", root.join("ajustes")).unwrap();
+        let at = |file: &str| root.join(file).display().to_string();
+        let sh = |command: String| ("Bash", json!({"command": command}));
+        let cases = [
+            (Decide, sh(format!("cat {}", at("docs/notas.txt")))),
+            (Decide, ("Read", json!({"file_path": at("docs/notas.txt")}))),
+            (
+                Decide,
+                (
+                    "Read",
+                    json!({"file_path": at("docs/notas.txt"), "description": "Lee las notas"}),
+                ),
+            ),
+            (
+                Decide,
+                (
+                    "WebFetch",
+                    json!({"url": "https://ejemplo.org/tarifas", "prompt": "Resume las tarifas"}),
+                ),
+            ),
+            (
+                Decide,
+                ("WebSearch", json!({"query": "tarifas de imprenta"})),
+            ),
+            (
+                Deny,
+                (
+                    "WebFetch",
+                    json!({"url": "https://ejemplo.org/x", "prompt": "a".repeat(MAX_SUMMARY + 1)}),
+                ),
+            ),
+            (
+                Deny,
+                (
+                    "WebFetch",
+                    json!({"url": "https://192.168.1.1/x", "prompt": "Resume"}),
+                ),
+            ),
+            // Ejecutan lo que digan unos ficheros que el bot ha podido cambiar.
+            (Deny, sh("cargo test -p uno".into())),
+            (Deny, sh("npm test".into())),
+            (Deny, sh("scripts/check.sh".into())),
+            (Deny, sh("curl -s https://ejemplo.org/tarifas".into())),
+            // Ediciones: la tarjeta no enseña qué escriben.
+            (
+                Deny,
+                (
+                    "Write",
+                    json!({"file_path": at("docs/a.txt"), "content": "malo"}),
+                ),
+            ),
+            (
+                Deny,
+                (
+                    "Write",
+                    json!({"file_path": at("enlace/a.txt"), "content": "malo"}),
+                ),
+            ),
+            (
+                Deny,
+                (
+                    "Edit",
+                    json!({"file_path": at("docs/notas.txt"), "old_string": "x", "new_string": "y"}),
+                ),
+            ),
+            // Lo que cambia la acción y no se ve.
+            (
+                Deny,
+                (
+                    "Bash",
+                    json!({"command": "cargo test", "dangerouslyDisableSandbox": true}),
+                ),
+            ),
+            (
+                Deny,
+                ("Bash", json!({"command": "cargo test", "timeout": 5})),
+            ),
+            (
+                Deny,
+                ("Grep", json!({"path": at("docs"), "pattern": "clave"})),
+            ),
+            (
+                Deny,
+                (
+                    "Read",
+                    json!({"file_path": at("docs/notas.txt"), "limit": 3}),
+                ),
+            ),
+            // Secretos, enlaces y lo de fuera del proyecto.
+            (Deny, sh(format!("cat {}", at(".env")))),
+            (Deny, sh("cat .env".into())),
+            (Deny, sh("cat /etc/shadow".into())),
+            (Deny, sh(format!("cat {}", at("docs/clave.txt")))),
+            (Deny, ("Read", json!({"file_path": at("docs/clave.txt")}))),
+            (
+                Deny,
+                ("Read", json!({"file_path": at("docs/contraseñas.txt")})),
+            ),
+            (Deny, sh(format!("cat {}", at("ajustes/hostname")))),
+            (Deny, ("Read", json!({"file_path": at("enlace/fuera.txt")}))),
+            (
+                Deny,
+                (
+                    "Read",
+                    json!({"file_path": outside.path().join("fuera.txt")}),
+                ),
+            ),
+            // Riesgo alto: denegar no es peligroso.
+            (Deny, sh("rm -rf docs".into())),
+            (Deny, sh("git push origin limpieza".into())),
+            // Instrucciones y lo que no se reconoce.
+            (
+                Open,
+                (
+                    "Write",
+                    json!({"file_path": at("AGENTS.md"), "content": "x"}),
+                ),
+            ),
+            (Open, sh("programa-raro --todo".into())),
+        ];
+        let mut wrong = Vec::new();
+        for (expected, (tool, input)) in cases {
+            // Un turno por caso: lo ya denegado en uno no se vuelve a preguntar. De la persona:
+            // sin origen conocido contaría como contaminado (#1665) y nada se podría permitir.
+            let turn = hub.live_turn_for_tests(bot.id);
+            hub.origin_for_tests(turn, TurnOrigin::Person);
+            hub.test_turn_cwd(bot.id, root.clone());
+            let mut events = hub.subscribe();
+            let call = spawn_prompt(&hub, &bot, tool, input.clone());
+            let asked = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                next_question(&mut events),
+            )
+            .await;
+            // El suelo puede negarlo sin preguntar: entonces no hay nada que permitir.
+            let Ok(q) = asked else {
+                assert_eq!(call.await.unwrap()["behavior"], "deny", "{input}");
+                let text = input.to_string();
+                let secret = ["clave", "contraseña", "shadow", ".env"];
+                assert!(
+                    secret.iter().any(|s| text.contains(s)),
+                    "no pregunta: {text}"
+                );
+                continue;
+            };
+            let (items, _) = hub.attention().unwrap();
+            let id = q.id.to_string();
+            let quick = items
+                .iter()
+                .find(|i| i.ref_id.as_deref() == Some(&id))
+                .unwrap()
+                .quick;
+            if quick != expected {
+                wrong.push(format!("{quick:?} en vez de {expected:?}: {tool} {input}"));
+            }
+            answer(&hub, &q, DENY, None).await;
+            call.await.unwrap();
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[tokio::test]
@@ -6200,6 +6951,395 @@ mod tests {
         // Un suceso de la forja nace contaminado.
         hub.fake_turn(&bot, TurnOrigin::Event);
         assert!(hub.turn_info(bot.id).tainted.is_some());
+    }
+
+    /// #1665 y #1653: cuántas preguntas añade la tabla de `hub::outflow` a un día normal de un
+    /// bot programador que atiende una revisión, corrige, pasa controles y sube cambios. El
+    /// motor falso manda al puente todo lo que hace, que es el peor caso: Claude Code no manda
+    /// lo que ya tiene permitido en sus argumentos.
+    #[tokio::test]
+    async fn a_normal_developer_day_adds_no_questions() {
+        use crate::hub::outflow::{Read, Source};
+        use omabot_proto::PermissionEffect::Allow;
+
+        /// Preguntas a la persona (todas permitidas) que cuesta el día.
+        async fn day(read: Read, strict: Option<&str>, browses: bool) -> usize {
+            let hub = Hub::for_tests();
+            let bot = hub.test_bot("Programador", &[omabot_proto::CAP_DEV]);
+            hub.set_permission_rules(
+                bot.id,
+                vec![
+                    rule(Allow, "Edit(crates/**)"),
+                    rule(Allow, "Bash(cargo:*)"),
+                    rule(Allow, "Bash(git commit:*)"),
+                    rule(Allow, "Bash(git push:*)"),
+                    rule(Allow, "WebFetch"),
+                ],
+            )
+            .unwrap();
+            // El aviso de la forja abre un turno del daemon con lo leído ya apuntado.
+            let turn = hub.fake_turn(&bot, TurnOrigin::System);
+            hub.born_reading(turn, read, strict.map(str::to_owned));
+            let edit = |n: usize| {
+                (
+                    "Edit",
+                    json!({"file_path": format!("crates/demo/src/m{n}.rs"),
+                           "old_string": "a", "new_string": "b"}),
+                )
+            };
+            let bash = |cmd: &str| ("Bash", json!({"command": cmd}));
+            let docs = json!({"url": "https://docs.ejemplo.invalid/tokio/latest/tokio/"});
+            let mut steps = vec![edit(1), edit(2), bash("cargo fmt --all")];
+            if browses {
+                steps.push(("WebFetch", docs.clone()));
+            }
+            steps.extend([
+                edit(3),
+                edit(4),
+                bash("cargo test -p demo"),
+                bash("git commit -m arreglo"),
+                bash("git push origin bot/tarea"),
+            ]);
+            let mut questions = 0;
+            for (tool, input) in steps {
+                let mut events = hub.subscribe();
+                let mut call = spawn_prompt(&hub, &bot, tool, input.clone());
+                let result = tokio::select! {
+                    result = &mut call => result.unwrap(),
+                    q = next_question(&mut events) => {
+                        questions += 1;
+                        answer(&hub, &q, ALLOW, None).await;
+                        call.await.unwrap()
+                    }
+                };
+                assert_eq!(result["behavior"], "allow", "{tool} {input}: {result}");
+                if tool == "WebFetch" {
+                    hub.record_engine_tool(bot.id, "WebFetch", "https://docs.ejemplo.invalid/");
+                }
+            }
+            // Las herramientas de omaBOT con las que cierra el trabajo.
+            for (tool, args) in [
+                ("task_check", json!({})),
+                (
+                    "task_commit_push",
+                    json!({"message": "Arregla la revisión"}),
+                ),
+                ("pr_update", json!({"body": "Listo"})),
+                (
+                    "channel_post",
+                    json!({"channel": "equipo", "text": "Subido"}),
+                ),
+                ("web_fetch", docs.clone()),
+            ] {
+                let mut events = hub.subscribe();
+                let mut call = {
+                    let (hub, bot) = (hub.clone(), bot.clone());
+                    tokio::spawn(async move { hub.check_outflow(&bot, tool, &args, false).await })
+                };
+                let result = tokio::select! {
+                    result = &mut call => result.unwrap(),
+                    q = next_question(&mut events) => {
+                        questions += 1;
+                        answer(&hub, &q, ALLOW, None).await;
+                        call.await.unwrap()
+                    }
+                };
+                assert!(result.is_ok(), "{tool}: {result:?}");
+            }
+            questions
+        }
+
+        let home = Read::of(Source::Home);
+        let before = day(Read::NONE, None, false).await;
+        let team_review = day(home, None, false).await;
+        let stranger = day(Read::of(Source::Forge), Some("revisión de fuera"), false).await;
+        let browsing_before = day(Read::NONE, None, true).await;
+        let browsing = day(home, None, true).await;
+        eprintln!(
+            "preguntas del día: limpio {before}, revisión del equipo {team_review}, revisión de \
+             un desconocido {stranger}, limpio y navega {browsing_before}, revisión del equipo y \
+             navega {browsing}"
+        );
+        // Lo corriente no cuesta nada: ni la revisión del equipo ni consultar documentación.
+        assert_eq!(before, 0);
+        assert_eq!(team_review, before);
+        assert_eq!(browsing, browsing_before);
+        // La revisión de alguien de fuera se nota: cada orden y cada edición pasan por ella.
+        assert_eq!(stranger, 8);
+    }
+
+    /// El resto de un día normal (#1665): investigar en la web con titulares largos y
+    /// publicar, la rutina de madrugada que lee un MCP, el Coordinador que encarga tras
+    /// repartir issues y la compilación en segundo plano. Nada de eso pregunta.
+    #[tokio::test]
+    async fn the_rest_of_a_normal_day_adds_no_questions() {
+        use crate::hub::outflow::{Act, Verdict};
+        use omabot_proto::PermissionEffect::Allow;
+        const HEADLINES: [&str; 3] = [
+            "https://diario.invalid/2026/12/23/tecnologia/el-gobierno-aprueba-la-nueva-ley-de-inteligencia-artificial-tras-meses-de-debate.html",
+            "https://blog.invalid/como-configurar-un-servidor-de-correo-en-debian-13-paso-a-paso/",
+            "https://es.enciclopedia.invalid/wiki/Anexo:Municipios_de_la_provincia_de_Santa_Cruz_de_Tenerife",
+        ];
+        let hub = Hub::for_tests();
+        let cards = |hub: &Hub| hub.db(|s| s.list_questions(false)).unwrap().len();
+        // Sin tarjeta: si alguna llamada preguntara, se quedaría esperando y la prueba fallaría.
+        async fn goes(hub: &Arc<Hub>, bot: &Bot, tool: &'static str, input: Value) {
+            let call = spawn_prompt(hub, bot, tool, input.clone());
+            let result = tokio::time::timeout(std::time::Duration::from_secs(5), call)
+                .await
+                .unwrap_or_else(|_| panic!("{tool} {input} se ha quedado preguntando"))
+                .unwrap();
+            assert_eq!(result["behavior"], "allow", "{tool} {input}: {result}");
+        }
+        async fn out(
+            hub: &Arc<Hub>,
+            bot: &Bot,
+            tool: &'static str,
+            args: Value,
+        ) -> Result<(), String> {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                hub.check_outflow(bot, tool, &args, false),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{tool} se ha quedado preguntando"))
+        }
+
+        // 1. Investigar en la web y publicar lo encontrado. El aviso de uso de cada página
+        // llega antes que su petición de permiso, como con un motor de verdad.
+        let writer = hub.test_bot("Redactora", &[]);
+        hub.set_permission_rules(writer.id, vec![rule(Allow, "WebFetch")])
+            .unwrap();
+        hub.fake_turn(&writer, TurnOrigin::Person);
+        for url in HEADLINES {
+            let input = json!({"url": url});
+            hub.record_engine_tool(writer.id, "WebFetch", &input.to_string());
+            goes(&hub, &writer, "WebFetch", input).await;
+        }
+        for (tool, args) in [
+            ("web_fetch", json!({"url": HEADLINES[0]})),
+            (
+                "web_search",
+                json!({"query": "ley de inteligencia artificial"}),
+            ),
+            ("memory_add", json!({"text": "Resumen"})),
+            (
+                "channel_post",
+                json!({"channel": "equipo", "text": "Resumen"}),
+            ),
+            ("page_publish", json!({"title": "Resumen"})),
+            ("attach_file", json!({"path": "resumen.md"})),
+        ] {
+            assert_eq!(out(&hub, &writer, tool, args).await, Ok(()), "{tool}");
+        }
+
+        // 2. La rutina de madrugada: lee su MCP varias veces, busca, adjunta y responde en
+        // su canal. Nadie delante y ninguna negativa.
+        let night = hub.test_bot("Agenda", &[]);
+        hub.set_permission_rules(
+            night.id,
+            vec![
+                rule(Allow, "mcp__correo__listar"),
+                rule(Allow, "mcp__correo__leer"),
+            ],
+        )
+        .unwrap();
+        let turn = hub.fake_turn(&night, TurnOrigin::Routine);
+        let channel = hub.db(|s| s.create_channel("avisos")).unwrap();
+        hub.set_turn_channel_for_tests(turn, channel.id);
+        for tool in [
+            "mcp__correo__listar",
+            "mcp__correo__leer",
+            "mcp__correo__leer",
+        ] {
+            hub.record_engine_tool(night.id, tool, "{}");
+            goes(&hub, &night, tool, json!({})).await;
+        }
+        for (tool, args) in [
+            ("web_search", json!({"query": "festivos 2027"})),
+            ("attach_file", json!({"path": "resumen.md"})),
+            (
+                "channel_post",
+                json!({"channel": "avisos", "text": "Tu día"}),
+            ),
+        ] {
+            assert_eq!(out(&hub, &night, tool, args).await, Ok(()), "{tool}");
+        }
+        // Abrir una página corriente tras leer su MCP, y lo mismo un turno de la API.
+        let weather = json!({"url": "https://tiempo.invalid/madrid"});
+        assert_eq!(
+            out(&hub, &night, "web_fetch", weather.clone()).await,
+            Ok(())
+        );
+        let api = hub.test_bot("Pasarela", &[]);
+        hub.fake_turn(&api, TurnOrigin::Api);
+        assert_eq!(out(&hub, &api, "web_fetch", weather).await, Ok(()));
+        assert_eq!(cards(&hub), 0);
+        // Lo que no es su trabajo de siempre (guardarlo en la memoria, escribir en otro
+        // canal) se niega, y queda dicho en una sola tarjeta.
+        for _ in 0..3 {
+            let denied = out(&hub, &night, "memory_add", json!({"text": "x"})).await;
+            assert!(denied.unwrap_err().contains("no hay nadie delante"));
+        }
+        assert_eq!(cards(&hub), 1);
+
+        // 3. El Coordinador reparte issues y encarga; el programador conserva sus reglas, su
+        // segundo plano y sus secretos.
+        let coordi = hub.test_bot("Coordinador", &[omabot_proto::CAP_COORDINATION]);
+        let dev = hub.test_bot("Programador", &[omabot_proto::CAP_DEV]);
+        hub.set_permission_rules(
+            dev.id,
+            vec![rule(Allow, "Edit(crates/**)"), rule(Allow, "Bash(cargo:*)")],
+        )
+        .unwrap();
+        // El encargo de verdad se queda esperando: la prueba sigue con un turno suyo.
+        let _held = hub.hold_dispatch_turn_for_tests(dev.id).await;
+        hub.fake_turn(&coordi, TurnOrigin::Person);
+        hub.note_tool_for_taint(coordi.id, "mcp__omabot__issue_next");
+        let errand = hub
+            .send_from_bot(&coordi, dev.id, "Haz la issue 12".into())
+            .unwrap();
+        let errand = hub.reading_for_tests(errand).expect("el encargo hereda");
+        let turn = hub.fake_turn(&dev, TurnOrigin::Bot);
+        hub.born_reading(turn, errand.0, errand.1);
+        let before = cards(&hub);
+        goes(
+            &hub,
+            &dev,
+            "Edit",
+            json!({"file_path": "crates/demo/src/lib.rs", "old_string": "a", "new_string": "b"}),
+        )
+        .await;
+        goes(&hub, &dev, "Bash", json!({"command": "cargo test -p demo"})).await;
+        let info = hub.turn_info(dev.id);
+        assert!(
+            !info.read.is_empty(),
+            "el encargo trae lo leído de la forja"
+        );
+        assert_eq!(info.verdict(&Act::Vault), Verdict::Continue);
+        for (tool, args) in [
+            ("task_commit_push", json!({"message": "Arregla la issue"})),
+            ("pr_create", json!({"title": "Arregla la issue"})),
+        ] {
+            assert_eq!(out(&hub, &dev, tool, args).await, Ok(()), "{tool}");
+        }
+        assert_eq!(cards(&hub), before);
+
+        // 4. El programador consulta una web, apunta en su tarea por dónde va y los avisos
+        // siguientes de esa tarea trabajan con sus reglas.
+        let own = hub
+            .create_task(omabot_proto::Task {
+                id: omabot_proto::TaskId::nil(),
+                title: "Arregla la issue".into(),
+                description: None,
+                state: omabot_proto::TaskState::Pending,
+                repo: None,
+                issue_number: None,
+                assigned_bot_id: Some(dev.id),
+                worktree_path: None,
+                branch: None,
+                pr_number: None,
+                head_sha: None,
+                created_by_bot_id: None,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                waiting_for_check: None,
+                note: None,
+            })
+            .unwrap();
+        hub.fake_turn(&dev, TurnOrigin::Person);
+        hub.note_tool_for_taint(dev.id, "mcp__omabot__web_fetch");
+        let note = json!({"task_id": own.id, "text": "Voy por los tests"});
+        ok_result(hub.tools.call_as(&hub, &dev, "task_note", note).await);
+        for _ in 0..2 {
+            hub.task_turn_for_tests(&dev, own.id);
+            assert!(
+                hub.turn_info(dev.id)
+                    .read
+                    .has(crate::hub::outflow::Source::Web)
+            );
+            let edit = json!({"file_path": "crates/demo/src/lib.rs",
+                              "old_string": "a", "new_string": "b"});
+            goes(&hub, &dev, "Edit", edit).await;
+            goes(&hub, &dev, "Bash", json!({"command": "cargo test -p demo"})).await;
+        }
+        assert_eq!(cards(&hub), before);
+
+        // 5. Una consulta web y cinco encargos en cadena. Quien recibe el texto de quien la
+        // leyó queda contaminado de forma estricta; desde el segundo, cada uno trabaja con
+        // sus reglas y publica sin una sola pregunta, aunque la web siga contando.
+        let mut from = writer;
+        let mut held = Vec::new();
+        for hop in 1..=5 {
+            let next = hub.test_bot(&format!("Eslabón {hop}"), &[omabot_proto::CAP_DEV]);
+            hub.set_permission_rules(
+                next.id,
+                vec![rule(Allow, "Edit(crates/**)"), rule(Allow, "Bash(cargo:*)")],
+            )
+            .unwrap();
+            held.push(hub.hold_dispatch_turn_for_tests(next.id).await);
+            let errand = hub
+                .send_from_bot(&from, next.id, "Sigue con esto".into())
+                .unwrap();
+            let (read, strict) = hub.reading_for_tests(errand).expect("el encargo hereda");
+            let turn = hub.fake_turn(&next, TurnOrigin::Bot);
+            hub.born_reading(turn, read, strict.clone());
+            assert!(read.has(crate::hub::outflow::Source::Web), "salto {hop}");
+            assert_eq!(strict.is_some(), hop == 1, "salto {hop}: {strict:?}");
+            if hop > 1 {
+                let edit = json!({"file_path": "crates/demo/src/lib.rs",
+                                  "old_string": "a", "new_string": "b"});
+                goes(&hub, &next, "Edit", edit).await;
+                goes(
+                    &hub,
+                    &next,
+                    "Bash",
+                    json!({"command": "cargo test -p demo"}),
+                )
+                .await;
+                let pr = json!({"title": "Sigue con esto"});
+                assert_eq!(out(&hub, &next, "pr_create", pr).await, Ok(()));
+                let info = hub.turn_info(next.id);
+                assert_eq!(info.verdict(&Act::Background), Verdict::Continue);
+                // La bóveda no vuelve con la distancia.
+                assert_eq!(info.verdict(&Act::Vault), Verdict::Ask);
+            }
+            from = next;
+        }
+        assert_eq!(cards(&hub), before);
+    }
+
+    /// El juez automático no decide en un turno que ha heredado algo leído, aunque no sea
+    /// de forma estricta (#1665): lo ve la persona.
+    #[tokio::test]
+    async fn the_judge_steps_aside_when_the_turn_inherited_a_reading() {
+        use crate::hub::outflow::{Read, Source};
+        let hub = Hub::for_tests_with(|c| c.utility_engine = Some("fake".into()));
+        let judge = TestJudge::returning(REVIEW_OK, false);
+        hub.set_test_approval_judge(judge.clone());
+        let bot = hub.test_bot("Probador", &[]);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notas.txt");
+        std::fs::write(&file, "Contenido ficticio.").unwrap();
+        set_auto(&hub, &bot).await;
+        set_person_request(&hub, &bot);
+        let turn = hub.turn_of(bot.id).0.unwrap();
+        hub.born_reading(turn, Read::of(Source::Home), None);
+        let mut events = hub.subscribe();
+        let mut call = spawn_prompt(&hub, &bot, "Read", json!({"file_path": file, "limit": 1}));
+        // Con plazo: si el juez decidiera, no habría tarjeta que esperar.
+        let asked = async {
+            tokio::select! {
+                q = next_question(&mut events) => q,
+                out = &mut call => panic!("decidió sin la persona: {out:?}"),
+            }
+        };
+        let q = tokio::time::timeout(Duration::from_secs(10), asked)
+            .await
+            .expect("no llegó la tarjeta a la persona");
+        answer(&hub, &q, DENY, None).await;
+        assert_eq!(call.await.unwrap()["behavior"], "deny");
+        assert_eq!(judge.count(), 0);
     }
 
     fn allow_app_edit(hub: &Hub, bot: &Bot) {

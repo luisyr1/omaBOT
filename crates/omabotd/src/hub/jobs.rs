@@ -275,13 +275,20 @@ impl Hub {
             RuleVerdict::Ask(..) | RuleVerdict::Review(..) => {
                 refuse(format!("hace falta permiso por {}", verdict.rule_text()))
             }
-            RuleVerdict::Allow(..) => match &info.tainted {
-                Some(why) => refuse(format!(
+            RuleVerdict::Allow(..) => {
+                use crate::hub::outflow::{Act, Verdict};
+                if info.verdict(&Act::Background) == Verdict::Continue {
+                    return Ok(());
+                }
+                let why = info
+                    .tainted
+                    .clone()
+                    .unwrap_or_else(|| format!("ha leído {}", info.read.label()));
+                refuse(format!(
                     "turno contaminado ({why}): {} lo permitiría, pero no sin preguntar",
                     verdict.rule_text()
-                )),
-                None => Ok(()),
-            },
+                ))
+            }
             RuleVerdict::NoRule => refuse(
                 hardened.unwrap_or_else(|| format!("ninguna regla de {} lo permite", bot.name)),
             ),
@@ -316,5 +323,45 @@ impl Hub {
             data,
             ..RoutineEvent::new(RoutineEventKind::ProcessExited, result.summary())
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hub::outflow::{Read, Source};
+    use omabot_proto::{PermissionEffect, PermissionRule, TurnOrigin};
+
+    /// Una regla `allow` lanza en segundo plano también cuando el Coordinador encarga tras
+    /// repartir issues; no cuando el turno, o quien le encarga, ha leído una web o un tercero.
+    #[tokio::test]
+    async fn a_rule_still_launches_in_the_background_after_a_forge_errand() {
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Programador", &[]);
+        hub.set_permission_rules(
+            bot.id,
+            vec![PermissionRule::parse(PermissionEffect::Allow, "Bash(cargo:*)").unwrap()],
+        )
+        .unwrap();
+        let dir = std::env::temp_dir();
+        let allowed = |hub: &Hub| hub.background_rules_allow(&bot, "cargo build", &dir);
+        let turn = hub.fake_turn(&bot, TurnOrigin::Bot);
+        assert!(allowed(&hub).is_ok());
+        hub.born_reading(turn, Read::of(Source::Forge), None);
+        assert!(allowed(&hub).is_ok(), "{:?}", allowed(&hub));
+        // Una web que leyó alguien más atrás en la cadena de encargos: sigue.
+        hub.born_reading(turn, Read::of(Source::Web), None);
+        assert!(allowed(&hub).is_ok(), "{:?}", allowed(&hub));
+        // Si se la pasa quien la leyó, el turno nace estricto: no.
+        hub.born_reading(
+            turn,
+            Read::NONE,
+            Some("se lo encarga quien leyó una web".into()),
+        );
+        assert!(allowed(&hub).is_err());
+        // Lo que lee él mismo, como siempre.
+        hub.fake_turn(&bot, TurnOrigin::Bot);
+        hub.note_tool_for_taint(bot.id, "mcp__omabot__issue_next");
+        assert!(allowed(&hub).is_err());
     }
 }

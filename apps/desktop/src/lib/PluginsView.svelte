@@ -1,5 +1,5 @@
 <!--
-  Ajustes → Complementos: integraciones del daemon. De momento, forjas (GitHub y Gitea): token
+  Ajustes → Complementos: tu cuenta de Google (GoogleAccount) y las forjas (GitHub y Gitea): token
   (al llavero del sistema), URL base opcional, repositorio por defecto, cuenta opcional y
   «Probar conexión».
   Qué bot puede usar cada complemento se elige en el panel de cada agente.
@@ -12,6 +12,7 @@
   import ExamplePacks from './ExamplePacks.svelte';
   import { forgeBase, reconcileForgeGuide, saveThroughForgeGuide } from './forge-guide';
   import { forgeGuide } from './forge-guide.svelte';
+  import GoogleAccount from './GoogleAccount.svelte';
   import { nameOf } from './look';
   import { store } from './store.svelte';
   import { pluginCap, type Plugin, type PluginKind } from './types';
@@ -36,10 +37,54 @@
   let page = $state<HTMLElement>();
   let connectionsTitle = $state<HTMLElement>();
   let finderView = $state<ComplementFinder>();
+  let packView = $state<ExamplePacks>();
+  let googleView = $state<GoogleAccount>();
+  let googleOriginPack = $state<string | null>(null);
+  let googleKeyOriginPack = $state<string | null>(null);
+  let packageReturn = $state<{ packId: string; attempt: number } | null>(null);
+  let googleState = $state<'none' | 'connected' | 'reconnect'>();
   let drafts = $state<Draft[]>([]);
   let loading = $state(true);
   let listError = $state(false);
   const guideBlocked = $derived(guide && !!forgeGuide.attempt);
+
+  function showGoogle(packId: string | null) {
+    googleOriginPack = packId;
+    googleView?.focus();
+  }
+
+  function authorizationStarted(packId: string | null, attempt: number) {
+    googleOriginPack = null;
+    googleKeyOriginPack = null;
+    packageReturn = packId ? { packId, attempt } : null;
+  }
+
+  function authorizationCancelled(attempt: number) {
+    if (packageReturn?.attempt !== attempt) return;
+    const id = packageReturn.packId;
+    packageReturn = null;
+    if (id) packView?.focusPack(id);
+  }
+
+  function authorizationEnded(attempt: number) {
+    if (packageReturn?.attempt === attempt) packageReturn = null;
+  }
+
+  function authorizationNeedsKey(packId: string | null, attempt: number) {
+    if (packageReturn?.attempt === attempt) packageReturn = null;
+    googleOriginPack = null;
+    googleKeyOriginPack = packId;
+  }
+
+  function abandonPackageContext() {
+    googleOriginPack = null;
+  }
+
+  function abandonGoogleRoute() {
+    googleOriginPack = null;
+    googleKeyOriginPack = null;
+    packageReturn = null;
+  }
 
   function fromPlugin(p: Plugin): Draft {
     return {
@@ -207,15 +252,20 @@
     <header>
       {#if !guide}<h1>Complementos</h1>{/if}
       <p class="lede">
-        Conecta omaBOT con tus herramientas. Los tokens se guardan en el llavero del sistema, nunca en
-        omaBOT. Luego, en cada agente, eliges qué complementos puede usar. Fusionar un PR siempre lo
-        decides tú.
+        Conecta omaBOT con tus herramientas. Las claves y los permisos se guardan en el llavero de este
+        ordenador. De GitHub y Gitea eliges, en cada agente, quién puede usarlos. Fusionar un PR siempre
+        lo decides tú.
       </p>
     </header>
 
     {#if !guide}
-      <ComplementFinder bind:this={finderView} pluginsKnown={!loading && !listError} onForge={showForge} />
-      <ExamplePacks />
+      <GoogleAccount bind:this={googleView} bind:situation={googleState} authorizationOrigin={googleKeyOriginPack ?? googleOriginPack}
+        onAuthorizationStarted={authorizationStarted} onAuthorizationCancelled={authorizationCancelled}
+        onAuthorizationEnded={authorizationEnded} onAuthorizationNeedsKey={authorizationNeedsKey}
+        onAuthorizationAbandoned={abandonGoogleRoute} />
+      <ComplementFinder bind:this={finderView} pluginsKnown={!loading && !listError} google={googleState}
+        onForge={(kind) => { abandonPackageContext(); showForge(kind); }} onGoogle={showGoogle} onAbandonPackage={abandonPackageContext} />
+      <ExamplePacks bind:this={packView} />
       <p class="hint demo-limit">Las fichas pendientes son propuestas, no conexiones. Sus ejemplos usan datos ficticios locales y no crean cuentas, instalan software, conceden herramientas ni activan rutinas.</p>
       <div class="connections-head">
         <h2 tabindex="-1" bind:this={connectionsTitle}>Conexiones de GitHub y Gitea</h2>

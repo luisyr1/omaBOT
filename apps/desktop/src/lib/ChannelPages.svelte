@@ -11,6 +11,8 @@
   import { store } from './store.svelte';
   import { extractSpreadsheet } from './spreadsheet-draft';
   import { renderPageMarkdown } from './markdown';
+  import { offlineHtml } from './static-html';
+  import { campaignChart } from './page-campaign';
   import './work-views.css';
   import type { ChannelPage, ChannelPageSummary } from './types';
 
@@ -23,6 +25,10 @@
   let busy = $state(false);
   let error = $state('');
   let reviewing = $state(false);
+  let htmlPreview = $state(false);
+  let frame = $derived(page && htmlPreview && !reviewing ? offlineHtml(page.markdown) : null);
+  let markup = $derived(page && !reviewing && !htmlPreview ? renderPageMarkdown(page.markdown) : '');
+  let chart = $derived(campaignChart(markup));
 
   // Lo que no es una página de este canal va en un menú y, al abrirse, ocupa la vista: una cosa cada vez.
   type Tool = 'search' | 'contacts' | 'presentation' | 'campaign';
@@ -75,7 +81,10 @@
 
   async function open(id: string) {
     await load(async () => {
-      page = await api.getChannelPage(channelId, id);
+      const result = await api.getChannelPage(channelId, id);
+      if (result.id !== id || (page?.id === id && result.version < page.version)) return;
+      if (page?.id !== id || page.version !== result.version) htmlPreview = false;
+      page = result;
       reviewing = false;
     });
     await focusAfterChange(() => pageHeading);
@@ -88,6 +97,7 @@
 
   function back() {
     page = null;
+    htmlPreview = false;
     reviewing = false;
     void focusAfterChange(() => listHeading);
     void list();
@@ -167,6 +177,8 @@
           </div>
         </div>
         {#if page}
+          <button class="btn quiet" type="button" disabled={busy}
+            onclick={() => (htmlPreview = !htmlPreview)}>{htmlPreview ? 'Ver Markdown' : 'Ver HTML sin red'}</button>
           <button class="btn primary" type="button" onclick={() => (reviewing = true)} disabled={busy}>{isSpreadsheet ? 'Revisar hoja' : 'Revisar'}</button>
         {:else}
           <button class="btn" type="button" onclick={createMarkdownDraft}>Crear borrador Markdown</button>
@@ -203,7 +215,23 @@
     <article>
       <h3 tabindex="-1" bind:this={pageHeading}>{page.title}</h3>
       <p class="version">Revisión {page.version}</p>
-      <div class="markdown">{@html renderPageMarkdown(page.markdown)}</div>
+      {#if frame !== null}
+        <iframe title="Vista HTML sin red" sandbox="" referrerpolicy="no-referrer" srcdoc={frame}></iframe>
+      {:else}
+        <div class="markdown">{@html markup}</div>
+      {/if}
+      {#if chart}
+        <!-- La descripción completa es una parada de teclado, igual que la tabla. -->
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+        <div class="campaign-chart" role="region" aria-label="Tasa de clics de la campaña" tabindex="0">
+          <strong>Tasa de clics · {chart.label}</strong>
+          {#if chart.rate !== null}
+            <meter aria-hidden="true" min="0" max="100" value={chart.rate}></meter>
+          {/if}
+          <span>{chart.clicks.toLocaleString('es-ES')} clics · {chart.impressions?.toLocaleString('es-ES') ?? 'Sin dato de'} impresiones</span>
+          {#if chart.warning}<span>{chart.warning}</span>{/if}
+        </div>
+      {/if}
     </article>
   {:else if pages.length}
     <ul class="page-list">
@@ -224,7 +252,7 @@
 </section>
 
 <style>
-  .pages { flex: 1; min-height: 0; overflow: auto; padding: 1.25rem; overflow-wrap: anywhere; }
+  .pages { flex: 1; min-width: 0; min-height: 0; overflow: auto; padding: 1.25rem; overflow-wrap: anywhere; }
   .page-header { container-type: inline-size; position: relative; z-index: 3; margin-bottom: 1.25rem; }
   .bar { display: flex; align-items: center; flex-wrap: wrap; gap: .3rem; }
   .tools { position: relative; }
@@ -252,6 +280,7 @@
   .item .version { margin-inline-start: .5rem; }
   article { max-width: 760px; margin: 0 auto; }
   article h3 { color: var(--text-strong); }
+  iframe { display: block; width: 100%; height: 55vh; border: 0; background: white; }
   .markdown { max-width: 75ch; line-height: 1.65; font-weight: 500; }
   .markdown :global(.h) { font-weight: 700; }
   .markdown :global(.md-table) { max-width: 100%; overflow-x: auto; margin: 0 0 .75rem; }
@@ -259,6 +288,9 @@
   .markdown :global(table) { border-collapse: collapse; }
   .markdown :global(th), .markdown :global(td) { border: 1px solid var(--line); padding: .35rem .55rem; text-align: start; }
   .markdown :global(pre) { overflow: auto; padding: .8rem; border: 1px solid var(--line); border-radius: .5rem; }
+  .campaign-chart { display: grid; gap: .4rem; max-width: 75ch; padding: 1rem; border-radius: var(--r-2); background: var(--neutral-wash); }
+  .campaign-chart meter { width: 100%; min-width: 0; height: 1.25rem; }
+  .campaign-chart:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
   /* En estrecho, el título va en su línea y el menú se abre desde el borde de la vista. */
   @container (max-width: 640px) {
     .bar:has(.tools) h2 { flex-basis: 100%; }

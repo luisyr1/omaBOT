@@ -147,6 +147,7 @@ impl Hub {
             self.taint_turn_id(
                 bot.id,
                 turn,
+                super::origin::source_of_tool(tool),
                 &format!("el escáner detectó una señal de inyección en {tool}"),
             );
         }

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  agentSetting, channelSetting, groupSettings, matchesSetting, sectionAlerts,
+  agentSetting, channelSetting, groupSettings, matchesSetting, pageTarget, sectionAlerts,
   sectionForSetting, settingsNotices, SETTINGS_PAGES, SETTINGS_SECTIONS,
 } from '../src/lib/settings.ts';
 
@@ -43,6 +43,25 @@ test('buscar ajustes combina sección, título y palabras clave sin tildes', () 
   assert.deepEqual(search('motores'), ['aux-models', 'models', 'usage']);
   assert.deepEqual(search('auxiliares titulos'), ['aux-models']);
   assert.deepEqual(search('nada_que_coincida'), []);
+});
+
+test('notificaciones, avisos e idioma encuentran su ajuste', () => {
+  assert.deepEqual(search('notificaciones'), ['notices']);
+  assert.deepEqual(search('avisos'), ['notices']);
+  assert.deepEqual(search('idioma'), ['appearance']);
+  assert.deepEqual(search('idioma de la interfaz'), ['appearance']);
+});
+
+test('avisos de escritorio abre la bandeja; el resto de páginas se abren a sí mismas', () => {
+  assert.deepEqual(pageTarget('notices'), { kind: 'inbox' });
+  assert.deepEqual(pageTarget('appearance'), { kind: 'appearance' });
+  assert.deepEqual(pageTarget('vault'), { kind: 'vault' });
+});
+
+test('SOUL.md sigue llevando al primer bot y los orígenes llevan al importador', () => {
+  const entries = [...SETTINGS_PAGES, agentSetting('Atlas')];
+  assert.equal(entries.find((entry) => matchesSetting('SOUL.md', entry))?.label, 'Atlas');
+  for (const source of ['OpenClaw', 'Hermes']) assert.deepEqual(search(source), ['import']);
 });
 
 test('la búsqueda encuentra los editores dinámicos por los nombres de sus controles', () => {

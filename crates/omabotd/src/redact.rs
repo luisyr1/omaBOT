@@ -24,7 +24,7 @@
 //! | Asignaciones | `password=…`, `"api_key": "…"`, `GITHUB_TOKEN=…`, `OMABOT_TOOL_TOKEN=…` |
 //! | Valores exactos | secretos leídos del llavero y tokens de herramientas vivos |
 //!
-//! Ningún patrón acepta un valor que empiece por `[`: lo ya redactado no cambia.
+//! Los marcadores de redacción se conservan al volver a filtrar el texto.
 
 use std::borrow::Cow;
 use std::sync::{LazyLock, Mutex, Weak};
@@ -33,6 +33,110 @@ use regex::{Regex, RegexSet};
 
 /// Lo que queda en lugar de un secreto.
 pub const MARK: &str = "[redactado]";
+
+/// Busca el cierre en el original. Admite escapes con barra y las comillas
+/// simples duplicadas de YAML. Sin cierre, la siguiente línea sigue protegida.
+fn quote_closed(value: &str, quote: char) -> bool {
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            chars.next();
+        } else if ch == quote {
+            if quote == '\'' && chars.next_if_eq(&quote).is_some() {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// Delimita los valores en el original antes de copiar nada del texto filtrado.
+pub(crate) fn file_content(original: &str, text: &str) -> String {
+    static ASSIGNMENT: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?i)[A-Z0-9_\-]*(?:password|passwd|token|secret|api[_\-]?key|access[_\-]?key)["']?[ \t]*[:=][ \t]*"#,
+        )
+    });
+    let Ok(pattern) = &*ASSIGNMENT else {
+        return MARK.to_owned();
+    };
+    if !pattern.is_match(original) {
+        return text.to_owned();
+    }
+    if original.split('\n').count() != text.split('\n').count() {
+        return MARK.to_owned();
+    }
+    let mut result = String::new();
+    let mut block = None;
+    let mut open_quote = None;
+    for (raw, safe) in original.split('\n').zip(text.split_inclusive('\n')) {
+        let indent = raw.len() - raw.trim_start().len();
+        let continued = open_quote.is_some()
+            || block.is_some_and(|base| raw.trim().is_empty() || indent > base);
+        let mut assignments = pattern.find_iter(raw);
+        let prefix = assignments.next();
+        // Una línea que se va a omitir también puede abrir otro valor.
+        // En shell, una barra final sin escapar une incluso líneas sin sangría.
+        if continued || prefix.is_some() {
+            let line = raw.trim_end_matches('\r');
+            let slashes = line.len() - line.trim_end_matches('\\').len();
+            if (continued && prefix.is_some()) || assignments.next().is_some() || slashes % 2 == 1 {
+                return MARK.to_owned();
+            }
+        }
+        if let Some(quote) = open_quote {
+            if quote_closed(raw, quote) {
+                open_quote = None;
+            }
+            continue;
+        }
+        if continued {
+            continue;
+        }
+        let Some(prefix) = prefix else {
+            block = None;
+            result.push_str(safe);
+            continue;
+        };
+        // Cubre también bloques con etiquetas, anclas o cabeceras ambiguas.
+        // Una cadena abierta continúa incluso si pierde la sangría.
+        block = Some(indent);
+        let mut value = &raw[prefix.end()..];
+        // En shell se pueden concatenar fragmentos sin comillas y entrecomillados.
+        // No interpretes el primer cierre como fin del valor ni quites prefijos
+        // como «!» según las reglas de YAML antes de comprobar la asignación.
+        if prefix.as_str().trim_end().ends_with('=')
+            && value.contains(['"', '\'', '`'])
+            && safe.ends_with('\n')
+        {
+            return MARK.to_owned();
+        }
+        while value.starts_with(['!', '&']) {
+            value = value
+                .trim_start_matches(|c: char| !c.is_whitespace())
+                .trim_start();
+        }
+        if value.starts_with("\"\"\"") || value.starts_with("'''") {
+            return MARK.to_owned();
+        }
+        if let Some(quote @ ('"' | '\'')) = value.chars().next()
+            && !quote_closed(&value[1..], quote)
+        {
+            open_quote = Some(quote);
+        }
+        // Si otra regla alteró la clave, no intentes calcular el desplazamiento.
+        if safe.starts_with(&raw[..prefix.end()]) {
+            result.push_str(&safe[..prefix.end()]);
+        }
+        // Las comillas delimitan la marca incluso tras escapar el salto en JSON.
+        result.push_str("'[redactado]'");
+        if safe.ends_with('\n') {
+            result.push('\n');
+        }
+    }
+    result
+}
 
 /// Longitud mínima de un valor exacto para redactarlo (evita tapar palabras cortas).
 const MIN_KNOWN_LEN: usize = 8;
@@ -106,6 +210,20 @@ const RULES: &[Rule] = &[
         replacement: "[redactado]",
     },
     // Asignaciones: `password=…`, `"api_key": "…"`, `XXX_TOKEN=…`, `client_secret: …`.
+    // Primero las asignaciones sin longitud mínima. Una comilla escapada forma parte
+    // del valor. Solo el marcador completo cuenta como una redacción anterior.
+    Rule {
+        pattern: r#"(?i)(?P<pre>(?-u:\b)[A-Z0-9_\-]*(?:password|passwd|client[_\-]?secret|api[_\-]?key|access[_\-]?key)["']?\s*[:=]\s*")(?P<value>(?:\\.|[^"\\\n])+)""#,
+        replacement: "${pre}[redactado]\"",
+    },
+    Rule {
+        pattern: r#"(?i)(?P<pre>(?-u:\b)[A-Z0-9_\-]*(?:password|passwd|client[_\-]?secret|api[_\-]?key|access[_\-]?key)["']?\s*[:=]\s*')(?P<value>(?:\\.|[^'\\\n])+)'"#,
+        replacement: "${pre}[redactado]'",
+    },
+    Rule {
+        pattern: r#"(?i)(?P<pre>(?-u:\b)[A-Z0-9_\-]*(?:password|passwd|client[_\-]?secret|api[_\-]?key|access[_\-]?key)["']?\s*[:=]\s*)(?P<value>[^\s"'&;,)}<][^\s"'&;,)}]*)"#,
+        replacement: "${pre}[redactado]",
+    },
     // Con el valor entre comillas, hasta la comilla de cierre. El nombre admite guion medio
     // para las cabeceras HTTP (`x-api-key`, `api-key`, `X-Auth-Token`).
     Rule {
@@ -121,6 +239,10 @@ const RULES: &[Rule] = &[
         replacement: "${pre}[redactado]",
     },
 ];
+
+fn already_masked(c: &regex::Captures<'_>) -> bool {
+    c.name("masked").is_some() || c.name("value").is_some_and(|v| v.as_str() == MARK)
+}
 
 /// Cierre de una clave privada PEM.
 static KEY_END: LazyLock<Regex> = LazyLock::new(|| {
@@ -305,12 +427,9 @@ pub fn holds_secret(bytes: &[u8], known: &[String]) -> bool {
 
 fn has_pattern(text: &str) -> bool {
     let (set, rules) = &*COMPILED;
-    set.matches(text).iter().any(|i| {
-        i != AUTH_HEADER
-            || rules[i]
-                .captures_iter(text)
-                .any(|c| c.name("masked").is_none())
-    })
+    set.matches(text)
+        .iter()
+        .any(|i| rules[i].captures_iter(text).any(|c| !already_masked(&c)))
 }
 
 /// Redacta el contenido estructurado de MCP sin convertir toda la respuesta en texto.
@@ -331,8 +450,9 @@ pub fn model_json(value: serde_json::Value, known: &[String]) -> serde_json::Val
             // Reserva primero todos los nombres inocuos, incluso los que parecen marcas.
             for (key, value) in map {
                 let sensitive_name = sensitive_json_name(&key);
-                let sensitive_field = matches!(value, Value::String(_) | Value::Number(_))
-                    && sensitive_json_field(&key, &value);
+                let sensitive_field = sensitive_name
+                    || matches!(value, Value::String(_) | Value::Number(_))
+                        && sensitive_json_field(&key, &value);
                 let value = if sensitive_field {
                     Value::String(MARK.into())
                 } else {
@@ -377,7 +497,7 @@ pub(crate) fn sensitive_json_field(key: &str, value: &serde_json::Value) -> bool
     let (set, rules) = &*COMPILED;
     set.matches(&field).iter().any(|i| {
         rules[i].captures_iter(&field).any(|c| {
-            c.name("masked").is_none()
+            !already_masked(&c)
                 && c.get(0)
                     .is_some_and(|m| m.start() < separator && m.end() > separator + 1)
         })

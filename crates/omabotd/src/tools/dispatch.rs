@@ -179,6 +179,7 @@ fn ask_coordinator() -> Tool {
                 authenticated_turn: None,
                 withdrawable: false,
                 source: None,
+                seat_held: false,
                 secret: None,
                 origin: None,
                 explain: None,

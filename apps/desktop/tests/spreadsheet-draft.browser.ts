@@ -48,6 +48,19 @@ test('SpreadsheetDraft: edita, comenta, recupera y envía al canal actual; fórm
     await command('POST', '/url', { url: `http://127.0.0.1:${appPort}/tests/fixtures/spreadsheet-draft.html` });
     await until(() => execute('return !!document.querySelector("#cell-1-2")'));
 
+    const pasted = 'Concepto,Coste,Total\nServicio,12,=B2*2';
+    await execute(`const proposal=document.querySelector('#sheet-proposal'); proposal.value=${JSON.stringify(pasted)}; proposal.dispatchEvent(new Event('input',{bubbles:true}))`);
+    await execute("const cell=document.querySelector('#cell-1-1'); cell.value='11'; cell.dispatchEvent(new Event('input',{bubbles:true}))");
+    assert.equal(await execute('return document.querySelector("#sheet-proposal").value'), pasted, 'editar una celda conserva la tabla pegada');
+    await execute("[...document.querySelectorAll('button')].find((button)=>button.textContent.trim()==='Revisar propuesta').click()");
+    await until(() => execute('return document.querySelectorAll("[data-change]").length === 1'));
+    assert.equal(await execute('return document.querySelector("#cell-1-1").value'), '11', 'revisar no sobrescribe la edición');
+    assert.equal(await execute('return document.querySelector("#sheet-proposal").value'), pasted, 'la tabla sigue disponible durante la revisión');
+    assert.equal(await execute('return document.querySelector("#cell-1-1").closest("td").querySelector("[data-change]") !== null'), true, 'el cambio aparece junto a B2');
+    assert.equal(await execute('const button=document.querySelector("#cell-1-1").closest("td").querySelector(\'button[aria-label="Aceptar: B2"]\'); return button && document.getElementById(button.getAttribute("aria-describedby"))?.textContent.replace(/\\s+/g, " ").trim()'), 'Se quita: 11. Se pone: 12', 'la decisión describe los valores exactos de B2');
+    await execute('localStorage.clear(); location.reload()');
+    await until(() => execute('return document.querySelector("#cell-1-1")?.value === "10"'));
+
     await execute("const proposal=document.querySelector('#sheet-proposal'); proposal.value='No, lo tengo, gracias'; proposal.dispatchEvent(new Event('input',{bubbles:true})); [...document.querySelectorAll('button')].find((button)=>button.textContent.trim()==='Revisar propuesta').click()");
     assert.equal(await execute('return document.querySelector("#sheet-proposal").value'), 'No, lo tengo, gracias', 'la frase con coma se conserva para poder revisarla');
     assert.match(await execute('return document.body.textContent'), /No se pudo leer una tabla con 3 columnas/);
@@ -107,22 +120,31 @@ test('SpreadsheetDraft: edita, comenta, recupera y envía al canal actual; fórm
     assert.equal(await execute('return document.activeElement.textContent.trim()'), 'Cerrar revisión');
     await key('\uE004'); // Tab recorre controles accesibles con teclado.
     assert.notEqual(await execute('return document.activeElement.id'), '', 'el foco de teclado avanza a un control identificado');
-    const checkbox = await find('.formula-option input');
-    await command('POST', `/element/${checkbox}/click`, {});
+    // La hoja tiene solo cálculos normales: la casilla llega marcada y el XLSX guarda las fórmulas.
+    assert.equal(await execute('return document.querySelector(".formula-option input").checked'), true);
     await execute("document.querySelectorAll('.btn').item(2).click()");
     await until(() => execute('return window.__downloaded.length === 1'));
+    assert.match(await execute('return document.body.textContent'), /Descargando «[^»]+\.xlsx». Suele quedar en tu carpeta de descargas\. La fórmula se ha guardado para que Excel haga las cuentas\./);
     const readDownload = () => command('POST', '/execute/async', { script: 'window.__downloaded[0].arrayBuffer().then(buffer=>arguments[arguments.length-1](Array.from(new Uint8Array(buffer))))', args: [] });
     const optedInBytes = await readDownload();
     const optedInXml = readStoredZip(Uint8Array.from(optedInBytes)).get('xl/worksheets/sheet1.xml')!;
     assert.match(optedInXml, /<f>B2\*3<\/f>/, 'el opt-in explícito genera la fórmula en XLSX');
-    assert.equal(await execute('return document.querySelector(".formula-option input").checked'), true);
 
+    // Desmarcarla a mano manda sobre el valor por defecto.
     await execute('window.__downloaded=[]; document.querySelector(".formula-option input").click()');
     await execute("document.querySelectorAll('.btn').item(2).click()");
     await until(() => execute('return window.__downloaded.length === 1'));
     const defaultBytes = await readDownload();
     const defaultXml = readStoredZip(Uint8Array.from(defaultBytes)).get('xl/worksheets/sheet1.xml')!;
-    assert.match(defaultXml, /<c r="C2" t="inlineStr"><is><t xml:space="preserve">=B2\*3<\/t>/, 'por defecto el prefijo igual sigue siendo texto inerte');
+    assert.match(defaultXml, /<c r="C2" t="inlineStr"><is><t xml:space="preserve">=B2\*3<\/t>/, 'desmarcada a mano, el prefijo igual sigue siendo texto inerte');
+    assert.match(await execute('return document.body.textContent'), /La celda con «=» se ha guardado como texto\./);
+
+    await execute('const cell=document.querySelector("#cell-1-2"); cell.value=\'=HYPERLINK("x","y")\'; cell.dispatchEvent(new Event("input",{bubbles:true}))');
+    await until(() => execute('return document.body.textContent.includes("HYPERLINK, que puede pedir o abrir algo de fuera")'));
+    assert.equal(await execute('return document.querySelector(".formula-option input").checked'), false);
+    await execute('document.querySelector(".formula-option input").click()');
+    assert.equal(await execute('return document.querySelector(".formula-option input").checked'), true, 'la elección manual prevalece ante HYPERLINK');
+    await execute('const cell=document.querySelector("#cell-1-2"); cell.value="=B2*3"; cell.dispatchEvent(new Event("input",{bubbles:true}))');
 
     await until(() => execute('return !document.querySelector("button.primary")?.disabled'));
     await execute('document.querySelector("button.primary").scrollIntoView({ block: "center" })');

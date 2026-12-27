@@ -1,12 +1,13 @@
 // Revisión local de las tres piezas de buildBrandCampaign (#915). Todo vive en memoria y en el
 // almacenamiento local de la conversación: nada se envía, se programa ni se publica.
 
+import { campaignAssets } from './campaign-assets.ts';
 import {
   buildBrandCampaign, pieceContentFlags, sampleBrandProfiles,
   type BrandCampaign, type BrandProfile, type CampaignBrief, type CampaignChannel, type CampaignPiece, type PieceMetadataField, type ReviewFlag,
 } from './brand-campaign.ts';
 import {
-  proposeOfferChanges, type CampaignOffer, type OfferChange, type OfferChangeReport, type OfferField, type PieceOfferStatus, type PieceText,
+  mentions, proposeOfferChanges, type CampaignOffer, type OfferChange, type OfferChangeReport, type OfferField, type PieceOfferStatus, type PieceText,
 } from './campaign-offer-change.ts';
 
 export type EditableField = 'title' | 'body';
@@ -21,6 +22,11 @@ export interface CampaignReview {
   profileId: string;
   brief: CampaignBrief;
   campaign: BrandCampaign;
+  assets: Partial<Record<CampaignChannel, string>>;
+  /** Versión local de la oferta de cada pieza, desde 1. Solo avanza al aceptar un cambio. */
+  offerVersions: Partial<Record<CampaignChannel, number>>;
+  acceptedPrices: Partial<Record<CampaignChannel, string>>;
+  offerNeedsReview: Partial<Record<CampaignChannel, boolean>>;
   /** Propuestas pendientes por canal: no sustituyen el texto de la persona hasta que ella las acepta. */
   proposals: Partial<Record<CampaignChannel, PieceProposal>>;
 }
@@ -49,19 +55,25 @@ export function findProfile(profileId: string, profiles: BrandProfile[] = sample
 
 /** Prepara una revisión nueva; lanza BrandCampaignError si la ficha o el encargo no son válidos. */
 export function createCampaignReview(profile: BrandProfile, brief: CampaignBrief): CampaignReview {
-  return { profileId: profile.id, brief: { ...brief }, campaign: buildBrandCampaign(profile, brief), proposals: {} };
+  return {
+    profileId: profile.id, brief: { ...brief }, campaign: buildBrandCampaign(profile, brief),
+    proposals: {}, assets: {}, offerVersions: {}, acceptedPrices: {}, offerNeedsReview: {},
+  };
 }
 
 function sameText(a: { title: string; body: string }, b: { title: string; body: string }): boolean {
   return a.title === b.title && a.body === b.body;
 }
 
-/** Canales cuyo título o cuerpo difieren de lo que la ficha genera con el encargo vigente. */
+/** Canales que perderían texto editado, recursos u ofertas al cambiar de marca. */
 export function editedChannels(review: CampaignReview, profile: BrandProfile): CampaignChannel[] {
   if (profile.id !== review.profileId) return [];
   const generated = buildBrandCampaign(profile, review.brief).pieces;
   return review.campaign.pieces
-    .filter(piece => { const original = generated.find(item => item.channel === piece.channel); return !original || !sameText(piece, original); })
+    .filter(piece => {
+      const original = generated.find(item => item.channel === piece.channel);
+      return review.assets[piece.channel] || review.offerVersions[piece.channel] || !original || !sameText(piece, original);
+    })
     .map(piece => piece.channel);
 }
 
@@ -78,28 +90,50 @@ export function rebriefCampaignReview(review: CampaignReview, profile: BrandProf
   const proposals: CampaignReview['proposals'] = {};
   const kept: CampaignChannel[] = [];
   const affected: CampaignChannel[] = [];
+  const offerNeedsReview = { ...review.offerNeedsReview };
   const pieces = next.campaign.pieces.map(fresh => {
     const current = review.campaign.pieces.find(piece => piece.channel === fresh.channel);
     const before = previous.find(piece => piece.channel === fresh.channel);
-    if (!current || !before || sameText(current, before) || sameText(current, fresh)) return fresh;
+    const pending = review.proposals[fresh.channel];
+    if (pending && before && sameText(fresh, before)) proposals[fresh.channel] = pending;
+    if (!current || !before || sameText(current, before) || sameText(current, fresh)) {
+      if (review.offerVersions[fresh.channel] && (!current || !sameText(current, fresh))) offerNeedsReview[fresh.channel] = true;
+      return fresh;
+    }
     kept.push(fresh.channel);
-    const pending = review.proposals?.[fresh.channel];
     if (!sameText(fresh, before)) {
       proposals[fresh.channel] = { title: fresh.title, body: fresh.body };
       affected.push(fresh.channel);
-    } else if (pending) {
-      proposals[fresh.channel] = pending;
     }
     const preserved = { ...fresh, title: current.title, body: current.body };
     return { ...preserved, review: pieceReviewFlags(preserved, profile, brief.launch) };
   });
-  return { review: { ...next, campaign: { ...next.campaign, pieces }, proposals }, kept, affected };
+  return {
+    review: { ...review, brief: next.brief, campaign: { ...next.campaign, pieces }, proposals, offerNeedsReview },
+    kept, affected,
+  };
 }
 
 export const OFFER_FIELD_LABELS: Record<OfferField, string> = { offer: 'Oferta', price: 'Precio', date: 'Fecha' };
 
 export function emptyCampaignOffer(): CampaignOffer {
   return { offer: '', price: '', date: '' };
+}
+
+/** El aviso corresponde a una revisión concreta, aunque no cambie la lista de canales. */
+export function campaignDiscardWarning(review: CampaignReview, profile: BrandProfile, nextProfileId: string,
+  before: CampaignOffer, after: CampaignOffer, nextLaunch = review.brief.launch) {
+  if (nextProfileId === review.profileId) {
+    // La fecha de inicio solo mueve el calendario. El lanzamiento cambia el texto generado.
+    if (!nextLaunch.trim() || nextLaunch.trim() === review.brief.launch.trim()) return null;
+    const pending = review.campaign.pieces.map(piece => piece.channel)
+      .filter(channel => review.proposals[channel]?.offerChanges?.length);
+    return pending.length ? { review, nextProfileId, edited: [], pending, hasOffer: false } : null;
+  }
+  const edited = editedChannels(review, profile);
+  const pending = review.campaign.pieces.filter(piece => review.proposals[piece.channel]).map(piece => piece.channel);
+  const hasOffer = [...Object.values(before), ...Object.values(after)].some(Boolean);
+  return edited.length || pending.length || hasOffer ? { review, nextProfileId, edited, pending, hasOffer } : null;
 }
 
 /** Estado de una pieza tras proponer un cambio de oferta, tal como se enseña en la pantalla. */
@@ -155,7 +189,19 @@ export function acceptProposal(review: CampaignReview, profile: BrandProfile, ch
     const updated = { ...piece, title: proposal.title, body: proposal.body };
     return { ...updated, review: pieceReviewFlags(updated, profile, review.brief.launch) };
   });
-  return { ...review, campaign: { ...review.campaign, pieces }, proposals: withoutProposal(review.proposals, channel) };
+  const offerVersions = { ...review.offerVersions };
+  const acceptedPrices = { ...review.acceptedPrices };
+  const offerNeedsReview = { ...review.offerNeedsReview };
+  if (proposal.offerChanges?.length) {
+    offerVersions[channel] = (offerVersions[channel] ?? 1) + 1;
+    const price = proposal.offerChanges.find(change => change.field === 'price');
+    if (price?.after) acceptedPrices[channel] = price.after;
+    else if (price || offerNeedsReview[channel]) delete acceptedPrices[channel];
+    delete offerNeedsReview[channel];
+  } else if (offerVersions[channel]) {
+    offerNeedsReview[channel] = true;
+  }
+  return { ...review, campaign: { ...review.campaign, pieces }, offerVersions, acceptedPrices, offerNeedsReview, proposals: withoutProposal(review.proposals, channel) };
 }
 
 /** Retira la propuesta pendiente y deja el texto de la persona como está. */
@@ -186,13 +232,16 @@ export function pieceReviewFlags(piece: CampaignPiece, profile: BrandProfile, la
 export function editCampaignPiece(review: CampaignReview, profile: BrandProfile, pieceId: string, field: EditableField, value: string): CampaignReview {
   if (profile.id !== review.profileId || !review.campaign.pieces.some(piece => piece.id === pieceId)) return review;
   const proposals = { ...review.proposals };
+  const offerNeedsReview = { ...review.offerNeedsReview };
   const pieces = review.campaign.pieces.map(piece => {
     if (piece.id !== pieceId) return piece;
     if (piece[field] !== value && proposals[piece.channel]?.offerChanges?.length) delete proposals[piece.channel];
     const edited = { ...piece, [field]: value };
+    const price = review.acceptedPrices[piece.channel];
+    if (price && !mentions(edited, price)) offerNeedsReview[piece.channel] = true;
     return { ...edited, review: pieceReviewFlags(edited, profile, review.brief.launch) };
   });
-  return { ...review, campaign: { ...review.campaign, pieces }, proposals };
+  return { ...review, campaign: { ...review.campaign, pieces }, proposals, offerNeedsReview };
 }
 
 export const METADATA_LABELS: Record<PieceMetadataField, string> = {
@@ -269,6 +318,15 @@ export function restoreCampaignReview(raw: string | null, profiles: BrandProfile
     const proposals: CampaignReview['proposals'] = {};
     const storedProposals = (value.proposals ?? {}) as Partial<Record<string, unknown>>;
     for (const piece of pieces) {
+      const assetId = value.assets?.[piece.channel];
+      if (assetId && campaignAssets(profile.id).some(asset => asset.id === assetId)) fresh.assets[piece.channel] = assetId;
+      const version = value.offerVersions?.[piece.channel];
+      if (version && Number.isSafeInteger(version) && version > 1) {
+        fresh.offerVersions[piece.channel] = version;
+        const price = value.acceptedPrices?.[piece.channel];
+        if (typeof price === 'string' && price) fresh.acceptedPrices[piece.channel] = price;
+        if (value.offerNeedsReview?.[piece.channel] === true) fresh.offerNeedsReview[piece.channel] = true;
+      }
       const proposal = storedProposals[piece.channel] as Partial<PieceProposal> | undefined;
       if (proposal && typeof proposal.title === 'string' && typeof proposal.body === 'string') {
         const offerChanges = Array.isArray(proposal.offerChanges) ? proposal.offerChanges.filter(isOfferChange) : [];

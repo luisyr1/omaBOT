@@ -21,6 +21,7 @@
   import { ChatFollow, EASE_OUT, canMove } from './chat-follow';
   import ChatSettled from './ChatSettled.svelte';
   import Mascot from './Mascot.svelte';
+  import { handoffGoesOn, isHandoff } from './browser-handoff';
   import QuestionCard from './QuestionCard.svelte';
   import BriefCard from './BriefCard.svelte';
   import { lookFor, nameOf } from './look';
@@ -708,7 +709,9 @@
   $effect.pre(() => {
     const ids = store.channelQuestions.map((q) => q.id);
     const card = document.activeElement?.closest<HTMLElement>('[data-question]');
-    if (card?.dataset.question && !ids.includes(card.dataset.question)) input?.focus();
+    // La cesión del navegador sigue en la misma tarjeta con otra pregunta.
+    const follows = store.channelQuestions.some((q) => isHandoff(q) && q.bot_id === card?.dataset.handoff);
+    if (card?.dataset.question && !ids.includes(card.dataset.question) && !follows) input?.focus();
   });
 
   /** Preguntas resueltas con este chat abierto: su tarjeta se pliega a una línea en su sitio. */
@@ -739,8 +742,10 @@
       if (!gone.length) return;
       decisionGuard.replaced();
       const after = rows.at(-1)?.key;
-      settled = [...settled, ...gone.map((q) => ({
-        id: q.id, botId: q.bot_id, after, ...settledText(q, givenAnswers.get(q.id)),
+      // Tomar el control o pedir más tiempo no cierran nada: solo se cuenta cómo acabó.
+      const ended = gone.filter((q) => !isHandoff(q) || !handoffGoesOn(store.handoffAnswers.get(q.id)));
+      settled = [...settled, ...ended.map((q) => ({
+        id: q.id, botId: q.bot_id, after, ...settledText(q, givenAnswers.get(q.id) ?? store.handoffAnswers.get(q.id)),
         height: scroller?.querySelector<HTMLElement>(`[data-question="${CSS.escape(q.id)}"]`)?.offsetHeight ?? 0,
       }))].slice(-20);
       for (const q of gone) givenAnswers.delete(q.id);
@@ -1464,6 +1469,9 @@
           {@const route = botRoute(m)}
           {@const accent = lookFor(bot).color}
           <div class="bot-msg" data-msg={m.id} class:flash={flash === m.id}>
+            {#if m.engine}
+              <span class="message-ai-label">IA: {m.engine}{m.model ? ` · ${m.model}` : ''}</span>
+            {/if}
             {#if !beat.joined && (!isCoordView || (bot && bot.id !== coord?.id))}
               <span class="author">
                 <!-- Quieta salvo mientras responde: en un hilo largo habría muchas animándose. -->
@@ -1674,7 +1682,7 @@
         </article>
       {/if}
       {#each settled.filter((q) => !rows.some((row) => row.key === q.after)) as q (q.id)}<div class="row event"><ChatSettled item={q} /></div>{/each}
-      {#each store.channelQuestions as q (q.id)}
+      {#each store.channelQuestions as q (isHandoff(q) ? `handoff:${q.bot_id}` : q.id)}
         <div class="row ask" use:arrive={{ at: q.created_at_ms }} use:guardDecisions>
           <QuestionCard question={q} onanswer={answered} />
         </div>
@@ -2465,7 +2473,7 @@
     font-size: 12.5px;
     cursor: pointer;
   }
-  .message-route-label {
+  .message-route-label, .message-ai-label {
     display: inline-flex;
     align-self: flex-start;
     color: var(--muted);

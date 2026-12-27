@@ -146,6 +146,11 @@ pub(crate) fn disk_text(d: &DiskStatus) -> String {
             },
         );
         out.push_str(&format!("\nCopia diaria de tus datos: {last}\n"));
+        if b.count > 0 {
+            out.push_str(
+                "  Lo que borres de la base sigue en estas copias hasta que se retiren.\n",
+            );
+        }
         if let Some(e) = &b.error {
             out.push_str(&format!("  El último intento falló: {e}\n"));
         }
@@ -654,6 +659,43 @@ mod tests {
         let t = plan_text(&p);
         assert!(t.starts_with("Se borraría:"), "{t}");
         assert!(t.contains("(simulacro)"), "{t}");
+    }
+
+    #[test]
+    fn backup_line_says_what_stays_and_when_there_are_none() {
+        let disk = |backup| DiskStatus {
+            filesystems: Vec::new(),
+            low: false,
+            thresholds: DiskThresholds::default(),
+            breakdown: Vec::new(),
+            freeable_bytes: None,
+            checked_at_ms: 0,
+            error: None,
+            backup: Some(backup),
+        };
+        let none = disk_text(&disk(BackupStatus {
+            last_at_ms: None,
+            count: 0,
+            total_bytes: 0,
+            error: None,
+        }));
+        assert!(
+            none.contains("Copia diaria de tus datos: aún no hay ninguna"),
+            "{none}"
+        );
+        assert!(!none.contains("sigue en estas copias"), "{none}");
+
+        let some = disk_text(&disk(BackupStatus {
+            last_at_ms: Some(omabot_proto::now_ms()),
+            count: 1,
+            total_bytes: 1 << 20,
+            error: None,
+        }));
+        assert!(some.contains("la última, "), "{some}");
+        assert!(
+            some.contains("Lo que borres de la base sigue en estas copias"),
+            "{some}"
+        );
     }
 
     #[test]

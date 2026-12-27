@@ -156,6 +156,60 @@ test('la conversación llega con continuidad y las preguntas se pliegan al respo
     await until(() => run('return document.body.textContent.includes("Mensaje copiado")'));
     assert.equal(await run('return window.__copied'), 'Mío');
 
+    const settled = async (selector: string, label: string) => {
+      await frames();
+      await until(async () => await moving() === 0);
+      const bounds = () => run(`const view = document.querySelector('.thread').getBoundingClientRect();
+        const message = document.querySelector(${JSON.stringify(selector)});
+        if (!message) return null;
+        const rect = message.getBoundingClientRect();
+        return { top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right,
+          visible: rect.top >= view.top && rect.bottom <= view.bottom && rect.left >= view.left && rect.right <= view.right };`);
+      const before = await bounds();
+      await frames();
+      const after = await bounds();
+      assert.ok(before && after && after.visible, `${label}: el mensaje no está completamente visible`);
+      for (const edge of ['top', 'bottom', 'left', 'right']) {
+        assert.ok(Math.abs(before[edge] - after[edge]) < 1, `${label}: la posición sigue cambiando`);
+      }
+      assert.ok(await fromEnd() <= 1, `${label}: el final queda fuera de la vista`);
+    };
+
+    // Quitar un adjunto y enviar varias veces en un historial largo, también después del deslizamiento.
+    for (let i = 0; i < 5; i++) {
+      await run('window.__chat.attach()');
+      await until(() => run('return document.querySelectorAll(".drafts button.x").length === 3'));
+      await run('document.querySelectorAll(".drafts button.x").forEach((button) => button.click())');
+      await until(() => run('return !document.querySelector(".drafts")'));
+      await run(`const input = document.querySelector('#msg'); input.value = 'Envío ${i}'; input.dispatchEvent(new Event('input', { bubbles: true }));`);
+      await frames();
+      if (i === 4) {
+        // Confirma en el mismo fotograma en que se observa la animación de la fila pendiente.
+        const confirmedWhileMoving = await wd('POST', `/session/${session}/execute/async`, { args: [], script: `
+          const done = arguments[0], deadline = performance.now() + 2000;
+          const check = () => {
+            const pending = document.querySelector('.pending');
+            const row = pending?.querySelector('.bubble')?.textContent.trim() === 'Envío ${i}' ? pending.closest('.row') : null;
+            if (row?.getAnimations().some((animation) => animation.playState === 'running')) {
+              window.__chat.confirmSend('enviado-${i}');
+              done(true);
+            } else if (performance.now() >= deadline) done(false);
+            else requestAnimationFrame(check);
+          };
+          document.querySelector('form.composer').requestSubmit();
+          check();` });
+        assert.equal(confirmedWhileMoving, true, 'la confirmación rápida necesita una fila pendiente en movimiento');
+      } else {
+        await run('document.querySelector("form.composer").requestSubmit()');
+        await until(() => run(`return [...document.querySelectorAll('.pending')].some((el) => el.textContent.includes('Envío ${i}'))`));
+        await settled('.pending .bubble', `envío ${i} pendiente`);
+        await run(`window.__chat.confirmSend('enviado-${i}')`);
+      }
+      await until(() => run(`return !document.querySelector('.pending') && !!document.querySelector('[data-msg="enviado-${i}"] .bubble')`));
+      assert.equal(await run(`return [...document.querySelectorAll('.bubble')].filter((el) => el.textContent.trim() === 'Envío ${i}').length`), 1);
+      await settled(`[data-msg="enviado-${i}"] .bubble`, `envío ${i} confirmado`);
+    }
+
     // Un permiso: si falla, la tarjeta sigue; respondido, se pliega a una línea y el foco no se pierde.
     await open('charla');
     await run('window.__chat.ask("permiso"); window.__chat.failNextAnswer()');

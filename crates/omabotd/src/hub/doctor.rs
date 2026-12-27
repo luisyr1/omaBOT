@@ -123,6 +123,19 @@ impl Hub {
             .filter(|w| !w.trim().is_empty())
             .map(expand_tilde)
             .collect();
+        // De dónde salen los worktrees: esas carpetas y las copias principales de las tareas.
+        let mut repos: BTreeSet<PathBuf> = self
+            .dbx(|s| s.list_tasks(None, None))
+            .unwrap_or_default()
+            .iter()
+            .filter(|t| !t.state.is_terminal() && t.worktree_path.is_some())
+            .filter_map(|t| {
+                self.db(|s| s.get_setting(&Self::task_checkout_key(t.id)))
+                    .ok()?
+            })
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_dir())
+            .collect();
         let mut scripts = Vec::new();
         for dir in workdirs {
             let shown = self.shareable(&dir.display().to_string());
@@ -136,6 +149,7 @@ impl Hub {
                     &shown,
                     crate::tools::dev::has_checks(&dir),
                 ));
+                repos.insert(dir);
             }
         }
 
@@ -158,7 +172,7 @@ impl Hub {
             crate::peer_process::self_test().await,
         ));
         checks.push(doctor::log_check(logging::sink_status().as_ref()));
-        checks.extend(doctor::host_checks(&self.config).await);
+        checks.extend(doctor::host_checks(&self.config, repos.into_iter().collect()).await);
         // Umbral de poco disco con desglose (#388), restos de procesos (#389) y peticiones
         // condicionales a la forja (#390).
         let disk = self.check_disk(true).await;

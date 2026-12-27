@@ -11,4 +11,7 @@ export const finder = $state({
   gateway: null as GatewayKind | null,
   /** Se vuelve desde una pasarela: el foco va a `last`. */
   returning: false,
+  /** Ficha abierta desde un paquete; se conserva aunque los filtros no la incluyan. */
+  packageEntry: null as string | null,
+  packageContext: null as { packId: string; complementId: string } | null,
 });

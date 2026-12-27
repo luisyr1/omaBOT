@@ -57,7 +57,7 @@ fn preview_and_explicit_profile_leave_both_profiles_untouched() {
     let plan = String::from_utf8_lossy(&out.stdout);
     assert!(plan.contains(&format!("{:?}", profiles.data)), "{plan}");
     assert!(!plan.contains(&format!("{:?}", profiles.other)), "{plan}");
-    assert!(plan.contains("Las claves del llavero"), "{plan}");
+    assert!(plan.contains("Credenciales del llavero"), "{plan}");
     assert!(plan.contains("Los datos de otros perfiles"), "{plan}");
     assert!(!service.exists());
     profiles.assert_untouched();

@@ -390,6 +390,13 @@ impl AutomaticAction {
         input
     }
 
+    /// Cada ruta que tocaría, como se pidió y ya resuelta.
+    pub(super) fn targets(&self) -> impl Iterator<Item = (&Path, &Path)> {
+        self.paths
+            .iter()
+            .map(|p| (p.original.as_path(), p.resolved.as_path()))
+    }
+
     pub(crate) fn still_safe(&self, ctx: &FloorCtx) -> bool {
         self.paths
             .iter()

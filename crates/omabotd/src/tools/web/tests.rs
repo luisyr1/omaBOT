@@ -11,6 +11,107 @@ fn transport(server: &MockServer) -> Web {
     }
 }
 
+#[tokio::test]
+async fn search_dispatch_stops_before_the_provider_when_outflow_is_denied() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::{
+        hub::{
+            Hub,
+            outflow::{Read, Source},
+        },
+        tools::{Registry, ToolHost},
+    };
+
+    let hub = Hub::for_tests();
+    let bot = hub.test_bot("Investigadora", &[CAP_WEB]);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut host = ToolHost::new(hub.tools.socket_path.clone());
+    host.registry = Registry::default();
+    let count = calls.clone();
+    host.registry.register(Tool::new(
+        "web_search",
+        "Buscador simulado sin red.",
+        json!({"type":"object"}),
+        move |_, _| {
+            let count = count.clone();
+            async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(ToolOutput::text("Sin resultados."))
+            }
+        },
+    ));
+    let session = host.open_session(&bot).unwrap();
+    let secret = concat!("gh", "p_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+    let cases = [
+        ("a".repeat(49), Source::Web, false),
+        ("a".repeat(48), Source::Web, true),
+        (format!("{}a", "é".repeat(24)), Source::Web, false),
+        ("é".repeat(24), Source::Web, true),
+        ("breve".to_owned(), Source::Private, false),
+        (secret.to_owned(), Source::Web, false),
+    ];
+    assert!(hub.redact(secret) != secret);
+    for (query, source, allowed) in cases {
+        let sensitive = query == secret;
+        let turn = hub.fake_turn(&bot, TurnOrigin::Routine);
+        hub.born_reading(turn, Read::of(source), None);
+        let before = calls.load(Ordering::SeqCst);
+        let reply = host
+            .handle(
+                &hub,
+                Request::ToolCall {
+                    token: omabot_proto::ToolToken::new(&session.server().env[0].1),
+                    bot_id: bot.id,
+                    name: "web_search".into(),
+                    args: json!({"query": query}),
+                },
+            )
+            .await;
+        assert!(
+            matches!(reply, Reply::ToolResult { is_error, .. } if is_error != allowed),
+            "resultado inesperado del despacho"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst) - before, usize::from(allowed));
+        if sensitive {
+            let Reply::ToolResult { text, data, .. } = &reply else {
+                panic!("la respuesta no es un resultado de herramienta");
+            };
+            assert!(!text.contains(secret));
+            assert!(
+                !data
+                    .as_ref()
+                    .is_some_and(|value| value.to_string().contains(secret))
+            );
+            let entries = hub.db(|s| s.bot_timeline(bot.id, None, 100)).unwrap().0;
+            let entry = entries.iter().find(|entry| {
+                entry.turn_id == Some(turn)
+                    && matches!(&entry.item, omabot_proto::TimelineItem::Tool { tool, .. } if tool == "web_search")
+            }).expect("falta la búsqueda del turno sensible en la cronología");
+            let omabot_proto::TimelineItem::Tool {
+                args,
+                result,
+                is_error,
+                ..
+            } = &entry.item
+            else {
+                unreachable!();
+            };
+            assert!(*is_error);
+            assert!(args.contains("[redactado]"));
+            assert!(!args.contains(secret));
+            let result = result.as_ref().expect("falta el resultado guardado");
+            assert!(!result.contains(secret));
+            for entry in &entries {
+                if let omabot_proto::TimelineItem::Tool { args, result, .. } = &entry.item {
+                    assert!(!args.contains(secret));
+                    assert!(!result.as_ref().is_some_and(|text| text.contains(secret)));
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn public_addresses_only() {
     for url in [

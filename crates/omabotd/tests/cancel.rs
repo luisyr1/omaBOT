@@ -339,10 +339,11 @@ async fn cancel_turn_kills_process_group_and_settles_the_mascot() {
             |e| matches!(e, Event::TurnCancelled { message_id, .. } if *message_id == reply_id),
         )
         .await;
-    let Event::TurnCancelled { text, .. } = ev else {
+    let Event::TurnCancelled { text, engine, .. } = ev else {
         unreachable!()
     };
     assert_eq!(text, "trabajando");
+    assert_eq!(engine.as_deref(), Some("claude"));
     // `turn_cancelled` queda en el log con su `seq`: se reenvía al reanudar con `after_seq`.
     let Reply::Events { events, .. } = cli
         .request(Request::EventsAfter {

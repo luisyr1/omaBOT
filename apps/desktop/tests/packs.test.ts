@@ -41,13 +41,15 @@ test('los ensayos de campaña cubren creatividad, contactos y métricas por sepa
 
 test('las conexiones sugeridas son fichas del buscador, con Gmail y Outlook al mismo nivel', () => {
   const morning = relatedComplements(pack('morning'));
-  assert.deepEqual(morning.map((c) => c.id), ['gmail', 'outlook', 'calendar']);
+  assert.deepEqual(morning.map((c) => c.id), ['gmail', 'outlook', 'calendar', 'google-calendar']);
   assert.ok(morning.every((c) => COMPLEMENTS.includes(c)));
   const [gmail, outlook] = morning;
   assert.equal(gmail.category, outlook.category);
   assert.equal(gmail.route, outlook.route);
   assert.ok(gmail.target.type === 'pending' && outlook.target.type === 'pending');
   assert.deepEqual(gmail.target.demo, outlook.target.demo);
+  const googleCalendar = morning.find((c) => c.id === 'google-calendar');
+  assert.ok(googleCalendar?.target.type === 'google');
   for (const p of PACKS) assert.equal(relatedComplements(p).length, p.complements.length, p.id);
 });
 

@@ -1,6 +1,6 @@
 # Borrador y exportación de presentaciones
 
-En **Canales → Páginas del canal → Herramientas → Probar borrador de presentación** se abre un ejemplo ficticio de cinco diapositivas. Se pueden reordenar, editar los títulos, textos y notas, ver una muestra 16:9 y descargar `resultados-campana-ejemplo.pptx`. El PPTX contiene formas de texto y notas editables, y un gráfico de columnas OOXML nativo en Resultados. El gráfico compara CTR (4 %) y conversión por clic (10 %) y se vincula a una hoja de datos incrustada con numeradores, denominadores y cifras de origen. En PowerPoint o LibreOffice se puede abrir **Editar datos** para inspeccionar y cambiar la tabla.
+En **Canales → Páginas del canal → Herramientas → Probar borrador de presentación** se abre un ejemplo ficticio de cinco diapositivas. Se pueden reordenar, editar los títulos, textos y notas, ver una muestra 16:9 y descargar `resultados-campana-ejemplo.pptx`. El PPTX contiene formas de texto y notas editables, y un gráfico de columnas OOXML nativo en Resultados. El gráfico compara CTR (4 %) y conversión por clic (10 %) y se vincula a una hoja de datos incrustada con numeradores, denominadores y cifras de origen. La tabla se incluye para abrirla con **Editar datos** en PowerPoint o LibreOffice; todavía no se ha verificado allí que editar una celda actualice el gráfico.
 
 ## Cobertura automatizada de #925
 
@@ -35,8 +35,35 @@ reordenar, proponer, aceptar, deshacer y reabrir, también con la versión anter
 
 Para revisar la interfaz, abre una página de canal en la aplicación de escritorio y, en **Herramientas**, pulsa **Probar borrador de presentación**. Comprueba en la pantalla la vista del gráfico, sus tasas, la unidad y la fuente; después descarga el PPTX y revisa la diapositiva **Resultados**, sus notas y **Editar datos** del gráfico en PowerPoint o LibreOffice. La muestra mantiene el lienzo 16:9 y usa datos sintéticos, sin datos personales ni imágenes remotas.
 
-Para comprobar la exportación en LibreOffice Impress: descarga el PPTX de ejemplo, ábrelo, selecciona **Resultados** en el panel de diapositivas y verifica que cada valor aparece una vez en la tabla **Métrica / Valor / Fuente / Periodo**. La tabla queda encima del gráfico y no lo cubre; también puedes ampliar la tabla con filas ficticias y confirmar que el gráfico permanece debajo. Guarda una captura de esa diapositiva si necesitas evidencia visual; la prueba automática `el_grafico_queda_bajo_la_tabla_en_su_altura_maxima` cubre el caso de altura máxima.
+La regresión `el ejemplo #917 vincula cada tasa con cifras, unidad, fuente y periodo en gráfico, hoja y notas` (`apps/desktop/tests/presentation-draft.test.ts`) comprueba que las dos categorías y porcentajes del gráfico enlazan con filas del libro incrustado; verifica por fila numeradores, denominadores, las cinco cifras de origen y la fuente/periodo, y contrasta esos datos con las notas y el texto de Resultados. Es una comprobación OOXML; no afirma que Impress permita editar el gráfico ni que el diseño se vea bien.
 
-El gráfico de muestra usa las cifras de aceptación sintéticas de #917: 1.000 impresiones, 40 clics y 4 conversiones (CTR 4 % y conversión por clic 10 %). La tabla también conserva 80 EUR de gasto y 240 EUR de ingresos. El libro editable incrustado conserva por fila el resultado, el valor numérico (si existe), la fuente y el periodo; así la procedencia sigue junto al dato cuando se abre **Editar datos**. No importa ni queda vinculado a un informe real, a una fuente externa o a cambios posteriores; tampoco ofrece estilos de marca ni permite editar sus datos desde el borrador antes de exportar. La hipótesis se declara en las notas. El borrador local y sus controles de comentarios siguen su flujo existente de #1302; editar no envía cambios al chat. El paquete incrusta una hoja de cálculo mediante el ZIP sin compresión compartido; no añade dependencias.
+El gráfico de muestra reutiliza las cifras de aceptación sintéticas de #917: 1.000 impresiones, 40 clics y 4 conversiones (CTR 4 % y conversión por clic 10 %). La tabla también conserva 80 EUR de gasto y 240 EUR de ingresos. Esta muestra de escritorio identifica su propia fuente como `CSV sintético #917`, fila 2, periodo abril de 2026; no comparte el periodo del ejemplo de la CLI de #917, que usa `ventas.csv`, campaña Invierno, fila 2 y fecha 2026-01-01. El libro editable incrustado conserva por fila el resultado, el valor numérico (si existe), la fuente y el periodo; así la procedencia sigue junto al dato cuando se abre **Editar datos**. No importa ni queda vinculado a un informe real, a una fuente externa o a cambios posteriores; tampoco ofrece estilos de marca ni permite editar sus datos desde el borrador antes de exportar. La hipótesis se declara en las notas. El borrador local y sus controles de comentarios siguen su flujo existente de #1302; editar no envía cambios al chat. El paquete incrusta una hoja de cálculo mediante el ZIP sin compresión compartido; no añade dependencias.
 
-Para verificar la trazabilidad en Impress, abre el archivo descargado, ve a **Resultados**, haz clic derecho en el gráfico y elige **Editar datos**. Comprueba que las columnas Fuente y Periodo se mantienen junto a cada métrica, incluidos los valores ausentes; edita una celda de valor ficticio y confirma que se actualiza el gráfico, y luego cierra sin guardar. No se pudo abrir Impress en el entorno de desarrollo, por lo que falta evidencia visual de su presentación efectiva del libro y del gráfico; las pruebas cubren el contenido del paquete OOXML, no su renderizado por Impress.
+### Intentos de render headless en LibreOffice
+
+La primera conversión, documentada en #1712, usó `--convert-to pdf` desde `apps/desktop` y un perfil aislado. Terminó con código 1 sin PDF. Se repitió por una ruta distinta: Node exportó el borrador de ejemplo a un directorio temporal privado; LibreOffice se ejecutó desde ese directorio, con filtro explícito `pdf:impress_pdf_Export`, `--headless` y un perfil nuevo. En LibreOffice 26.8.3.1 la conversión volvió a terminar con código 1 y no creó salida. `unzip -t` sí confirmó la integridad del PPTX. El fallo no permite concluir que el render sea correcto ni defectuoso; deja pendiente la revisión visual en Impress.
+
+Reproducción desde la raíz del repositorio (Node 26.13.1; no abre una sesión de escritorio). El título de Resultados se alarga con acentos y el texto secundario incluye un valor ausente; las demás cifras corresponden a la muestra sintética #917. No se guarda ningún archivo del intento en el repositorio.
+
+```sh
+set -eu
+evidence_dir="$(mktemp -d /tmp/omabot-impress-925-XXXXXX)"
+printf 'Evidencia temporal: %s\n' "$evidence_dir"
+export EVIDENCE_DIR="$evidence_dir"
+node --input-type=module -e "import { createPresentationDraft } from './apps/desktop/src/lib/presentation-draft.ts'; import { serializePptx } from './apps/desktop/src/lib/presentation-pptx.ts'; import { writeFileSync, mkdirSync } from 'node:fs'; const d=createPresentationDraft(); d.slides[1].title='Resultados de campaña con títulos largos y acentos: conversión y revisión'; d.slides[1].elements[1].text='Visitas únicas: Sin dato'; const out=process.env.EVIDENCE_DIR; for (const dir of ['entrada','perfil','salida']) mkdirSync(out+'/'+dir,{mode:0o700}); writeFileSync(out+'/entrada/muestra-real-925.pptx',serializePptx(d),{flag:'wx',mode:0o600});"
+unzip -t "$evidence_dir/entrada/muestra-real-925.pptx"
+pdf="$evidence_dir/salida/muestra-real-925.pdf"
+if (cd "$evidence_dir" && libreoffice -env:UserInstallation="file://$evidence_dir/perfil" --headless --convert-to pdf:impress_pdf_Export --outdir "$evidence_dir/salida" "$evidence_dir/entrada/muestra-real-925.pptx"); then
+  libreoffice_status=0
+else
+  libreoffice_status=$?
+fi
+printf 'libreoffice_exit=%s\n' "$libreoffice_status"
+if [ -s "$pdf" ]; then
+  printf 'PDF generado: %s (%s bytes)\n' "$pdf" "$(stat -c '%s' "$pdf")"
+else
+  printf 'No se generó un PDF con contenido: %s\n' "$pdf"
+fi
+```
+
+La salida estática puede inspeccionarse separadamente con `unzip -p`: `ppt/presentation.xml` declara `cx="12192000" cy="6858000" type="screen16x9"`; `ppt/slides/slide2.xml` conserva el título acentuado, «Visitas únicas: Sin dato» y el marco `c:chart`; el libro incrustado está en `ppt/embeddings/workbook.xlsx`. Esto demuestra contenido, dimensiones declaradas y estructura OOXML, no el render, la ausencia de recortes/solapes ni la edición efectiva. Editar una celda y comprobar que el gráfico se actualiza sigue sin verificarse: sin conversión o apertura de Impress no hay evidencia de esa interacción. Una comprobación manual futura debe cambiar una celda sintética en **Editar datos**, observar el cambio de la gráfica y cerrar descartando cambios.

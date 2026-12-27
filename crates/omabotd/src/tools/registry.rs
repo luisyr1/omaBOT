@@ -23,12 +23,18 @@ pub struct ToolCtx {
 }
 
 /// Resultado correcto de una herramienta.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct ToolOutput {
     /// Texto para el modelo.
     pub text: String,
     /// Datos estructurados opcionales (objeto JSON).
     pub data: Option<Value>,
+}
+
+impl std::fmt::Debug for ToolOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolOutput").finish_non_exhaustive()
+    }
 }
 
 impl ToolOutput {

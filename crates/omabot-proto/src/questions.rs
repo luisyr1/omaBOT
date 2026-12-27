@@ -521,6 +521,9 @@ pub struct ApprovalExplain {
     pub tool: String,
     /// La petición entera, sin recortar: la orden de shell, el fichero o la URL.
     pub request: String,
+    /// Parámetros adicionales para la tarjeta, redactados y con aviso si se recortan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     /// Qué hace la petición en castellano llano, sin necesidad de leer la orden exacta.
     pub summary: String,
     /// Lo que de verdad se ejecuta, ya sin envoltorios (`env`, `sudo`, `sh -c`…), una orden
@@ -560,6 +563,16 @@ pub struct ApprovalExplain {
     /// Esas se aprueban de una en una; denegarlas en grupo sí se puede.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub groupable: bool,
+    /// Qué le pide el bot a la página en un `WebFetch`, recortado si es largo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// Carpeta del turno en la que se pide una orden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Qué admite fuera de la app, calculado con la entrada original (#92). Las UIs leen
+    /// `AttentionItem.quick`, que añade el estado de la pregunta.
+    #[serde(default, skip_serializing_if = "crate::QuickAnswer::is_open")]
+    pub quick: crate::QuickAnswer,
     /// Turno que originó esta petición. La app solo agrupa aprobaciones con el mismo turno;
     /// falta en preguntas anteriores o creadas fuera de un turno.
     #[serde(default, skip_serializing_if = "Option::is_none")]

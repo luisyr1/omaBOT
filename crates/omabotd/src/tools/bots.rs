@@ -462,6 +462,8 @@ fn bot_await_turn() -> Tool {
                 r = wait => Ok(r),
                 q = asked => Err(q),
             };
+            // La respuesta trae lo que ese turno había leído: no se rebaja a «de casa» (#1665).
+            ctx.hub.learn_from_turn(ctx.bot.id, a.turn_id);
             if let Some(seat) = seat
                 && !seat.resume_until(Some(deadline)).await
             {

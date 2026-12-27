@@ -49,6 +49,11 @@ struct Handoff {
     started_ms: i64,
     started: SystemTime,
     expires: Instant,
+    /// Lo que la sesión ha leído de fuera con herramientas de omaBOT (#1665): en la terminal
+    /// no hay turno que lo apunte.
+    read: super::outflow::Read,
+    /// Por qué está contaminada, si lo está.
+    tainted: Option<String>,
     /// Token de herramientas de la terminal: se revoca al soltarlo.
     _tools: Option<ToolSession>,
     /// El equipo no se suspende mientras la persona tiene la sesión (#386).
@@ -273,6 +278,8 @@ impl Hub {
                 started_ms,
                 started: SystemTime::now(),
                 expires: Instant::now() + ttl,
+                read: super::outflow::Read::NONE,
+                tainted: None,
                 _tools: tools,
                 _awake: self
                     .awake
@@ -437,6 +444,9 @@ impl Hub {
             author: Author::System,
             text,
             client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
             recipient_bot_id: None,
             in_reply_to: None,
             replies_to: None,
@@ -509,6 +519,40 @@ impl Hub {
     }
 
     /// ¿Tiene `bot_id` una sesión en la terminal?
+    /// Contamina la sesión que `bot_id` tiene en la terminal, si la tiene (#1665).
+    pub(super) fn taint_terminal(&self, bot_id: BotId, source: super::outflow::Source, why: &str) {
+        let first = {
+            let mut active = lock(&self.terminal.active);
+            let Some(handoff) = active.get_mut(&bot_id) else {
+                return;
+            };
+            handoff.read = handoff.read.union(super::outflow::Read::direct(source));
+            let first = handoff.tainted.is_none();
+            if first {
+                handoff.tainted = Some(why.to_owned());
+            }
+            first
+        };
+        if first {
+            tracing::info!(bot = %bot_id, "sesión en la terminal contaminada: {why}");
+            self.record_notice(
+                bot_id,
+                &format!(
+                    "Sesión en la terminal contaminada: {why}. Hasta que vuelva, no valen la \
+                     concesión de la bóveda ni las órdenes en segundo plano por regla."
+                ),
+            );
+        }
+    }
+
+    /// Lo que ha leído la sesión de `bot_id` en la terminal (vacío si no la tiene).
+    pub(super) fn terminal_reading(&self, bot_id: BotId) -> (super::outflow::Read, Option<String>) {
+        lock(&self.terminal.active)
+            .get(&bot_id)
+            .map(|h| (h.read, h.tainted.clone()))
+            .unwrap_or_default()
+    }
+
     pub(super) fn in_terminal(&self, bot_id: BotId) -> bool {
         self.terminal_deadline(bot_id).is_some()
     }
@@ -752,6 +796,32 @@ mod tests {
             crate::hub::TurnStatus::Done { text } => assert!(!text.contains("# Terminal")),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// #1665, punto 3: en la terminal no hay turno; lo que la sesión lee de fuera con las
+    /// herramientas de omaBOT queda apuntado en ella, y con ello dejan de valer la concesión
+    /// de la bóveda y las órdenes en segundo plano por regla.
+    #[tokio::test]
+    async fn a_terminal_session_can_be_tainted() {
+        use crate::hub::outflow::{Act, Verdict};
+        let hub = Hub::for_tests();
+        let (bot, _) = bot_with_session(&hub).await;
+        assert!(matches!(
+            ask(&hub, handoff(&bot)).await,
+            Reply::SessionHandoff { .. }
+        ));
+        assert_eq!(
+            hub.turn_info(bot.id).verdict(&Act::Vault),
+            Verdict::Continue
+        );
+        hub.note_tool_for_taint(bot.id, "mcp__omabot__web_fetch");
+        let info = hub.turn_info(bot.id);
+        assert!(info.tainted.as_deref().unwrap().contains("web_fetch"));
+        assert_eq!(info.origin, None);
+        assert_eq!(info.verdict(&Act::Vault), Verdict::Ask);
+        // Al devolverla, el bot vuelve a estar fuera de un turno y limpio.
+        ask(&hub, give_back(&bot)).await;
+        assert!(hub.turn_info(bot.id).tainted.is_none());
     }
 
     #[tokio::test]

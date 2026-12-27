@@ -22,6 +22,8 @@ Ninguna necesita un proveedor real ni el daemon de la persona.
 | Responder (también por formulario) y caducar son transiciones mutuamente excluyentes desde `pending`. Las preguntas ordinarias pendientes pueden sobrevivir al reinicio, mientras que la recuperación liquida las aprobaciones interrumpidas que identifica. | [`omabot-store/src/lib.rs:1477`](../crates/omabot-store/src/lib.rs#L1477), [`hub/restart.rs:332`](../crates/omabotd/src/hub/restart.rs#L332) | `questions_survive_reopen_and_are_answered_once` prueba ambos órdenes, con una segunda conexión. `pending_question_survives_restart_and_answer_reaches_the_bot` y `routine_turns_are_not_resumed_and_rule_questions_expire` prueban la recuperación. |
 | Una cesión a la terminal excluye turnos simultáneos del bot, acaba al devolverla o caducar y no deja un bloqueo persistente tras un reinicio. La última sesión guardada del motor sigue disponible. | [`hub/terminal.rs:135`](../crates/omabotd/src/hub/terminal.rs#L135), [`hub/terminal.rs:447`](../crates/omabotd/src/hub/terminal.rs#L447), [`hub/terminal.rs:474`](../crates/omabotd/src/hub/terminal.rs#L474) | `handoff_queues_turns_and_return_drains_them`, `a_forgotten_handoff_expires` y `restart_drops_the_terminal_lease_but_keeps_the_engine_session`. El último reabre SQLite sin devolver la terminal. |
 | El outbox reclama antes de enviar. Tras una interrupción, `sending` pasa a `uncertain` sin volver a enviar. Solo el intento reclamado puede cerrar el envío y cambiar la tarjeta o el circuito. | [`omabot-store/src/gateway_outbox.rs:77`](../crates/omabot-store/src/gateway_outbox.rs#L77), [`omabot-store/src/gateway_outbox.rs:107`](../crates/omabot-store/src/gateway_outbox.rs#L107), [`omabot-store/src/gateway_outbox.rs:115`](../crates/omabot-store/src/gateway_outbox.rs#L115), [`hub/gateways/delivery.rs:187`](../crates/omabotd/src/hub/gateways/delivery.rs#L187) | `interruption_and_ambiguous_result_are_not_retried` y `stale_outbox_results_cannot_change_cards_or_circuit_after_reopen`. Incluyen resultado tardío tras reinicio, tras un nuevo intento y tras confirmar. |
+| Lo que un turno lee de fuera no se pierde al cambiar de camino (#1665): los avisos de la forja nacen con ello apuntado según quién firme y quién abrió el PR, «Reintentar» repite el turno con su origen y lo leído, la sesión en la terminal lo apunta sin turno y un turno sin origen conocido cuenta como contaminado. Entre bots lo hereda todo turno que abra la herramienta de otro (encargo, mensaje en un canal, traspaso, informe, pregunta, respuesta), quien espera una respuesta, quien lee lo dicho en el canal y quien trabaja una tarea escrita por otro; va guardado con el mensaje y sobrevive al turno y a un reinicio. Con algo leído que no sea de casa o heredado de la forja, ni la concesión de la bóveda, ni las órdenes en segundo plano por regla, valen solos, y con una web, un tercero o datos privados leídos `approval_answer` se niega; el juez automático no decide con nada leído. | [`hub/origin.rs`](../crates/omabotd/src/hub/origin.rs), [`hub/feedback.rs`](../crates/omabotd/src/hub/feedback.rs), [`hub/noreply.rs`](../crates/omabotd/src/hub/noreply.rs), [`hub/terminal.rs`](../crates/omabotd/src/hub/terminal.rs) | `a_review_from_a_stranger_cannot_use_the_bot_rules` en `tests/injection.rs`, `a_retry_keeps_the_origin_and_what_the_turn_had_read`, `a_terminal_session_can_be_tainted`, `what_a_bot_had_read_follows_its_errand`, `every_door_between_bots_carries_what_was_read`, `a_reply_in_a_team_channel_inherits_what_the_poster_read`, `awaited_answers_and_task_notes_carry_what_was_read`, `the_ci_exhausted_notice_carries_who_wrote_its_data`, `a_vault_grant_survives_what_the_forge_handed_down`, `a_rule_still_launches_in_the_background_after_a_forge_errand`, `the_judge_steps_aside_when_the_turn_inherited_a_reading`, `turns_from_outside_are_born_tainted` y `a_turn_without_a_known_origin_counts_as_tainted`. |
+| Lo que saca datos fuera consulta una sola tabla (#1653), según de dónde viene lo leído y adónde va: con un tercero o datos privados leídos, escribir en la memoria, en otro canal o en la forja, llamar a otro servicio y salir con datos en la dirección se pregunta (responder y adjuntar en su canal y buscar siguen); con una web o la forja sin comprobar, solo la dirección que puede llevar datos. La llamada que trae lo de fuera se decide con lo leído antes de ella. Sin nadie delante se niega y queda una tarjeta por bot y tipo de salida que permite repetirlo. Toda herramienta de omaBOT está clasificada. | [`hub/outflow.rs`](../crates/omabotd/src/hub/outflow.rs) (`decide`), llamada desde [`tools/mod.rs`](../crates/omabotd/src/tools/mod.rs) y el puente de permisos | `the_table_reads_as_documented`, `outflow_asks_with_someone_there_and_refuses_alone`, `the_call_that_reads_is_judged_by_what_was_read_before`, `a_late_permission_serves_the_retry`, `every_omabot_tool_is_classified`, y `a_normal_developer_day_adds_no_questions` y `the_rest_of_a_normal_day_adds_no_questions`, que cuentan las preguntas de un día corriente. |
 
 ## Límites y huecos
 
@@ -31,6 +33,8 @@ Ninguna necesita un proveedor real ni el daemon de la persona.
   Desde #530, quitar una tarjeta localmente comprueba el par del socket, pero
   esto no prueba presencia humana ni cambia la autorización de fusión.
   `app_only` decide qué admite la pasarela, no separa la UI de la CLI local.
+  `AttentionItem.quick` (#92) solo guía a los clientes ligeros: `omabot decidir` la
+  respeta, pero `answer_question` admite lo mismo que antes desde el mismo UID.
   Tampoco el suelo léxico sustituye un sandbox ni las reglas de protección de
   la forja. Los grupos de capacidad con prefijos (`bot_*`, `routine_*`,
   `memory_*`) sí pueden dar acceso a una herramienta nueva de ese prefijo a bots
@@ -69,6 +73,35 @@ Ninguna necesita un proveedor real ni el daemon de la persona.
   turnos que no lanza la persona. Se acepta porque un turno contaminado pregunta siempre y la
   escritura en la carpeta sigue protegida aparte. Cerrarlo exige que la lectura pase por una
   frontera que imponga la raíz y sus exclusiones.
+- **Lo leído y lo que sale (#1665, #1653).** La marca se pone donde el daemon ve la lectura:
+  sus herramientas, los avisos que él escribe y las herramientas del motor que le anuncian su
+  uso. No ve lo que una CLI lee por su cuenta en la terminal, ni el texto de fuera que ya
+  estaba en la memoria, en el historial de un chat directo o en la sesión del motor cuando
+  empieza un turno nuevo, ni el de un aviso que se deja sin abrir turno: la marca es del
+  turno y de sus mensajes, no de toda la conversación. `bot_transcript` y `session_search`
+  cuentan como «de casa» aunque lo que citen lo hubiera leído otro turno de fuera. Entre
+  bots se hereda lo leído; quien lo recibe solo pasa a preguntar por sus órdenes y
+  ediciones si el otro leyó **él mismo** una web, un tercero o datos privados (desde el
+  segundo encargo en cadena ya no, aunque la bóveda y los permisos de otro bot siguen
+  cortados y lo leído sigue contando para salir), no la forja: lo contrario haría preguntar por cada edición de cada
+  tarea, porque todo encargo nace de un Coordinador que acaba de leer issues. Un turno hijo
+  tampoco hereda ser desatendido ni el paso a borrador de lo que publique. El filtro de
+  direcciones (`carries_data`) es un tope al caudal, no un cierre: unas decenas de
+  caracteres caben en una ruta corta o en un subdominio, y un texto disfrazado de titular
+  pasa si el turno no ha leído nada privado ni de un tercero. Tras leer a un tercero, una
+  dirección corta sigue saliendo sin pregunta (unas decenas de caracteres de caudal por
+  llamada); tras leer datos privados se pregunta por cada sitio nuevo. Escribir en la forja tras leer una web no se pregunta, y buscar tampoco, haya leído
+  lo que haya leído. La llamada del motor que trae algo de fuera se empareja con su
+  petición de permiso por el nombre y el principio de la dirección, porque el motor no da
+  un identificador: si dos llamadas iguales se cruzan, la segunda se decide con lo ya
+  leído. Las reglas exactas que Claude Code recibe al arrancar no pasan por el puente; se
+  le retiran al turno que **nace** con algo leído, pero no al que lo lee a mitad. «De casa»
+  son la dueña del repositorio, la cuenta con la que omaBOT entra en esa forja y
+  `OMABOT_TRUSTED_AUTHORS` o, sin esa lista, los colaboradores; si la forja no da ni la
+  cuenta ni los colaboradores, hasta el PR del propio bot cuenta como de fuera.
+  `notes_read` marca el turno con datos privados de la persona (sin contaminarlo como un
+  texto de cualquiera); las cuentas de correo y agenda lo harán en el corte 3 de
+  `docs/plan-cuentas-reales.md`.
 - **Reinicio.** La cesión de terminal vive en memoria. Una caída brusca no
   garantiza recuperar actividad no sincronizada ni cerrar un proceso externo
   de terminal. El outbox prefiere no duplicar un envío ambiguo a prometer

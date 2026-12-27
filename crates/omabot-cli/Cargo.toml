@@ -26,12 +26,13 @@ hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 omabot-transport = { path = "../omabot-transport" }
+omabot-keyring.workspace = true
+rusqlite.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 dirs.workspace = true
 
 [dev-dependencies]
-rusqlite.workspace = true
 omabotd = { path = "../omabotd" }
 tempfile.workspace = true
 

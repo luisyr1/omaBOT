@@ -199,8 +199,8 @@ impl Hub {
     }
 
     /// Solo se revisa lo leído: la cabecera y la rama de destino tienen que ser las del último
-    /// `pr_diff` del encargo o, sin él, las que leyó el bot de ese PR. Por número y sin lectura
-    /// hay que decir qué cabecera se ha revisado. Devuelve la base efectiva, si se conoce.
+    /// `pr_diff` del encargo. Sin encargo o por número vale la última lectura de ese PR.
+    /// Sin esa lectura se exige el SHA cotejado. Devuelve la base efectiva, si se conoce.
     pub(crate) fn check_reviewed(
         &self,
         reviewer: &Bot,
@@ -212,19 +212,22 @@ impl Hub {
             .open_dispatch(reviewer.id)
             .filter(|d| d.kind == DispatchKind::Review)
             .filter(|d| target.task.as_ref().is_some_and(|t| t.id == d.task_id));
-        let mut shown = attempt.and_then(|d| lock(&self.dispatch.review_heads).get(&d.id).cloned());
-        if shown.is_none() && target.full_head {
+        let require_head = target.task.is_some() || target.full_head;
+        let mut shown = attempt
+            .as_ref()
+            .and_then(|d| lock(&self.dispatch.review_heads).get(&d.id).cloned());
+        if shown.is_none() && (target.full_head || attempt.is_none()) {
             let key = read_key(reviewer, &target.plugin, &target.repo, target.number);
             shown = lock(&self.dispatch.review_reads).get(&key).cloned();
-            if shown.is_none() && expected.is_none() {
+        }
+        let Some((head, base, effective)) = shown else {
+            if require_head && expected.is_none() {
                 return Err(
                     "no consta qué cabecera de este PR has leído: usa pr_diff antes o indica en \
                      expected_head_sha el SHA completo que has revisado"
                         .into(),
                 );
             }
-        }
-        let Some((head, base, effective)) = shown else {
             return Ok(None);
         };
         if !head.eq_ignore_ascii_case(&pr.head_sha) {

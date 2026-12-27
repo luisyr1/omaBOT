@@ -1,6 +1,7 @@
 //! Navegador headless de omaBOT por bot (#206).
 
 mod cdp;
+mod desktop;
 mod handoff;
 pub(crate) use handoff::{HANDOFF_QUESTION, TOOL as HANDOFF_TOOL};
 mod network;
@@ -58,6 +59,8 @@ pub(crate) struct BrowserHost {
     slots: Mutex<HashMap<BotId, Slot>>,
     calls: Mutex<HashMap<BotId, Calls>>,
     handoff_timeout: Duration,
+    /// Entorno gráfico fijo (tests). Sin él, se busca al abrir cada ventana.
+    screen: Option<desktop::Environment>,
     program: PathBuf,
     network: Result<Network, String>,
     closed: AtomicBool,
@@ -73,9 +76,10 @@ impl BrowserHost {
                 std::env::var("OMABOT_BROWSER_HANDOFF_TIMEOUT_S")
                     .ok()
                     .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(300)
+                    .unwrap_or(600)
                     .clamp(1, 1800),
             ),
+            screen: None,
             closed: AtomicBool::new(false),
             program: std::env::var_os("OMABOT_BROWSER_BIN")
                 .map(PathBuf::from)
@@ -374,8 +378,9 @@ fn form_visit(
 }
 
 async fn approve_form(ctx: &ToolCtx, visit: &Visit, field_count: usize) -> Result<(), String> {
-    ctx.hub.taint_turn(
+    ctx.hub.taint_turn_from(
         ctx.bot.id,
+        crate::hub::outflow::Source::Web,
         "ha leído un formulario externo con browser_click",
     );
     let method = if visit.body.is_some() { "POST" } else { "GET" };

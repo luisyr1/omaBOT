@@ -104,6 +104,7 @@ async function mountModels(t: any) {
     card: window.document.querySelector('article.engine')!,
     writes,
     apiCalls,
+    store,
   };
 }
 
@@ -147,4 +148,41 @@ test('Modelos muestra y copia la orden Omarchy, con estados de portapapeles cont
     assert.deepEqual(view.apiCalls, []);
   });
 
+});
+
+test('el paso manual exige confirmación y descarta selecciones antiguas', {
+  skip: !enabled && 'Falta jsdom; usa JSDOM=1 y NODE_PATH para ejecutar la prueba de integración',
+}, async t => {
+  const view = await mountModels(t);
+  const detections: boolean[] = [];
+  view.store.loadEngines = async (refresh: boolean) => { detections.push(refresh); };
+  const click = async (label: string) => {
+    const button = [...view.card.querySelectorAll('button')].find(button => button.textContent?.trim() === label);
+    assert.ok(button, `Falta ${label}`);
+    button.click();
+    await view.tick();
+  };
+  const confirmation = () => view.card.querySelector('[aria-label="Confirmar paso manual"]');
+
+  await click('Ya he terminado');
+  assert.match(confirmation()?.textContent ?? '', /Omarchy/);
+  assert.match(confirmation()?.textContent ?? '', /comando-ficticio --primero valor --último cierre/);
+  assert.deepEqual(detections, []);
+  await click('Cancelar');
+  assert.equal(confirmation(), null);
+  assert.deepEqual(detections, []);
+
+  await click('Ya he terminado');
+  view.store.engines.engines[0].install.command = 'otra orden ficticia';
+  await view.tick();
+  assert.equal(confirmation(), null);
+  assert.deepEqual(detections, []);
+
+  await click('Ya he terminado');
+  assert.match(confirmation()?.textContent ?? '', /otra orden ficticia/);
+  await click('Confirmar y volver a detectar');
+  assert.equal(confirmation(), null);
+  assert.deepEqual(detections, [true]);
+  assert.deepEqual(view.writes, []);
+  assert.deepEqual(view.apiCalls, []);
 });

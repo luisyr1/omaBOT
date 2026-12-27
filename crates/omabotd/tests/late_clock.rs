@@ -20,6 +20,9 @@ async fn new_messages_stay_last_and_unread_when_the_clock_is_late() {
     let old = Message {
         id: uuid::Builder::from_unix_timestamp_millis(ahead as u64, &[9; 10]).into_uuid(),
         client_id: None,
+        engine: None,
+        model: None,
+        notice_for: None,
         channel_id: Uuid::nil(),
         author: Author::System,
         text: "Lo último que leíste".into(),

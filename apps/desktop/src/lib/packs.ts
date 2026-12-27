@@ -50,7 +50,7 @@ export const PACKS: readonly Pack[] = [
     tasks: 'preparar mi mañana, mañana, empezar el día, correo, email, agenda, reunión, plazo, prioridades, oficina',
     document: morning,
     trials: [{ bot: 'Correo y agenda', ...MAIL_TRIAL }],
-    complements: ['gmail', 'outlook', 'calendar'],
+    complements: ['gmail', 'outlook', 'calendar', 'google-calendar'],
     external: ['Leer tu correo real y tu agenda: Gmail, Outlook o un calendario CalDAV, cuando estén disponibles.'],
   },
   {

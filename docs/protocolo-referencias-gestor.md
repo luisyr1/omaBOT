@@ -69,9 +69,13 @@ selección y confirmación, con una petición seguida de su respuesta.
 | --- | --- |
 | `busy` | Otra conexión está listando. Se responde de inmediato, sin hacer cola. Repetir la selección, también si se estaba confirmando. |
 | `not_installed` | No se encontró el ejecutable de la CLI en `/usr/bin/op`. Indicar cómo instalarla. |
-| `locked` | El proceso terminó sin éxito. Pedir que abra 1Password y confirme el acceso. Puede haber rechazado el diálogo. |
-| `unavailable` | Comprobar la integración de la CLI. También cubre el plazo de 60 s por listado, límites, JSON inesperado o error de almacenamiento. |
-| `ambiguous` | Cuenta o identidad duplicada. Detener y volver a elegir tras resolver la duplicidad. |
+| `locked` | Respuesta de versiones anteriores ante cualquier salida fallida. Mostrar la misma ayuda que para `unavailable`. |
+| `revalidation_failed` | Falló el segundo listado antes de escribir. Mostrar la misma ayuda que para `unavailable`. |
+| `timeout` | Se agotó el plazo de 60 s antes de la escritura. |
+| `save_failed` | No se inició la escritura porque el almacenamiento está cerrado. |
+| `write_unknown` | No se pudo confirmar el resultado del almacenamiento: revisar la lista. |
+| `unavailable` | Fallo sin causa comprobada, incluidos salida no exitosa, límites y JSON inesperado. Comprobar también la integración. |
+| `ambiguous` | No se distingue el perfil o se repite una entrada de la misma caja. Revisar el listado antes de volver a elegir. |
 | `invalid_selection` | Revisar dominio o alias y repetir la selección. También si caducó, cambió o desapareció la entrada. |
 | `not_found` | El vínculo ya no existe. Actualizar la lista. |
 | `cancelled` | Cerrar sin escribir. |
@@ -80,7 +84,8 @@ Los errores del transporte usan el formato habitual (`forbidden`, `bad_request`)
 El adaptador ejecuta exclusivamente [account list](https://developer.1password.com/docs/cli/reference/management-commands/account/)
 e [item list](https://developer.1password.com/docs/cli/reference/management-commands/item/)
 de `/usr/bin/op`, con filtro Login por cuenta y caché de elementos desactivada.
-Requiere integración de escritorio. Descarta stderr, no hereda variables de
+Requiere integración de escritorio. Tanto el daemon como el ayudante redirigen
+stderr a /dev/null sin leerlo ni registrarlo. No hereda variables de
 sesión de op y no pide campos, elementos completos ni escrituras. Límites de
 4 MiB por proceso, 60 segundos por listado conjunto y 500 coincidencias.
 
@@ -89,8 +94,10 @@ sesión de op y no pide campos, elementos completos ni escrituras. Límites de
 `PasswordManager.svelte` habla con `src-tauri/src/manager.rs`, que abre una conexión
 propia y solo acepta las cinco operaciones de `ManagerRequest`, desde la ventana
 principal. No registra nada y convierte los fallos en motivos cerrados (`offline`,
-`unsupported`, `busy`, `not_installed`, `timeout`,
-`unknown`). Es una orden de la aplicación: no
+`unsupported`, `busy`, `not_installed`, `unknown`). Solo el daemon informa de
+`timeout`. Si vence la espera del puente, devuelve `offline` al consultar y
+`unknown` al escribir. Un rechazo imprevisto al buscar muestra la ayuda de
+`unavailable` y permite reintentar. Es una orden de la aplicación: no
 necesita capacidades nuevas de Tauri. Al cancelar envía `manager_cancel` y espera
 hasta tres segundos la respuesta de la operación. Si ya se había escrito un vínculo,
 la pantalla solo lo quita si recibe `created: true` y el ID no estaba en su lista.
@@ -98,13 +105,17 @@ Con `created: false` informa del vínculo anterior. Sin respuesta o sin indicado
 en un daemon anterior, conserva la fila y pide revisar la lista. Al salir de la vista, recargar o cerrar la ventana se
 suelta la conexión. La guía de uso está en [Bóveda](boveda.md#1password-1619).
 
-Lo que hoy no distingue el protocolo y la pantalla explica como puede:
+Límites actuales:
 
-- `unavailable` no separa «integración sin activar», «plazo agotado» y «error al
-  guardar». La pantalla mira cuánto ha tardado. Un estado que no conoce se enseña
-  igual, como no disponible.
-- `locked` cubre bloqueo, rechazo e integración desactivada. Sin ninguna cuenta
-  conectada puede llegar una lista vacía. Por eso ambos enseñan cómo conectarlo.
+- La CLI no aporta aquí una señal estructurada fiable para distinguir bloqueo e
+  integración desactivada. Una salida fallida se presenta como `unavailable`, sin
+  interpretar stderr ni el código de salida. La ayuda pide comprobar que 1Password
+  esté abierto, desbloqueado y con la integración con la CLI activada.
+- Los daemons anteriores agrupan varios fallos en `unavailable`. Al vincular,
+  la pantalla trata esa respuesta como escritura incierta y pide revisar la lista.
+- Un error de almacenamiento posterior al inicio de la operación es incierto;
+  solo una base cerrada asegura que no se inició la escritura.
 - Si el gestor ofrece `account_name` como etiqueta válida, el selector la muestra
-  en memoria junto al final del identificador. Si falta, numera la cuenta.
+  en memoria junto al final del identificador, salvo si se repite. Cuando hay
+  varias cuentas, todas llevan un número. La etiqueta no interviene en la identidad ni en la revalidación.
   No se usan el correo ni la URL como nombre. Las cajas fuertes siguen sin nombre.

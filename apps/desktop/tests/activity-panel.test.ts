@@ -56,7 +56,10 @@ test('Actividad del primer encargo a 480 y 1280 px', { timeout: 120_000 }, async
   }
   await until(() => wd('/status').then(s => s.ready, () => false), 'ChromeDriver');
   const created = await wd('/session', { capabilities: { alwaysMatch: {
-    browserName: 'chrome', 'goog:chromeOptions': { args: ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage'] },
+    browserName: 'chrome', 'goog:chromeOptions': {
+      prefs: { 'intl.accept_languages': 'es-ES,es' },
+      args: ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage'],
+    },
   } } });
   session = `/session/${created.sessionId}`;
   const run = (script: string) => wd(session + '/execute/sync', { script, args: [] });

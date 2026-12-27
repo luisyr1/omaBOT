@@ -1,7 +1,7 @@
 <!--
   Galería de mascotas para revisar el dibujo y el movimiento (#124, #544). No es parte de la app.
   /tests/fixtures/mascot-gallery.html?v=<vista>&skin=<piel>&kind=…&seed=…
-    formas     las 16 formas × los 3 estilos, con su rasgo de serie
+    formas     vista fija: 16 formas × 3 estilos, con su rasgo de serie (?v=formas)
     rasgos     las 16 formas × lo que pueden llevar puesto
     ojos       ojos × estados
     tamanos    de 16 a 148 px

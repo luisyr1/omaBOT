@@ -2988,6 +2988,7 @@ dependencies = [
  "jiff 1.1.0",
  "libc",
  "omabot-config",
+ "omabot-keyring",
  "omabot-proto",
  "omabot-transport",
  "omabotd",
@@ -3001,6 +3002,13 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
+name = "omabot-keyring"
+version = "0.0.1"
+dependencies = [
+ "secret-service",
 ]
 
 [[package]]

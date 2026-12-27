@@ -1,4 +1,5 @@
 import { excerpt, systemNotice } from './chat.ts';
+import { handoffSettled, isHandoff } from './browser-handoff.ts';
 import { approveAnswer } from './inbox.ts';
 import type { BotState, Dispatch, Question } from './types';
 
@@ -272,6 +273,8 @@ export interface SettledQuestion {
   what: string;
   result: string;
   tone: 'yes' | 'no' | 'done';
+  /** Has devuelto el navegador: el bot se alegra un momento. */
+  cheer?: boolean;
   /** Alto que tenía la tarjeta, para plegarla desde ahí. */
   height: number;
 }
@@ -285,8 +288,9 @@ export function settledText(
     secret?: unknown; form?: { prompt: string }; approval?: unknown; explain?: { summary: string };
   },
   given: string | undefined,
-): Pick<SettledQuestion, 'what' | 'result' | 'tone'> {
+): Pick<SettledQuestion, 'what' | 'result' | 'tone' | 'cheer'> {
   if (q.secret) return { what: 'Petición de un secreto', result: 'Resuelta', tone: 'done' };
+  if (isHandoff(q as Question)) return handoffSettled(q as Question, given);
   const what = q.explain?.summary ?? q.form?.prompt ?? q.question;
   if (given === undefined) return { what, result: q.form ? 'Respondida' : 'Resuelta', tone: 'done' };
   const short = given.length > 60 ? `${given.slice(0, 59)}…` : given;

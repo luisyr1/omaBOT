@@ -14,6 +14,9 @@
 //! haría un motor real al editar (solo con `write_access`, ruta relativa y sin `..`): sirve
 //! para las pruebas de extremo a extremo del bot programador.
 //!
+//! Con `/reglas` responde con las reglas `allow` que le han llegado para el turno, una por
+//! línea, y pide el puente como `/permiso`.
+//!
 //! Con `/permiso <herramienta> [entrada JSON]` pide permiso como Claude Code con
 //! `--permission-prompt-tool`: llama a la herramienta de permisos del servidor MCP del turno
 //! con `{tool_name, input}` y responde con la decisión (`allow` o `deny: <motivo>`). Solo esos
@@ -363,7 +366,7 @@ impl Engine for FakeEngine {
     }
 
     fn permission_bridge(&self, prompt: &str) -> bool {
-        permission_spec(prompt).is_some()
+        permission_spec(prompt).is_some() || prompt.trim() == "/reglas"
     }
 
     fn cost_limit(&self) -> bool {
@@ -646,6 +649,11 @@ impl Engine for FakeEngine {
                             text.push_str(context);
                         }
                         text
+                    } else if command.trim() == "/reglas" {
+                        match turn.allowed_tools.as_slice() {
+                            [] => "(ninguna)".into(),
+                            rules => rules.join("\n"),
+                        }
                     } else if command.ends_with("/cwd") {
                         turn.cwd
                             .as_ref()

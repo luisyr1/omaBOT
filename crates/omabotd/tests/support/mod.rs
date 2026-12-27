@@ -117,7 +117,10 @@ impl ForgeState {
                 title: format!("PR {number}"),
                 body: None,
                 state: ResourceState::Open,
-                author: None,
+                // Lo abre alguien del equipo, como el PR de cualquier tarea.
+                author: Some(Account {
+                    login: TRUSTED_LOGIN.into(),
+                }),
                 url: format!("https://forja.example/equipo/proyecto/pulls/{number}"),
                 head: head.into(),
                 head_sha: String::new(),

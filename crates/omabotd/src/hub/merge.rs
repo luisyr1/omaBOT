@@ -31,6 +31,7 @@ use omabot_proto::{
 use uuid::Uuid;
 
 use super::feedback::{defang, fence};
+use super::notices::Notice;
 use super::prsync::{SYNC_LOCK, changes_requested, forge_call};
 use super::{Failure, Hub, bad, lock, merge_info, not_found};
 use crate::redact;
@@ -313,7 +314,12 @@ impl Hub {
                 );
                 tracing::info!(task = %task.id, pr = pr.number, sha = head, "PR listo: solicitud de merge");
                 self.emit(Event::MergeChanged { task_id: task.id });
-                self.ask_for_summary(&task, pr, reviews).await;
+                let authors = reviews
+                    .iter()
+                    .map(|r| r.author.as_ref().map(|a| a.login.clone()))
+                    .collect();
+                let reading = self.forge_reading(&task, forge, repo, pr, authors).await;
+                self.ask_for_summary(&task, pr, reviews, reading).await;
             }
             return;
         }
@@ -348,10 +354,14 @@ impl Hub {
                 tracing::info!(task = %task.id, pr = pr.number, "solicitud de merge invalidada: {}", why.join(", "));
                 if let Ok(Some(front)) = self.db(|s| s.front_bot()) {
                     let text = invalidated_notice(task, pr, &old.head_sha, &why.join(", "));
-                    let scope = self.notice_scope(front.id, task.id);
-                    let origin = omabot_proto::TurnOrigin::System;
-                    if let Err(e) = self.post_task_notice(&front, text, false, origin, None, scope)
-                    {
+                    // La tarjeta ya se ha retirado sola: es para que lo sepa.
+                    if let Err(e) = self.post(
+                        &front,
+                        Notice::new(text)
+                            .about(task.id)
+                            .scope(self.notice_scope(front.id, task.id))
+                            .info(),
+                    ) {
                         tracing::warn!(bot = %front.id, "no se pudo avisar al Coordinador: {e}");
                     }
                 }
@@ -361,7 +371,13 @@ impl Hub {
 
     /// Avisa al Coordinador de que el PR está listo (con turno), enlaza su respuesta a la
     /// solicitud y, cuando termina, pone su mascota en `waiting_approval`.
-    async fn ask_for_summary(self: &Arc<Self>, task: &Task, pr: &PullRequest, reviews: &[Review]) {
+    pub(super) async fn ask_for_summary(
+        self: &Arc<Self>,
+        task: &Task,
+        pr: &PullRequest,
+        reviews: &[Review],
+        reading: (super::outflow::Read, Option<String>),
+    ) {
         let Ok(Some(front)) = self.db(|s| s.front_bot()) else {
             tracing::warn!(task = %task.id, "PR listo, pero no hay Coordinador al que avisar");
             return;
@@ -383,9 +399,13 @@ impl Hub {
         };
         let body = self.redact(pr.body.as_deref().unwrap_or(""));
         let text = ready_notice(task, dev.as_deref(), pr, reviews, files.as_deref(), &body);
-        let scope = self.notice_scope(front.id, task.id);
-        let origin = omabot_proto::TurnOrigin::System;
-        let turn = match self.post_task_notice_after(&front, text, true, origin, None, scope) {
+        // Su respuesta es el resumen de la tarjeta de este PR: necesita un turno para él solo.
+        let notice = Notice::new(text)
+            .wakes(true)
+            .alone()
+            .scope(self.notice_scope(front.id, task.id))
+            .reading(reading);
+        let turn = match self.post(&front, notice) {
             Ok(Some(turn)) => turn,
             Ok(None) => return,
             Err(e) => {

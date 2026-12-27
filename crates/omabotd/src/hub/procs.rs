@@ -69,6 +69,14 @@ impl Hub {
         }
     }
 
+    /// Lo que llevan gastado los procesos del turno o la orden `ref_id` (#1649).
+    pub(super) async fn process_activity(&self, ref_id: String) -> Option<procs::Activity> {
+        let instance = self.process_instance();
+        tokio::task::spawn_blocking(move || procs::activity(&instance, &ref_id))
+            .await
+            .ok()
+    }
+
     /// `list_processes`: por bot y de los más antiguos a los más nuevos.
     pub(crate) async fn list_processes(&self) -> Vec<BotProcess> {
         let instance = self.process_instance();

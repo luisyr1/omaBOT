@@ -271,7 +271,7 @@ pub fn render_skill_md(name: &str, description: &str, body: &str) -> String {
 }
 
 /// Descripción de un `SKILL.md`, con `when_to_use` detrás si lo hay.
-fn full_description(md: &SkillMd) -> Option<String> {
+pub(crate) fn full_description(md: &SkillMd) -> Option<String> {
     let d = md.description.as_deref()?.trim();
     Some(match md.when_to_use.as_deref().map(str::trim) {
         Some(w) if !w.is_empty() => format!("{d} {w}"),
@@ -494,6 +494,30 @@ impl SkillLibrary {
         })
     }
 
+    /// Compara los apoyos desde el mismo descriptor que SKILL.md. El límite de cada
+    /// lectura es el tamaño ya validado del texto que se pretende importar.
+    pub(crate) fn matches_import(
+        &self,
+        name: &str,
+        description: &str,
+        body: &str,
+        license: Option<&str>,
+        files: &[(String, String)],
+    ) -> bool {
+        let Ok(old) = self.find(name) else {
+            return false;
+        };
+        old.info.description == description
+            && old.md.body.trim() == body.trim()
+            && old.info.license.as_deref() == license
+            && old.info.files.len() == files.len()
+            && files.iter().all(|(path, text)| {
+                old.info.files.contains(path)
+                    && crate::hub::library::open_regular_below(&old.root, Path::new(path))
+                        .is_ok_and(|file| read_text(file, path, text.len()).as_ref() == Ok(text))
+            })
+    }
+
     /// Vista y huella de la misma lectura de SKILL.md, para revisar una sustitución.
     pub(crate) fn snapshot(&self, name: &str) -> Result<SkillSnapshot, String> {
         use sha2::{Digest, Sha256};
@@ -588,6 +612,54 @@ impl SkillLibrary {
                 let _ = fs::remove_dir(&dir);
             }
             return Err(format!("no se pudo guardar SKILL.md: {e}"));
+        }
+        self.get(name)
+    }
+
+    /// Guarda una skill nueva con sus ficheros de apoyo, todo de texto y ya revisado (#1604).
+    /// Nunca sustituye: el cambio de nombre final falla si ya hay algo.
+    pub(crate) fn create_with_files(
+        &self,
+        name: &str,
+        description: &str,
+        body: &str,
+        license: Option<&str>,
+        files: &[(String, String)],
+    ) -> Result<SkillDetail, String> {
+        validate_new(name, description, body)?;
+        fs::create_dir_all(&self.root)
+            .map_err(|e| format!("no se pudo crear la biblioteca: {e}"))?;
+        let temp = format!(".import-{}", uuid::Uuid::now_v7());
+        let tmp = self.root.join(&temp);
+        let mut text = render_skill_md(name, description, body);
+        if let Some(license) = license {
+            let line = format!("license: {}\n---\n\n", yaml_quote(license));
+            text = text.replacen("---\n\n", &line, 1);
+        }
+        let written = (|| -> io::Result<()> {
+            fs::create_dir(&tmp)?;
+            fs::write(tmp.join(SKILL_FILE), text)?;
+            for (rel, content) in files {
+                if !safe_relative(rel) {
+                    return Err(io::Error::other("ruta no válida"));
+                }
+                let to = tmp.join(rel);
+                if let Some(parent) = to.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&to)?
+                    .write_all(content.as_bytes())?;
+            }
+            let root = crate::anchored::open_dir_following(&self.root)?;
+            renameat_with(&root, temp.as_str(), &root, name, RenameFlags::NOREPLACE)?;
+            Ok(())
+        })();
+        if let Err(e) = written {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(format!("no se pudo guardar la skill: {e}"));
         }
         self.get(name)
     }
@@ -1194,6 +1266,25 @@ pub fn forced_block(skills: &[SkillDetail]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_new_skill_never_lands_on_something_that_already_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = super::SkillLibrary::new(tmp.path().to_path_buf(), Vec::new());
+        // Una carpeta vacía no es una skill, pero un cambio de nombre normal la pisaría.
+        std::fs::create_dir(tmp.path().join("mia")).unwrap();
+        let created = library.create_with_files("mia", "Hace algo.", "Pasos.", None, &[]);
+        assert!(created.is_err());
+        assert_eq!(
+            std::fs::read_dir(tmp.path().join("mia")).unwrap().count(),
+            0
+        );
+        assert_eq!(
+            std::fs::read_dir(tmp.path()).unwrap().count(),
+            1,
+            "sin restos"
+        );
+    }
+
     use super::*;
 
     #[test]

@@ -51,6 +51,7 @@ yanked = "deny"
 # vez que se actualiza Tauri.
 ignore = [
     { id = "RUSTSEC-2024-0429", reason = "glib 0.18 (gtk-rs GTK3) solo entra por Tauri/wry en Linux; el arreglo está en glib 0.20, que Tauri 2 aún no usa. omaBOT no usa VariantStrIter. Retirar cuando Tauri pase a gtk-rs >= 0.20." },
+    { id = "RUSTSEC-2026-0724", reason = "zbus 6.6.0: otro programa local puede cortar la conexión D-Bus de omaBOT (llavero y avisos); no expone datos. Lo corrige zbus 6.9.0, publicada el 2026-12-26, que aún no cumple la edad mínima de 7 días. Aceptado por la persona solo hasta el 2027-01-02: retirar al fusionar #1750." },
     { id = "RUSTSEC-2024-0370", reason = "proc-macro-error es una macro de compilación de glib-macros 0.18 (Tauri en Linux); no se ejecuta en tiempo de ejecución. Retirar con la misma subida de gtk-rs." },
 ]
 

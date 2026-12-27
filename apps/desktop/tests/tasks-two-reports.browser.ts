@@ -70,6 +70,7 @@ test('Tareas: dos encargos terminados a la vez conservan cada uno su informe al 
       const details: Observed[] = [];
       const created = await wd('POST', '/session', {
         capabilities: { alwaysMatch: { browserName: 'chrome', 'goog:chromeOptions': {
+          prefs: { 'intl.accept_languages': 'es-ES,es' },
           args: ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--hide-scrollbars', `--window-size=${width},${height}`],
         } } },
       });

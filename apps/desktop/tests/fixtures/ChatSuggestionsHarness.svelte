@@ -68,8 +68,9 @@
           channel_id: 'canal-general', author: { kind: 'bot' as const, bot_id: receiver.id },
           text: 'Consulta directa', created_at_ms: 10,
         };
-        store.apply({ type: 'message_created', message: { ...message, id: 'directo-general', recipient_bot_id: bot.id } });
+        store.apply({ type: 'message_created', message: { ...message, id: 'directo-general', recipient_bot_id: bot.id, engine: 'fake', model: 'modelo-prueba' } });
         store.apply({ type: 'message_created', message: { ...message, id: 'grupo-general' } });
+        store.apply({ type: 'message_created', message: { ...message, id: 'motor-sin-modelo', engine: 'fake' } });
       },
       setAnsweredNotices() {
         store.current = 'otro';

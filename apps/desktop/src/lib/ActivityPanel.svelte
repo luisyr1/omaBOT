@@ -12,15 +12,15 @@
   import { untrack } from 'svelte';
   import { isCommandOutput } from './worktree-panel';
   import Mascot from './Mascot.svelte';
+  import { language, t } from './i18n';
   import { api } from './api';
-  import { lookFor, nameOf } from './look';
-  import { STATE_COLORS, STATE_LABELS } from './mascot';
+  import { lookFor } from './look';
+  import { STATE_COLORS } from './mascot';
   import { store } from './store.svelte';
   import { panelMilestones, panelTurnLines, turnLineLabel } from './right-panel';
-  import { TASK_COLORS, TASK_LABELS, duration, when } from './tasks';
+  import { TASK_COLORS, duration, when } from './tasks';
   import {
     CATEGORIES,
-    CATEGORY_LABELS,
     TimelineSync,
     anchorAt,
     countByCategory,
@@ -35,16 +35,9 @@
     type Anchor,
     type TimelineCategory,
   } from './timeline-view';
-  import { TURN_ORIGIN_LABELS, isUnattended, type DispatchState, type TimelineEntry } from './types';
+  import { TURN_ORIGIN_LABELS, isUnattended, type Bot, type TimelineEntry } from './types';
 
-  const DISPATCH_LABELS: Record<DispatchState, string> = {
-    running: 'en curso',
-    done: 'terminado',
-    blocked: 'bloqueado',
-    failed: 'fallido',
-    missing: 'sin informe',
-    cancelled: 'cancelado',
-  };
+  const nameOf = (bot?: Bot) => bot?.name ?? t('tasks.assistant', {}, $language);
 
   interface Props {
     target: { kind: 'task' | 'bot'; id: string };
@@ -194,14 +187,14 @@
     }
   });
 
-  let askNextStatus = $state<Record<number, string>>({});
+  let askNextStatus = $state<Record<number, { state: 'saving' | 'saved' } | { state: 'error'; error: string }>>({});
   async function askNext(id: number) {
-    askNextStatus[id] = 'Guardando…';
+    askNextStatus[id] = { state: 'saving' };
     try {
       await api.askNextAutomaticPermission(id);
-      askNextStatus[id] = 'Regla de Preguntar guardada';
+      askNextStatus[id] = { state: 'saved' };
     } catch (err) {
-      askNextStatus[id] = `No se pudo guardar la regla: ${err}`;
+      askNextStatus[id] = { state: 'error', error: String(err) };
     }
   }
 
@@ -316,8 +309,8 @@
   }
 
   function author(e: TimelineEntry & { kind: 'message' }): string {
-    if (e.author.kind === 'human') return 'Tú';
-    if (e.author.kind === 'system') return 'Sistema';
+    if (e.author.kind === 'human') return t('activity.you', {}, $language);
+    if (e.author.kind === 'system') return t('activity.system', {}, $language);
     return nameOf(store.botById(e.author.bot_id));
   }
 
@@ -327,18 +320,18 @@
 {#if compactChannel}
   {#if error}
     <div class="compact-error" role="alert">
-      <p>No se pudo leer la actividad de {nameOf(store.botById(target.id))}.</p>
-      <button type="button" class="retry" onclick={() => retries++}>Reintentar</button>
+      <p>{t('activity.botError', { name: nameOf(store.botById(target.id)) }, $language)}</p>
+      <button type="button" class="retry" onclick={() => retries++}>{t('activity.retry', {}, $language)}</button>
     </div>
-  {:else if loading && !milestones.length}<p class="quiet" role="status">Cargando actividad…</p>
-  {:else if !milestones.length}<p class="quiet" role="status">{nameOf(store.botById(target.id))} no ha tenido turnos recientes en este canal.</p>
+  {:else if loading && !milestones.length}<p class="quiet" role="status">{t('activity.loading', {}, $language)}</p>
+  {:else if !milestones.length}<p class="quiet" role="status">{t('activity.noTurns', { name: nameOf(store.botById(target.id)) }, $language)}</p>
   {:else}
     <!-- Solo turnos (en curso, terminados juntos, errores): los mensajes ya están en el chat. -->
-    <ul class="recent" aria-label="Turnos recientes de {nameOf(store.botById(target.id))}">
+    <ul class="recent" aria-label={t('activity.recent', { name: nameOf(store.botById(target.id)) }, $language)}>
       {#each milestones as milestone (`${milestone.kind}:${milestone.id}`)}
-        {@const label = turnLineLabel(milestone)}
+        {@const label = turnLineLabel(milestone, $language)}
         <li class:bad={milestone.kind === 'error' || milestone.kind === 'cancelled'}>
-          {label.text} · {label.at}<time datetime={new Date(milestone.ts_ms).toISOString()}>{when(milestone.ts_ms)}</time>
+          {label.text} · {label.at}<time datetime={new Date(milestone.ts_ms).toISOString()}>{when(milestone.ts_ms, $language)}</time>
         </li>
       {/each}
     </ul>
@@ -347,44 +340,47 @@
 <div class="panel">
   <div class="bar">
     {#if !commandsOnly}
-      <div class="chips" role="group" aria-label="Filtrar por tipo">
+      <div class="chips" role="group" aria-label={t('activity.filter', {}, $language)}>
         {#each CATEGORIES as c (c)}
           <button
             type="button"
             class="chip"
             class:on={active.has(c)}
             aria-pressed={active.has(c)}
-            onclick={() => toggleCategory(c)}>{CATEGORY_LABELS[c]} <span class="n">{counts[c]}</span></button
+            onclick={() => toggleCategory(c)}>{t(`activity.category.${c}`, {}, $language)} <span class="n">{counts[c]}</span></button
           >
         {/each}
         {#if active.size !== CATEGORIES.length}
-          <button type="button" class="link" onclick={showAll}>Todo</button>
+          <button type="button" class="link" onclick={showAll}>{t('activity.all', {}, $language)}</button>
         {/if}
       </div>
     {/if}
     {#if currentEntries.length}
       <span class="status" role="status">
-        {visible.length} de {currentEntries.length} cargadas{loading ? ' · cargando…' : ''}
+        {t('activity.loaded', { visible: visible.length, total: currentEntries.length }, $language)}{#if loading} · {t('activity.loadingMore', {}, $language)}{/if}
       </span>
     {/if}
     {#if nextBefore !== undefined}
-      <button type="button" class="link" onclick={older} disabled={loading}>Cargar anteriores</button>
+      <button type="button" class="link" onclick={older} disabled={loading}>{t('activity.older', {}, $language)}</button>
     {/if}
     {#if Object.keys(opened).length || Object.keys(expanded).length}
-      <button type="button" class="link" onclick={foldAll}>Plegar todo</button>
+      <button type="button" class="link" onclick={foldAll}>{t('activity.collapseAll', {}, $language)}</button>
     {/if}
   </div>
 
   {#if !store.connected}
-    <p class="empty" role="status">{store.connection.state === 'connecting' ? 'Conectando…' : 'Sin conexión. La actividad se actualizará al reconectar.'}</p>
+    <p class="empty" role="status">{store.connection.state === 'connecting' ? t('activity.connecting', {}, $language) : t('activity.offline', {}, $language)}</p>
   {:else if error}
     <div class="compact-error" role="alert">
-      <p>No se pudo leer la actividad{nextBefore !== undefined ? ' anterior' : ''}.</p>
-      <button type="button" class="retry" onclick={() => nextBefore !== undefined ? older() : retries++}>Reintentar</button>
+      <p>{nextBefore !== undefined ? t('activity.olderError', {}, $language) : t('activity.readError', {}, $language)}</p>
+      <button type="button" class="retry" onclick={() => nextBefore !== undefined ? older() : retries++}>{t('activity.retry', {}, $language)}</button>
     </div>
   {:else if !visible.length}
     <p class="empty" role="status">
-      {#if loading}Cargando actividad…{:else if commandsOnly}No hay órdenes en la actividad cargada.{:else if currentEntries.length}Nada de este tipo en lo cargado{nextBefore !== undefined ? ': carga anteriores para buscar más atrás.' : '.'}{:else}Sin actividad todavía.{/if}
+      {#if loading}{t('activity.loading', {}, $language)}
+      {:else if commandsOnly}{t('activity.noCommands', {}, $language)}
+      {:else if currentEntries.length}{nextBefore !== undefined ? t('activity.more', {}, $language) : t('activity.noMatch', {}, $language)}
+      {:else}{t('activity.empty', {}, $language)}{/if}
     </p>
   {/if}
 
@@ -396,7 +392,7 @@
     <div class="row" use:measure={e.id}>
     {#if startsTurn(visible, i)}
       {@const span = e.turn_id ? turns.get(e.turn_id) : undefined}
-      <div class="turn"><span>Turno{#if span}&nbsp;· {duration(span)}{/if}</span></div>
+      <div class="turn"><span>{t('activity.turn', {}, $language)}{#if span}&nbsp;· {duration(span, $language)}{/if}</span></div>
     {/if}
     {#if e.kind === 'message'}
       <div class="msg" class:human={e.author.kind === 'human'}>
@@ -412,32 +408,38 @@
             <span
               class="origin"
               class:unattended={isUnattended(e.origin)}
-              title={isUnattended(e.origin) ? 'Turno sin nadie delante (#342)' : 'Quién lanzó el turno'}
-              >{TURN_ORIGIN_LABELS[e.origin] ?? e.origin}</span
+              title={isUnattended(e.origin) ? t('activity.unattended', {}, $language) : t('activity.origin', {}, $language)}
+              >{Object.hasOwn(TURN_ORIGIN_LABELS, e.origin) ? t(`activity.origin.${e.origin}`, {}, $language) : e.origin}</span
             >
           {/if}
-          <time>{when(e.ts_ms)}</time>
+          <time>{when(e.ts_ms, $language)}</time>
         </div>
         <p class="text" class:open={expanded[e.id]} use:overflow={e.id}>{e.text}{e.truncated ? '…' : ''}</p>
         {#if clipped[e.id] || expanded[e.id]}
           <button type="button" class="link" onclick={() => (expanded[e.id] = !expanded[e.id])}>
-            {expanded[e.id] ? 'Plegar' : 'Ver entero'}
+            {expanded[e.id] ? t('activity.collapse', {}, $language) : t('activity.expand', {}, $language)}
           </button>
         {/if}
       </div>
     {:else if e.kind === 'tool' && e.tool === 'approval_automatic' && e.source === 'omabot'}
+      {@const status = askNextStatus[e.id]}
       <details class="tool" open={opened[e.id] ?? false} ontoggle={(ev) => (opened[e.id] = ev.currentTarget.open)}>
         <summary>
-          <span class="tname">Aprobado en automático</span>
+          <span class="tname">{t('activity.automatic', {}, $language)}</span>
           <span class="targs" title={e.result}>{e.result}</span>
-          <time>{when(e.ts_ms)}</time>
+          <time>{when(e.ts_ms, $language)}</time>
         </summary>
         <div class="body">
           <pre>{e.args}</pre>
           <button type="button" class="btn"
-            disabled={askNextStatus[e.id] === 'Guardando…' || askNextStatus[e.id] === 'Regla de Preguntar guardada'}
-            onclick={() => askNext(e.id)}>Pregúntame esto la próxima vez</button>
-          {#if askNextStatus[e.id]}<span class="hint" role="status">{askNextStatus[e.id]}</span>{/if}
+            disabled={status?.state === 'saving' || status?.state === 'saved'}
+            onclick={() => askNext(e.id)}>{t('activity.ask', {}, $language)}</button>
+          {#if status}
+            <span class="hint" role="status">
+              {status.state === 'error' ? t('activity.saveError', { error: status.error }, $language)
+                : status.state === 'saving' ? t('activity.saving', {}, $language) : t('activity.saved', {}, $language)}
+            </span>
+          {/if}
         </div>
       </details>
     {:else if e.kind === 'tool'}
@@ -449,61 +451,61 @@
         ontoggle={(ev) => (opened[e.id] = ev.currentTarget.open)}
       >
         <summary>
-          <span class="tname">{e.tool === 'approval_review' ? 'Auto-revisión' : e.tool}</span>
+          <span class="tname">{e.tool === 'approval_review' ? t('activity.review', {}, $language) : e.tool}</span>
           <span class="targs" title={e.args}>{oneLine(e.args)}</span>
-          {#if e.duration_ms !== undefined}<span class="dur">{duration(e.duration_ms)}</span>{/if}
+          {#if e.duration_ms !== undefined}<span class="dur">{duration(e.duration_ms, $language)}</span>{/if}
           {#if target.kind === 'task' && e.bot_id}<span class="by">{nameOf(store.botById(e.bot_id))}</span>{/if}
         </summary>
         <div class="body">
           {#if e.args}
-            <span class="label">Argumentos</span>
+            <span class="label">{t('activity.args', {}, $language)}</span>
             <pre>{e.args}</pre>
           {/if}
           {#if e.result !== undefined}
-            <span class="label">{e.tool === 'approval_review' ? 'Decisión y motivo' : e.is_error ? 'Error' : 'Resultado'}</span>
-            <pre>{e.result || '(vacío)'}</pre>
+            <span class="label">{e.tool === 'approval_review' ? t('activity.decision', {}, $language) : e.is_error ? t('activity.error', {}, $language) : t('tasks.result', {}, $language)}</span>
+            <pre>{e.result || t('activity.emptyResult', {}, $language)}</pre>
           {:else}
-            <span class="hint">{e.source === 'engine' ? 'Sin resultado (todavía o el motor no lo da).' : ''}</span>
+            <span class="hint">{e.source === 'engine' ? t('activity.pending', {}, $language) : ''}</span>
           {/if}
-          <span class="hint">{e.source === 'omabot' ? 'Herramienta de omaBOT' : 'Herramienta del motor'} · {when(e.ts_ms)}</span>
+          <span class="hint">{e.source === 'omabot' ? t('activity.internal', {}, $language) : t('activity.engine', {}, $language)} · {when(e.ts_ms, $language)}</span>
         </div>
       </details>
     {:else if e.kind === 'state'}
       <div class="line" style:color={STATE_COLORS[e.state]}>
         <span class="dot"></span>
-        {#if target.kind === 'task' && e.bot_id}{nameOf(store.botById(e.bot_id))} · {/if}{STATE_LABELS[e.state]}
-        <time>{when(e.ts_ms)}</time>
+        {#if target.kind === 'task' && e.bot_id}{nameOf(store.botById(e.bot_id))} · {/if}{t(`activity.bot.${e.state}`, {}, $language)}
+        <time>{when(e.ts_ms, $language)}</time>
       </div>
     {:else if e.kind === 'cancelled'}
-      <div class="line warn">■ Turno cancelado <time>{when(e.ts_ms)}</time></div>
+      <div class="line warn">■ {t('activity.cancelled', {}, $language)} <time>{when(e.ts_ms, $language)}</time></div>
     {:else if e.kind === 'error'}
       <div class="err">
-        <span class="label">Error</span>
+        <span class="label">{t('activity.error', {}, $language)}</span>
         <p>{e.message}</p>
       </div>
     {:else if e.kind === 'task'}
       <button class="task" onclick={() => e.task_id && store.openTasks({ taskId: e.task_id })}>
-        <span class="kicker">Tarea</span>
+        <span class="kicker">{t('activity.task', {}, $language)}</span>
         <span class="ttitle">{e.title}</span>
         <span class="tstate">
-          {#if e.from}<span style:color={TASK_COLORS[e.from]}>{TASK_LABELS[e.from]}</span> → {/if}<span
-            style:color={TASK_COLORS[e.state]}>{TASK_LABELS[e.state]}</span
+          {#if e.from}<span style:color={TASK_COLORS[e.from]}>{t(`tasks.state.${e.from}`, {}, $language)}</span> → {/if}<span
+            style:color={TASK_COLORS[e.state]}>{t(`tasks.state.${e.state}`, {}, $language)}</span
           >
         </span>
       </button>
     {:else if e.kind === 'dispatch'}
       <div class="dispatch" class:bad={e.state === 'failed' || e.state === 'missing'}>
-        <span class="kicker">Intento {e.attempt}</span>
+        <span class="kicker">{t('activity.attempt', { count: e.attempt }, $language)}</span>
         <span class="tstate">
-          {#if target.kind === 'task' && e.bot_id}{nameOf(store.botById(e.bot_id))}{' · '}{/if}{DISPATCH_LABELS[e.state]}
+          {#if target.kind === 'task' && e.bot_id}{nameOf(store.botById(e.bot_id))}{' · '}{/if}{t(`activity.dispatch.${e.state}`, {}, $language)}
         </span>
         {#if e.summary}<p class="text">{e.summary}</p>{/if}
       </div>
     {:else if e.kind === 'note'}
       <div class="dispatch note">
-        <span class="kicker">Nota</span>
+        <span class="kicker">{t('activity.note', {}, $language)}</span>
         <span class="tstate">
-          {#if e.bot_id}{nameOf(store.botById(e.bot_id))}{' · '}{/if}<time>{when(e.ts_ms)}</time>
+          {#if e.bot_id}{nameOf(store.botById(e.bot_id))}{' · '}{/if}<time>{when(e.ts_ms, $language)}</time>
         </span>
         <p class="text">{e.text}</p>
       </div>

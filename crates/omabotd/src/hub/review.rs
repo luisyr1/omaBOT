@@ -30,6 +30,7 @@ use omabot_proto::{
 };
 
 use super::feedback::{defang, fence};
+use super::notices::Notice;
 use super::prsync::forge_call;
 use super::{Failure, Hub, bad, lock};
 use crate::diffnotes::DiffDetail;
@@ -627,10 +628,12 @@ impl Hub {
             task.id,
             short(&pr.head_sha),
         );
-        // Si el PR es del propio principal, el aviso es de su tarea (#1643).
-        let scope = self.notice_scope(front.id, task.id);
-        let origin = omabot_proto::TurnOrigin::System;
-        match self.post_task_notice(&front, text, false, origin, parent, scope) {
+        let notice = Notice::new(text)
+            .parent(parent)
+            .about(task.id)
+            .scope(self.notice_scope(front.id, task.id))
+            .topic("lista-para-revisar");
+        match self.post(&front, notice) {
             Ok(_) => true,
             Err(e) => {
                 tracing::warn!(bot = %front.id, "no se pudo avisar del PR listo: {e}");
@@ -1054,7 +1057,7 @@ impl Hub {
         };
         // La consulta de la cuenta y el diff local pueden haber tardado. Comprueba
         // otra vez la cabecera antes de enviar y fija el commit en la propia revisión.
-        if by_selector || read_patch {
+        if by_selector || read_patch || task.is_some() {
             let latest = target
                 .read(forge.as_ref(), req.expected_head_sha.as_deref())
                 .await?;
@@ -3948,6 +3951,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn task_review_without_assignment_requires_a_read_or_matching_head() {
+        let t = team().await;
+        let hub = &t.hub;
+        let first = "ab".repeat(20);
+        let current = "cd".repeat(20);
+        set_review_head(&t, &first).await;
+        lock(&t.forges.0).ci_error = true;
+        let selector = json!({"task_id": t.task.id});
+        ok_result(call(hub, &t.revi, "pr_diff", selector.clone()).await);
+        lock(&t.forges.0).ci_error = false;
+        set_review_head(&t, &current).await;
+        let args = review_args(&t.task, "comment");
+        let error = err_result(call(hub, &t.revi, "pr_review", args.clone()).await);
+        assert!(error.contains("no consta qué cabecera"), "{error}");
+        let mut stale = args.clone();
+        stale["expected_head_sha"] = json!(first);
+        let error = err_result(call(hub, &t.revi, "pr_review", stale).await);
+        assert!(error.contains("no coincide"), "{error}");
+        assert!(lock(&t.forges.0).submitted.is_empty());
+        ok_result(call(hub, &t.revi, "pr_diff", selector).await);
+        ok_result(call(hub, &t.revi, "pr_review", args).await);
+        let seen = lock(&t.forges.0);
+        assert_eq!(seen.submitted.len(), 1);
+        assert_eq!(
+            seen.submitted[0].2.commit_id.as_deref(),
+            Some(current.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn task_review_rejects_a_push_during_a_general_comment() {
+        let t = team().await;
+        let hub = &t.hub;
+        let _held = hold_turns(hub, &t.revi).await;
+        assign_review(&t);
+        let head = "ab".repeat(20);
+        set_review_head(&t, &head).await;
+        ok_result(call(hub, &t.revi, "pr_diff", json!({"task_id": t.task.id})).await);
+        let seen = Arc::downgrade(&t.forges.0);
+        lock(&t.forges.0).on_whoami = Some(Box::new(move || {
+            let seen = seen.upgrade().unwrap();
+            lock(&seen).ci_pr.as_mut().unwrap().head_sha = "de".repeat(20);
+        }));
+        let args = json!({"task_id": t.task.id, "event": "comment", "body": "Sin hallazgos."});
+        let error = err_result(call(hub, &t.revi, "pr_review", args.clone()).await);
+        assert!(error.contains("ha cambiado el SHA"), "{error}");
+        assert!(lock(&t.forges.0).submitted.is_empty());
+        ok_result(call(hub, &t.revi, "pr_diff", json!({"task_id": t.task.id})).await);
+        ok_result(call(hub, &t.revi, "pr_review", args).await);
+        let seen = lock(&t.forges.0);
+        assert_eq!(seen.submitted.len(), 1);
+        assert_eq!(
+            seen.submitted[0].2.commit_id.as_deref(),
+            Some("dededededededededededededededededededede")
+        );
+    }
+
+    #[tokio::test]
+    async fn task_review_requires_a_verified_head_after_forge_failure() {
+        let t = team().await;
+        let hub = &t.hub;
+        let _held = hold_turns(hub, &t.revi).await;
+        assign_review(&t);
+        let saved = "ab".repeat(20);
+        hub.update_task(t.task.id, |task| task.head_sha = Some(saved.clone()))
+            .unwrap();
+        set_review_head(&t, &saved).await;
+        lock(&t.forges.0).ci_error = true;
+        let selector = json!({"task_id": t.task.id});
+        let (text, data) = ok_result(call(hub, &t.revi, "pr_diff", selector.clone()).await);
+        assert!(text.contains("La forja no la ha confirmado"), "{text}");
+        assert_eq!(data["head_sha"], saved);
+
+        lock(&t.forges.0).ci_error = false;
+        let current = "de".repeat(20);
+        set_review_head(&t, &current).await;
+        let args = review_args(&t.task, "comment");
+        let error = err_result(call(hub, &t.revi, "pr_review", args.clone()).await);
+        assert!(error.contains("no consta qué cabecera"), "{error}");
+        let mut stale = args.clone();
+        stale["expected_head_sha"] = json!(saved);
+        let error = err_result(call(hub, &t.revi, "pr_review", stale).await);
+        assert!(error.contains("no coincide"), "{error}");
+        assert!(lock(&t.forges.0).submitted.is_empty());
+
+        let (_, data) = ok_result(call(hub, &t.revi, "pr_diff", selector).await);
+        assert_eq!(data["head_sha"], current);
+        ok_result(call(hub, &t.revi, "pr_review", args).await);
+        let seen = lock(&t.forges.0);
+        assert_eq!(seen.submitted.len(), 1);
+        assert_eq!(
+            seen.submitted[0].2.commit_id.as_deref(),
+            Some(current.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn task_review_accepts_matching_full_head_without_pr_diff() {
+        let t = team().await;
+        let _held = hold_turns(&t.hub, &t.revi).await;
+        assign_review(&t);
+        let head = "cd".repeat(20);
+        set_review_head(&t, &head).await;
+        let mut args = review_args(&t.task, "comment");
+        args["expected_head_sha"] = json!(head);
+        ok_result(call(&t.hub, &t.revi, "pr_review", args).await);
+        let seen = lock(&t.forges.0);
+        assert_eq!(seen.submitted.len(), 1);
+        assert_eq!(
+            seen.submitted[0].2.commit_id.as_deref(),
+            Some(head.as_str())
+        );
+    }
+
+    #[tokio::test]
     async fn pr_review_rejects_head_advanced_since_pr_diff() {
         let t = team().await;
         let forge = Fake(t.forges.0.clone(), "pixel-bot");
@@ -4527,6 +4645,7 @@ mod tests {
         assert!(t.forges.0.lock().unwrap().submitted.is_empty());
 
         // Revi pide cambios con su cuenta, con el comentario en línea y sobre la cabecera.
+        ok_result(call(hub, &t.revi, "pr_diff", json!({"task_id": task.id})).await);
         let (text, data) = ok_result(
             call(
                 hub,
@@ -4653,6 +4772,7 @@ mod tests {
         // Revi con la cuenta de Pixel: la forja no deja pedir cambios en un PR propio.
         hub.test_set_caps(&t.revi, &[CAP_REVIEW, &plugin_capability(&t.pixel_plugin)]);
         let revi = hub.db(|s| s.get_bot(t.revi.id)).unwrap().unwrap();
+        ok_result(call(hub, &revi, "pr_diff", json!({"task_id": t.task.id})).await);
         let (text, data) = ok_result(
             call(
                 hub,
@@ -4699,6 +4819,7 @@ mod tests {
         plugin.plugin.config.login = Some("pixel-bot".into());
         hub.db(|s| s.upsert_plugin(&plugin)).unwrap();
         assert!(hub.secret_env(&revi).await.is_empty());
+        ok_result(call(hub, &revi, "pr_diff", json!({"task_id": t.task.id})).await);
         let (text, _) = ok_result(
             call(
                 hub,

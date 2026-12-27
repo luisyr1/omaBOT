@@ -13,6 +13,7 @@
 
 mod library;
 pub use library::{BotLibrary, LibraryFile, LibraryFileRef, LibraryLink};
+pub mod agent_import;
 pub mod airtable;
 pub mod box_files;
 pub mod goals;
@@ -37,6 +38,7 @@ pub mod drafts;
 /// Preguntas como mucho en un `answer_questions` (#345).
 pub const MAX_BULK_ANSWERS: usize = 100;
 pub mod gateways;
+pub mod google;
 pub mod groups;
 pub mod handoff;
 pub mod holded_csv;
@@ -95,7 +97,7 @@ pub use attachments::{
 };
 pub use attention::{
     AttentionItem, AttentionKind, ChannelUnread, FAILED_TASK_WINDOW_MS, MAX_ATTENTION_DETAIL_CHARS,
-    MAX_ATTENTION_TITLE_CHARS, sort_attention,
+    MAX_ATTENTION_TITLE_CHARS, QuickAnswer, sort_attention,
 };
 pub use awake::{AwakeHolder, AwakeKind, AwakeWork, KeepAwakeMode, KeepAwakeStatus};
 pub use bot_draft::{
@@ -215,8 +217,9 @@ pub use timeline::{
 };
 pub use tools::{ENV_TOOL_TOKEN, ToolSpec, ToolToken};
 pub use usage::{
-    BUDGET_WARN, BudgetStatus, EngineLimit, MAX_USAGE_BUDGETS, UsageBudget, UsageGroup, UsageRange,
-    UsageRecord, UsageReport, UsageRow, UsageTotals, fmt_tokens, fmt_usd, pace,
+    BUDGET_WARN, BudgetStatus, EngineLimit, MAX_USAGE_BUDGETS, TurnsByOrigin, UsageBudget,
+    UsageGroup, UsageRange, UsageRecord, UsageReport, UsageRow, UsageTotals, fmt_tokens, fmt_usd,
+    pace,
 };
 pub use worktrees::{PruneAction, PruneKind, WorktreeInfo};
 
@@ -226,6 +229,17 @@ pub use utility::*;
 
 /// Versión más alta del protocolo de cable. v2 introduce la negociación del rango.
 pub const PROTOCOL_VERSION: u32 = 2;
+
+/// Tope de `recent` en [`Request::LastBotMessage`].
+pub const MAX_RECENT_BOT_MESSAGES: u32 = 5;
+
+/// Un mensaje de un bot tal como lo enseña un cliente ligero: redactado y recortado.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotMessagePreview {
+    pub text: String,
+    pub created_at_ms: i64,
+}
 
 /// Principio del aviso del daemon que separa una conversación nueva de la anterior (#378,
 /// [`Request::NewConversation`]): los clientes pintan ese mensaje de sistema como un separador.
@@ -1306,6 +1320,14 @@ pub struct Message {
     pub channel_id: ChannelId,
     pub author: Author,
     pub text: String,
+    /// Motor y modelo confirmados para esta respuesta; ausentes si se desconocen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Respuesta a la que acompaña un aviso de cambio de IA, sin convertirlo en reintento.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice_for: Option<MessageId>,
     /// Destinatario explícito de un envío directo entre bots, incluso en #general.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipient_bot_id: Option<BotId>,
@@ -2193,6 +2215,10 @@ pub enum Request {
     /// El id debe coincidir con el principal actual.
     LastBotMessage {
         bot_id: BotId,
+        /// Además, sus últimos mensajes en `recent` (como mucho [`MAX_RECENT_BOT_MESSAGES`]).
+        /// Un daemon anterior no lo conoce y contesta solo con el último.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recent: Option<u32>,
     },
     /// Historial alrededor de un mensaje (p. ej. un resultado de [`Request::Search`]), para
     /// saltar a él: `before` mensajes antes (por defecto [`DEFAULT_HISTORY_LIMIT`]), él y
@@ -2319,6 +2345,10 @@ pub enum Request {
     },
     GetTask {
         id: TaskId,
+    },
+    /// La persona cancela una tarea que sigue sin bot asignado.
+    CancelUnassignedTask {
+        task_id: TaskId,
     },
     /// Línea de tiempo de un bot (ver [`timeline`]): las últimas `limit` entradas
     /// ([`DEFAULT_TIMELINE_LIMIT`] por defecto, como mucho [`MAX_TIMELINE_LIMIT`]) anteriores
@@ -3272,6 +3302,9 @@ pub enum ServerMessage {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+// Question incorpora el detalle opcional del permiso. Mantener el valor directo conserva
+// la API Rust existente; la diferencia de tamaño respecto a la siguiente variante es pequeña.
+#[allow(clippy::large_enum_variant)]
 pub enum Reply {
     MinutesPrepared {
         proposal_id: Uuid,
@@ -3500,6 +3533,9 @@ pub enum Reply {
     },
     LastBotMessage {
         text: Option<String>,
+        /// Lo pedido con `recent`: del más antiguo al más nuevo, sin los vacíos.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        recent: Vec<BotMessagePreview>,
     },
     /// Resultados de [`Request::Search`], del más relevante al menos, y lo que tardó.
     SearchResults {
@@ -4072,6 +4108,13 @@ pub enum Event {
         channel_id: ChannelId,
         bot_id: BotId,
         delta: String,
+        /// Identifica el intento que produjo el fragmento, también entre relevos del mismo motor.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        engine: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     /// Actividad de herramientas del motor (leer fichero, ejecutar comando…).
     ToolActivity {
@@ -4113,6 +4156,10 @@ pub enum Event {
         channel_id: ChannelId,
         bot_id: BotId,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        engine: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<Attachment>,
         /// Tarea activa del bot, si la tiene.
@@ -4184,6 +4231,10 @@ pub enum Event {
         bot_id: BotId,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        engine: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
         /// Tarea activa del bot, si la tiene.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_id: Option<TaskId>,
@@ -4472,8 +4523,14 @@ mod tests {
         );
         let decoded: Message = serde_json::from_str(&old_json).unwrap();
         assert_eq!(decoded.replies_to, None);
+        assert_eq!(
+            (decoded.engine.as_deref(), decoded.model.as_deref()),
+            (None, None)
+        );
         let encoded = serde_json::to_string(&decoded).unwrap();
         assert!(!encoded.contains("replies_to"));
+        assert!(!encoded.contains("engine"));
+        assert!(!encoded.contains("model"));
         let mut with_empty = decoded;
         with_empty.replies_to = Some(Vec::new());
         assert!(
@@ -6320,6 +6377,8 @@ mod tests {
         );
         assert!(m.req.is_slow());
         let ev = Event::TurnCancelled {
+            engine: None,
+            model: None,
             message_id: Uuid::nil(),
             channel_id: Uuid::nil(),
             bot_id: Uuid::nil(),

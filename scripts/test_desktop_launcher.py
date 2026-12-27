@@ -54,6 +54,24 @@ class DesktopLauncher(unittest.TestCase):
             cwd=root, check=True, timeout=10,
         )
         self.desktop = self.data / "applications/omabot.desktop"
+        self.validate_installed_entry()
+
+    def validate_installed_entry(self):
+        validator = shutil.which("desktop-file-validate")
+        if validator is None:
+            print("desktop-file-validate omitido: no está instalado; entrada instalada sin validar formalmente.")
+            return
+        result = subprocess.run(
+            [validator, self.desktop], capture_output=True, text=True, timeout=5,
+        )
+        if result.returncode:
+            print(f"desktop-file-validate error: {self.desktop}", file=sys.stderr)
+            if result.stdout:
+                print(result.stdout, end="", file=sys.stderr)
+            if result.stderr:
+                print(result.stderr, end="", file=sys.stderr)
+            self.fail("desktop-file-validate rechazó la entrada instalada")
+        print("desktop-file-validate éxito: entrada instalada OK")
 
     def open_from_menu(self):
         # La prueba de GIO en packaging/desktop ya cubre escapes y enlaces URI.

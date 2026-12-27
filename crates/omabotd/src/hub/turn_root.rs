@@ -206,6 +206,8 @@ impl Hub {
         let origin = TurnOrigin::System;
         match self.post_task_notice_after(bot, text, true, origin, None, Some(Some(task_id))) {
             Ok(Some(turn)) => {
+                // Es el mismo bot que sigue: el turno nuevo trae lo que este había leído (#1665).
+                self.continue_read(current, turn);
                 if let Some(entry) = lock(&self.turns).get_mut(&turn) {
                     entry.parent = Some(current);
                 }
@@ -1381,6 +1383,111 @@ mod tests {
         assert!(!hub.continue_own_task(&bot, other));
     }
 
+    /// `task_start` después de leer issues (#1665): el propio turno que las leyó no abre otro
+    /// limpio; el que solo trae lo que leyó de la forja quien le encarga sí sigue, y el turno
+    /// nuevo nace con ello apuntado.
+    #[tokio::test]
+    async fn task_start_after_reading_issues_keeps_what_was_read() {
+        use crate::hub::outflow::{Read, Source};
+        let hub = quiet_hub();
+        let bot = hub.test_front();
+        let repo = Repo::new();
+        let tasks = started(&hub, &bot, &repo, &["Primera", "Segunda"]).await;
+        numbered(&hub, &tasks);
+        let turn = send(&hub, &bot, "/espera-sordo 30", None).await;
+        running(&hub, &bot).await;
+        let current = hub.bound_turn_task(turn).flatten();
+        let other = tasks.iter().find(|t| Some(t.id) != current).unwrap();
+        // Heredado de la forja, y ha leído sus notas: no es estricto, y sigue igual, con lo
+        // leído como suyo.
+        hub.born_reading(turn, Read::of(Source::Forge), None);
+        hub.note_tool_for_taint(bot.id, "mcp__omabot__notes_read");
+        let had = Read::of(Source::Forge).union(Read::direct(Source::Private));
+        assert_eq!(hub.reading_for_tests(turn), Some((had, None)));
+        assert!(hub.continue_own_task(&bot, other));
+        let next = waiting_in(&hub, &bot, other).unwrap();
+        let read = hub
+            .reading_for_tests(next)
+            .or_else(|| hub.stored_reading(next))
+            .expect("el turno nuevo hereda");
+        assert_eq!(read, (had, None));
+        hub.stop(&super::super::stop::StopTarget::Bots(vec![bot.id]));
+        hub.await_turn(turn, LIMIT).await.unwrap();
+        let _ = hub.await_turn(next, LIMIT).await;
+        // Él mismo acaba de repartir issues: no abre un turno limpio.
+        let turn = send(&hub, &bot, "/espera-sordo 30", None).await;
+        running(&hub, &bot).await;
+        let current = hub.bound_turn_task(turn).flatten();
+        let other = tasks.iter().find(|t| Some(t.id) != current).unwrap();
+        hub.note_tool_for_taint(bot.id, "mcp__omabot__issue_next");
+        assert!(!hub.continue_own_task(&bot, other));
+        hub.stop(&super::super::stop::StopTarget::Bots(vec![bot.id]));
+        hub.await_turn(turn, LIMIT).await.unwrap();
+    }
+
+    /// Lo que un bot deja escrito en una tarea lo hereda el turno que la trabaja (#1665). Si
+    /// es la suya, sus propias notas no la dejan estricta: sigue trabajando con sus reglas.
+    #[tokio::test]
+    async fn a_task_note_carries_what_its_writer_read() {
+        use crate::hub::outflow::Source;
+        let hub = quiet_hub();
+        let bot = hub.test_bot("Trazo", &[CAP_DEV]);
+        let repo = Repo::new();
+        let tasks = started(&hub, &bot, &repo, &["Primera", "Segunda"]).await;
+        let note = |who: &Bot, task: &Task, text: &str| {
+            let (hub, who) = (hub.clone(), who.clone());
+            let args = serde_json::json!({"task_id": task.id, "text": text});
+            async move {
+                hub.fake_turn(&who, TurnOrigin::Person);
+                hub.note_tool_for_taint(who.id, "mcp__omabot__web_fetch");
+                crate::tools::ok_result(hub.tools.call_as(&hub, &who, "task_note", args).await);
+            }
+        };
+        // El bot asignado consulta una web y apunta por dónde va.
+        note(&bot, &tasks[0], "Voy por los tests").await;
+        let (read, _) = hub.stored_reading(tasks[0].id).expect("queda en la tarea");
+        assert!(read.has(Source::Web) && !read.exports_strict());
+        for _ in 0..2 {
+            let turn = work(&hub, &bot, &tasks[0], "/say sigo").await;
+            let (read, strict) = hub.stored_reading(turn).expect("lo leído sigue contando");
+            assert!(read.has(Source::Web));
+            assert_eq!(
+                strict, None,
+                "los avisos siguientes trabajan con sus reglas"
+            );
+        }
+        // Lo que escribe otro bot es texto de quien leyó: como un encargo.
+        let front = hub.test_front();
+        note(&front, &tasks[1], "Mira esta web").await;
+        let (read, _) = hub.stored_reading(tasks[1].id).expect("queda en la tarea");
+        assert!(read.has(Source::Web) && read.exports_strict());
+        let turn = work(&hub, &bot, &tasks[1], "/say dos").await;
+        let (read, strict) = hub
+            .stored_reading(turn)
+            .expect("hereda lo escrito en la tarea");
+        assert!(read.has(Source::Web) && strict.is_some());
+    }
+
+    /// Las reglas exactas llegan al motor ya filtradas: un turno que nace con lo leído de
+    /// fuera no recibe las que le dejarían salir solo (#1665).
+    #[tokio::test]
+    async fn the_engine_gets_no_exact_way_out_in_a_turn_born_outside() {
+        use omabot_proto::{PermissionEffect::Allow, PermissionRule};
+        let hub = quiet_hub();
+        let bot = hub.test_bot("Trazo", &[]);
+        let asker = hub.test_bot("Coordinador", &[omabot_proto::CAP_COORDINATION]);
+        const RULE: &str = "WebFetch(domain:ejemplo.invalid)";
+        hub.set_permission_rules(bot.id, vec![PermissionRule::parse(Allow, RULE).unwrap()])
+            .unwrap();
+        hub.fake_turn(&asker, TurnOrigin::Person);
+        let clean = hub.send_from_bot(&asker, bot.id, "/reglas".into()).unwrap();
+        assert!(finished(&hub, clean).await.contains(RULE));
+        hub.note_tool_for_taint(asker.id, "mcp__omabot__web_fetch");
+        let born = hub.send_from_bot(&asker, bot.id, "/reglas".into()).unwrap();
+        let rules = finished(&hub, born).await;
+        assert!(!rules.contains("WebFetch"), "{rules}");
+    }
+
     /// Ir y volver entre tareas propias sin que nadie lo pida tiene un tope.
     #[tokio::test]
     async fn own_continuations_have_a_limit() {
@@ -1534,7 +1641,13 @@ mod tests {
         };
         work(&hub, &bot, &tasks[1], "/say dos").await;
         let second = session();
-        work(&hub, &bot, &tasks[0], "/say uno").await;
+        let said = work(&hub, &bot, &tasks[0], "/say uno").await;
+        // Ese turno había leído una web: va en lo hablado antes.
+        hub.save_reading(
+            said,
+            crate::hub::outflow::Read::direct(crate::hub::outflow::Source::Web),
+            Some("leyó una web"),
+        );
         let lost = session();
         let error = format!("/error-proveedor No conversation found with session ID: {lost}");
         let turn = hub
@@ -1551,6 +1664,9 @@ mod tests {
         // Se repite solo, con una sesión nueva y lo hablado antes.
         finished(&hub, turn).await;
         assert_ne!(session(), lost);
+        // Y con lo hablado antes le llega lo que aquel turno había leído (#1665).
+        let (read, strict) = hub.stored_reading(turn).expect("hereda lo leído");
+        assert!(read.has(crate::hub::outflow::Source::Web) && strict.is_some());
         work(&hub, &bot, &tasks[1], "/say dos").await;
         assert_eq!(session(), second);
         // Si ya había hecho algo, no se repite: falla y la persona decide.

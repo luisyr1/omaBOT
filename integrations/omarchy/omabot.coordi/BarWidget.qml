@@ -74,6 +74,7 @@ Panel {
   Connections {
     target: root.servicio
     function onNuevoPendiente() { mascota.avisa() }
+    function onDecidido(id, fin) { if (fin.que === "done") mascota.alivia() }
   }
 
   WidgetButton {
@@ -157,7 +158,7 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: panel.loadedContent ? panel.loadedContent.campo : null
-    contentWidth: panel.fittedContentWidth(Style.space(340))
+    contentWidth: panel.fittedContentWidth(Style.space(380))
     contentHeight: panel.fittedContentHeight(panel.loadedContentHeight)
 
     // Se construye al abrirlo por primera vez.
@@ -170,6 +171,7 @@ Panel {
       nombre: root.nombre
       nombreEnFrase: root.nombreEnFrase
       abierto: root.opened
+      altoMaximo: panel.availableCardHeight - panel.verticalContentInset
       viva: !Style.reduceMotion && root.opened
       aspecto: root.aspecto
       fondo: root.hexDe(Commons.Color.popups.background)

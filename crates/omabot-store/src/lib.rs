@@ -8,8 +8,10 @@
 //! detrás de un `Mutex` con secciones críticas muy cortas.
 
 pub mod approval_stats;
+mod bot_footprint;
 mod briefs;
 mod chat;
+mod connections;
 #[cfg(unix)]
 pub mod daily;
 mod drafts;
@@ -17,6 +19,7 @@ mod gateway_outbox;
 mod gateways;
 mod ids;
 mod initial_team;
+pub use connections::{Connection as AccountConnection, ConnectionState};
 pub use gateway_outbox::{GatewayDelivery, GatewayDeliveryOutcome};
 mod migrations;
 mod pages;
@@ -95,6 +98,34 @@ pub enum StoreError {
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
+
+/// Configuración principal y revisión capturadas juntas al inicio de un turno.
+pub struct PrimaryEngineSnapshot {
+    pub engine: String,
+    pub model: Option<String>,
+    pub personal_config: bool,
+    pub revision: i64,
+}
+
+/// Papel efectivo de una respuesta visible, determinado por quien ejecutó el turno.
+/// Los identificadores deben validarse antes de pasarlos al almacén.
+pub enum VisibleReplyRole<'a> {
+    /// Una respuesta sin relación con el relevo, como una rutina con motor propio.
+    Other,
+    /// Un respaldo respondió; se recuerda el principal que inició el turno.
+    Fallback {
+        revision: i64,
+        primary_engine: &'a str,
+        primary_model: Option<&'a str>,
+    },
+    /// El principal respondió; el aviso se guarda solo si coincide con el pendiente.
+    Primary {
+        revision: i64,
+        primary_engine: &'a str,
+        primary_model: Option<&'a str>,
+        notice: &'a Message,
+    },
+}
 
 /// Tarea local revisada a partir de un acuerdo de un acta.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -620,6 +651,63 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Identificador de la última instalación de `pack`, si consta.
+    pub fn pack_install_id(&self, pack: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id FROM pack_installs WHERE pack = ?1 ORDER BY created_at_ms DESC LIMIT 1",
+                [pack],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Instalaciones que empiezan por `prefix`, sin ningún bot activo y con algo todavía: paquete,
+    /// habilidades que quedan y fecha.
+    pub fn installs_without_bot(&self, prefix: &str) -> Result<Vec<(String, Vec<String>, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.pack, i.ref, p.created_at_ms FROM pack_installs p
+             JOIN pack_items i ON i.install_id = p.id AND i.kind = 'skill'
+             WHERE substr(p.pack, 1, length(?1)) = ?1 AND NOT EXISTS (
+                SELECT 1 FROM pack_items o JOIN bots b ON b.id = o.ref AND b.deleted_at_ms IS NULL
+                WHERE o.install_id = p.id AND o.kind = 'bot')
+             ORDER BY p.created_at_ms, p.pack, i.ref",
+        )?;
+        let rows = stmt.query_map([prefix], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let mut found: Vec<(String, Vec<String>, i64)> = Vec::new();
+        for row in rows {
+            let (pack, skill, at): (String, String, i64) = row?;
+            match found.last_mut() {
+                Some((last, skills, _)) if *last == pack => skills.push(skill),
+                _ => found.push((pack, vec![skill], at)),
+            }
+        }
+        Ok(found)
+    }
+
+    /// Bots activos creados por instalaciones cuyo nombre empieza por `prefix`: paquete, bot,
+    /// nombre actual y fecha.
+    pub fn bots_installed_by(&self, prefix: &str) -> Result<Vec<(String, BotId, String, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.pack, i.ref, b.name, p.created_at_ms FROM pack_installs p
+             JOIN pack_items i ON i.install_id = p.id AND i.kind = 'bot'
+             JOIN bots b ON b.id = i.ref AND b.deleted_at_ms IS NULL
+             WHERE substr(p.pack, 1, length(?1)) = ?1 ORDER BY p.created_at_ms",
+        )?;
+        let rows = stmt.query_map([prefix], |r| {
+            Ok((r.get(0)?, r.get::<_, String>(1)?, r.get(2)?, r.get(3)?))
+        })?;
+        let mut found = Vec::new();
+        for row in rows {
+            let (pack, id, name, at): (String, String, String, i64) = row?;
+            if let Ok(id) = id.parse() {
+                found.push((pack, id, name, at));
+            }
+        }
+        Ok(found)
     }
 
     /// Si el paquete tiene al menos una instalación con procedencia registrada.
@@ -1283,16 +1371,7 @@ impl Store {
     /// Busca un canal por UUID o por nombre (con o sin `#`), archivado o no.
     pub fn find_channel(&self, reference: &str) -> Result<Option<Channel>> {
         let reference = omabot_proto::normalize_channel_ref(reference);
-        let column = if Uuid::parse_str(reference).is_ok() {
-            "id"
-        } else {
-            "name"
-        };
-        let sql = format!(
-            "SELECT {CHANNEL_COLS} FROM channels WHERE {column} = ?1 AND NOT EXISTS (
-                SELECT 1 FROM daemon_settings WHERE key = 'initial_team.identity.' || channels.bot_id
-            )"
-        );
+        let sql = find_channel_sql(reference);
         self.conn
             .query_row(&sql, [reference], channel_from_row)
             .optional()?
@@ -1318,6 +1397,133 @@ impl Store {
         Self::insert_message_in(&tx, m)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Captura de una sola lectura la configuración principal y su revisión.
+    pub fn primary_engine_snapshot(&self, bot: BotId) -> Result<Option<PrimaryEngineSnapshot>> {
+        if self.initial_team_identity_pending(bot)? {
+            return Ok(None);
+        }
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT engine, model, personal_config, primary_config_revision FROM bots
+             WHERE id = ?1 AND deleted_at_ms IS NULL",
+                [bot.to_string()],
+                |r| {
+                    Ok(PrimaryEngineSnapshot {
+                        engine: r.get(0)?,
+                        model: r.get(1)?,
+                        personal_config: r.get(2)?,
+                        revision: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Guarda una respuesta visible y, en la misma transacción, el estado del relevo y
+    /// el aviso de retorno cuando corresponda. Devuelve si se guardó dicho aviso.
+    /// No llamar para respuestas silenciosas, fallidas o canceladas.
+    pub fn insert_visible_reply(&self, m: &Message, role: VisibleReplyRole<'_>) -> Result<bool> {
+        self.insert_visible_reply_with_notices(m, role, &[])
+    }
+
+    /// Como [`Store::insert_visible_reply`], con los avisos retenidos de una ronda.
+    /// Se insertan en orden y solo se publican tras confirmar la transacción.
+    pub fn insert_visible_reply_with_notices(
+        &self,
+        m: &Message,
+        role: VisibleReplyRole<'_>,
+        notices: &[Message],
+    ) -> Result<bool> {
+        let Author::Bot { bot_id } = &m.author else {
+            return Err(StoreError::Rejected(
+                "la respuesta visible debe ser de un bot".into(),
+            ));
+        };
+        let tx = self.conn.unchecked_transaction()?;
+        for notice in notices {
+            if notice.author != Author::System
+                || notice.channel_id != m.channel_id
+                || notice.in_reply_to.is_some()
+            {
+                return Err(StoreError::Rejected("aviso de relevo inválido".into()));
+            }
+            let mut notice = notice.clone();
+            notice.notice_for = Some(m.id);
+            Self::insert_message_in(&tx, &notice)?;
+        }
+        Self::insert_message_in(&tx, m)?;
+        let revision = match &role {
+            VisibleReplyRole::Other => None,
+            VisibleReplyRole::Fallback { revision, .. }
+            | VisibleReplyRole::Primary { revision, .. } => Some(*revision),
+        };
+        if let Some(revision) = revision {
+            let current: i64 = tx.query_row(
+                "SELECT primary_config_revision FROM bots WHERE id = ?1",
+                [bot_id.to_string()],
+                |r| r.get(0),
+            )?;
+            if revision != current {
+                tx.commit()?;
+                return Ok(false);
+            }
+        }
+        let mut returned = false;
+        match role {
+            VisibleReplyRole::Other => {}
+            VisibleReplyRole::Fallback {
+                revision: _,
+                primary_engine,
+                primary_model,
+            } => {
+                tx.execute(
+                    "INSERT INTO pending_engine_return (bot_id, channel_id, primary_engine, primary_model)
+                     VALUES (?1, ?2, ?3, ?4) ON CONFLICT(bot_id, channel_id) DO UPDATE SET
+                     primary_engine = excluded.primary_engine, primary_model = excluded.primary_model",
+                    params![bot_id.to_string(), m.channel_id.to_string(), primary_engine, primary_model],
+                )?;
+            }
+            VisibleReplyRole::Primary {
+                revision: _,
+                primary_engine,
+                primary_model,
+                notice,
+            } => {
+                let matched = tx.execute(
+                    "DELETE FROM pending_engine_return WHERE bot_id = ?1 AND channel_id = ?2
+                     AND primary_engine = ?3 AND primary_model IS ?4",
+                    params![
+                        bot_id.to_string(),
+                        m.channel_id.to_string(),
+                        primary_engine,
+                        primary_model
+                    ],
+                )? == 1;
+                if matched {
+                    if notice.author != Author::System
+                        || notice.channel_id != m.channel_id
+                        || notice.in_reply_to.is_some()
+                    {
+                        return Err(StoreError::Rejected("aviso de retorno inválido".into()));
+                    }
+                    let mut notice = notice.clone();
+                    notice.notice_for = Some(m.id);
+                    Self::insert_message_in(&tx, &notice)?;
+                    returned = true;
+                } else {
+                    // Si cambió el principal, el estado anterior ya no representa este turno.
+                    tx.execute(
+                        "DELETE FROM pending_engine_return WHERE bot_id = ?1 AND channel_id = ?2",
+                        params![bot_id.to_string(), m.channel_id.to_string()],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(returned)
     }
 
     /// Añade el id de un mensaje contestado a una respuesta ya guardada.
@@ -1347,12 +1553,38 @@ impl Store {
     /// Guarda un aviso automático y su origen sin exponerlo en el protocolo.
     pub fn insert_team_notice(&self, m: &Message) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
-        Self::insert_message_in(&tx, m)?;
+        Self::insert_team_notice_in(&tx, m)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Una sola vía de entrega: o quedan las notas pendientes, o se publica
+    /// el aviso con su reserva y todas las notas quedan enviadas.
+    pub fn insert_reserved_notice(
+        &self,
+        m: &Message,
+        key: &str,
+        pending: &str,
+        notes: &[DiffNoteId],
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        Self::insert_team_notice_in(&tx, m)?;
+        self.put_setting(key, pending)?;
+        if self.mark_diff_notes_sent(notes, m.created_at_ms)? != notes.len() {
+            return Err(StoreError::Conflict(
+                "Las notas ya se enviaron o se eliminaron.".into(),
+            ));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn insert_team_notice_in(tx: &rusqlite::Transaction<'_>, m: &Message) -> Result<()> {
+        Self::insert_message_in(tx, m)?;
         tx.execute(
             "UPDATE messages SET team_notice = 1 WHERE id = ?1",
             [m.id.to_string()],
         )?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -1375,8 +1607,8 @@ impl Store {
             Author::System => ("system", None),
         };
         tx.execute(
-            "INSERT INTO messages (id, channel_id, author_kind, bot_id, text, in_reply_to, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO messages (id, channel_id, author_kind, bot_id, text, in_reply_to, created_at_ms, engine, model, notice_for)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 m.id.to_string(),
                 m.channel_id.to_string(),
@@ -1384,7 +1616,10 @@ impl Store {
                 bot_id,
                 m.text,
                 m.in_reply_to.map(|u| u.to_string()),
-                m.created_at_ms
+                m.created_at_ms,
+                m.engine,
+                m.model,
+                m.notice_for.map(|id| id.to_string())
             ],
         )?;
         if let Some(targets) = m.replies_to.as_ref().filter(|ids| !ids.is_empty()) {
@@ -1429,25 +1664,37 @@ impl Store {
             .optional()?)
     }
 
+    /// Texto y fecha de los últimos `limit` mensajes con texto del bot en el canal indicado, en
+    /// orden cronológico.
+    pub fn recent_bot_messages(
+        &self,
+        bot: BotId,
+        channel: ChannelId,
+        limit: u32,
+    ) -> Result<Vec<(String, i64)>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT text, created_at_ms FROM messages WHERE bot_id = ?1 AND author_kind = 'bot'
+             AND channel_id = ?2 AND trim(text) <> '' ORDER BY id DESC LIMIT ?3",
+        )?;
+        let rows = st.query_map(
+            params![bot.to_string(), channel.to_string(), limit],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let mut messages = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        messages.reverse();
+        Ok(messages)
+    }
+
     /// Últimos `limit` mensajes de un canal, en orden cronológico, con sus adjuntos.
     pub fn recent_messages(&self, channel: ChannelId, limit: usize) -> Result<Vec<Message>> {
-        let mut st = self.conn.prepare_cached(
-            "SELECT id, channel_id, author_kind, bot_id, text, in_reply_to, created_at_ms, recipient_bot_id, replies_to
-             FROM (SELECT * FROM messages WHERE channel_id = ?1 ORDER BY id DESC LIMIT ?2)
-             ORDER BY id",
-        )?;
+        let mut st = self.conn.prepare_cached(RECENT_MESSAGES_SQL)?;
         let rows = st.query_map(params![channel.to_string(), limit as i64], message_from_row)?;
         let mut messages: Vec<Message> = rows.map(|r| r?).collect::<Result<_>>()?;
-        if let Some(first) = messages.first() {
+        if let Some(args) = recent_attachments_params(channel, &messages) {
             // Una sola consulta para los adjuntos de todo el tramo (los ids son UUID v7,
             // ordenados por fecha).
-            let mut st = self.conn.prepare_cached(&format!(
-                "SELECT a.message_id, {ATTACHMENT_COLUMNS} FROM attachments a
-                 JOIN messages m ON m.id = a.message_id
-                 WHERE m.channel_id = ?1 AND m.id >= ?2
-                 ORDER BY a.message_id, a.position"
-            ))?;
-            let rows = st.query_map(params![channel.to_string(), first.id.to_string()], |r| {
+            let mut st = self.conn.prepare_cached(&recent_attachments_sql())?;
+            let rows = st.query_map(args, |r| {
                 Ok((r.get::<_, String>(0)?, attachment_from_row(r, 1)?))
             })?;
             let mut by_message: std::collections::HashMap<String, Vec<Attachment>> =
@@ -1473,7 +1720,7 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<Message>> {
         let mut st = self.conn.prepare_cached(
-            "SELECT id, channel_id, author_kind, bot_id, text, in_reply_to, created_at_ms, recipient_bot_id, replies_to
+            "SELECT id, channel_id, author_kind, bot_id, text, in_reply_to, created_at_ms, recipient_bot_id, replies_to, engine, model, notice_for
              FROM (SELECT * FROM messages WHERE channel_id = ?1 AND id <= ?2
                    ORDER BY id DESC LIMIT ?3)
              ORDER BY id",
@@ -1496,7 +1743,7 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<Message>> {
         let mut st = self.conn.prepare_cached(
-            "SELECT id, channel_id, author_kind, bot_id, text, in_reply_to, created_at_ms, recipient_bot_id, replies_to
+            "SELECT id, channel_id, author_kind, bot_id, text, in_reply_to, created_at_ms, recipient_bot_id, replies_to, engine, model, notice_for
              FROM messages
              WHERE channel_id = ?1
                  AND (?2 IS NULL OR rowid > (SELECT rowid FROM messages WHERE id = ?2))
@@ -1555,6 +1802,66 @@ impl Store {
         bot.flatten().as_deref().map(parse_uuid).transpose()
     }
 
+    /// Apunta en el aviso `id` de dónde venía el turno fallido (#1665). El texto es opaco para
+    /// el store: lo escribe y lo lee el daemon.
+    pub fn set_turn_notice_origin(&self, id: MessageId, origin: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET retry_origin = ?2
+             WHERE id = ?1 AND author_kind = 'system' AND in_reply_to IS NOT NULL",
+            params![id.to_string(), origin],
+        )?;
+        Ok(())
+    }
+
+    /// Lo que guardó [`Store::set_turn_notice_origin`]; `None` si no se guardó nada.
+    pub fn turn_notice_origin(&self, id: MessageId) -> Result<Option<String>> {
+        let origin: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT retry_origin FROM messages WHERE id = ?1",
+                [id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(origin.flatten())
+    }
+
+    /// Suma `read` a lo leído por el mensaje o turno `id` (#1665) y, si aún no la tiene, apunta
+    /// la razón `why`. Cada suma renueva su fecha; de paso olvida lo anterior a `keep_from_ms`.
+    pub fn add_reading(
+        &self,
+        id: MessageId,
+        read: u16,
+        why: Option<&str>,
+        now_ms: i64,
+        keep_from_ms: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO readings (id, read, why, at_ms) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+                 read = readings.read | excluded.read,
+                 why = COALESCE(readings.why, excluded.why),
+                 at_ms = excluded.at_ms",
+            params![id.to_string(), i64::from(read), why, now_ms],
+        )?;
+        self.conn
+            .execute("DELETE FROM readings WHERE at_ms < ?1", [keep_from_ms])?;
+        Ok(())
+    }
+
+    /// Lo que apuntó [`Store::add_reading`]; `None` si no hay nada.
+    pub fn reading(&self, id: MessageId) -> Result<Option<(u16, Option<String>)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT read, why FROM readings WHERE id = ?1",
+                [id.to_string()],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?
+            .map(|(read, why)| ((read & 0xffff) as u16, why)))
+    }
+
     /// La tarea fijada en el turno fallido, o ninguna para avisos sin alcance acreditado.
     pub fn turn_notice_task(&self, id: MessageId) -> Result<Option<TaskId>> {
         let task: Option<Option<String>> = self
@@ -1572,7 +1879,7 @@ impl Store {
         let message = self
             .conn
             .query_row(
-                "SELECT id, channel_id, author_kind, bot_id, text, in_reply_to, created_at_ms, recipient_bot_id, replies_to
+            "SELECT id, channel_id, author_kind, bot_id, text, in_reply_to, created_at_ms, recipient_bot_id, replies_to, engine, model, notice_for
                  FROM messages WHERE id = ?1",
                 [id.to_string()],
                 message_from_row,
@@ -1735,9 +2042,7 @@ impl Store {
 
     /// Eventos con `seq > after`, hasta `limit`.
     pub fn events_after(&self, after: i64, limit: usize) -> Result<Vec<LoggedEvent>> {
-        let mut st = self.conn.prepare_cached(
-            "SELECT seq, ts_ms, payload FROM events WHERE seq > ?1 ORDER BY seq LIMIT ?2",
-        )?;
+        let mut st = self.conn.prepare_cached(EVENTS_AFTER_SQL)?;
         let rows = st.query_map(params![after, limit as i64], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -5226,6 +5531,40 @@ fn parse_replies_to(raw: Option<&str>) -> Option<Vec<MessageId>> {
     serde_json::from_str(raw?).ok()
 }
 
+fn find_channel_sql(reference: &str) -> String {
+    let column = if Uuid::parse_str(reference).is_ok() {
+        "id"
+    } else {
+        "name"
+    };
+    format!(
+        "SELECT {CHANNEL_COLS} FROM channels WHERE {column} = ?1 AND NOT EXISTS (
+            SELECT 1 FROM daemon_settings WHERE key = 'initial_team.identity.' || channels.bot_id
+        )"
+    )
+}
+
+const RECENT_MESSAGES_SQL: &str =
+    "SELECT id, channel_id, author_kind, bot_id, text, in_reply_to, created_at_ms, recipient_bot_id, replies_to, engine, model, notice_for
+     FROM (SELECT * FROM messages WHERE channel_id = ?1 ORDER BY id DESC LIMIT ?2)
+     ORDER BY id";
+
+fn recent_attachments_params(channel: ChannelId, messages: &[Message]) -> Option<[String; 2]> {
+    Some([channel.to_string(), messages.first()?.id.to_string()])
+}
+
+fn recent_attachments_sql() -> String {
+    format!(
+        "SELECT a.message_id, {ATTACHMENT_COLUMNS} FROM attachments a
+         JOIN messages m ON m.id = a.message_id
+         WHERE m.channel_id = ?1 AND m.id >= ?2
+         ORDER BY a.message_id, a.position"
+    )
+}
+
+const EVENTS_AFTER_SQL: &str =
+    "SELECT seq, ts_ms, payload FROM events WHERE seq > ?1 ORDER BY seq LIMIT ?2";
+
 fn message_from_row(r: &rusqlite::Row<'_>) -> RowResult<Message> {
     let id: String = r.get(0)?;
     let channel_id: String = r.get(1)?;
@@ -5236,6 +5575,9 @@ fn message_from_row(r: &rusqlite::Row<'_>) -> RowResult<Message> {
     let created_at_ms: i64 = r.get(6)?;
     let recipient: Option<String> = r.get(7)?;
     let replies_to: Option<String> = r.get(8)?;
+    let engine: Option<String> = r.get(9)?;
+    let model: Option<String> = r.get(10)?;
+    let notice_for: Option<String> = r.get(11)?;
     Ok((|| {
         let author = match (kind.as_str(), bot_id) {
             ("human", _) => Author::Human,
@@ -5250,6 +5592,9 @@ fn message_from_row(r: &rusqlite::Row<'_>) -> RowResult<Message> {
             channel_id: parse_uuid(&channel_id)?,
             author,
             text,
+            engine,
+            model,
+            notice_for: notice_for.as_deref().map(parse_uuid).transpose()?,
             client_id: None,
             recipient_bot_id: recipient.as_deref().map(parse_uuid).transpose()?,
             in_reply_to: in_reply_to.as_deref().map(parse_uuid).transpose()?,
@@ -5415,6 +5760,9 @@ mod tests {
             author: Author::Human,
             text: "Respuesta".into(),
             client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
             recipient_bot_id: None,
             in_reply_to: None,
             replies_to: Some(vec![first]),
@@ -5456,6 +5804,9 @@ mod tests {
             author: Author::Human,
             text: "Entrega anterior".into(),
             client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
             recipient_bot_id: None,
             in_reply_to: None,
             replies_to: None,
@@ -5803,6 +6154,598 @@ mod tests {
     }
 
     #[test]
+    fn history_reads_use_indexed_ranges() {
+        let s = Store::open_in_memory().unwrap();
+        let ch = s.create_channel("historial").unwrap();
+        let other = s.create_channel("otro").unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..120 {
+            ids.push(say(&s, ch.id, Author::Human, "mensaje"));
+            let id = say(&s, other.id, Author::Human, "otro mensaje");
+            s.append_event(&Event::MessageUpdated {
+                message: s.get_message(id).unwrap().unwrap(),
+            })
+            .unwrap();
+        }
+
+        fn plan(s: &Store, sql: &str, args: impl rusqlite::Params) -> String {
+            let mut st = s
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let rows = st
+                .query_map(args, |r| Ok((r.get::<_, i64>(1)?, r.get::<_, String>(3)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            // SQLite asigna padre 0 al orden exterior. Un orden dentro de
+            // la subconsulta se aplicaría antes del límite de la página.
+            let mut scanned_page = false;
+            for (parent, step) in &rows {
+                if step.starts_with("SCAN ") {
+                    assert!(
+                        sql == RECENT_MESSAGES_SQL && step.starts_with("SCAN (subquery"),
+                        "{rows:?}"
+                    );
+                    scanned_page = true;
+                }
+                if step.contains("TEMP B-TREE") {
+                    assert!(
+                        *parent == 0 && (scanned_page || sql == recent_attachments_sql()),
+                        "{rows:?}"
+                    );
+                }
+            }
+            rows.into_iter()
+                .map(|(_, step)| step)
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        let channel = plan(&s, &find_channel_sql("historial"), ["historial"]);
+        assert!(channel.contains("SEARCH channels "), "{channel}");
+        let page = s.recent_messages(ch.id, 100).unwrap();
+        assert_eq!(page.len(), 100);
+        let messages = plan(&s, RECENT_MESSAGES_SQL, params![ch.id.to_string(), 100]);
+        assert!(
+            messages.contains("SEARCH messages ") && messages.contains("channel_id=?"),
+            "{messages}"
+        );
+        // El orden de adjuntos solo es barato si se parte del primer id de la página.
+        ids.sort_unstable();
+        let args = recent_attachments_params(ch.id, &page).unwrap();
+        assert_eq!(args, [ch.id.to_string(), ids[20].to_string()]);
+        let attachments = plan(&s, &recent_attachments_sql(), args);
+        assert!(
+            attachments.contains("channel_id=? AND id>?") && attachments.contains("message_id=?"),
+            "{attachments}"
+        );
+        let page = s.events_after(60, 10).unwrap();
+        assert!(page.iter().map(|row| row.seq).eq(61..=70));
+        let events = plan(&s, EVENTS_AFTER_SQL, [60, 10]);
+        assert!(
+            events.contains("SEARCH events USING INTEGER PRIMARY KEY (rowid>?)"),
+            "{events}"
+        );
+    }
+
+    #[test]
+    fn message_ai_identity_round_trips() {
+        let s = Store::open_in_memory().unwrap();
+        let channel = s.create_channel("general").unwrap();
+        let bot = s.create_bot("Ejemplo", "fake").unwrap();
+        let id = Uuid::now_v7();
+        let message: Message = serde_json::from_value(serde_json::json!({
+            "id": id, "channel_id": channel.id,
+            "author": {"kind": "bot", "bot_id": bot.id},
+            "text": "respuesta", "created_at_ms": 1,
+            "engine": "fake", "model": "modelo-ejemplo"
+        }))
+        .unwrap();
+        let legacy: Message = serde_json::from_value(serde_json::json!({
+            "id": Uuid::now_v7(), "channel_id": channel.id,
+            "author": {"kind": "human"}, "text": "antiguo", "created_at_ms": 1
+        }))
+        .unwrap();
+        assert_eq!(
+            (legacy.engine.as_deref(), legacy.model.as_deref()),
+            (None, None)
+        );
+        let old_json = serde_json::to_value(&legacy).unwrap();
+        assert!(old_json.get("engine").is_none());
+        assert!(old_json.get("model").is_none());
+        s.insert_message(&message).unwrap();
+        let results = [
+            s.get_message(id).unwrap().unwrap(),
+            s.recent_messages(channel.id, 1).unwrap().remove(0),
+            s.messages_through(channel.id, id, 1).unwrap().remove(0),
+            s.compaction_messages(channel.id, None, None, 1)
+                .unwrap()
+                .remove(0),
+            s.messages_around(id, 0, 1).unwrap().unwrap().1.remove(0),
+        ];
+        for saved in results {
+            let json = serde_json::to_value(saved).unwrap();
+            assert_eq!(json["engine"], "fake");
+            assert_eq!(json["model"], "modelo-ejemplo");
+        }
+        let mut newer = message.clone();
+        newer.id = Uuid::now_v7();
+        newer.model = None;
+        s.insert_message(&newer).unwrap();
+        let around = s.messages_around(newer.id, 1, 2).unwrap().unwrap().1;
+        assert_eq!(around.len(), 2);
+        assert_eq!(around[0].engine.as_deref(), Some("fake"));
+        assert_eq!(around[0].model.as_deref(), Some("modelo-ejemplo"));
+        assert_eq!(around[1].engine.as_deref(), Some("fake"));
+        assert_eq!(around[1].model, None);
+    }
+
+    #[test]
+    fn message_ai_migration_preserves_old_unknown_identity() {
+        let dir = tmp_dir("message-ai-migration");
+        let (channel_id, id) = {
+            let mut conn = Connection::open(dir.path().join(DB_FILE)).unwrap();
+            search::register(&conn, &Default::default()).unwrap();
+            migrations::apply_until(&mut conn, 63).unwrap();
+            let s = Store::raw(conn);
+            let channel = s.create_channel("general").unwrap();
+            let id = Uuid::now_v7();
+            s.conn.execute(
+                "INSERT INTO messages (id, channel_id, author_kind, text, created_at_ms) VALUES (?1, ?2, 'human', 'antiguo', 1)",
+                params![id.to_string(), channel.id.to_string()],
+            ).unwrap();
+            (channel.id, id)
+        };
+        let s = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            migrations::version_with("CREATE TABLE pending_engine_return"),
+            64
+        );
+        assert_eq!(s.schema_version().unwrap(), migrations::latest());
+        let message = s.get_message(id).unwrap().unwrap();
+        assert_eq!(
+            (message.engine, message.model, message.notice_for),
+            (None, None, None)
+        );
+        assert_eq!(s.recent_messages(channel_id, 1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn visible_reply_return_is_atomic_and_survives_reopen() {
+        let dir = tmp_dir("engine-return");
+        let (bot, other_bot, channel, other_channel) = {
+            let s = Store::open(dir.path()).unwrap();
+            let bot = s.create_bot("Prueba", "fake").unwrap();
+            let other_bot = s.create_bot("Otro", "fake").unwrap();
+            let channel = s.create_channel("general").unwrap();
+            let other = s.create_channel("otro").unwrap();
+            (bot.id, other_bot.id, channel.id, other.id)
+        };
+        let message = |channel, author: Author, text: &str| Message {
+            id: Uuid::now_v7(),
+            channel_id: channel,
+            author,
+            text: text.into(),
+            client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
+            recipient_bot_id: None,
+            in_reply_to: None,
+            replies_to: None,
+            created_at_ms: 1,
+            attachments: vec![],
+        };
+        let answer = || message(channel, Author::Bot { bot_id: bot }, "respuesta");
+        {
+            let s = Store::open(dir.path()).unwrap();
+            let fallback = VisibleReplyRole::Fallback {
+                revision: s.primary_engine_snapshot(bot).unwrap().unwrap().revision,
+                primary_engine: "principal",
+                primary_model: Some("modelo"),
+            };
+            assert!(!s.insert_visible_reply(&answer(), fallback).unwrap());
+            // Una cadena de relevos conserva un único retorno pendiente.
+            let fallback = VisibleReplyRole::Fallback {
+                revision: s.primary_engine_snapshot(bot).unwrap().unwrap().revision,
+                primary_engine: "principal",
+                primary_model: Some("modelo"),
+            };
+            assert!(!s.insert_visible_reply(&answer(), fallback).unwrap());
+        }
+        let s = Store::open(dir.path()).unwrap();
+        let other_bot_answer = message(channel, Author::Bot { bot_id: other_bot }, "otra");
+        let other_bot_notice = message(channel, Author::System, "vuelta");
+        assert!(
+            !s.insert_visible_reply(
+                &other_bot_answer,
+                VisibleReplyRole::Primary {
+                    revision: s.primary_engine_snapshot(bot).unwrap().unwrap().revision,
+                    primary_engine: "principal",
+                    primary_model: Some("modelo"),
+                    notice: &other_bot_notice,
+                }
+            )
+            .unwrap()
+        );
+        let other_answer = message(other_channel, Author::Bot { bot_id: bot }, "otra");
+        let other_notice = message(other_channel, Author::System, "vuelta");
+        assert!(
+            !s.insert_visible_reply(
+                &other_answer,
+                VisibleReplyRole::Primary {
+                    revision: s.primary_engine_snapshot(bot).unwrap().unwrap().revision,
+                    primary_engine: "principal",
+                    primary_model: Some("modelo"),
+                    notice: &other_notice,
+                }
+            )
+            .unwrap()
+        );
+        let reply = answer();
+        let mut duplicate_notice = message(channel, Author::System, "vuelta");
+        duplicate_notice.id = reply.id;
+        assert!(
+            s.insert_visible_reply(
+                &reply,
+                VisibleReplyRole::Primary {
+                    revision: s.primary_engine_snapshot(bot).unwrap().unwrap().revision,
+                    primary_engine: "principal",
+                    primary_model: Some("modelo"),
+                    notice: &duplicate_notice,
+                }
+            )
+            .is_err()
+        );
+        assert!(s.get_message(reply.id).unwrap().is_none());
+        let notice = message(channel, Author::System, "vuelta");
+        assert!(
+            s.insert_visible_reply(
+                &reply,
+                VisibleReplyRole::Primary {
+                    revision: s.primary_engine_snapshot(bot).unwrap().unwrap().revision,
+                    primary_engine: "principal",
+                    primary_model: Some("modelo"),
+                    notice: &notice,
+                }
+            )
+            .unwrap()
+        );
+        assert!(s.get_message(notice.id).unwrap().is_some());
+        assert_eq!(
+            s.get_message(notice.id).unwrap().unwrap().notice_for,
+            Some(reply.id)
+        );
+        assert!(
+            !s.insert_visible_reply(
+                &answer(),
+                VisibleReplyRole::Primary {
+                    revision: s.primary_engine_snapshot(bot).unwrap().unwrap().revision,
+                    primary_engine: "principal",
+                    primary_model: Some("modelo"),
+                    notice: &notice,
+                }
+            )
+            .unwrap()
+        );
+
+        // Cambiar la configuración y devolverla a su valor anterior también invalida el relevo.
+        let old_revision = s.primary_engine_snapshot(bot).unwrap().unwrap().revision;
+        assert!(
+            !s.insert_visible_reply(
+                &answer(),
+                VisibleReplyRole::Fallback {
+                    revision: s.primary_engine_snapshot(bot).unwrap().unwrap().revision,
+                    primary_engine: "principal",
+                    primary_model: None,
+                },
+            )
+            .unwrap()
+        );
+        s.conn
+            .execute(
+                "UPDATE bots SET model = 'otro' WHERE id = ?1",
+                [bot.to_string()],
+            )
+            .unwrap();
+        s.conn
+            .execute(
+                "UPDATE bots SET model = NULL WHERE id = ?1",
+                [bot.to_string()],
+            )
+            .unwrap();
+        assert!(
+            !s.insert_visible_reply(
+                &answer(),
+                VisibleReplyRole::Primary {
+                    revision: s.primary_engine_snapshot(bot).unwrap().unwrap().revision,
+                    primary_engine: "principal",
+                    primary_model: None,
+                    notice: &notice,
+                },
+            )
+            .unwrap()
+        );
+        let current_revision = s.primary_engine_snapshot(bot).unwrap().unwrap().revision;
+        assert!(current_revision > old_revision);
+        assert!(
+            !s.insert_visible_reply(
+                &answer(),
+                VisibleReplyRole::Fallback {
+                    revision: current_revision,
+                    primary_engine: "principal",
+                    primary_model: None,
+                }
+            )
+            .unwrap()
+        );
+        let mut late = answer();
+        late.engine = Some("respaldo".into());
+        assert!(
+            !s.insert_visible_reply(
+                &late,
+                VisibleReplyRole::Fallback {
+                    revision: old_revision,
+                    primary_engine: "principal",
+                    primary_model: None,
+                }
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            s.get_message(late.id).unwrap().unwrap().engine.as_deref(),
+            Some("respaldo")
+        );
+        assert!(
+            !s.insert_visible_reply(
+                &answer(),
+                VisibleReplyRole::Primary {
+                    revision: old_revision,
+                    primary_engine: "principal",
+                    primary_model: None,
+                    notice: &notice,
+                }
+            )
+            .unwrap()
+        );
+        let current_notice = message(channel, Author::System, "vuelta");
+        assert!(
+            s.insert_visible_reply(
+                &answer(),
+                VisibleReplyRole::Primary {
+                    revision: current_revision,
+                    primary_engine: "principal",
+                    primary_model: None,
+                    notice: &current_notice,
+                }
+            )
+            .unwrap()
+        );
+        // Modelo predeterminado desconocido: importa el papel efectivo, no solo el motor.
+        assert!(
+            !s.insert_visible_reply(
+                &answer(),
+                VisibleReplyRole::Fallback {
+                    revision: s.primary_engine_snapshot(bot).unwrap().unwrap().revision,
+                    primary_engine: "principal",
+                    primary_model: None,
+                }
+            )
+            .unwrap()
+        );
+        assert!(
+            !s.insert_visible_reply(&answer(), VisibleReplyRole::Other)
+                .unwrap()
+        );
+        let no_model_reply = answer();
+        let no_model_notice = message(channel, Author::System, "vuelta al principal");
+        assert!(
+            s.insert_visible_reply(
+                &no_model_reply,
+                VisibleReplyRole::Primary {
+                    revision: s.primary_engine_snapshot(bot).unwrap().unwrap().revision,
+                    primary_engine: "principal",
+                    primary_model: None,
+                    notice: &no_model_notice,
+                }
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            s.get_message(no_model_reply.id).unwrap().unwrap().model,
+            None
+        );
+
+        // Al cambiar el principal se descarta el pendiente sin anunciar una vuelta.
+        assert!(
+            !s.insert_visible_reply(
+                &answer(),
+                VisibleReplyRole::Fallback {
+                    revision: s.primary_engine_snapshot(bot).unwrap().unwrap().revision,
+                    primary_engine: "principal",
+                    primary_model: None,
+                }
+            )
+            .unwrap()
+        );
+        let changed_notice = message(channel, Author::System, "vuelta");
+        assert!(
+            !s.insert_visible_reply(
+                &answer(),
+                VisibleReplyRole::Primary {
+                    revision: s.primary_engine_snapshot(bot).unwrap().unwrap().revision,
+                    primary_engine: "principal",
+                    primary_model: Some("nuevo"),
+                    notice: &changed_notice,
+                }
+            )
+            .unwrap()
+        );
+        assert!(
+            !s.insert_visible_reply(
+                &answer(),
+                VisibleReplyRole::Primary {
+                    revision: s.primary_engine_snapshot(bot).unwrap().unwrap().revision,
+                    primary_engine: "principal",
+                    primary_model: None,
+                    notice: &changed_notice,
+                }
+            )
+            .unwrap()
+        );
+
+        // Cambiar la conexión de API invalida la revisión, pero guardar lo mismo no la cambia.
+        let before_config = s.primary_engine_snapshot(bot).unwrap().unwrap().revision;
+        let config = EngineConfig {
+            engine_id: "fake".into(),
+            base_url: None,
+            secret_ref: Some("referencia-ficticia".into()),
+        };
+        s.set_engine_config(&config).unwrap();
+        let after_config = s.primary_engine_snapshot(bot).unwrap().unwrap().revision;
+        assert!(after_config > before_config);
+        s.set_engine_config(&config).unwrap();
+        assert_eq!(
+            s.primary_engine_snapshot(bot).unwrap().unwrap().revision,
+            after_config
+        );
+
+        // Tres retornos simultáneos se consumen de forma independiente.
+        let fallback = || VisibleReplyRole::Fallback {
+            revision: after_config,
+            primary_engine: "principal",
+            primary_model: None,
+        };
+        let other_revision = s
+            .primary_engine_snapshot(other_bot)
+            .unwrap()
+            .unwrap()
+            .revision;
+        let in_other_channel = || message(other_channel, Author::Bot { bot_id: bot }, "otra");
+        let from_other_bot = || message(channel, Author::Bot { bot_id: other_bot }, "otra");
+        s.insert_visible_reply(&answer(), fallback()).unwrap();
+        s.insert_visible_reply(&in_other_channel(), fallback())
+            .unwrap();
+        s.insert_visible_reply(
+            &from_other_bot(),
+            VisibleReplyRole::Fallback {
+                revision: other_revision,
+                primary_engine: "principal",
+                primary_model: None,
+            },
+        )
+        .unwrap();
+        let notice1 = message(channel, Author::System, "vuelta");
+        assert!(
+            s.insert_visible_reply(
+                &answer(),
+                VisibleReplyRole::Primary {
+                    revision: after_config,
+                    primary_engine: "principal",
+                    primary_model: None,
+                    notice: &notice1,
+                }
+            )
+            .unwrap()
+        );
+        let notice2 = message(other_channel, Author::System, "vuelta");
+        assert!(
+            s.insert_visible_reply(
+                &in_other_channel(),
+                VisibleReplyRole::Primary {
+                    revision: after_config,
+                    primary_engine: "principal",
+                    primary_model: None,
+                    notice: &notice2,
+                }
+            )
+            .unwrap()
+        );
+        let notice3 = message(channel, Author::System, "vuelta");
+        assert!(
+            s.insert_visible_reply(
+                &from_other_bot(),
+                VisibleReplyRole::Primary {
+                    revision: other_revision,
+                    primary_engine: "principal",
+                    primary_model: None,
+                    notice: &notice3,
+                }
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn visible_reply_round_notices_commit_atomically() {
+        let s = Store::open_in_memory().unwrap();
+        let bot = s.create_bot("Prueba", "fake").unwrap();
+        let channel = s.create_channel("general").unwrap();
+        let make = |author, text: &str| Message {
+            id: Uuid::now_v7(),
+            channel_id: channel.id,
+            author,
+            text: text.into(),
+            client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
+            recipient_bot_id: None,
+            in_reply_to: None,
+            replies_to: None,
+            created_at_ms: 1,
+            attachments: vec![],
+        };
+        let mut reply = make(Author::Bot { bot_id: bot.id }, "respuesta");
+        let reply_id = reply.id;
+        let first = make(Author::System, "primer relevo");
+        let second = make(Author::System, "segundo relevo");
+        reply.id = second.id;
+        assert!(
+            s.insert_visible_reply_with_notices(
+                &reply,
+                VisibleReplyRole::Other,
+                &[first.clone(), second.clone()],
+            )
+            .is_err()
+        );
+        assert!(s.get_message(first.id).unwrap().is_none());
+        assert!(s.get_message(second.id).unwrap().is_none());
+        reply.id = reply_id;
+        assert!(
+            !s.insert_visible_reply_with_notices(
+                &reply,
+                VisibleReplyRole::Other,
+                &[first.clone(), second.clone()],
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            s.get_message(first.id).unwrap().unwrap().notice_for,
+            Some(reply.id)
+        );
+        assert_eq!(
+            s.get_message(second.id).unwrap().unwrap().notice_for,
+            Some(reply.id)
+        );
+        let history = s.recent_messages(channel.id, 3).unwrap();
+        assert_eq!(
+            history.iter().map(|m| m.id).collect::<Vec<_>>(),
+            [reply.id, first.id, second.id]
+        );
+        assert_eq!(history[1].notice_for, Some(reply.id));
+        assert_eq!(history[2].notice_for, Some(reply.id));
+        let around = s.messages_around(first.id, 1, 3).unwrap().unwrap().1;
+        assert_eq!(around[1].notice_for, Some(reply.id));
+        let messages = s.compaction_messages(channel.id, None, None, 3).unwrap();
+        assert_eq!(
+            messages.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
+            ["respuesta", "segundo relevo", "primer relevo"]
+        );
+    }
+
+    #[test]
     fn messages_recent_in_order() {
         let s = Store::open_in_memory().unwrap();
         let ch = s.create_channel("general").unwrap();
@@ -5819,6 +6762,9 @@ mod tests {
                 },
                 text: format!("m{i}"),
                 client_id: None,
+                engine: None,
+                model: None,
+                notice_for: None,
                 recipient_bot_id: None,
                 in_reply_to: ids.last().copied(),
                 replies_to: None,
@@ -5848,7 +6794,7 @@ mod tests {
     }
 
     #[test]
-    fn attachments_are_claimed_once_and_survive_reopen() {
+    fn message_ai_attachments_are_claimed_once_and_survive_reopen() {
         let tmp = tmp_dir("att");
         let dir = tmp.path().to_path_buf();
         let att = |name: &str, kind| Attachment {
@@ -5866,6 +6812,7 @@ mod tests {
         let (ch_id, msg_id) = {
             let s = Store::open(&dir).unwrap();
             let ch = s.create_channel("general").unwrap();
+            let bot = s.create_bot("Prueba", "fake").unwrap();
             s.insert_attachment(&a, 1).unwrap();
             s.insert_attachment(&b, 1).unwrap();
             assert!(matches!(
@@ -5877,9 +6824,12 @@ mod tests {
             let msg = |attachments: Vec<Attachment>| Message {
                 id: Uuid::now_v7(),
                 channel_id: ch.id,
-                author: Author::Human,
+                author: Author::Bot { bot_id: bot.id },
                 text: String::new(),
                 client_id: None,
+                engine: Some("fake".into()),
+                model: Some("modelo-ejemplo".into()),
+                notice_for: None,
                 recipient_bot_id: None,
                 in_reply_to: None,
                 replies_to: None,
@@ -5903,6 +6853,8 @@ mod tests {
         let s = Store::open(&dir).unwrap();
         let got = s.get_message(msg_id).unwrap().unwrap();
         assert_eq!(got.attachments, vec![b.clone(), a.clone()]);
+        assert_eq!(got.engine.as_deref(), Some("fake"));
+        assert_eq!(got.model.as_deref(), Some("modelo-ejemplo"));
         let recent = s.recent_messages(ch_id, 10).unwrap();
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].attachments, vec![b.clone(), a.clone()]);
@@ -6106,6 +7058,9 @@ mod tests {
             author: Author::System,
             text: "aviso".into(),
             client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
             recipient_bot_id: None,
             in_reply_to: None,
             replies_to: None,
@@ -7084,6 +8039,9 @@ mod tests {
             author: Author::System,
             text: "Mensaje anterior".into(),
             client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
             recipient_bot_id: None,
             in_reply_to: None,
             replies_to: None,
@@ -7224,6 +8182,21 @@ mod tests {
         drop(s);
     }
 
+    /// Inserta un mensaje en una base anterior a la migración de identidad.
+    pub(super) fn insert_legacy_message(s: &Store, m: &Message) {
+        let (kind, bot_id) = match &m.author {
+            Author::Human => ("human", None),
+            Author::System => ("system", None),
+            Author::Bot { bot_id } => ("bot", Some(bot_id.to_string())),
+        };
+        s.conn.execute(
+            "INSERT INTO messages (id, channel_id, author_kind, bot_id, text, in_reply_to, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![m.id.to_string(), m.channel_id.to_string(), kind, bot_id, m.text,
+                m.in_reply_to.map(|id| id.to_string()), m.created_at_ms],
+        ).unwrap();
+    }
+
     fn say(s: &Store, ch: ChannelId, author: Author, text: &str) -> MessageId {
         let m = Message {
             id: Uuid::now_v7(),
@@ -7231,13 +8204,20 @@ mod tests {
             author,
             text: text.into(),
             client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
             recipient_bot_id: None,
             in_reply_to: None,
             replies_to: None,
             created_at_ms: now_ms(),
             attachments: vec![],
         };
-        s.insert_message(&m).unwrap();
+        if s.schema_version().unwrap() < 64 {
+            insert_legacy_message(s, &m);
+        } else {
+            s.insert_message(&m).unwrap();
+        }
         m.id
     }
 
@@ -8137,6 +9117,9 @@ mod tests {
             author: Author::System,
             text: "aviso".into(),
             client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
             recipient_bot_id: None,
             in_reply_to: None,
             replies_to: None,

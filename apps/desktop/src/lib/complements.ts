@@ -53,6 +53,7 @@ export interface Demo { request: string; material: string[]; result: string }
 export type Target =
   | { type: 'forge'; kind: PluginKind }
   | { type: 'gateway'; kind: GatewayKind }
+  | { type: 'google' }
   | { type: 'pending'; issue: number; demo: Demo };
 
 export interface Complement {
@@ -141,6 +142,21 @@ export const COMPLEMENTS: readonly Complement[] = [
   gateway('telegram'),
   gateway('slack'),
   gateway('discord'),
+  {
+    id: 'google-calendar',
+    title: 'Google Calendar',
+    blurb: 'Ver tu agenda de hoy en omaBOT, solo para leerla.',
+    category: 'office',
+    route: 'account',
+    tasks: 'preparar una reunión, agenda, cita, evento, horario, calendario, Google, mañana, hoy',
+    requirements: 'Una cuenta de Google y unos diez minutos para crear tu propia llave, con ayuda paso a paso. Es gratis.',
+    account: 'La que tú elijas. De momento, una.',
+    actions: ['Ver los eventos de hoy en esta pantalla'],
+    requested: 'Leer tus calendarios y sus eventos, y saber qué cuenta es. Nada para crear, cambiar ni borrar.',
+    dataOut: 'Nada: tu agenda llega de Google a esta pantalla. No se guarda ni se envía a ningún bot ni a ninguna IA.',
+    revoke: 'Pulsa «Desconectar»: borra el permiso y la llave de este ordenador y retira el acceso en Google.',
+    target: { type: 'google' },
+  },
   pending(910, MAIL_DEMO, {
     id: 'gmail', title: 'Gmail', blurb: 'Priorizar el correo y preparar respuestas con una cuenta de Google.',
     category: 'office', route: 'account', tasks: `${MAIL_TASKS}, Google`,
@@ -205,6 +221,8 @@ export interface Known {
   gateways: Partial<Record<string, GatewayStatus>>;
   gatewaysLoaded: boolean;
   bots: readonly Bot[];
+  /** La cuenta de Google. Sin valor: no se ha podido leer o aquí no se puede conectar. */
+  google?: 'none' | 'connected' | 'reconnect';
 }
 
 export interface Connection {
@@ -266,6 +284,18 @@ function gatewayConnection(status: GatewayStatus, bots: readonly Bot[], nameOf: 
 export function situationOf(entry: Complement, known: Known, nameOf: (bot: Bot) => string): Situation {
   const { target } = entry;
   if (target.type === 'pending') return { availability: 'pending', connections: [] };
+  if (target.type === 'google') {
+    if (!known.google) return { availability: 'unknown', connections: [] };
+    if (known.google === 'none') return { availability: 'available', connections: [] };
+    const usable = known.google === 'connected';
+    return {
+      availability: 'configured',
+      connections: [{
+        id: 'google', name: 'Tu cuenta de Google', state: usable ? 'Conectada' : 'Hay que volver a conectar', usable,
+        effective: ['Solo tú, en esta pantalla. Ningún agente puede verla ni usarla.'],
+      }],
+    };
+  }
   if (target.type === 'forge') {
     if (!known.plugins) return { availability: 'unknown', connections: [] };
     const connections = known.plugins.filter((p) => p.kind === target.kind)

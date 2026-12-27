@@ -21,8 +21,15 @@ test('la primera tarjeta de instalación aparece desplegada solo sin IA lista', 
 test('las columnas y los textos de detalle usan los mismos nombres', () => {
   assert.match(tasks, /title: 'En corrección'/);
   assert.match(tasks, /title: 'Espera tu aprobación'/);
-  assert.match(tasks, /changes_requested: 'en corrección'/);
-  assert.match(tasks, /awaiting_merge: 'espera tu aprobación'/);
+  const es = JSON.parse(readFileSync(new URL('../src/locales/es.json', import.meta.url), 'utf8'));
+  for (const [state, column, label] of [
+    ['changes_requested', 'changes', 'en corrección'],
+    ['awaiting_merge', 'merge', 'espera tu aprobación'],
+  ]) {
+    assert.ok(tasks.includes(`${state}: translate('tasks.state.${state}', 'es')`));
+    assert.equal(es[`tasks.state.${state}`], label);
+    assert.equal(es[`tasks.column.${column}`].toLowerCase(), label);
+  }
   assert.doesNotMatch(tasks, /Hay que corregir|Cambios pedidos|Esperando que se integre|Esperando tu aprobación|cambios pedidos|esperando que se integre|esperando tu aprobación/);
 });
 
@@ -43,8 +50,6 @@ const visibleWording: Array<[string, string, string]> = [
   ['RoutinesView.svelte', 'Sin conexión con el daemon.', 'Sin conexión con el servicio de omaBOT.'],
   ['RoutinesView.svelte', 'Este daemon no permite cambiar el estado', 'Este servicio de omaBOT no permite cambiar el estado'],
   ['TasksView.svelte', 'Conéctate con el daemon para cargar', 'Conéctate con el servicio de omaBOT para cargar'],
-  ['WorktreeFiles.svelte', 'Árbol del worktree · solo lectura', 'Árbol de la carpeta de trabajo · solo lectura'],
-  ['WorktreeFiles.svelte', 'Sin ficheros en el worktree.', 'Sin ficheros en la carpeta de trabajo.'],
   // Segundo corte de #245: mismos criterios en el resto de textos visibles.
   ['AgentEditor.svelte', 'siempre en su worktree.', 'siempre en su carpeta de trabajo.'],
   ['AgentEditor.svelte', 'que permita el daemon.', 'que permita el servicio de omaBOT.'],
@@ -60,7 +65,6 @@ const visibleWording: Array<[string, string, string]> = [
   ['SystemView.svelte', 'de los worktrees que nadie está usando', 'de las carpetas de trabajo que nadie está usando'],
   ['TasksView.svelte', 'Conserva el PR y el worktree', 'Conserva el PR y la carpeta de trabajo'],
   ['UpdateNotice.svelte', 'El daemon instalado no admite', 'El servicio de omaBOT instalado no admite'],
-  ['WorktreeFiles.svelte', 'Ficheros del worktree', 'Ficheros de la carpeta de trabajo'],
   ['onboarding.ts', 'El daemon no puede conectar con D-Bus', 'El servicio de omaBOT no puede conectar con D-Bus'],
   ['onboarding.ts', 'El daemon usa el almacén temporal', 'El servicio de omaBOT usa el almacén temporal'],
   ['skill-file.ts', 'Actualiza el daemon de omaBOT para', 'Actualiza el servicio de omaBOT para'],
@@ -90,8 +94,21 @@ const visibleWording: Array<[string, string, string]> = [
   ['CheckSettingsView.svelte', 'En modo CI se siguen', 'En modo servidor se siguen'],
   ['DiffPanel.svelte', 'Sin cambios respecto a la base.', 'Sin cambios respecto a la rama principal.'],
   // Quinto corte de #245: el indicador de controles de la tarea dice «Comprobaciones», no «CI».
-  ['TaskCi.svelte', 'CI · {status.label}', 'Comprobaciones · {status.label}'],
+  ['TaskCi.svelte', 'CI · {status.label}', 'Comprobaciones · {status}'],
 ];
+
+test('Ficheros usa las traducciones de carpeta de trabajo de #245', () => {
+  const source = readFileSync(new URL('../src/lib/WorktreeFiles.svelte', import.meta.url), 'utf8');
+  const es = JSON.parse(readFileSync(new URL('../src/locales/es.json', import.meta.url), 'utf8'));
+  for (const [key, wording] of [
+    ['files.tree', 'Árbol de la carpeta de trabajo · solo lectura'],
+    ['files.empty', 'Sin ficheros en la carpeta de trabajo.'],
+    ['files.label', 'Ficheros de la carpeta de trabajo'],
+  ]) {
+    assert.ok(source.includes(`t('${key}', {}, $language)`), key);
+    assert.equal(es[key], wording);
+  }
+});
 
 test('los textos visibles de #245 nombran omaBOT y la carpeta de trabajo, no daemon ni worktree', () => {
   const files = new Map<string, string>();
@@ -103,7 +120,18 @@ test('los textos visibles de #245 nombran omaBOT y la carpeta de trabajo, no dae
   for (const [file, oldText, newText] of visibleWording) {
     const source = files.get(file) ?? '';
     assert.ok(!source.includes(oldText), `${file} vuelve a mostrar «${oldText}»`);
-    assert.ok(source.includes(newText), `${file} debería mostrar «${newText}»`);
+    if (file === 'TaskCi.svelte') {
+      const es = JSON.parse(readFileSync(new URL('../src/locales/es.json', import.meta.url), 'utf8'));
+      assert.ok(source.includes("t('tasks.checks.title', { status: status.label }, $language)"));
+      assert.equal(es['tasks.checks.title'], newText);
+    } else if (file === 'TasksView.svelte') {
+      const es = JSON.parse(readFileSync(new URL('../src/locales/es.json', import.meta.url), 'utf8'));
+      const key = newText.startsWith('Conéctate') ? 'tasks.offline' : 'tasks.resumeFailed';
+      assert.ok(source.includes(`tr('${key}', {}, $language)`), key);
+      assert.ok(es[key].includes(newText) && !es[key].includes(oldText), key);
+    } else {
+      assert.ok(source.includes(newText), `${file} debería mostrar «${newText}»`);
+    }
   }
   // El identificador de entorno se conserva tal cual: solo cambia la frase que lo rodea.
   const aux = files.get('AuxModelsView.svelte') ?? '';

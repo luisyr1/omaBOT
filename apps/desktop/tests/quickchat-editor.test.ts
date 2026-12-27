@@ -21,7 +21,10 @@ const bundle = await build({
         import { mount } from 'svelte';
         import { mockIPC, mockWindows } from '@tauri-apps/api/mocks';
         mockWindows('quick');
-        mockIPC(() => null, { shouldMockEvents: true });
+        mockIPC((cmd, args) => {
+          if (cmd === 'quick_cleaned') window.__cleaned.push({ args, capture: !!document.querySelector('.capture'), draft: document.querySelector('textarea')?.value });
+          return null;
+        }, { shouldMockEvents: true });
         export { emit } from '@tauri-apps/api/event';
         export { api } from '/src/lib/api.ts';
         export const start = () => mount(QuickChat, { target: document.body });
@@ -113,12 +116,17 @@ for (const width of [480, 1280]) {
     assert.equal(await evaluate('innerWidth'), width);
     await evaluate(code + `
       document.head.appendChild(document.createElement('style')).textContent = ${JSON.stringify(css)};
+      window.__cleaned = []; window.__sends = []; window.__hides = 0; window.__stops = 0;
+      Object.defineProperty(window, 'localStorage', { configurable: true, value: { getItem: () => 'b' } });
       Object.assign(QuickTest.api, {
         connection: async () => ({ state: 'connected' }),
-        listBots: async () => [{ id: 'a', name: 'Faro', is_front: true }],
-        listChannels: async () => [{ id: 'general', name: 'general' }],
+        listBots: async () => [{ id: 'a', name: 'Faro', is_front: true }, { id: 'b', name: 'Nube', channel_id: 'nube' }],
+        listChannels: async () => [{ id: 'general', name: 'general' }, { id: 'nube', name: 'nube' }],
         botStates: async () => [], listQuestions: async () => [], listMessages: async () => [],
         quickTake: async () => null, listTemplates: async () => ({ templates: [], groups: [] }),
+        quickHide: async () => { window.__hides++; },
+        stop: async () => { window.__stops++; return { turn_ids: [] }; },
+        sendMessage: async (...args) => { window.__sends.push(args); return { delivery: 'queued' }; },
       });
       QuickTest.start();
       void 0;
@@ -149,5 +157,130 @@ for (const width of [480, 1280]) {
     await check('Borrador', false);
     await evaluate("QuickTest.emit('omabot:connection', { state: 'connected' })");
     await check('Borrador', true);
+    const bounds = await evaluate(`(async () => {
+      document.querySelector('.composer button').click();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      const source = document.createElement('canvas');
+      source.width = source.height = 8;
+      const ctx = source.getContext('2d');
+      ctx.fillStyle = 'white'; ctx.fillRect(0, 0, 8, 8);
+      const blob = await new Promise(resolve => source.toBlob(resolve, 'image/png'));
+      window.__synthetic = blob;
+      const files = new DataTransfer();
+      files.items.add(new File([blob], 'sintetica.png', { type: 'image/png' }));
+      const input = document.querySelector('input[type=file]');
+      input.files = files.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const c = document.querySelector('.capture canvas');
+        if (c && !c.hidden && c.getContext('2d').getImageData(1, 1, 1, 1).data[0] === 255) break;
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      const canvas = document.querySelector('.capture canvas');
+      if (canvas.hidden || canvas.getContext('2d').getImageData(1, 1, 1, 1).data[0] !== 255) throw new Error('No se cargó la imagen sintética');
+      const bounds = canvas.getBoundingClientRect();
+      return { x: bounds.left, y: bounds.top, width: bounds.width, height: bounds.height };
+    })()`);
+    await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: bounds.x + 1, y: bounds.y + 1, button: 'left', clickCount: 1 });
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2, button: 'left', clickCount: 1 });
+    const capture = await evaluate(`({ pixel: [...document.querySelector('.capture canvas').getContext('2d').getImageData(1, 1, 1, 1).data], disabled: document.querySelector('.composer .send').disabled })`);
+    assert.deepEqual(capture, { pixel: [0, 0, 0, 255], disabled: true });
+    await evaluate(`document.querySelector('textarea').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); document.querySelector('.composer .send').click()`);
+    assert.deepEqual(await evaluate('window.__sends'), []);
+    assert.equal(await evaluate("document.querySelector('textarea').value"), 'Borrador');
+    await evaluate("window.__retainedCanvas = document.querySelector('.capture canvas'); QuickTest.emit('omabot:rapido-limpiar', null)");
+    assert.deepEqual(await evaluate(`new Promise(resolve => setTimeout(() => resolve({ capture: !!document.querySelector('.capture'), width: window.__retainedCanvas.width, height: window.__retainedCanvas.height, draft: document.querySelector('textarea').value, cleaned: window.__cleaned }), 20))`), { capture: false, width: 0, height: 0, draft: 'Borrador', cleaned: [] });
+    await evaluate(`(async () => {
+      document.querySelector('.composer button').click();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([window.__synthetic], 'sintetica.png', { type: 'image/png' }));
+      const picker = document.querySelector('input[type=file]');
+      picker.files = transfer.files;
+      picker.dispatchEvent(new Event('change', { bubbles: true }));
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const canvas = document.querySelector('.capture canvas');
+        if (!canvas.hidden && canvas.width === 8) return;
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      throw new Error('No se cargó la imagen sintética');
+    })()`);
+    const replacing = await evaluate(`(() => {
+      window.__realBitmap = window.createImageBitmap;
+      window.createImageBitmap = () => new Promise((resolve, reject) => { window.__rejectBitmap = reject; });
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([window.__synthetic], 'sustituta.png', { type: 'image/png' }));
+      const picker = document.querySelector('input[type=file]');
+      picker.files = transfer.files;
+      picker.dispatchEvent(new Event('change', { bubbles: true }));
+      const canvas = document.querySelector('.capture canvas');
+      return { width: canvas.width, height: canvas.height };
+    })()`);
+    assert.deepEqual(replacing, { width: 0, height: 0 });
+    await evaluate(`window.__rejectBitmap(new Error('fallo sintético')); window.createImageBitmap = window.__realBitmap`);
+    assert.deepEqual(await evaluate(`new Promise(resolve => setTimeout(() => { const canvas = document.querySelector('.capture canvas'); resolve({ hidden: canvas.hidden, width: canvas.width, error: document.querySelector('.capture [role=alert]')?.textContent }); }, 20))`), { hidden: true, width: 0, error: 'No se pudo abrir la imagen.' });
+    await evaluate(`document.querySelector('textarea').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); document.querySelector('.composer .send').click()`);
+    assert.deepEqual(await evaluate('window.__sends'), []);
+    assert.equal(await evaluate("document.querySelector('textarea').value"), 'Borrador');
+    assert.equal(await evaluate("document.querySelector('.names strong').textContent"), 'Faro');
+    await evaluate("QuickTest.emit('omabot:rapido-limpiar', '1')");
+    const cleaned = await evaluate(`new Promise(resolve => setTimeout(() => resolve(window.__cleaned), 20))`);
+    assert.deepEqual(cleaned, [{ args: { generation: '1' }, capture: false, draft: 'Borrador' }]);
+    await evaluate(`document.querySelector('.composer button').click()`);
+    await evaluate(`new Promise(resolve => setTimeout(resolve, 0))`);
+    await evaluate(`(() => {
+      window.__realBitmap = window.createImageBitmap;
+      window.createImageBitmap = () => new Promise(resolve => { window.__finishBitmap = resolve; });
+      const transfer = new DataTransfer();
+      transfer.items.add(new File(['synthetic'], 'synthetic.png', { type: 'image/png' }));
+      const picker = document.querySelector('input[type=file]');
+      picker.files = transfer.files;
+      picker.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await evaluate("Promise.all([QuickTest.emit('omabot:rapido-limpiar', null), QuickTest.emit('omabot:rapido-limpiar', '2')])");
+    const beforeDecode = await evaluate(`(async () => {
+      const deadline = Date.now() + 2000;
+      while (window.__cleaned.length < 2 && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      return { capture: !!document.querySelector('.capture'), draft: document.querySelector('textarea').value, cleaned: window.__cleaned };
+    })()`);
+    assert.deepEqual(beforeDecode, { capture: false, draft: 'Borrador', cleaned: [
+      { args: { generation: '1' }, capture: false, draft: 'Borrador' },
+      { args: { generation: '2' }, capture: false, draft: 'Borrador' },
+    ] });
+    await evaluate(`window.__closedBitmap = false; window.__finishBitmap({ close() { window.__closedBitmap = true; } }); window.createImageBitmap = window.__realBitmap`);
+    assert.deepEqual(await evaluate(`new Promise(resolve => setTimeout(() => resolve({ closed: window.__closedBitmap, capture: !!document.querySelector('.capture'), draft: document.querySelector('textarea').value, cleaned: window.__cleaned }), 20))`), {
+      closed: true, capture: false, draft: 'Borrador', cleaned: [
+        { args: { generation: '1' }, capture: false, draft: 'Borrador' },
+        { args: { generation: '2' }, capture: false, draft: 'Borrador' },
+      ],
+    });
+    await evaluate("QuickTest.emit('omabot:event', { type: 'bot_state_changed', bot_id: 'a', state: 'working' })");
+    await evaluate(`new Promise(resolve => setTimeout(resolve, 0))`);
+    await evaluate("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))");
+    await evaluate("QuickTest.emit('omabot:rapido-limpiar', null)");
+    await evaluate("QuickTest.emit('omabot:rapido-limpiar', '3')");
+    await evaluate("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))");
+    assert.equal(await evaluate('window.__stops'), 0);
+    await evaluate("QuickTest.emit('omabot:rapido-limpiar', null)");
+    assert.deepEqual(await evaluate(`new Promise(resolve => setTimeout(() => resolve({ hides: window.__hides, stops: window.__stops }), 1700))`), { hides: 0, stops: 0 });
+    await evaluate("QuickTest.emit('omabot:event', { type: 'bot_state_changed', bot_id: 'a', state: 'idle' })");
+    await evaluate("document.querySelector('.composer button').click()");
+    await evaluate(`new Promise(resolve => setTimeout(resolve, 0))`);
+    await evaluate("[...document.querySelectorAll('header button')].find(button => button.textContent.trim() === 'Nube').click()");
+    assert.deepEqual(await evaluate(`new Promise(resolve => setTimeout(() => resolve({ capture: !!document.querySelector('.capture'), draft: document.querySelector('textarea').value, recipient: document.querySelector('.names strong').textContent }), 20))`), { capture: false, draft: 'Borrador', recipient: 'Nube' });
+    await evaluate("[...document.querySelectorAll('header button')].find(button => button.textContent.trim() === 'Faro').click()");
+    await evaluate(`new Promise(resolve => setTimeout(resolve, 0))`);
+    await evaluate("document.querySelector('.composer button').click()");
+    await evaluate(`new Promise(resolve => setTimeout(resolve, 0))`);
+    await evaluate("document.querySelector('.capture button').click()");
+    assert.equal(await evaluate("new Promise(resolve => setTimeout(() => resolve(document.querySelector('.capture') === null), 0))"), true);
+    assert.equal(await evaluate("document.querySelector('textarea').value"), 'Borrador');
+    assert.equal(await evaluate("document.querySelector('.names strong').textContent"), 'Faro');
+    await evaluate("document.querySelector('textarea').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))");
+    assert.deepEqual(await evaluate("new Promise(resolve => setTimeout(() => resolve(window.__sends.map(args => args.slice(0, 3))), 20))"), [['general', 'Borrador', []]]);
   });
 }

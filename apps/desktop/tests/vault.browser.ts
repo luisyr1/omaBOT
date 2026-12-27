@@ -118,9 +118,18 @@ test('Bóveda: vincular 1Password, con todos sus estados', { timeout: 170_000 },
 
     await t.test('varias cuentas y títulos iguales', async () => {
       await open();
-      await run(`const v = window.__vault; v.script('manager_select', { state: 'choices', skipped: 2, items: [v.item('Portal'), v.item('Portal'), v.item('Portal de la empresa', { account_id: v.id('zk7') })] })`);
+      await run(`const v = window.__vault;
+        const sameName = { account_name: 'Trabajo' };
+        v.script('manager_select', { state: 'choices', skipped: 2, items: [
+          v.item('Portal', sameName), v.item('Portal', sameName),
+          v.item('Portal de la empresa', { ...sameName, account_id: 'b'.repeat(22) + 'aaaa' })
+        ] })`);
       await search();
       await says('Elige la cuenta y la entrada');
+      await says('Cuenta 1 (…aaaa)');
+      await says('Cuenta 2 (…aaaa)');
+      await says('etiqueta temporal');
+      await says('El vínculo conserva los identificadores');
       await click('Vincular');
       await says('Elige primero la cuenta.');
       await focused('[name=manager-account]');
@@ -131,6 +140,7 @@ test('Bóveda: vincular 1Password, con todos sus estados', { timeout: 170_000 },
       await shot('07-dos-cuentas');
       await press(DOWN);
       await until(() => run(`return document.querySelectorAll('[name=manager-entry]').length === 1 && document.querySelector('[name=manager-entry]').checked`));
+      await says('Portal de la empresa');
       await type('[data-alias]', 'Trabajo');
       await click('Vincular');
       await says('«Trabajo» ha quedado vinculada.');
@@ -273,13 +283,15 @@ test('Bóveda: vincular 1Password, con todos sus estados', { timeout: 170_000 },
 
     await t.test('cada problema dice qué hacer y tiene salida', async () => {
       const cases: [string, string, RegExp, string][] = [
-        ['locked', `{ state: 'locked' }`, /1Password está bloqueado[^]*desbloquéalo/, 'Volver a intentarlo'],
-        ['setup', `{ state: 'unavailable' }`, /1Password no está disponible[^]*«Desarrollador»[^]*1Password CLI/, 'Volver a intentarlo'],
-        ['setup', `{ state: 'estado_futuro' }`, /1Password no está disponible/, 'Volver a intentarlo'],
+        ['unavailable', `{ state: 'locked' }`, /abierto y desbloqueado/, 'Volver a intentarlo'],
+        ['unavailable', `{ state: 'unavailable' }`, /abierto y desbloqueado[^]*integración con «1Password CLI» esté activada/, 'Volver a intentarlo'],
+        ['unavailable', `{ fail: 'unknown' }`, /abierto y desbloqueado/, 'Volver a intentarlo'],
+        ['unavailable', `{ state: 'estado_futuro' }`, /1Password no está disponible/, 'Volver a intentarlo'],
         ['missing', `{ fail: 'not_installed' }`, /Falta instalar «1Password CLI»[^]*1password-cli/, 'Volver a intentarlo'],
         ['busy', `{ fail: 'busy' }`, /Ya hay otra búsqueda en marcha/, 'Volver a intentarlo'],
-        ['timeout', `{ fail: 'timeout' }`, /no ha contestado a tiempo/, 'Volver a intentarlo'],
-        ['ambiguous', `{ state: 'ambiguous' }`, /la misma cuenta repetida/, 'Volver a intentarlo'],
+        ['timeout', `{ state: 'timeout' }`, /no ha contestado a tiempo/, 'Volver a intentarlo'],
+        ['offline', `{ fail: 'timeout' }`, /perdido la conexión con omaBOT/, 'Volver a intentarlo'],
+        ['ambiguous', `{ state: 'ambiguous' }`, /Revisa el listado en 1Password/, 'Volver a intentarlo'],
         ['changed', `{ state: 'invalid_selection' }`, /volver a elegir/, 'Volver a intentarlo'],
         ['offline', `{ fail: 'offline' }`, /perdido la conexión/, 'Volver a intentarlo'],
         ['unsupported', `{ fail: 'unsupported' }`, /todavía no puede conectar 1Password/, 'Cerrar'],
@@ -292,6 +304,7 @@ test('Bóveda: vincular 1Password, con todos sus estados', { timeout: 170_000 },
         await search();
         await focused('[data-problem]');
         assert.match(await text(), expected, kind);
+        if (kind !== 'timeout') assert.doesNotMatch(await text(), /1Password no ha contestado a tiempo/);
         assert.equal(await run(`return document.querySelector('[data-kind]').dataset.kind`), kind);
         assert.doesNotMatch(await text(), /daemon|undefined|null|\[object/);
         await shot(`estado-${kind}`);
@@ -299,7 +312,27 @@ test('Bóveda: vincular 1Password, con todos sus estados', { timeout: 170_000 },
         await until(() => run(`return !document.querySelector('[data-kind]')`), `${kind}: salida`);
         if (kind === 'none') assert.deepEqual((await calls()).filter((c) => c.site).map((c) => c.site), ['portal.example', 'www.portal.example']);
       }
-      // Se corta al vincular: no se sabe, y la lista lo dice.
+      // El doble aplica la misma demora a todas las confirmaciones.
+      for (const [reply, expected, exit] of [
+        ["{ state: 'revalidation_failed' }", 'abierto y desbloqueado', 'Volver a intentarlo'],
+        ["{ state: 'unavailable' }", 'No se sabe si ha llegado a guardarse', 'Ver la lista'],
+        ["{ state: 'timeout' }", '1Password no ha contestado a tiempo', 'Volver a intentarlo'],
+        ["{ state: 'save_failed' }", 'No se ha podido guardar el vínculo', 'Volver a intentarlo'],
+        ["{ state: 'write_unknown' }", 'No se sabe si ha llegado a guardarse', 'Ver la lista'],
+        ["{ fail: 'timeout' }", 'No se sabe si ha llegado a guardarse', 'Ver la lista'],
+      ]) {
+        await open();
+        await run(`window.__vault.script('manager_link', ${reply})`);
+        await search();
+        await click('Vincular');
+        await says(expected);
+        await focused('[data-problem]');
+        if (exit === 'Ver la lista') {
+          assert.equal(await run(`return document.querySelector('[data-kind] > p').innerText`),
+            'Mira la lista antes de volver a intentarlo. Si la entrada aparece, está vinculada.');
+        }
+        await click(exit);
+      }
       await open();
       await run(`window.__vault.script('manager_link', { fail: 'unknown' })`);
       await search();
@@ -381,7 +414,7 @@ test('Bóveda: vincular 1Password, con todos sus estados', { timeout: 170_000 },
           await says('Compras');
           await audit(`${skin} ${width} lista`);
           await shot(`${skin}-${width}-lista`);
-          await run(`const v = window.__vault; v.script('manager_select', 'hold', { state: 'locked' })`);
+          await run(`const v = window.__vault; v.script('manager_select', 'hold', { state: 'unavailable' })`);
           await click('Vincular otra entrada');
           await type('[data-site]', 'cañera.example');
           await click('Buscar en 1Password');
@@ -397,10 +430,10 @@ test('Bóveda: vincular 1Password, con todos sus estados', { timeout: 170_000 },
           await click('Vincular otra entrada');
           await type('[data-site]', 'portal.example');
           await click('Buscar en 1Password');
-          await says('está bloqueado');
+          await says('abierto y desbloqueado');
           await run(`document.querySelector('.manager details').open = true`);
-          await audit(`${skin} ${width} bloqueado`);
-          await shot(`${skin}-${width}-bloqueado`);
+          await audit(`${skin} ${width} no disponible`);
+          await shot(`${skin}-${width}-no-disponible`);
         }
       }
     });

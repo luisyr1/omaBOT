@@ -278,7 +278,7 @@ decisión de la sección 8.
 | Identificador y «secreto» del cliente OAuth | Llavero, una entrada por cliente. | No es confidencial en una app de escritorio `[G1]`, pero identifica el proyecto de la persona. |
 | Token de renovación, o token estático de Notion y HubSpot | Llavero, una entrada por conexión (`SecretStore::set`, etiqueta `omaBOT · Google · <alias>`). | [ADR 0006](adr/0006-secretos-en-llavero.md): solo en el llavero. |
 | Token de acceso | **Solo en memoria** del daemon, hasta un minuto antes de caducar. | No se escribe en ningún sitio. |
-| Conexión | SQLite, tabla nueva `connections` (migración `0061`): id, proveedor, alias, ámbitos concedidos, referencias opacas al llavero, estado, fechas, último error. | El alias lo pone la persona; por defecto, la dirección de la cuenta. No aparece en logs ni recibos: ahí va el id. |
+| Conexión | SQLite, tabla nueva `connections` (migración `0063`): id, proveedor, alias, ámbitos concedidos, referencias opacas al llavero, estado, fechas, último error. | El alias lo pone la persona; por defecto, la dirección de la cuenta. No aparece en logs ni recibos: ahí va el id. |
 | Qué bot ve qué | SQLite, tabla nueva `connection_grants`: conexión, bot, tipo de recurso, recurso, operación, fecha. | Sin fila no hay acceso. |
 
 Los valores leídos del llavero pasan además a la redacción de secretos vivos
@@ -375,6 +375,9 @@ Lo que falta, y es lo más importante de este apartado:
    cuenta, esas herramientas **preguntan a la persona**, enseñando el destino exacto; en
    un turno sin nadie delante, se deniegan. Se aplica en el punto único por el que
    pasan todas (`tools/mod.rs`, donde ya se llama a `note_tool_for_taint`).
+   La regla ya existe (#1653): es la fila «datos privados» de la tabla de
+   `hub/outflow.rs`, que ese punto único consulta. Falta lo de este corte: que las
+   herramientas nuevas marquen el turno con `taint_turn_from(…, Source::Private, …)`.
 2. **Motores sin puente de permisos.** `docs/amenazas.md` dice que `codex exec` y Grok
    no tienen puente: con ellos el daemon no ve lo que el motor hace por su cuenta
    (red incluida). Una cuenta solo se concede a un bot cuyo motor tenga puente de
@@ -545,6 +548,13 @@ Pasos, todos suyos:
 
 ### Corte 1 · «Conectar Google» y ver la agenda de hoy
 
+> **Hecho (#1654), sin probar con una cuenta real.** Guía en
+> [Conectar Google](conectar-google.md) y diseño en [su protocolo](protocolo-google.md).
+> Cambios sobre lo escrito aquí: la llave y el permiso van en una sola entrada del llavero;
+> una cuenta por ahora; sin tarjeta en «Te necesita», porque nada lee la cuenta en segundo
+> plano y el aviso sale en su propia pantalla; no se pide el enlace de reunión; la casilla de
+> correo no aparece hasta que exista; y los pasos de la consola van de uno en uno.
+
 Ámbitos: `calendar.calendarlist.readonly`, `calendar.events.readonly` y `openid email`
 (para enseñar qué cuenta es). Sin bots, sin IA.
 
@@ -590,6 +600,14 @@ falla, la pantalla ofrece **Copiar diagnóstico**, que lleva el paso y el códig
 error y ningún dato suyo.
 
 ### Corte 2 · Un bot lee la agenda
+
+> **Condición para fusionarlo.** Lo que un bot lea de Google son datos privados: su
+> herramienta tiene que marcar el turno con `taint_turn_from(…, Source::Private, …)`, de la
+> tabla de salidas de `hub/outflow.rs` (#1665). El corte 1 no tiene herramienta y no marca nada.
+>
+> **Otra llave.** Google pide un cliente aparte, marcado como agente de IA, para lo que haga un
+> agente ([ayuda](https://support.google.com/cloud/answer/15549257)). La llave del corte 1 va sin
+> marcar y no se debe reutilizar: este corte tiene que guiar la creación de otra y guardar las dos.
 
 Capacidad `accounts`; `connection_grants`; herramientas `calendar_events` y
 `calendar_free_busy`; pantallas 6 y 7; taint, cercado y recibos; comprobación del motor.
@@ -764,8 +782,10 @@ el doble de `CalendarSource` y conserva sus pruebas.
    nombra las cuentas `gmail.com` ni dice si hay ámbitos excluidos. Que el servidor MCP
    de Gmail se configure así `[G11]` indica que `gmail.readonly` entra. Lo cierra el
    corte 0.
-5. **Qué cambia la casilla «Use this client for an AI-powered agent»** al crear el
-   cliente `[G6]` `[G11]`. No se ha encontrado su efecto descrito.
+5. **Qué cambia la casilla «Use this client for an AI-powered agent».** Resuelta el 23 de
+   diciembre: es una declaración, no da permisos, la exigen los servidores MCP de Workspace y
+   pide un cliente separado del de uso directo. Ver
+   [su protocolo](protocolo-google.md#las-páginas-de-google).
 6. **`Mail.Read` en Microsoft.** La referencia de permisos es demasiado larga para
    haberla leído entera: `Calendars.Read` está comprobado `[M4]`; que `Mail.Read`
    delegado tampoco pida administrador viene de un resumen de esa misma página. Además

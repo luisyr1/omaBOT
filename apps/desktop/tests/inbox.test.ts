@@ -16,6 +16,7 @@ import {
   denyAnswer,
   detailIsProse,
   failedTaskGuide,
+  isStalledTask,
   failedTaskTitle,
   groupApprovals,
   hasSessionDetail,
@@ -282,6 +283,19 @@ test('agrupa las aprobaciones iguales y deja lo demás en su sitio', () => {
   );
 });
 
+test('no agrupa escrituras recortadas con el mismo prefijo', () => {
+  const first = item('a', 'approval', { ref_id: 'a', bot_id: 'b' });
+  const second = item('b', 'approval', { ref_id: 'b', bot_id: 'b' });
+  const items = [first, second];
+  const groups = (warnings: string[]) => groupApprovals(items, (i) => ({
+    id: i.ref_id, bot_id: 'b', approval: { action: 'tool:Write', scope: 'a' },
+    explain: { turn_id: 't', tool: 'Write', request: 'a', summary: 'Escribe en a',
+      detail: 'x'.repeat(20_000) + '…', warnings },
+  } as import('../src/lib/types.ts').Question));
+  assert.equal(groups([]).length, 1);
+  assert.equal(groups(['La petición está truncada; no se muestra completa']).length, 2);
+});
+
 test('marca los caracteres ocultos', () => {
   assert.deepEqual(hiddenParts('rm ⟦U+202E⟧x'), [
     { text: 'rm ', hidden: false },
@@ -382,4 +396,12 @@ test('la orden exacta no se tapa con riesgo alto, sin clasificar o sin explicaci
   for (const more of [{ risk: 'high' }, {}, { risk: 'otro' }, { risk: 'low', unclassified: true }]) assert.equal(mustSeeOrder(explain(more), true), true, JSON.stringify(more));
   for (const risk of ['low', 'medium']) assert.equal(mustSeeOrder(explain({ risk }), true), false, risk);
   assert.deepEqual([mustSeeOrder(undefined, true), mustSeeOrder(undefined, false)], [true, false]);
+});
+
+test('una tarea que omaBOT paró por no dar señales se distingue de una fallida (#1649)', () => {
+  assert.equal(failedTaskTitle('Tarea parada: Resumir la reunión'), 'Resumir la reunión');
+  const item = { kind: 'task_failed' as const, source: 'stuck_turn', task_id: 'tarea-1' };
+  assert.ok(isStalledTask(item));
+  assert.ok(!isStalledTask({ ...item, source: '' }));
+  assert.ok(!isStalledTask({ ...item, kind: 'approval' }));
 });

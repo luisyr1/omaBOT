@@ -157,6 +157,77 @@ test('el ZIP PPTX tiene CRC/directorio coherentes y relaciones OOXML a partes XM
   assert.equal(workbook.get('xl/worksheets/sheet1.xml')?.includes('<v>240</v>'), true);
 });
 
+test('el ejemplo #917 vincula cada tasa con cifras, unidad, fuente y periodo en gráfico, hoja y notas', () => {
+  const draft = createPresentationDraft();
+  const bytes = serializePptx(draft);
+  const files = readStoredZip(bytes);
+  const chart = files.get('ppt/charts/chart1.xml')!;
+  const slide = files.get('ppt/slides/slide2.xml')!;
+  const notes = files.get('ppt/notesSlides/notesSlide2.xml')!;
+  const chartRelationships = files.get('ppt/charts/_rels/chart1.xml.rels')!;
+  const externalDataId = /<c:externalData r:id="([^"]+)"/.exec(chart)?.[1];
+  assert.ok(externalDataId, 'el gráfico declara la relación al libro');
+  const workbookRelationship = chartRelationships.match(new RegExp(`<Relationship Id="${externalDataId}" Type="[^"]*/package" Target="([^"]+)"\\/>`));
+  assert.ok(workbookRelationship, 'la relación del gráfico resuelve c:externalData como paquete');
+  const workbookPath = posix.normalize(posix.join(posix.dirname('ppt/charts/chart1.xml'), workbookRelationship[1]!));
+  assert.equal(workbookPath, 'ppt/embeddings/workbook.xlsx');
+  const workbook = readStoredZip(storedZipEntry(bytes, workbookPath));
+  const workbookXml = workbook.get('xl/workbook.xml')!;
+  const sheetId = /<sheet name="Datos"[^>]*r:id="([^"]+)"/.exec(workbookXml)?.[1];
+  assert.ok(sheetId, 'el libro declara la hoja Datos');
+  const workbookRelationships = workbook.get('xl/_rels/workbook.xml.rels')!;
+  const sheetRelationship = workbookRelationships.match(new RegExp(`<Relationship Id="${sheetId}" Type="[^"]*/worksheet" Target="([^"]+)"\\/>`));
+  assert.ok(sheetRelationship, 'la relación de Datos resuelve a una hoja');
+  const sheetPath = posix.normalize(posix.join(posix.dirname('xl/workbook.xml'), sheetRelationship[1]!));
+  assert.equal(sheetPath, 'xl/worksheets/sheet1.xml');
+  const sheet = workbook.get(sheetPath)!;
+  const source = 'CSV sintético #917, fila 2; campaña de muestra; periodo abril de 2026';
+
+  assert.match(chart, /<c:v>Tasa \(%\)<\/c:v>/);
+  assert.match(chart, /'Datos'!\$A\$2:\$A\$3/);
+  assert.match(chart, /'Datos'!\$B\$2:\$B\$3/);
+  const cachePoints = (tag: 'strCache' | 'numCache') => {
+    const body = new RegExp(`<c:${tag}>([\\s\\S]*?)<\\/c:${tag}>`).exec(chart)?.[1];
+    assert.ok(body, `el gráfico incluye c:${tag}`);
+    return new Map([...body.matchAll(/<c:pt idx="(\d+)"><c:v>(.*?)<\/c:v><\/c:pt>/g)].map(([, index, value]) => [index, value]));
+  };
+  const labels = cachePoints('strCache');
+  const values = cachePoints('numCache');
+  assert.deepEqual([...labels], [['0', 'CTR (clics / impresiones)'], ['1', 'Conversión por clic (conversiones / clics)']]);
+  assert.deepEqual([...values], [['0', '4'], ['1', '10']]);
+  assert.deepEqual([...labels].map(([index, label]) => [label, values.get(index)]), [
+    ['CTR (clics / impresiones)', '4'],
+    ['Conversión por clic (conversiones / clics)', '10'],
+  ]);
+  assert.match(slide, /CTR: 4 % · Conversión por clic: 10 %/);
+  assert.match(slide, /Gasto: 80 EUR · Ingresos: 240 EUR/);
+
+  assert.match(sheet, /<c r="B1"[^>]*>.*?<t>Tasa \(%\)<\/t>/);
+  assert.match(sheet, /<c r="H1"[^>]*>.*?<t>Gasto \(EUR\)<\/t>/);
+  assert.match(sheet, /<c r="I1"[^>]*>.*?<t>Ingresos \(EUR\)<\/t>/);
+  const rows = new Map([...sheet.matchAll(/<row r="(\d+)">([\s\S]*?)<\/row>/g)].map(([, row, body]) => [row, body]));
+  assert.match(rows.get('2')!, /<c r="A2"[^>]*>.*?<t>CTR \(clics \/ impresiones\)<\/t>/);
+  assert.match(rows.get('2')!, /<c r="B2"><f>C2\/D2\*100<\/f><v>4<\/v>/);
+  assert.match(rows.get('2')!, /<c r="C2"><v>40<\/v>/);
+  assert.match(rows.get('2')!, /<c r="D2"><v>1000<\/v>/);
+  assert.match(rows.get('3')!, /<c r="A3"[^>]*>.*?<t>Conversión por clic \(conversiones \/ clics\)<\/t>/);
+  assert.match(rows.get('3')!, /<c r="B3"><f>C3\/D3\*100<\/f><v>10<\/v>/);
+  assert.match(rows.get('3')!, /<c r="C3"><v>4<\/v>/);
+  assert.match(rows.get('3')!, /<c r="D3"><v>40<\/v>/);
+  for (const [row, values] of [['2', [1000, 40, 4, 80, 240]], ['3', [1000, 40, 4, 80, 240]]] as const) {
+    for (const [column, value] of ['E', 'F', 'G', 'H', 'I'].map((column, index) => [column, values[index]] as const)) {
+      assert.match(rows.get(row)!, new RegExp(`<c r="${column}${row}"><v>${value}<\\/v>`));
+    }
+    assert.ok(rows.get(row)!.includes(`<c r="J${row}" t="inlineStr"><is><t>${source}</t></is></c>`));
+  }
+
+  assert.match(notes, /1\.000 impresiones, 40 clics, 4 conversiones, 80 EUR de gasto y 240 EUR de ingresos/);
+  assert.match(notes, /CTR = clics ÷ impresiones × 100 = 4 %/);
+  assert.match(notes, /Conversión por clic = conversiones ÷ clics × 100 = 10 %/);
+  assert.ok(notes.includes(source));
+  assert.match(notes, /Hipótesis: todas las conversiones se atribuyen a esta campaña/);
+});
+
 test('comentarios siguen IDs y texto citado, quedan obsoletos al editar y sobreviven al reordenar', () => {
   const draft = createPresentationDraft();
   const commented = addSlideComment(draft, 'slide-results', 'reach', '¿Cuál es la fuente?');

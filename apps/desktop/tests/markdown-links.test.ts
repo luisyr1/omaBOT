@@ -134,7 +134,8 @@ test('una página con muchos corchetes abiertos queda literal y sin enlaces acti
     `<p>${brackets} **sin cerrar https://ejemplo.test/a_*_b</p>`);
 });
 
-test('miles de aperturas de enlace sin cerrar no bloquean ni enlazan', { timeout: 5_000 }, () => {
+// Sin plazo fijo: el tiempo absoluto depende de la carga del equipo. Se mide el crecimiento.
+test('miles de aperturas de enlace sin cerrar no bloquean ni enlazan', () => {
   for (const [name, makeSource, smallSize] of [
     ['corchetes', (size: number) => '['.repeat(size), 25_000],
     ['corchetes con texto', (size: number) => '[a'.repeat(size), 12_500],

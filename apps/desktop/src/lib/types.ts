@@ -678,6 +678,9 @@ export interface Message {
   author: Author;
   recipient_bot_id?: string;
   text: string;
+  engine?: string;
+  model?: string;
+  notice_for?: string;
   in_reply_to?: string;
   created_at_ms: number;
   attachments?: Attachment[];
@@ -975,6 +978,8 @@ export interface ApprovalExplain {
   tool: string;
   /** La petición entera, sin recortar (la orden, la URL, el fichero). */
   request: string;
+  /** Parámetros redactados adicionales para la tarjeta. */
+  detail?: string;
   /** Una línea: «Ejecuta `cargo test`». */
   summary: string;
   /** Lo que de verdad se ejecuta, sin envoltorios (`env`, `sudo`, `sh -c`…). */
@@ -1462,12 +1467,14 @@ export interface TimelinePage {
 
 export type DaemonEvent =
   | { type: 'message_created'; message: Message }
-  | { type: 'message_delta'; message_id: string; channel_id: string; bot_id: string; delta: string }
+  | { type: 'message_delta'; message_id: string; channel_id: string; bot_id: string; delta: string; attempt_id?: string; engine?: string; model?: string }
   | { type: 'tool_activity'; message_id: string; bot_id: string; tool: string; detail?: string; task_id?: string }
   | { type: 'turn_plan'; message_id: string; bot_id: string; steps: PlanStep[]; task_id?: string }
   | { type: 'side_answer'; id: string; bot_id: string; question: string; answer?: string; error?: string }
   | {
       type: 'message_done';
+      engine?: string;
+      model?: string;
       message_id: string;
       channel_id: string;
       bot_id: string;
@@ -1492,7 +1499,7 @@ export type DaemonEvent =
   | { type: 'question_expired'; question: Question }
   /** Concesiones de sesión vigentes (todas); solo en vivo. */
   | { type: 'grants_changed'; grants: Grant[] }
-  | { type: 'turn_cancelled'; message_id: string; channel_id: string; bot_id: string; text?: string; task_id?: string }
+  | { type: 'turn_cancelled'; message_id: string; channel_id: string; bot_id: string; text?: string; task_id?: string; engine?: string; model?: string }
   /** La cola de un bot ha cambiado (#357): `items` es la cola entera, en orden; solo en vivo. */
   | { type: 'queue_changed'; bot_id: string; items: QueuedMessage[] }
   | { type: 'scheduler_changed'; paused_since_ms?: number }
@@ -1669,6 +1676,15 @@ export interface UsageReport {
   rows: UsageRow[];
   budgets: BudgetStatus[];
   limits: EngineLimit[];
+  /** Quién pidió cada turno (solo al agrupar por bot; un daemon anterior no lo manda). */
+  origins?: TurnsByOrigin[];
+}
+
+/** Turnos de un bot en la ventana, por quién los puso en marcha. */
+export interface TurnsByOrigin {
+  bot_id: string;
+  origin: TurnOrigin;
+  turns: number;
 }
 
 /** Parte diario (#356): configuración de la persona. */

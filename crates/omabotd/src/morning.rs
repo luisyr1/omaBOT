@@ -11,7 +11,7 @@ use std::{
 use crate::{
     calendar::Event,
     email::{AccountId, EmailMessage},
-    todoist::{SourceKey, TaskState, TodoistError, TodoistStore},
+    todoist::{ProjectSelection, SourceKey, TaskState, TodoistError, TodoistStore},
 };
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -252,12 +252,13 @@ pub fn reconcile_todoist(
     commitments: &[Commitment],
     links: &[TodoistLink],
     store: &impl TodoistStore,
+    selection: &ProjectSelection,
 ) -> TodoistReconciliation {
     let mut completed = BTreeSet::new();
     let mut unverified = BTreeSet::new();
     let mut revoked = false;
     for link in links {
-        match store.find(&link.task) {
+        match store.find(&link.task, selection) {
             Ok(Some(task)) => match task.state {
                 TaskState::Active => {}
                 TaskState::Completed => {
@@ -315,9 +316,7 @@ mod tests {
     use crate::{
         calendar::{Calendar, Event, MemoryCalendar, Privacy, TimeRange},
         email::{AccountId, Mailbox},
-        todoist::{
-            CreateAuthorization, MemoryTodoist, Permissions, Project, ProjectSelection, TaskDraft,
-        },
+        todoist::{MemoryTodoist, Permissions, Project, TaskDraft},
     };
 
     fn link(id: &str) -> TodoistLink {
@@ -330,17 +329,19 @@ mod tests {
         }
     }
 
-    /// Crea con la API pública las tareas indicadas; `read: false` simula una cuenta revocada.
-    fn todoist_with(created: &[&str], read: bool) -> MemoryTodoist {
+    fn todoist_with(created: &[&str]) -> (MemoryTodoist, ProjectSelection) {
         let mut store = MemoryTodoist::new(
             [Project {
                 id: "p-demo".into(),
                 name: "Demo".into(),
                 shared_with: vec![],
             }],
-            Permissions { read, create: true },
+            Permissions {
+                read: true,
+                create: true,
+            },
         );
-        let selection = ProjectSelection::new(["p-demo"]);
+        let selection = store.select(["p-demo"]);
         for id in created {
             let draft = TaskDraft {
                 source: link(id).task,
@@ -348,10 +349,10 @@ mod tests {
                 project_id: "p-demo".into(),
                 due: None,
             };
-            let approval = CreateAuthorization::approve(&draft, true).unwrap();
+            let approval = selection.approve(&draft, true).unwrap();
             store.create(draft, &approval, &selection).unwrap();
         }
-        store
+        (store, selection)
     }
 
     fn titles(brief: &MorningBrief) -> Vec<&str> {
@@ -372,25 +373,32 @@ mod tests {
 
     #[test]
     fn todoist_completed_commitment_leaves_pending_and_active_one_stays() {
-        let mut store = todoist_with(&["a", "b"], true);
+        let (mut store, selection) = todoist_with(&["a", "b"]);
         let links = [link("a"), link("b")];
-        store.mark_state(&links[0].task, TaskState::Completed);
+        store
+            .mark_state(&links[0].task, TaskState::Completed, &selection)
+            .unwrap();
         let commitments = [commitment("a"), commitment("b"), commitment("sin-vinculo")];
-        let checked = reconcile_todoist(&commitments, &links, &store);
+        let checked = reconcile_todoist(&commitments, &links, &store, &selection);
         assert_eq!(checked.pending_source, None);
         let brief = compose(&[], &[], &checked.commitments, vec![]);
         assert_eq!(titles(&brief), ["Compromiso b", "Compromiso sin-vinculo"]);
-        assert_eq!(checked, reconcile_todoist(&commitments, &links, &store));
+        assert_eq!(
+            checked,
+            reconcile_todoist(&commitments, &links, &store, &selection)
+        );
     }
 
     #[test]
     fn todoist_inaccessible_or_unknown_task_is_marked_unverified_without_old_data() {
         // "a" nunca se creó en la cuenta: `find` no la ve, como una tarea inaccesible.
-        let mut store = todoist_with(&["b", "c"], true);
+        let (mut store, selection) = todoist_with(&["b", "c"]);
         let links = [link("a"), link("b"), link("c")];
-        store.mark_state(&links[1].task, TaskState::Unknown);
+        store
+            .mark_state(&links[1].task, TaskState::Unknown, &selection)
+            .unwrap();
         let commitments = [commitment("a"), commitment("b"), commitment("c")];
-        let checked = reconcile_todoist(&commitments, &links, &store);
+        let checked = reconcile_todoist(&commitments, &links, &store, &selection);
         let pending = checked.pending_source.clone().unwrap();
         assert_eq!(pending.source, TODOIST_SOURCE);
         assert!(
@@ -407,11 +415,11 @@ mod tests {
     fn todoist_revoked_read_hides_every_linked_commitment() {
         let links = [link("a"), link("b")];
         let commitments = [commitment("a"), commitment("b"), commitment("sin-vinculo")];
-        let readable = todoist_with(&["a", "b"], true);
-        let before = reconcile_todoist(&commitments, &links, &readable);
+        let (mut readable, selection) = todoist_with(&["a", "b"]);
+        let before = reconcile_todoist(&commitments, &links, &readable, &selection);
         assert_eq!(before.commitments.len(), 3);
-        let revoked = todoist_with(&["a", "b"], false);
-        let checked = reconcile_todoist(&commitments, &links, &revoked);
+        readable.revoke();
+        let checked = reconcile_todoist(&commitments, &links, &readable, &selection);
         let brief = compose(
             &[],
             &[],
@@ -449,8 +457,8 @@ mod tests {
                 remote_id: format!("{SENTINEL}-remoto"),
             },
         };
-        let store = todoist_with(&[], true);
-        let checked = reconcile_todoist(std::slice::from_ref(&item), &[], &store);
+        let (store, selection) = todoist_with(&[]);
+        let checked = reconcile_todoist(std::slice::from_ref(&item), &[], &store, &selection);
         let brief = compose(&[], &[], &checked.commitments, vec![]);
         assert_eq!(brief.priorities.len(), 1);
         let priority = Priority {

@@ -36,11 +36,19 @@ const INTERNAL_ERROR: i64 = -32603;
 pub const UNAUTHORIZED: i64 = -32001;
 
 /// Resultado de una herramienta según el daemon.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct CallResult {
     pub text: String,
     pub data: Option<Value>,
     pub is_error: bool,
+}
+
+impl std::fmt::Debug for CallResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallResult")
+            .field("is_error", &self.is_error)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -200,7 +208,7 @@ impl<B: Backend> McpServer<B> {
     }
 }
 
-fn tool_result(text: &str, data: Option<Value>, is_error: bool) -> Value {
+pub(crate) fn tool_result(text: &str, data: Option<Value>, is_error: bool) -> Value {
     let mut r = json!({
         "content": [{"type": "text", "text": text}],
         "isError": is_error,
@@ -281,10 +289,6 @@ impl SocketBackend {
     }
 }
 
-fn unexpected(reply: Reply) -> BackendError {
-    BackendError::Io(format!("respuesta inesperada del daemon: {reply:?}"))
-}
-
 impl Backend for SocketBackend {
     fn list_tools(&self) -> Result<Vec<ToolSpec>, BackendError> {
         match self.request(Request::ToolList {
@@ -292,7 +296,9 @@ impl Backend for SocketBackend {
             bot_id: self.bot_id,
         })? {
             Reply::Tools { tools } => Ok(tools),
-            other => Err(unexpected(other)),
+            _ => Err(BackendError::Io(
+                "respuesta inesperada del daemon al listar herramientas".into(),
+            )),
         }
     }
 
@@ -312,7 +318,9 @@ impl Backend for SocketBackend {
                 data,
                 is_error,
             }),
-            other => Err(unexpected(other)),
+            _ => Err(BackendError::Io(
+                "respuesta inesperada del daemon al llamar a una herramienta".into(),
+            )),
         }
     }
 }

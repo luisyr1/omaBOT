@@ -81,7 +81,7 @@ fn only_the_confirmed_default_profile_moves_to_trash() {
     assert_eq!(fs::read_to_string(&service).unwrap(), "show\n");
     profiles.assert_untouched();
 
-    let out = interactive(root, "mover mis datos");
+    let out = interactive(root, "desinstalar omaBOT");
     assert!(out.status.success(), "{out:?}");
     assert_eq!(fs::read_to_string(service).unwrap(), "show\nshow\nshow\n");
     profiles.assert_kept();

@@ -1,0 +1,98 @@
+<!doctype html>
+<meta charset="utf-8">
+<main></main>
+<script type="module">
+  import { mockIPC } from '@tauri-apps/api/mocks';
+  import { mount, unmount } from 'svelte';
+  import ChannelPages from '../../src/lib/ChannelPages.svelte';
+  import { campaignPage } from './page-campaign.ts';
+
+  const target = document.querySelector('main');
+  const calls = [];
+  let version = 1;
+  mockIPC((command, args) => {
+    const req = args?.req;
+    calls.push([command, req?.type, req?.channel, req?.page_id ?? null]);
+    if (!req) return {};
+    const page = { id: 'winter', title: 'Invierno', version };
+    if (req.type === 'list_channel_pages') return { pages: [page] };
+    if (req.type === 'get_channel_page') return { page: { ...page, markdown: [
+      campaignPage(),
+      `<h2 onclick="parent.postMessage(1,'*')">${req.channel}-${version}</h2>`,
+      '<meta http-equiv="refresh" content="0;url=/sonda">',
+      '<base href="file:///sonda"><a href="tauri://sonda">Ruta</a>',
+      '<style>@import "/sonda"</style><iframe src="/sonda"></iframe>',
+      '<form action="ipc://sonda"><button>Acción</button></form>',
+      '<svg onload="window.__TAURI_INTERNALS__.invoke(1)"></svg>',
+      '&lt;img src=/sonda&gt;',
+    ].join('\n') } };
+    return {};
+  });
+
+  const check = (ok, message) => { if (!ok) throw new Error(message); };
+  const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+  async function click(label) {
+    const button = [...target.querySelectorAll('button')].find(b => b.textContent.trim().startsWith(label));
+    check(button && !button.disabled, label);
+    button.click();
+    await settle();
+  }
+  async function open(channelId) {
+    const view = mount(ChannelPages, { target, props: { channelId } });
+    await settle();
+    await click('Invierno');
+    return view;
+  }
+  function markdown(name) {
+    check(!target.querySelector('iframe') && target.querySelector('.markdown')?.textContent.includes(name), 'Markdown ' + name);
+    check(!target.querySelector('.markdown h2, .markdown img, .markdown script'), 'HTML sin escapar');
+  }
+  async function preview(name) {
+    const loaded = new Promise((resolve, reject) => {
+      const signal = AbortSignal.timeout(10000);
+      signal.onabort = () => reject(new Error('No cargó ' + name));
+      target.addEventListener('load', function onLoad(event) {
+        if (!(event.target instanceof HTMLIFrameElement)) return;
+        target.removeEventListener('load', onLoad, true);
+        signal.onabort = null;
+        resolve(event.target);
+      }, { capture: true, signal });
+    });
+    const [frame] = await Promise.all([loaded, click('Ver HTML sin red')]);
+    check(frame.isConnected && frame.contentDocument === null, 'aislamiento ' + name);
+    check(frame?.getAttribute('sandbox') === '' && !frame.hasAttribute('src'), 'permisos');
+    const doc = frame.srcdoc;
+    check(doc.includes('<h2>' + name + '</h2>') && doc.includes('&lt;img src=/sonda&gt;'), 'contenido ' + name);
+    check(doc.includes("default-src 'none'; script-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'"), 'CSP');
+    check(!/<(?:meta|base|a|button|form|img|script|iframe|style|svg)\b|onclick|__TAURI|(?:ipc|tauri|file):/i.test(doc.split('<body>')[1]), 'contenido activo');
+    return frame;
+  }
+  // WebDriver inspecciona el encabezado dentro del marco en cada pausa.
+  async function* steps() {
+    const first = await open('uno');
+    markdown('uno-1');
+    const old = await preview('uno-1');
+    yield;
+    version = 2;
+    await click('Actualizar');
+    check(!old.isConnected, 'marco antiguo');
+    markdown('uno-2');
+    const current = await preview('uno-2');
+    yield;
+    version = 1;
+    await click('Actualizar');
+    check(current.isConnected && current.srcdoc.includes('uno-2'), 'revisión tardía');
+    version = 2;
+    await unmount(first);
+    // Chat recrea ChannelPages con la clave del canal. Coinciden id y revisión.
+    await open('dos');
+    markdown('dos-2');
+    const next = await preview('dos-2');
+    yield;
+    check(!next.srcdoc.includes('uno-'), 'otro canal');
+    await click('Ver Markdown');
+    markdown('dos-2');
+    return calls;
+  }
+  window.steps = steps();
+</script>

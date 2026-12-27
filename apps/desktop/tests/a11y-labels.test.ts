@@ -70,7 +70,11 @@ function assertIconButtonsNamed(source: string): void {
 
 test('cada estado real de la mascota tiene etiqueta accesible no vacía y distinta', () => {
   assertStateLabels(states, STATE_LABELS);
-  assert.match(mascot, /const label = \$derived\([^\n]*STATE_LABELS\[botState\]/);
+  for (const lang of ['es', 'en']) {
+    const dict = JSON.parse(readFileSync(new URL(`../src/locales/${lang}.json`, import.meta.url), 'utf8'));
+    assertStateLabels(states, Object.fromEntries(states.map(state => [state, dict[`activity.bot.${state}`]])));
+  }
+  assert.ok(mascot.includes('t(`activity.bot.${botState}`, {}, $language)'));
   assert.match(mascot, /role="img"[\s\S]*?aria-label=\{label\}/);
 });
 

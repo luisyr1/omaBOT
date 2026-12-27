@@ -258,6 +258,11 @@ test('Chat: los botones reales conservan trabajo y una captura pendiente vuelve 
     await waitUntil(() => execute('return !!document.querySelector("[data-msg=grupo-general]")'));
     assert.equal(await execute('return document.querySelector("[data-msg=directo-general] .message-route-label").textContent.trim()'),
       'Forja de prueba → Coordi de prueba · mensaje');
+    assert.equal(await execute('return document.querySelector("[data-msg=directo-general] .message-ai-label").textContent.trim()'),
+      'IA: fake · modelo-prueba');
+    assert.equal(await execute('return document.querySelector("[data-msg=grupo-general] .message-ai-label")'), null);
+    assert.doesNotMatch(await execute('return document.querySelector("[data-msg=grupo-general]").textContent'), /IA desconocida/);
+    assert.equal(await execute('return document.querySelector("[data-msg=motor-sin-modelo] .message-ai-label").textContent.trim()'), 'IA: fake');
     assert.equal(await execute('return document.querySelector("[data-msg=grupo-general] .message-route-label")'), null);
     const ids = await execute('return window.__test.setAnsweredNotices()');
     await waitUntil(() => execute('return document.querySelectorAll(".message-route-label[data-question-id]").length === 2'));

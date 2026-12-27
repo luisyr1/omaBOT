@@ -10,6 +10,36 @@ import { decideSlideChanges, slideChanges, type SlideChange } from '../src/lib/s
 
 const KEY = 'omabot.presentation-draft.c';
 const COPY = `${KEY}:aprobadas`;
+/** Lee los miembros ZIP almacenados que genera serializePptx, incluidos los binarios incrustados. */
+function pptxParts(bytes: Uint8Array): Map<string, Uint8Array> {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const decoder = new TextDecoder();
+  const files = new Map<string, Uint8Array>();
+  let offset = 0;
+  while (offset < bytes.length && view.getUint32(offset, true) === 0x04034b50) {
+    const size = view.getUint32(offset + 18, true);
+    const nameLength = view.getUint16(offset + 26, true);
+    const extraLength = view.getUint16(offset + 28, true);
+    const nameAt = offset + 30;
+    const dataAt = nameAt + nameLength + extraLength;
+    const name = decoder.decode(bytes.subarray(nameAt, nameAt + nameLength));
+    files.set(name, bytes.slice(dataAt, dataAt + size));
+    offset = dataAt + size;
+  }
+  return files;
+}
+function pptxTextPart(files: Map<string, Uint8Array>, name: string): string {
+  const bytes = files.get(name);
+  assert.ok(bytes && bytes.length > 0, `PPTX contiene la parte ${name}`);
+  return new TextDecoder().decode(bytes);
+}
+function pptxRelationshipTarget(xml: string, id: string): string {
+  const relation = (xml.match(/<Relationship\b[^>]*\/>/g) ?? []).find((item) => new RegExp(`\\bId="${id}"`).test(item));
+  assert.ok(relation, `existe la relación ${id}`);
+  const target = /\bTarget="([^"]+)"/.exec(relation!)?.[1];
+  assert.ok(target, `la relación ${id} tiene destino`);
+  return target!;
+}
 /** Almacenamiento con un tope de caracteres; cuenta lo que escribe. */
 function limited(quota = Infinity) {
   const data = new Map<string, string>();
@@ -101,6 +131,105 @@ test('exportar lo aprobado usa solo lo aprobado y se niega si falta alguna o hay
   assert.doesNotMatch(text(deck.draft), /SIN APROBAR/);
   assert.equal(text(deck.draft), text(reorderSlides(all)), 'el mismo archivo que saldría con el constructor de siempre');
   assert.match(text(edited), /GRÁFICO SIN APROBAR/, 'el borrador completo sale tal como está');
+});
+
+test('regenerar otra sección conserva el OOXML editable aprobado, sus relaciones de gráfico y el PPTX anterior', () => {
+  const initial = approveAll(createPresentationDraft());
+  const previousDeck = approvedDeck(initial);
+  assert.ok(previousDeck.ok);
+  const previousBytes = serializePptx(previousDeck.draft);
+  const previousParts = pptxParts(previousBytes);
+
+  // El ID estable selecciona la diapositiva de la propuesta; los cambios a Resultados quedan pendientes y sin aprobar.
+  const proposed = initial.slides.map((slide) => slide.id === 'slide-intro'
+    ? { id: slide.id, title: 'Objetivo actualizado' }
+    : slide.id === 'slide-results'
+      ? { id: slide.id, title: 'Resultados regenerados', notes: 'Notas regeneradas', elements: slide.elements.map((element) => ({ ...element, text: `Dato regenerado: ${element.text}` })) }
+      : { id: slide.id });
+  const proposal = slideChanges(initial.slides, proposed);
+  const introTitle = proposal.changes.find((change) => change.slideId === 'slide-intro' && change.kind === 'text' && change.field === 'title');
+  assert.ok(introTitle, 'la propuesta incluye el título de la sección solicitada');
+  const accepted = decideSlideChanges(initial, proposal.changes, [introTitle!.id], true);
+  assert.equal(accepted.changes.find((change) => change.id === introTitle!.id)?.status, 'accepted');
+  assert.equal(accepted.draft.slides.find((slide) => slide.id === 'slide-intro')?.title, 'Objetivo actualizado');
+  assert.equal(accepted.draft.slides.find((slide) => slide.id === 'slide-results')?.title, 'Resultados', 'otra propuesta queda sin aceptar');
+
+  const current = {
+    ...accepted.draft,
+    slides: accepted.draft.slides.map((slide) => slide.id === 'slide-results'
+      ? { ...slide, title: 'Resultados regenerados', notes: 'Notas regeneradas', elements: slide.elements.map((element) => ({ ...element, text: `Dato regenerado: ${element.text}` })) }
+      : slide),
+    chart: { ...accepted.draft.chart, title: 'Gráfico regenerado', source: 'Fuente regenerada para prueba' },
+  };
+  const regenerated = approveSlide(current, 'slide-intro');
+  const nextDeck = approvedDeck(regenerated);
+  assert.ok(nextDeck.ok);
+  const nextBytes = serializePptx(nextDeck.draft);
+  const nextParts = pptxParts(nextBytes);
+  const regeneratedParts = pptxParts(serializePptx(regenerated));
+
+  const slidePart = (draft: PresentationDraft, slideId: string): string => {
+    const index = draft.slides.findIndex((slide) => slide.id === slideId);
+    assert.notEqual(index, -1, `el PPTX de prueba contiene ${slideId}`);
+    return `ppt/slides/slide${index + 1}.xml`;
+  };
+  const introPart = slidePart(nextDeck.draft, 'slide-intro');
+  const resultsPart = slidePart(nextDeck.draft, 'slide-results');
+  const previousIntroPart = slidePart(previousDeck.draft, 'slide-intro');
+  const previousResultsPart = slidePart(previousDeck.draft, 'slide-results');
+  const introXml = pptxTextPart(nextParts, introPart);
+  const resultsXml = pptxTextPart(nextParts, resultsPart);
+  const previousIntroXml = pptxTextPart(previousParts, previousIntroPart);
+  const previousResultsXml = pptxTextPart(previousParts, previousResultsPart);
+  const regeneratedResultsPart = slidePart(regenerated, 'slide-results');
+  const regeneratedResultsXml = pptxTextPart(regeneratedParts, regeneratedResultsPart);
+  assert.match(introXml, /Objetivo actualizado/, 'la propuesta aceptada aparece en el PPTX nuevo');
+  assert.match(introXml, /<a:t>Objetivo actualizado<\/a:t>/, 'la diapositiva regenerada contiene exactamente el título solicitado');
+  assert.doesNotMatch(previousIntroXml, /Objetivo actualizado/, 'el título anterior sigue en la versión anterior');
+  assert.notEqual(introXml, previousIntroXml, 'cambia el XML de la sección solicitada');
+  assert.match(previousIntroXml, /Objetivo/);
+  assert.match(resultsXml, /Resultados/, 'la diapositiva de gráfico conserva su título aprobado');
+  assert.doesNotMatch(resultsXml, /Resultados regenerados|Dato regenerado|Notas regeneradas/, 'el borrador regenerado no pisa el OOXML aprobado');
+  assert.match(regeneratedResultsXml, /Resultados regenerados|Dato regenerado/, 'el borrador actual tiene cambios posteriores sin aprobar');
+  assert.match(previousResultsXml, /Resultados/);
+  assert.deepEqual(nextParts.get(resultsPart), previousParts.get(previousResultsPart), 'todo el XML editable de Resultados permanece idéntico');
+  assert.match(resultsXml, /<c:chart\b[^>]+r:id="rId3"/, 'la diapositiva aprobada conserva el marco y la referencia de gráfico');
+
+  const slideRelationshipsPart = resultsPart.replace('slides/', 'slides/_rels/') + '.rels';
+  const notesTarget = pptxRelationshipTarget(pptxTextPart(nextParts, slideRelationshipsPart), 'rId2');
+  assert.equal(notesTarget, `../notesSlides/notesSlide${nextDeck.draft.slides.findIndex((slide) => slide.id === 'slide-results') + 1}.xml`);
+  const notesPart = `ppt/notesSlides/notesSlide${nextDeck.draft.slides.findIndex((slide) => slide.id === 'slide-results') + 1}.xml`;
+  const notesXml = pptxTextPart(nextParts, notesPart);
+  assert.match(notesXml, /CSV sintético #917/, 'las notas aprobadas siguen editables');
+  assert.doesNotMatch(notesXml, /Notas regeneradas/);
+  const regeneratedNotesPart = `ppt/notesSlides/notesSlide${regenerated.slides.findIndex((slide) => slide.id === 'slide-results') + 1}.xml`;
+  assert.match(pptxTextPart(regeneratedParts, regeneratedNotesPart), /Notas regeneradas/);
+  const notesRelationshipsPart = notesPart.replace('notesSlides/', 'notesSlides/_rels/') + '.rels';
+  assert.equal(pptxRelationshipTarget(pptxTextPart(nextParts, notesRelationshipsPart), 'rId1'), `../slides/slide${nextDeck.draft.slides.findIndex((slide) => slide.id === 'slide-results') + 1}.xml`);
+
+  for (const part of [slideRelationshipsPart, notesPart, notesRelationshipsPart, 'ppt/charts/chart1.xml', 'ppt/charts/_rels/chart1.xml.rels', 'ppt/embeddings/workbook.xlsx']) {
+    pptxTextPart(nextParts, part);
+    assert.ok(previousParts.get(part)?.length, `la versión anterior contiene ${part}`);
+    assert.deepEqual(nextParts.get(part), previousParts.get(part), `${part} conserva exactamente el OOXML aprobado`);
+  }
+  const chartXml = pptxTextPart(nextParts, 'ppt/charts/chart1.xml');
+  assert.match(pptxTextPart(regeneratedParts, 'ppt/charts/chart1.xml'), /Gráfico regenerado/);
+  const chartRelationships = pptxTextPart(nextParts, 'ppt/charts/_rels/chart1.xml.rels');
+  const workbook = nextParts.get('ppt/embeddings/workbook.xlsx');
+  assert.ok(workbook && workbook.length > 0, 'la hoja de datos editable existe');
+  const regeneratedWorkbook = regeneratedParts.get('ppt/embeddings/workbook.xlsx');
+  assert.ok(regeneratedWorkbook && regeneratedWorkbook.length > 0, 'el borrador exportado tiene su propia hoja de datos');
+  assert.notDeepEqual(regeneratedWorkbook, previousParts.get('ppt/embeddings/workbook.xlsx'), 'la fuente cambiada altera los datos exportados del borrador');
+  const workbookParts = pptxParts(workbook!);
+  const regeneratedWorkbookParts = pptxParts(regeneratedWorkbook!);
+  assert.match(pptxTextPart(workbookParts, 'xl/worksheets/sheet1.xml'), /CSV sintético #917/, 'el XLSX aprobado contiene su fuente original');
+  assert.match(pptxTextPart(regeneratedWorkbookParts, 'xl/worksheets/sheet1.xml'), /Fuente regenerada para prueba/, 'el XLSX del borrador contiene la fuente regenerada');
+  assert.match(resultsXml, /CTR: 4 %/, 'el texto editable aprobado sigue en la diapositiva');
+  assert.match(notesXml, /CSV sintético #917/);
+  assert.equal(pptxRelationshipTarget(pptxTextPart(nextParts, slideRelationshipsPart), 'rId3'), '../charts/chart1.xml');
+  assert.match(chartXml, /r:id="rId1"/);
+  assert.equal(pptxRelationshipTarget(chartRelationships, 'rId1'), '../embeddings/workbook.xlsx');
+  assert.deepEqual(previousBytes, serializePptx(previousDeck.draft), 'regenerar crea una versión nueva sin alterar la anterior');
 });
 
 test('otro diseño avisa pero no quita la aprobación', () => {

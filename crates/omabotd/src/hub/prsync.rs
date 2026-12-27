@@ -30,6 +30,7 @@ use omabot_proto::{
     now_ms,
 };
 
+use super::notices::{Notice, WaitingNotice};
 use super::{Hub, TurnJob, feedback};
 use crate::assign::LABEL_IN_PROGRESS;
 use crate::tools::dev::{NO_LOCAL_CHECKS, has_checks};
@@ -572,7 +573,8 @@ impl Hub {
             TaskState::ChangesRequested => "tiene cambios pedidos",
             _ => return,
         };
-        let mut recipients: Vec<(Bot, String)> = Vec::new();
+        // Si no le pide nada a quien lo recibe, no gasta un turno (#1649).
+        let mut recipients: Vec<(Bot, String, bool)> = Vec::new();
         let front = self.db(|s| s.front_bot()).ok().flatten();
         let dev = task
             .assigned_bot_id
@@ -594,6 +596,7 @@ impl Hub {
                     "{base} Su worktree se limpia: no sigas trabajando en ella. Gracias por el \
                      trabajo."
                 ),
+                true,
             ));
         }
         if let Some(front) = front {
@@ -601,32 +604,35 @@ impl Hub {
                 .as_ref()
                 .map(|d| format!(" (de {})", d.name))
                 .unwrap_or_default();
+            let dev_fixes = task.state == TaskState::ChangesRequested
+                && dev
+                    .as_ref()
+                    .is_some_and(|d| d.capabilities.iter().any(|c| c == CAP_DEV));
             let next = match task.state {
                 TaskState::Merged => {
                     " Si hay más issues listas, puedes repartir la siguiente (issue_next)."
                 }
                 TaskState::Cancelled => " Decide si hay que reabrirla o dejarla.",
-                _ if dev
-                    .as_ref()
-                    .is_some_and(|d| d.capabilities.iter().any(|c| c == CAP_DEV)) =>
-                {
+                _ if dev_fixes => {
                     " omaBOT le pasa al bot las revisiones y los comentarios en línea para que \
                      los corrija; síguelo con pr_status."
                 }
                 _ => " Mira las revisiones con pr_status y encarga los cambios al bot.",
             };
-            recipients.push((front, format!("{base}{who}{next}")));
+            recipients.push((front, format!("{base}{who}{next}"), dev_fixes));
         }
         let mut seen = Vec::new();
-        for (bot, text) in recipients {
+        for (bot, text, info) in recipients {
             if Some(bot.id) == skip || seen.contains(&bot.id) {
                 continue;
             }
             seen.push(bot.id);
             // Lo que cuenta la forja (CI, revisiones, comentarios) viene de fuera (#342).
-            let scope = self.notice_scope(bot.id, task.id);
-            if let Err(e) = self.post_task_notice(&bot, text, false, TurnOrigin::Event, None, scope)
-            {
+            let notice = Notice::new(text)
+                .origin(TurnOrigin::Event)
+                .about(task.id)
+                .scope(self.notice_scope(bot.id, task.id));
+            if let Err(e) = self.post(&bot, if info { notice.info() } else { notice }) {
                 tracing::warn!(bot = %bot.id, "no se pudo avisar del PR: {e}");
             }
         }
@@ -730,19 +736,47 @@ impl Hub {
         parent: Option<super::TurnId>,
         task_scope: Option<Option<TaskId>>,
     ) -> Result<Option<super::TurnId>, String> {
-        let admission = if wake { self.update.admit().ok() } else { None };
-        self.post_admitted_notice(bot, text, admission, origin, parent, task_scope)
+        self.post(
+            bot,
+            Notice::new(text)
+                .wakes(wake)
+                .origin(origin)
+                .parent(parent)
+                .scope(task_scope),
+        )
     }
 
+    /// Deja `notice` en el canal directo de `bot` y, si abre turno, lo lanza (ver
+    /// `notices.rs`). Devuelve el id de ese turno, si lo hay.
+    pub(super) fn post(
+        self: &Arc<Self>,
+        bot: &Bot,
+        notice: Notice,
+    ) -> Result<Option<super::TurnId>, String> {
+        let (wake, _) = self.notice_wake(bot, &notice);
+        let admission = if wake { self.update.admit().ok() } else { None };
+        self.post_admitted_notice(bot, notice, admission)
+    }
+
+    /// Some confirma un turno. None nunca lo arranca: el informativo queda
+    /// en el canal y una acción no admitida requiere reintento manual al volver.
+    /// Las notas sin admisión siguen en su editor, sin copia en el canal.
     pub(super) fn post_admitted_notice(
         self: &Arc<Self>,
         bot: &Bot,
-        text: String,
+        notice: Notice,
         admission: Option<Arc<()>>,
-        origin: TurnOrigin,
-        parent: Option<super::TurnId>,
-        task_scope: Option<Option<TaskId>>,
     ) -> Result<Option<super::TurnId>, String> {
+        let (wake, remember) = self.notice_wake(bot, &notice);
+        let Notice {
+            text,
+            origin,
+            parent,
+            reading,
+            notes,
+            mut facts,
+            ..
+        } = notice;
         let channel_id = bot
             .channel_id
             .ok_or_else(|| format!("{} no tiene canal", bot.name))?;
@@ -756,25 +790,82 @@ impl Hub {
             author: Author::System,
             text,
             client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
             recipient_bot_id: None,
             in_reply_to: None,
             replies_to: None,
-            created_at_ms: now_ms(),
+            created_at_ms: notes.as_ref().map_or_else(now_ms, |(_, at)| *at),
             attachments: vec![],
         };
-        self.db(|s| s.insert_team_notice(&prompt))
-            .map_err(|e| e.to_string())?;
+        if let Some(parent) = parent {
+            self.save_notice_reading(parent, prompt.id);
+        }
+        if let Some((read, why)) = &reading {
+            self.save_reading(prompt.id, *read, why.as_deref());
+        }
+        if origin.is_external() {
+            let source = if origin == TurnOrigin::Event {
+                super::outflow::Source::Forge
+            } else {
+                super::outflow::Source::Third
+            };
+            self.save_reading(
+                prompt.id,
+                super::outflow::Read::direct(source),
+                Some("aviso de fuera"),
+            );
+        }
         // Con turno, el id se da de alta antes de anunciar el mensaje (como en `send_message`).
         // Mientras se apaga el daemon, el aviso se queda sin turno (#25).
+        let causal = parent;
         let parent = parent.filter(|t| self.is_ci_turn(*t));
-        let reply_id = (admission.is_some() && !self.is_draining())
-            .then(|| self.new_turn_full(bot.id, omabot_store::new_id(), None, parent));
+        // Lo que cuelga de `omabot run` se sigue turno a turno: no se junta con nada.
+        facts.alone |= parent.is_some();
+        let facts = self.open_when_posted(facts);
+        let registration = super::lock(&self.quiet.recovery);
+        let reply_id = (admission.is_some() && !self.is_draining()).then(omabot_store::new_id);
+        if notes.is_some() && reply_id.is_none() {
+            return Ok(None);
+        }
+        if wake || reply_id.is_some() {
+            self.publish_reserved_notice(
+                bot.id,
+                reply_id.unwrap_or_else(omabot_store::new_id),
+                &prompt,
+                &facts,
+                notes.as_ref().map_or(&[], |(ids, _)| ids.as_slice()),
+            )?;
+        } else {
+            self.db(|s| s.insert_team_notice(&prompt))
+                .map_err(|e| e.to_string())?;
+        }
         if let Some(reply_id) = reply_id {
-            if let Some(task) = task_scope {
+            self.new_turn_full(bot.id, reply_id, None, parent);
+            if let Some((read, why)) = reading {
+                self.born_reading(reply_id, read, why);
+            }
+            // El aviso sale de lo que hizo otro turno (informa, pregunta): hereda lo leído.
+            if let Some(causal) = causal {
+                self.inherit_read(causal, reply_id);
+            }
+            if let Some(task) = facts.task_scope {
                 self.bind_turn_task(reply_id, task);
             }
-            self.mark_published_notice(reply_id);
+            self.mark_waiting_notice(
+                reply_id,
+                WaitingNotice {
+                    prompt: prompt.clone(),
+                    origin,
+                    facts,
+                },
+            );
+            self.link_pending(reply_id, vec![prompt.id]);
+        } else if remember {
+            self.keep_for_next_turn(bot.id, &[(prompt.id, &facts)], false);
         }
+        drop(registration);
         self.emit(Event::MessageCreated {
             message: prompt.clone(),
         });

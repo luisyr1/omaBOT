@@ -35,6 +35,8 @@ use omabot_forge::{
 };
 use omabot_proto::{Bot, CAP_DEV, Task, TaskId, TaskState};
 
+use super::notices::Notice;
+use super::outflow::{Read, Source};
 use super::prsync::forge_call;
 use super::{Hub, lock};
 use crate::redact;
@@ -404,6 +406,85 @@ impl Hub {
         }
     }
 
+    /// De dónde viene lo que la forja cuenta de un PR (#1665). Si todo lo firma gente de casa,
+    /// es texto de casa y el bot sigue trabajando. Si firma alguien más, o no se sabe quién,
+    /// el turno nace contaminado como con cualquier texto de fuera. Quien abrió el PR cuenta
+    /// siempre como un autor más: suyo es el cuerpo y suyos los nombres de sus controles de
+    /// CI. Gente de casa, como para el selector de issues (#71): la dueña del repositorio, la
+    /// cuenta con la que omaBOT entra en **esta** forja y `OMABOT_TRUSTED_AUTHORS` o, sin esa
+    /// lista, los colaboradores.
+    pub(crate) async fn forge_reading(
+        &self,
+        task: &Task,
+        forge: &dyn Forge,
+        repo: &RepoRef,
+        pr: &PullRequest,
+        mut authors: Vec<Option<String>>,
+    ) -> (Read, Option<String>) {
+        authors.push(pr.author.as_ref().map(|a| a.login.clone()));
+        let mut known = vec![repo.owner().to_lowercase()];
+        let listed: Vec<String> = std::env::var("OMABOT_TRUSTED_AUTHORS")
+            .unwrap_or_default()
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .map(|l| l.trim().trim_start_matches('@').to_lowercase())
+            .filter(|l| !l.is_empty())
+            .collect();
+        let has_list = !listed.is_empty();
+        known.extend(listed);
+        let unknown = |known: &[String], a: &Option<String>| {
+            !a.as_ref()
+                .is_some_and(|l| known.contains(&l.to_lowercase()))
+        };
+        // Solo se pregunta a la forja si hace falta.
+        if authors.iter().any(|a| unknown(&known, a)) {
+            match forge_call("leer la cuenta propia", forge.whoami()).await {
+                Ok(me) => known.push(me.login.to_lowercase()),
+                // Como al asignar issues: si `whoami` falla (un token sin `read:user`), la
+                // cuenta configurada en el complemento de esta forja o la de su última prueba.
+                Err(e) => {
+                    tracing::debug!(%repo, "autores de casa sin whoami: {e}");
+                    if let Ok((_, plugin)) = self.forge_for_task(task).await {
+                        known.extend(
+                            plugin
+                                .config
+                                .login
+                                .or(plugin.identity)
+                                .map(|l| l.to_lowercase()),
+                        );
+                    }
+                }
+            }
+        }
+        if !has_list && authors.iter().any(|a| unknown(&known, a)) {
+            match forge_call("leer los colaboradores", forge.list_collaborators(repo)).await {
+                Ok(list) => known.extend(list.into_iter().map(|a| a.login.to_lowercase())),
+                Err(e) => tracing::warn!(%repo, "autores de casa sin colaboradores: {e}"),
+            }
+        }
+        let stranger = authors
+            .iter()
+            .find(|a| unknown(&known, a))
+            .map(|a| a.as_deref());
+        match stranger {
+            None => (Read::of(Source::Home), None),
+            Some(login) => {
+                let who = match login {
+                    Some(l) => format!(
+                        "«{}»",
+                        defang(&self.redact(&l.chars().take(60).collect::<String>()))
+                    ),
+                    None => "alguien sin cuenta conocida".into(),
+                };
+                (
+                    Read::direct(Source::Forge),
+                    Some(format!(
+                        "el aviso trae texto de la forja de {who}, que no es del equipo"
+                    )),
+                )
+            }
+        }
+    }
+
     /// Apunta un suceso; `true` si es nuevo. Si el store falla, `false` (mejor no avisar que
     /// avisar en bucle).
     fn note(&self, task: &Task, key: &str, kind: &str) -> bool {
@@ -445,6 +526,9 @@ impl Hub {
             return out;
         };
         let mut sections = Vec::new();
+        // Un conflicto es de casa. La CI trae nombres que pone quien abrió el PR, y las
+        // revisiones, lo que escriba quien las firme (#1665).
+        let mut authors: Option<Vec<Option<String>>> = None;
 
         // CI en rojo.
         let max = self.config.dev_check_attempts;
@@ -476,12 +560,16 @@ impl Hub {
                             .db(|s| s.count_pr_feedback(task.id, KIND_CI))
                             .unwrap_or(1);
                         if attempt >= max {
-                            self.fail_on_ci(&dev, task, pr, &failed, attempt);
+                            // Los nombres de los controles los pone quien abrió el PR.
+                            let reading =
+                                self.forge_reading(task, forge, repo, pr, Vec::new()).await;
+                            self.fail_on_ci(&dev, task, pr, &failed, attempt, reading);
                             out.ci = Some(attempt);
                             out.failed = true;
                             return out;
                         }
                         sections.push(ci_notice(task, pr, &failed, attempt, max));
+                        authors.get_or_insert_default();
                         out.ci = Some(attempt);
                     }
                     _ => {}
@@ -550,6 +638,13 @@ impl Hub {
                 })
                 .collect();
             out.reviews = reviews.len() + comments.len();
+            authors.get_or_insert_default().extend(
+                reviews
+                    .iter()
+                    .map(|r| r.author.as_ref())
+                    .chain(comments.iter().map(|c| c.author.as_ref()))
+                    .map(|a| a.map(|a| a.login.clone())),
+            );
             sections.push(reviews_notice(task, pr, &reviews, &comments));
         }
 
@@ -565,14 +660,17 @@ impl Hub {
             conflicto = out.conflict,
             "avisos de la forja al bot programador"
         );
-        if let Err(e) = self.post_task_notice_after(
-            &dev,
-            text,
-            true,
-            omabot_proto::TurnOrigin::System,
-            None,
-            Some(Some(task.id)),
-        ) {
+        // Sigue siendo un aviso del daemon (ni desatendido ni a borrador), pero el turno nace
+        // sabiendo que trae texto de la forja (#1665).
+        let (read, strict) = match authors {
+            Some(authors) => self.forge_reading(task, forge, repo, pr, authors).await,
+            None => (Read::of(Source::Home), None),
+        };
+        let notice = Notice::new(text)
+            .wakes(true)
+            .scope(Some(Some(task.id)))
+            .reading((read, strict));
+        if let Err(e) = self.post(&dev, notice) {
             tracing::warn!(bot = %dev.id, "no se pudo pasar al bot lo de la forja: {e}");
         }
         out
@@ -729,6 +827,7 @@ impl Hub {
         pr: &PullRequest,
         failed: &[FailedCheck],
         attempts: u32,
+        reading: (Read, Option<String>),
     ) {
         match self.update_task(task.id, |t| t.state = TaskState::Failed) {
             Ok(t) => self.release_issue_label(&t),
@@ -765,9 +864,11 @@ impl Hub {
                 sha = short(&pr.head_sha),
                 data = fence(&checks_data(failed)),
             );
-            let scope = self.notice_scope(front.id, task.id);
-            let origin = omabot_proto::TurnOrigin::System;
-            if let Err(e) = self.post_task_notice(&front, text, false, origin, None, scope) {
+            let notice = Notice::new(text)
+                .about(task.id)
+                .scope(self.notice_scope(front.id, task.id))
+                .reading(reading);
+            if let Err(e) = self.post(&front, notice) {
                 tracing::warn!(bot = %front.id, "no se pudo avisar al Coordinador: {e}");
             }
         }
@@ -856,6 +957,50 @@ mod tests {
             url: Some("https://forja.example/run/1".into()),
             job_id: Some(1),
         }
+    }
+
+    /// El aviso de CI agotada abre el turno del Coordinador con lo que diga quien abrió el
+    /// PR: los nombres de los controles son suyos (#1665).
+    #[tokio::test]
+    async fn the_ci_exhausted_notice_carries_who_wrote_its_data() {
+        let hub = Hub::for_tests();
+        let front = hub.test_front();
+        let dev = hub.test_bot("Programador", &[]);
+        let task = task();
+        hub.db(|s| s.insert_task(&task)).unwrap();
+        let _held = hub.hold_dispatch_turn_for_tests(front.id).await;
+        let before = hub.last_turn_for_tests(front.id);
+        let reading = (
+            Read::of(Source::Forge),
+            Some("controles de alguien de fuera".to_owned()),
+        );
+        hub.fail_on_ci(&dev, &task, &pr(Mergeability::Mergeable), &[], 3, reading);
+        let turn = hub.last_turn_for_tests(front.id).expect("turno del aviso");
+        assert_ne!(Some(turn), before);
+        let (read, strict) = hub.reading_for_tests(turn).expect("nace con lo leído");
+        assert!(read.has(Source::Forge) && strict.is_some());
+    }
+
+    /// El aviso de PR listo abre el turno del Coordinador con lo que firme quien escribió el
+    /// cuerpo y las revisiones (#1665).
+    #[tokio::test]
+    async fn the_ready_pr_notice_carries_who_wrote_its_data() {
+        let hub = Hub::for_tests();
+        let front = hub.test_front();
+        let task = task();
+        hub.db(|s| s.insert_task(&task)).unwrap();
+        let _held = hub.hold_dispatch_turn_for_tests(front.id).await;
+        let before = hub.last_turn_for_tests(front.id);
+        let reading = (
+            Read::direct(Source::Forge),
+            Some("el cuerpo es de alguien de fuera".to_owned()),
+        );
+        hub.ask_for_summary(&task, &pr(Mergeability::Mergeable), &[], reading)
+            .await;
+        let turn = hub.last_turn_for_tests(front.id).expect("turno del aviso");
+        assert_ne!(Some(turn), before);
+        let (read, strict) = hub.reading_for_tests(turn).expect("nace con lo leído");
+        assert!(read.has(Source::Forge) && strict.is_some());
     }
 
     #[test]

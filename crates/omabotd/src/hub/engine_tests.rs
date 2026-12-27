@@ -530,6 +530,178 @@ fn dm(bot: &Bot) -> String {
 
 const LEGACY_API_KEY: &str = "clave-ficticia-de-un-motor-antiguo";
 
+#[tokio::test]
+async fn short_known_api_key_is_never_published_as_a_model() {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+
+    let server = MockServer::start().await;
+    const SHORT_KEY: &str = "z9q2p7";
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200)
+            .insert_header("content-type", "text/event-stream")
+            .set_body_string(concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hola\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"model\":\"modelo-z9q2p7\",\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n\n",
+                "data: [DONE]\n\n"
+            )))
+        .expect(1)
+        .mount(&server).await;
+    let dir = Hub::test_tempdir("omabot-modelo-corto-");
+    let store = omabot_store::Store::open(dir.path()).unwrap();
+    let hub = Hub::for_tests_in(dir.path().to_path_buf(), store);
+    let reference = super::secrets::new_reference();
+    let key_ref = reference.clone();
+    hub.with_secrets(move |secrets| secrets.set(&key_ref, "Ficticio", SHORT_KEY))
+        .await
+        .unwrap();
+    hub.db(|store| {
+        store.set_engine_config(&omabot_store::EngineConfig {
+            engine_id: "openai-compat".into(),
+            base_url: Some(format!("{}/v1/", server.uri())),
+            secret_ref: Some(reference),
+        })
+    })
+    .unwrap();
+    let bot = hub
+        .create_bot(BotSpec {
+            engine: Some("openai-compat".into()),
+            model: Some("modelo-ficticio".into()),
+            ..BotSpec::new("Prueba")
+        })
+        .unwrap();
+    let mut events = hub.subscribe();
+    let (reply_id, status) = say_in(&hub, &dm(&bot), "Hola", None).await;
+    assert!(matches!(status, TurnStatus::Done { .. }));
+    assert_eq!(hub.safe_response_model(SHORT_KEY), None);
+    let provider_model = "modelo-z9q2p7";
+    assert_eq!(hub.redact(provider_model), provider_model);
+    assert_eq!(hub.mask_live_secrets(provider_model), provider_model);
+    assert_eq!(hub.safe_response_model(provider_model), None);
+    let mut done = false;
+    let mut delta = false;
+    while let Ok(event) = events.try_recv() {
+        match event {
+            omabot_proto::Event::MessageDelta {
+                message_id, model, ..
+            } if message_id == reply_id => {
+                assert_eq!(model, None);
+                delta = true;
+            }
+            omabot_proto::Event::MessageDone {
+                message_id, model, ..
+            } if message_id == reply_id => {
+                assert_eq!(model, None);
+                done = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(done);
+    assert!(delta, "el turno no emitió ningún fragmento");
+    drop(hub);
+    let reopened = omabot_store::Store::open(dir.path()).unwrap();
+    let message = reopened.get_message(reply_id).unwrap().unwrap();
+    assert_eq!(message.model, None);
+    assert_eq!(message.engine.as_deref(), Some("openai-compat"));
+}
+
+#[tokio::test]
+async fn short_secret_is_omitted_from_delta_after_usage() {
+    struct UsageFirst;
+    impl Engine for UsageFirst {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+
+        fn start(&self, _turn: Turn) -> BoxFuture<'_, Result<EngineStream, EngineError>> {
+            Box::pin(async {
+                let (tx, stream) = EngineStream::channel();
+                tokio::spawn(async move {
+                    let usage = omabot_engines::TurnUsage {
+                        model: Some("modelo-z9q2p7".into()),
+                        input_tokens: 1,
+                        ..Default::default()
+                    };
+                    let _ = tx.send(EngineEvent::Usage(usage)).await;
+                    let _ = tx.send(EngineEvent::Delta("Hola".into())).await;
+                    let _ = tx
+                        .send(EngineEvent::Done {
+                            text: "Hola".into(),
+                            session_id: None,
+                        })
+                        .await;
+                });
+                Ok(stream)
+            })
+        }
+    }
+    let hub = Hub::for_tests();
+    hub.timeline.remember_secret("z9q2p7");
+    let bot = hub.test_front();
+    let channel = hub
+        .db(|s| s.find_channel(&bot.channel_id.unwrap().to_string()))
+        .unwrap()
+        .unwrap();
+    let turn = hub.fake_turn(&bot, omabot_proto::TurnOrigin::Person);
+    let prompt = Message {
+        id: Uuid::now_v7(),
+        channel_id: channel.id,
+        author: Author::Human,
+        text: "Hola".into(),
+        client_id: None,
+        engine: None,
+        model: None,
+        notice_for: None,
+        recipient_bot_id: None,
+        in_reply_to: None,
+        replies_to: None,
+        created_at_ms: now_ms(),
+        attachments: vec![],
+    };
+    let engine: Arc<dyn Engine> = Arc::new(UsageFirst);
+    let (_sender, mut cancel) = tokio::sync::watch::channel(false);
+    let mut events = hub.subscribe();
+    let result = hub
+        .drive_engine(
+            &bot,
+            &channel,
+            &prompt,
+            turn,
+            &mut cancel,
+            Some(&engine),
+            false,
+            &mut false,
+            None,
+            None,
+        )
+        .await;
+    assert!(matches!(result, Ok(ref text) if text == "Hola"));
+    let mut saw_delta = false;
+    while let Ok(event) = events.try_recv() {
+        if let omabot_proto::Event::MessageDelta {
+            message_id,
+            model,
+            delta,
+            ..
+        } = event
+            && message_id == turn
+        {
+            assert_eq!(model, None);
+            assert!(!delta.is_empty());
+            saw_delta = true;
+        }
+    }
+    assert!(saw_delta, "falta el fragmento posterior al uso");
+    assert_eq!(
+        hub.db(|s| s.get_message(turn)).unwrap().unwrap().model,
+        None
+    );
+}
+
 async fn turn_with_legacy_api_base(base_url: String) -> TurnStatus {
     let hub = Hub::for_tests();
     let reference = super::secrets::new_reference();
@@ -627,6 +799,9 @@ async fn two_turns_share_the_system_prompt_byte_by_byte() {
         author: Author::Bot { bot_id: lumi.id },
         text: "He revisado el informe".into(),
         client_id: None,
+        engine: None,
+        model: None,
+        notice_for: None,
         recipient_bot_id: None,
         in_reply_to: None,
         replies_to: None,

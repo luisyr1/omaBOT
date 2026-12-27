@@ -270,6 +270,9 @@ impl Hub {
                 bot.id
             ),
             client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
             recipient_bot_id: None,
             in_reply_to: None,
             replies_to: None,
@@ -351,6 +354,9 @@ impl Hub {
                     self.redact(&bot.name)
                 ),
                 client_id: None,
+                engine: None,
+                model: None,
+                notice_for: None,
                 recipient_bot_id: None,
                 in_reply_to: Some(notice),
                 replies_to: None,

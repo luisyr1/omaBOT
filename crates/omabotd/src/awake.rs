@@ -450,11 +450,9 @@ impl Shared {
 }
 
 impl Inner {
-    fn change(&self, f: impl FnOnce(&mut Machine)) {
-        let mut st = lock(&self.state);
-        f(&mut st.machine);
-        st.dirty = true;
-        drop(st);
+    /// Despierta al hilo para que mire lo que ha cambiado.
+    fn poke(&self) {
+        lock(&self.state).dirty = true;
         self.wake.notify_all();
     }
 }
@@ -692,8 +690,9 @@ impl KeepAwake {
                 },
                 false,
             ));
+            st.machine.add(work);
             drop(st);
-            inner.change(|m| m.add(work));
+            inner.poke();
         }
         AwakeHold {
             inner: self.inner.clone(),
@@ -734,8 +733,9 @@ pub(crate) fn split_wait(wait: Duration) -> (Duration, Duration) {
 
 impl KeepAwake {
     /// Deja de contar un trabajo en marcha de `bot` (de los que tiene `hold_for`) hasta que se
-    /// descarte la pausa: un turno dormido esperando al reinicio del límite de uso no mantiene
-    /// despierto el equipo ni sale entre los que lo justifican.
+    /// descarte la pausa: un turno dormido esperando al reinicio del límite de uso, atascado o
+    /// a la espera de la persona (#1649) no mantiene despierto el equipo ni sale entre los que
+    /// lo justifican. Sin un trabajo suyo que cuente (ya en pausa, por ejemplo), no hace nada.
     pub(crate) fn pause(&self, work: Work, bot: Option<BotId>) -> AwakePause {
         let mut paused = None;
         if let Some(inner) = &self.inner {
@@ -747,15 +747,23 @@ impl KeepAwake {
             {
                 h.2 = true;
                 paused = Some(h.0);
+                st.machine.sub(work);
             }
             drop(st);
-            inner.change(|m| m.sub(work));
+            inner.poke();
         }
         AwakePause {
             inner: self.inner.clone(),
             work,
             holder: paused,
         }
+    }
+}
+
+impl KeepAwake {
+    /// Pausa el turno de `bot` y la rutina que lo lanzó, si es de una.
+    pub(crate) fn rest(&self, bot: BotId) -> [AwakePause; 2] {
+        [Work::Turn, Work::Routine].map(|work| self.pause(work, Some(bot)))
     }
 }
 
@@ -769,13 +777,15 @@ pub(crate) struct AwakePause {
 impl Drop for AwakePause {
     fn drop(&mut self) {
         if let Some(inner) = &self.inner {
+            // Si el trabajo acabó durante la pausa, ya no hay nada que volver a contar.
             if let Some(id) = self.holder {
                 let mut st = lock(&inner.state);
                 if let Some(h) = st.holders.iter_mut().find(|h| h.0 == id) {
                     h.2 = false;
+                    st.machine.add(self.work);
                 }
             }
-            inner.change(|m| m.add(self.work));
+            inner.poke();
         }
     }
 }
@@ -790,8 +800,15 @@ pub(crate) struct AwakeHold {
 impl Drop for AwakeHold {
     fn drop(&mut self) {
         if let Some(inner) = &self.inner {
-            lock(&inner.state).holders.retain(|h| h.0 != self.id);
-            inner.change(|m| m.sub(self.work));
+            let mut st = lock(&inner.state);
+            // En pausa ya no contaba.
+            let paused = st.holders.iter().any(|h| h.0 == self.id && h.2);
+            st.holders.retain(|h| h.0 != self.id);
+            if !paused {
+                st.machine.sub(self.work);
+            }
+            drop(st);
+            inner.poke();
         }
     }
 }
@@ -1051,6 +1068,34 @@ mod tests {
         assert_eq!(ka.status().work.turns, 1);
         drop(turn);
         assert_eq!(ka.status().work.total(), 0);
+    }
+
+    /// Pausas que se solapan o que duran más que el trabajo (#1649) no descuadran la cuenta.
+    #[test]
+    fn overlapping_or_late_pauses_keep_the_count() {
+        let fake = Fake::default();
+        let (ka, _d) = keep_awake(&fake, Arc::new(Mutex::new(None)));
+        let bot = uuid::Uuid::from_u128(1);
+        let count = || ka.status().work.total();
+        // Sin nada que pausar, nada.
+        drop(ka.rest(bot));
+        assert_eq!(count(), 0);
+        let other = ka.hold_for(Work::Turn, Some(uuid::Uuid::from_u128(2)), None);
+        let turn = ka.hold_for(Work::Turn, Some(bot), None);
+        let routine = ka.hold_for(Work::Routine, Some(bot), None);
+        assert_eq!(count(), 3);
+        let first = ka.rest(bot);
+        let second = ka.rest(bot);
+        assert_eq!(count(), 1);
+        drop(second);
+        assert_eq!(count(), 1);
+        // El turno acaba en pausa: al soltarla no vuelve a contar.
+        drop(turn);
+        assert_eq!(count(), 1);
+        drop(first);
+        assert_eq!(count(), 2);
+        drop((routine, other));
+        assert_eq!(count(), 0);
     }
 
     #[test]

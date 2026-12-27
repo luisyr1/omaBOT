@@ -290,22 +290,31 @@ omabot service uninstall --parar  # para el daemon y quita la unidad
 ```sh
 systemctl --user stop omabotd       # corta los turnos de los bots
 omabot uninstall --purge --simular  # enseña el plan sin tocar nada
-omabot uninstall --purge            # lo enseña, pregunta y mueve los datos a la papelera
+omabot uninstall --purge            # enseña el plan, pide confirmación y purga lo acreditado
 ```
 
 Sin `--purge`, los datos se conservan y se dice dónde están. Con él, `omabot uninstall`:
 
 1. Se niega sin terminal, con omaBOT en marcha o si no puede confirmar que está parado. Nunca lo
    para. También si el servicio usa otra carpeta de datos que la terminal, o si no puede saberlo.
-2. Enseña la ruta, cuánto ocupa y qué queda fuera, y avisa de que dentro puede haber trabajo de los
-   bots sin subir.
-3. Pide escribir «mover mis datos» y lo comprueba todo otra vez.
-4. Mueve la carpeta de datos entera a tu papelera y después quita el servicio.
+2. Enseña las rutas, cuánto ocupa la carpeta de datos y los metadatos de las entradas del llavero.
+   No lee ni imprime valores secretos.
+3. Solo ofrece entradas que el daemon puede encontrar en su target y colección admitidos y cuya
+   referencia aparece una vez en la base acreditada del perfil. Identifica cada una con una
+   etiqueta estable derivada de un proveedor y una función conocidos; si falta, se repite o la
+   atribución es dudosa, la conserva. Una referencia del perfil no demuestra que otro programa o
+   perfil no comparta la misma entrada: revisa cada aviso y escribe «borrar» solo si aceptas que
+   cualquier otro uso de esa entrada perderá acceso. Las entradas fuera del ámbito del daemon y
+   las ambiguas se enumeran y conservan.
+4. Pide escribir «desinstalar omaBOT», vuelve a comprobar servicio, proceso, marca y rutas, borra
+   las credenciales seleccionadas y mueve la carpeta de datos acreditada a la papelera.
 
-**No borra nada.** La carpeta se va con todo lo que tiene dentro, también lo que hayas puesto tú, y
-la puedes recuperar. Hasta que vacíes la papelera, los datos siguen ocupando espacio. **Vaciarla sí
-los borra para siempre**, incluido el trabajo de los bots, y algunos escritorios lo hacen solos
-pasado un tiempo.
+La carpeta de datos se mueve a la papelera con todo lo que tiene dentro, también lo que hayas puesto
+tú, y la puedes recuperar. Hasta que vacíes la papelera, esos datos siguen ocupando espacio. Las
+credenciales que selecciones se borran del llavero y no pasan por la papelera. La confirmación se
+vincula al objeto exacto, su colección y su target; si alguno cambia mientras respondes, se conserva
+y la operación se detiene. **Vaciar la papelera sí borra los datos para siempre**, incluido el
+trabajo de los bots; algunos escritorios lo hacen solos pasado un tiempo.
 
 **Para volver a usarlos con omaBOT:**
 
@@ -387,13 +396,16 @@ carpeta de datos, así que no pueden coincidir aunque usen sockets distintos. Ad
 `/proc` un omabotd anterior a ese cerrojo y cualquier programa que esté usando la carpeta, aunque
 algunos no dejan ver sus ficheros.
 
-Queda fuera:
+Se conserva:
 
-- **Las claves del llavero.** Todas las instalaciones y perfiles usan el mismo nombre, `omabot`, y
-  la orden no puede saber con certeza cuáles son de esta. Quítalas en los ajustes de omaBOT antes
-  de mover los datos. Después solo podrás hacerlo a mano, en la aplicación de contraseñas de tu
-  escritorio: busca «omabot» y no toques las de otra instalación.
-- La configuración, los registros, el socket y los datos de otros perfiles.
+- **Las entradas ambiguas del llavero.** Solo se consideran propias las entradas con una referencia
+  única que aparece en la base de datos acreditada de este perfil. Las demás se enumeran por número
+  y se conservan. Cada referencia propia requiere selección individual porque otra
+  aplicación o perfil podría usarla también. Nunca se lee el valor del secreto.
+- La configuración, los registros y el socket si no tienen una marca de propiedad; se enumeran con
+  su ruta para que puedas revisarlos. Tampoco se siguen enlaces ni se borra una carpeta por parecer
+  de omaBOT.
+- Los datos de otros perfiles.
 - Los programas y el lanzador, que retira `scripts/install.sh --uninstall`. Si también quieres
   quitar el lanzador, hazlo antes: su registro, `desktop-install-v2/`, está en la carpeta de datos.
 - Tus repositorios, con sus ramas `bot/…`.
@@ -416,9 +428,19 @@ comprueban los permisos de la carpeta y su contenedora. Los puntos de montaje se
 incluidos los que usan el mismo disco. Si no se puede comprobar la ruta con seguridad, se
 conserva. Ninguna de las dos órdenes crea o repara marcas en instalaciones anteriores.
 
-Una simulación no autoriza nada: `--purge` repite las comprobaciones antes de preguntar y otra vez
-justo antes de mover. La simulación no consulta systemd, así que no comprueba qué datos usa el
-servicio.
+Una simulación no autoriza nada: puede leer metadatos del llavero y de las rutas, pero no desbloquea,
+borra ni cambia entradas. `--purge` vuelve a comprobar cada referencia seleccionada con el llavero y
+repite las comprobaciones de servicio, proceso, marca y rutas antes de borrar y mover. La simulación
+no consulta systemd, así que no comprueba qué datos usa el servicio.
+
+Si una retirada de credenciales falla después de borrar alguna, la orden se detiene antes de mover
+los datos y dice cuántas retiró. La base del perfil queda en su sitio para repetir la operación; las
+referencias ya ausentes cuentan como retiradas. Si falla después de borrar credenciales pero antes
+de mover los datos, el mensaje indica el fallo parcial y permite reintentar. Las entradas ambiguas,
+la configuración sin marca y los registros sin atribución permanecen intactos.
+
+Las pruebas de purga usan una base y un perfil temporales, un servicio falso y un llavero ficticio en
+memoria; no conectan con el proveedor Secret Service del escritorio.
 
 Para tus cambios usa un drop-in (`systemctl --user edit omabotd`): sobrevive a las
 actualizaciones.

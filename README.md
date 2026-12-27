@@ -7,6 +7,8 @@ omaBOT es un proyecto independiente: no es un producto oficial de Omarchy ni est
 ## Instalar y empezar
 
 > **Versión alfa.** Sirve para probar, no para trabajo importante: puede fallar y cambiar sin aviso. Los bots se ejecutan con tu usuario y pueden leer y cambiar tus ficheros. Lee antes los [límites de seguridad](SECURITY.md#lo-que-omabot-no-garantiza). Es un proyecto independiente, sin relación oficial con Omarchy.
+>
+> **Fallo conocido (27 de diciembre de 2026):** la biblioteca `zbus` 6.6.0 tiene un aviso de seguridad de gravedad media, [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724.html). Otro programa de tu mismo ordenador puede cortar la conexión de omaBOT con el llavero y los avisos hasta que lo reinicies; no expone tus datos. La versión corregida entrará a partir del 2 de enero, al cumplir los siete días que esperamos con cualquier dependencia nueva.
 
 Funciona en Linux x86_64 con escritorio y systemd. Necesitas al menos una IA, por ejemplo Claude Code o Codex con la sesión iniciada. Se compila en tu equipo.
 

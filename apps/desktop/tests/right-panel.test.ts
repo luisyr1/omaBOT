@@ -58,7 +58,7 @@ test('«Ahora mismo» junta los turnos: el que sigue, los terminados en una lín
   // Dos turnos terminados → una línea con cuántos y la hora del último; el tercero sigue.
   const lines = panelTurnLines([m(1, 'a', 'start'), m(2, 'a', 'end'), m(3, 'b', 'start'), m(4, 'b', 'end'), m(5, 'c', 'start')]);
   assert.deepEqual(lines.map((l) => [l.kind, l.count, l.ts_ms]), [['done', 2, 4], ['open', 1, 5]]);
-  assert.deepEqual(lines.map(turnLineLabel), [{ text: 'Terminó 2 turnos', at: 'el último, ' }, { text: 'Turno en curso', at: 'desde ' }]);
+  assert.deepEqual(lines.map(line => turnLineLabel(line)), [{ text: 'Terminó 2 turnos', at: 'el último, ' }, { text: 'Turno en curso', at: 'desde ' }]);
   assert.deepEqual(turnLineLabel({ id: 1, ts_ms: 1, kind: 'done', count: 1 }), { text: 'Terminó un turno', at: '' });
   // Un error queda aparte; un fin sin su inicio (recortado) cuenta como terminado.
   assert.deepEqual(panelTurnLines([m(1, 'a', 'end'), m(2, 'b', 'start'), m(3, 'b', 'error')]).map((l) => [l.kind, l.count]),
@@ -174,11 +174,19 @@ test('«Ahora mismo» distingue sin conexión, error, carga y vacío y solo usa 
   assert.match(panel, /Sin conexión con omabotd: la actividad vuelve al reconectar\./);
   assert.match(panel, /chatDispatches\(list, scope\.channel\.bot_id, store\.front\?\.id, store\.current === 'general'\)/);
   assert.match(panel, /ofThisChat\(store\.chatDispatches\)[\s\S]*\(d\) => ofThisChat\(\[d\]\)\.length > 0/);
-  assert.match(activity, /No se pudo leer la actividad de \{nameOf/);
-  assert.match(activity, /onclick=\{\(\) => retries\+\+\}>Reintentar/);
-  assert.match(activity, /Cargando actividad…/);
-  assert.match(activity, /no ha tenido turnos recientes en este canal\./);
-  assert.doesNotMatch(panel + activity, /Sin datos de actividad/);
+  const es = JSON.parse(readFileSync(new URL('../src/locales/es.json', import.meta.url), 'utf8'));
+  const compact = activity.slice(activity.indexOf('{#if compactChannel}'), activity.indexOf('<div class="panel">'));
+  for (const [key, wording] of [
+    ['activity.botError', 'No se pudo leer la actividad de {name}.'],
+    ['activity.retry', 'Reintentar'],
+    ['activity.loading', 'Cargando actividad…'],
+    ['activity.noTurns', '{name} no ha tenido turnos recientes en este canal.'],
+  ]) {
+    assert.ok(compact.includes(`t('${key}'`), key);
+    assert.equal(es[key], wording);
+  }
+  assert.match(compact, /onclick=\{\(\) => retries\+\+\}>\{t\('activity\.retry'/);
+  assert.doesNotMatch(panel + activity + JSON.stringify(es), /Sin datos de actividad/);
   // La lista compacta no repite mensajes del chat ni se pinta vacía.
   assert.match(activity, /\{:else if !milestones\.length\}[\s\S]*\{:else\}\s*<!--[^>]*-->\s*<ul class="recent"/);
   assert.doesNotMatch(activity.slice(activity.indexOf('{#if compactChannel}'), activity.indexOf('<div class="panel">')), /entry\.text|kind === 'message'/);

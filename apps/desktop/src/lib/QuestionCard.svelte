@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import DecisionFailure from './DecisionFailure.svelte';
   // Pregunta de un bot (`ask_human`): sus opciones como botones y un campo para responder
   // otra cosa. Responde con `answer_question`. Dice cuándo caduca y con qué se resolverá; si
@@ -16,6 +17,9 @@
   import { REACTION_NO, REACTION_YES, reactionAnswer } from './chat';
   import { lookFor, nameOf } from './look';
   import Mascot from './Mascot.svelte';
+  import HandoffText from './HandoffText.svelte';
+  import HandoffTime from './HandoffTime.svelte';
+  import { LATER, MORE, handoffCutShort, handoffPhase, handoffResume, handoffSite, isHandoff } from './browser-handoff';
   import QuestionFormFields from './QuestionFormFields.svelte';
   import SecretField from './SecretField.svelte';
   import TaskGrantAction from './TaskGrantAction.svelte';
@@ -32,7 +36,22 @@
   const bot = $derived(store.botById(question.bot_id));
   const expired = $derived(question.state === 'expired');
   /** Petición de permiso del propio motor (Claude Code, #70): su acción es `tool:<herramienta>`. */
-  const browserHandoff = $derived(question.approval?.action === 'browser_handoff_control');
+  const browserHandoff = $derived(isHandoff(question));
+  /** La cesión del navegador (#1607) es una sola tarjeta que cambia de fase; `null` en las demás. */
+  const phase = $derived(browserHandoff ? handoffPhase(question) : null);
+  const HANDOFF_LEAD = {
+    asking: 'te necesita un momento', opening: 'te pasa el navegador', control: 'está en pausa',
+    closing: 'sigue esperando', retry: 'sigue esperando', over: 'ya no espera',
+  };
+  // Con el control en tus manos cierra los ojos: no mira.
+  const handoffMood = $derived(phase === 'control' || phase === 'over' ? 'sleeping' : 'waiting_approval');
+  /** Vuelves tarde: el bot lo pide otra vez en un turno nuevo, con la conversación intacta. */
+  async function resumeHandoff() {
+    if (unavailable) return;
+    busy = true;
+    if (await store.resumeHandoff(question, handoffResume(handoffSite(question)))) store.dismissQuestion(question.id);
+    busy = false;
+  }
   const fromVault = $derived(question.approval?.action === 'vault_login');
   const fromEngine = $derived(question.approval?.action.startsWith('tool:') ?? false);
   let isExpiringSoon = $state(false);
@@ -70,7 +89,7 @@
    * y lo dice («Permitir una vez», #760). Con una casilla marcada, concede más y no lo dice.
    */
   const allowOnce = $derived(
-    question.approval && !browserHandoff && !fromVault && !session && !always && !always_rule
+    question.approval && !fromVault && !session && !always && !always_rule
       ? approveAnswer({ options: question.options }, question)
       : null,
   );
@@ -129,12 +148,33 @@
             ? {}
             : undefined;
     const failure = await store.answer(asked, text, grant);
-    // Enviada, el bloqueo sigue hasta que desaparezca la tarjeta.
+    // Enviada, el bloqueo sigue hasta que desaparezca la tarjeta o cambie de fase.
     if (failure === null) return accepted?.(asked, text.trim());
     error = failure;
     busy = false;
     chosen = null;
   }
+
+  // Al cambiar de fase desaparece el botón pulsado: el foco se queda en la tarjeta.
+  let section = $state<HTMLElement>();
+  $effect.pre(() => {
+    if (!phase || !section?.contains(document.activeElement)) return;
+    void tick().then(() => {
+      if (!section || document.activeElement !== document.body) return;
+      section.tabIndex = -1;
+      section.focus();
+    });
+  });
+  // La cesión reutiliza la tarjeta: con otra pregunta se decide de nuevo.
+  let shown = '';
+  $effect.pre(() => {
+    if (shown && shown !== question.id) {
+      busy = false;
+      chosen = null;
+      error = '';
+    }
+    shown = question.id;
+  });
 
   /** Escape borra lo escrito y el aviso; sin nada que borrar, hace lo de siempre. */
   function onReplyKey(e: KeyboardEvent) {
@@ -165,17 +205,19 @@
 
 <section
   class="question"
-  class:high={question.urgency === 'high' && !expired}
+  class:high={question.urgency === 'high' && !expired && !browserHandoff}
   class:expired
   data-question={question.id}
+  bind:this={section}
+  data-handoff={phase ? question.bot_id : undefined}
   data-decision={question.id}
   aria-label={expired ? 'Pregunta caducada' : 'Pregunta pendiente'}
 >
   <header>
-    <Mascot {...lookFor(bot)} state={expired ? 'sleeping' : 'waiting_approval'} size={38} pad={1} still={expired} />
+    <Mascot {...lookFor(bot)} state={phase ? handoffMood : expired ? 'sleeping' : 'waiting_approval'} size={phase ? 52 : 38} pad={1} still={expired && phase !== 'closing'} />
     <span class="who">
       <strong>{bot ? nameOf(bot) : 'Un bot'}</strong>
-      {browserHandoff ? 'te cede el navegador' : question.secret ? 'te pide un secreto' : fromEngine || fromVault ? 'pide permiso' : 'te pregunta'}
+      {phase ? HANDOFF_LEAD[phase] : question.secret ? 'te pide un secreto' : fromEngine || fromVault ? 'pide permiso' : 'te pregunta'}
     </span>
     {#if question.secret}
       <span class="tag" title="Lo que escribas va directo al llavero del sistema">🔑 ${question.secret.name}</span>
@@ -183,7 +225,7 @@
     {#if fromEngine}
       <span class="tag" title="Lo pide el motor del bot: una herramienta que no tiene permitida de antemano">Motor</span>
     {/if}
-    {#if question.origin}
+    {#if question.origin && !browserHandoff}
       <span
         class="tag"
         class:unattended={isUnattended(question.origin)}
@@ -194,7 +236,9 @@
         {TURN_ORIGIN_LABELS[question.origin] ?? question.origin}
       </span>
     {/if}
-    {#if expired}
+    {#if phase}
+      <!-- La frase y el plazo ya lo dicen todo. -->
+    {:else if expired}
       <span class="tag">Caducada</span>
     {:else if isExpiringSoon}
       <span class="tag urgent">¡Urgente!</span>
@@ -203,21 +247,41 @@
     {:else if question.urgency === 'low'}
       <span class="tag">Sin prisa</span>
     {/if}
-    {#if expired}
+    {#if expired && phase !== 'closing'}
       <button class="close" aria-label="Cerrar" title="Cerrar" onclick={() => store.dismissQuestion(question.id)}>×</button>
     {/if}
   </header>
-  {#if question.explain}
+  {#if phase}
+    <div class="handoff" aria-live="polite">
+      {#if phase === 'opening'}<p class="step">Abriendo la ventana…</p>
+      {:else if phase === 'closing'}<p class="step">{handoffCutShort(question) ? 'Ha terminado el control. Un momento…' : 'Se acabó el tiempo de control.'}</p>
+      {:else if phase === 'over'}<p class="step">Se quedó sin entrar en <strong>{handoffSite(question)}</strong>. Cuando puedas, te lo vuelve a pedir y retoma lo que estaba haciendo.</p>
+      {:else}<HandoffText {question} />{/if}
+    </div>
+    <HandoffTime {question} />
+    <!-- Aquí irá «Rellenar desde el gestor» (#1603): entre la frase y los botones, en las fases
+         `asking` y `retry`, sin ventana abierta. -->
+    <div class="options">
+      <DecisionFailure text={error} under={false} onclose={() => (error = '')} />
+      {#if phase === 'over'}
+        <button class="option main" aria-disabled={unavailable} onclick={resumeHandoff}>Ya puedo, pídemelo otra vez</button>
+      {:else if phase !== 'opening' && phase !== 'closing'}
+        {#each question.options ?? [] as o, n (o)}
+          <button class="option" class:main={n === 0} class:quiet={o === MORE || o === LATER} class:chosen={chosen === o} aria-disabled={unavailable} onclick={() => answer(o)}>{o}</button>
+        {/each}
+      {/if}
+    </div>
+  {:else if question.explain}
     <ApprovalExplain explain={question.explain} />
   {:else}
   <p>
     {#each parts as part, i (i)}{#if part.hidden}<mark class="hidden-char" title="Carácter oculto o de dirección: en la orden real no se ve">{part.text}</mark>{:else}{part.text}{/if}{/each}
   </p>
   {/if}
-  {#if expired}
-    <span class="foot">
-      {browserHandoff ? 'El traspaso terminó.' : `Nadie respondió a tiempo: se resolvió como «${question.answer ?? 'No'}».`}
-    </span>
+  {#if phase}
+    <!-- Sus botones van arriba. -->
+  {:else if expired}
+    <span class="foot">{`Nadie respondió a tiempo: se resolvió como «${question.answer ?? 'No'}».`}</span>
   {:else if question.form}
     {#key question.id}
       <QuestionFormFields {question} form={question.form} />
@@ -259,7 +323,7 @@
         {/if}
       </div>
     {/if}
-    {#if !fromVault && !browserHandoff}
+    {#if !fromVault}
       <form onsubmit={onSubmit}>
         {#if !question.options?.length}<DecisionFailure text={error} under={mustSeeOrder(question.explain, !!question.approval)} onclose={() => (error = '')} />{/if}
         <input
@@ -310,6 +374,9 @@
               onchange={() => always_rule && ((session = false), (always = false))}
             />
             Permitir siempre <code class="rule">{suggested}</code> en este bot
+            {#if suggested === 'Edit(./**)'}
+              <span class="scope">Permite editar sin preguntar en la copia de cada tarea, también por encargo de otro bot.</span>
+            {/if}
           </label>
         {/if}
       {/if}
@@ -341,6 +408,7 @@
     background: var(--surface-2);
     box-shadow: var(--lift-2), var(--edge);
   }
+  .question:focus { outline: none; }
   .question.high {
     border-color: var(--red);
   }
@@ -478,6 +546,20 @@
     background: var(--blue);
     color: var(--on-accent);
   }
+  .option.quiet {
+    border-color: transparent;
+    color: var(--soft);
+  }
+  .handoff {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .handoff .step {
+    font-size: 16px;
+    font-weight: 600;
+  }
+  .options:not(:has(button)) { display: none; }
   .option:hover:not([aria-disabled='true']) {
     border-color: var(--blue);
     background: var(--neutral-wash);

@@ -53,6 +53,13 @@ impl Store {
         Ok(())
     }
 
+    /// Olvida un ajuste. No falla si no estaba.
+    pub fn delete_setting(&self, key: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM daemon_settings WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
     /// Guarda un parte nuevo o lo reemplaza (mismo día).
     pub fn put_brief(&self, b: &Brief) -> Result<()> {
         self.conn.execute(
@@ -156,6 +163,9 @@ mod tests {
             author: Author::System,
             text: "antes".into(),
             client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
             recipient_bot_id: None,
             in_reply_to: None,
             replies_to: None,

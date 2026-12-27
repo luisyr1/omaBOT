@@ -1,9 +1,10 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { BrandCampaignError, citedSources, sampleBrandProfiles } from './brand-campaign';
+  import { assetRequirements, campaignAssets, exportCampaignPiece, selectCampaignAsset } from './campaign-assets';
   import {
     CHANNEL_LABELS, OFFER_FIELD_LABELS, acceptProposal, campaignReviewStorageKey, createCampaignReview, defaultCampaignBrief, describeFlag,
-    describeOfferChange, dismissProposal, editCampaignPiece, editedChannels, emptyCampaignOffer, findProfile, pieceClipboardText,
+    describeOfferChange, dismissProposal, editCampaignPiece, campaignDiscardWarning, emptyCampaignOffer, findProfile, pieceClipboardText,
     pieceCopyNotice, proposeCampaignOfferChanges, rebriefCampaignReview, restoreCampaignReview,
     type CampaignReview, type EditableField, type OfferPieceResult, type OfferPieceStatus,
   } from './campaign-review';
@@ -29,30 +30,42 @@
     catch { /* Si el perfil no permite almacenamiento, el borrador sigue disponible mientras la vista está abierta. */ }
   });
   let profile = $derived(findProfile(review.profileId, profiles) ?? profiles[0]);
+  let assets = $derived(campaignAssets(review.profileId));
   let nextProfileId = $state(untrack(() => review.profileId));
   let nextLaunch = $state(untrack(() => review.brief.launch));
   let nextStartDate = $state(untrack(() => review.brief.startDate));
   let status = $state('');
   let error = $state('');
-  // Cambiar de ficha descarta las ediciones: se pide una confirmación explícita en la propia vista.
-  let confirmDiscard: CampaignChannel[] = $state([]);
+  const offerFields: OfferField[] = ['offer', 'price', 'date'];
+  let offerBefore: CampaignOffer = $state(emptyCampaignOffer());
+  let offerAfter: CampaignOffer = $state(emptyCampaignOffer());
+  // Cada edición sustituye review. Los campos del formulario se editan por separado.
+  let warning = $derived(campaignDiscardWarning(review, profile, nextProfileId, offerBefore, offerAfter, nextLaunch));
+  let changingBrand = $derived(nextProfileId !== review.profileId);
+  let draft = $derived({ warning, nextLaunch, nextStartDate });
+  let confirmation = $state.raw<typeof draft | null>(null);
   const labels = (channels: CampaignChannel[]) => channels.map(channel => CHANNEL_LABELS[channel].toLowerCase()).join(', ');
 
   function regenerate(discardConfirmed = false) {
     const chosen = findProfile(nextProfileId, profiles);
     if (!chosen) return;
-    const edited = chosen.id === review.profileId ? [] : editedChannels(review, profile);
-    if (edited.length && !discardConfirmed) {
-      confirmDiscard = edited;
+    const discarding = warning !== null;
+    const discardBrand = discarding && changingBrand;
+    if (discarding && (!discardConfirmed || confirmation !== draft)) {
+      confirmation = draft;
       return;
     }
-    confirmDiscard = [];
+    confirmation = null;
     try {
       const result = rebriefCampaignReview(review, chosen, { launch: nextLaunch, startDate: nextStartDate });
+      if (chosen.id !== review.profileId) {
+        offerBefore = emptyCampaignOffer();
+        offerAfter = emptyCampaignOffer();
+      }
       review = result.review;
       offerResult = null;
       error = '';
-      status = edited.length ? 'Borradores preparados con la otra ficha; las ediciones anteriores se han descartado.'
+      status = discardBrand ? 'Borradores preparados con la otra ficha. Se han descartado los cambios anteriores.'
         : result.affected.length ? `Borradores preparados de nuevo. Se conservan tus ediciones; revisa la propuesta nueva en: ${labels(result.affected)}.`
         : result.kept.length ? `Borradores preparados de nuevo. Se conservan tus ediciones en: ${labels(result.kept)}.`
         : 'Borradores preparados de nuevo desde la ficha.';
@@ -61,9 +74,6 @@
     }
   }
   // Cambio de oferta, precio o fecha: solo propone texto en las piezas que mencionan el valor anterior.
-  const offerFields: OfferField[] = ['offer', 'price', 'date'];
-  let offerBefore: CampaignOffer = $state(emptyCampaignOffer());
-  let offerAfter: CampaignOffer = $state(emptyCampaignOffer());
   let offerResult: { pieces: OfferPieceResult[]; unplaced: OfferChange[]; total: number } | null = $state(null);
   const OFFER_STATUS: Record<OfferPieceStatus, string> = {
     unaffected: 'No cambia: no menciona ningún valor anterior.',
@@ -114,11 +124,15 @@
     <label>Fecha de inicio<input type="date" bind:value={nextStartDate} /></label>
     <button class="btn" type="submit">Preparar borradores</button>
   </form>
-  {#if confirmDiscard.length}
+  {#if warning && confirmation === draft}
     <div class="confirm" role="alert">
-      <p>Cambiar de ficha descarta tus ediciones en: {labels(confirmDiscard)}. Cópialas antes si las quieres conservar.</p>
-      <button class="btn" type="button" onclick={() => regenerate(true)}>Descartar ediciones y cambiar de ficha</button>
-      <button class="btn" type="button" onclick={() => (confirmDiscard = [])}>Cancelar</button>
+      <p>{changingBrand ? 'Cambiar de ficha descarta los cambios de esta marca.' : 'Cambiar el lanzamiento descarta las propuestas de oferta pendientes.'}</p>
+      {#if warning.edited.length}<p>Ediciones y recursos en {labels(warning.edited)}.</p>{/if}
+      {#if warning.pending.length}<p>Propuestas pendientes en {labels(warning.pending)}.</p>{/if}
+      {#if warning.hasOffer}<p>Se borrarán los valores del formulario de oferta.</p>{/if}
+      <p>La exportación solo incluye la pieza actual, sin propuestas ni valores del formulario.</p>
+      <button class="btn" type="button" onclick={() => regenerate(true)}>{changingBrand ? 'Descartar ediciones y cambiar de ficha' : 'Descartar propuestas y preparar borradores'}</button>
+      <button class="btn" type="button" onclick={() => (confirmation = null)}>Cancelar</button>
     </div>
   {/if}
   {#if error}<p class="notice bad" role="alert">{error}</p>{/if}
@@ -167,6 +181,8 @@
   </form>
   {#each review.campaign.pieces as piece (piece.id)}
     {@const cited = citedSources(piece, profile)}
+    {@const asset = assets.find(item => item.id === review.assets[piece.channel])}
+    {@const requirements = assetRequirements(piece.channel, asset)}
     <article aria-labelledby={`${piece.id}-heading`}>
       <div class="piece">
         <div class="fields">
@@ -177,17 +193,32 @@
             <dt>Audiencia</dt><dd>{piece.audience.trim() || 'Falta'}</dd>
             <dt>Llamada a la acción</dt><dd>{piece.cta.trim() || 'Falta'}</dd>
             <dt>Destino</dt><dd>{piece.destinationUrl.trim() || 'Falta'}</dd>
+            <dt>Oferta</dt><dd>{#if review.offerNeedsReview[piece.channel]}Revisa la oferta tras sustituir el texto.{:else}Versión {review.offerVersions[piece.channel] ?? 1} de esta pieza{/if}</dd>
             <dt>Procedencia</dt>
             <dd>Ficha {review.campaign.brand.name} · versión {review.campaign.brand.version} · fuentes citadas: {cited.map(source => source.label).join(', ') || 'ninguna'}</dd>
           </dl>
+          <label>Recurso para {CHANNEL_LABELS[piece.channel].toLowerCase()}
+            <select value={asset?.id ?? ''} onchange={(event) => (review = selectCampaignAsset(review, piece.channel, event.currentTarget.value))}>
+              <option value="">Solo texto</option>
+              {#each assets as item (item.id)}<option value={item.id}>{item.label}</option>{/each}
+            </select>
+          </label>
           <label>Título<input value={piece.title} oninput={(event) => edit(piece.id, 'title', event.currentTarget.value)} /></label>
           <label>Texto<textarea rows="6" value={piece.body} oninput={(event) => edit(piece.id, 'body', event.currentTarget.value)}></textarea></label>
           <button class="btn" type="button" onclick={() => copy(piece.id)}>Copiar {CHANNEL_LABELS[piece.channel].toLowerCase()}</button>
+          <a class="btn" download={`campaña-${piece.channel}.json`}
+            href={`data:application/json;charset=utf-8,${encodeURIComponent(exportCampaignPiece(review, piece.channel))}`}>
+            Exportar {CHANNEL_LABELS[piece.channel].toLowerCase()} (JSON)
+          </a>
+          <small class="hint">Incluye la versión de oferta, los avisos y la referencia al recurso, sin adjuntar archivos.</small>
         </div>
         <div class="flags" aria-label={`Avisos de revisión: ${CHANNEL_LABELS[piece.channel]}`}>
           <strong>Avisos de revisión</strong>
-          {#if piece.review.length}
-            <ul>{#each piece.review as flag, index (index)}<li class={flag.kind}>{describeFlag(flag)}</li>{/each}</ul>
+          {#if piece.review.length || requirements.length}
+            <ul>
+              {#each requirements as requirement (requirement)}<li>{CHANNEL_LABELS[piece.channel]} · {requirement}</li>{/each}
+              {#each piece.review as flag, index (index)}<li class={flag.kind}>{describeFlag(flag)}</li>{/each}
+            </ul>
           {:else}
             <p>Sin avisos.</p>
           {/if}
@@ -248,7 +279,7 @@
   .fields > :is(label, dl) { width: 100%; }
   .fields h4 { margin: 0; }
   .fields .meta { font-size: 13px; }
-  .fields :is(input, textarea) { width: 100%; }
+  .fields :is(input, textarea, select) { width: 100%; min-width: 0; }
   .fields textarea { font-size: 15px; line-height: 1.6; }
   .flags { min-width: 0; font-size: 13.5px; line-height: 1.5; }
   .flags > strong { color: var(--text-strong); }

@@ -8,7 +8,8 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import type { BotState } from './types';
-  import { KIND_LABELS, STATE_LABELS, normalizeShape } from './mascot';
+  import { normalizeShape } from './mascot';
+  import { language, t } from './i18n';
   import { MOTION, paint } from './mascotArt';
   import { Painter, figure } from './mascotDraw';
   import { bringToLife, type LifeHandle } from './mascotLife';
@@ -89,7 +90,11 @@
     };
   });
   const fig = $derived(figure(look, size));
-  const label = $derived(`Mascota ${KIND_LABELS[look.kind].toLowerCase()} ${swatch.name.toLowerCase()}, ${STATE_LABELS[botState] ?? botState}`);
+  const label = $derived(t('mascot.label', {
+    shape: t(`mascot.shape.${look.kind}`, {}, $language),
+    color: t(`mascot.color.${swatch.id}`, {}, $language),
+    state: t(`activity.bot.${botState}`, {}, $language),
+  }, $language));
 
   let svg: SVGSVGElement | undefined = $state();
   let body: SVGGElement | undefined = $state();

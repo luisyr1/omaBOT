@@ -43,6 +43,12 @@ test('con y sin «www.» son webs distintas', () => {
 
 test('las cuentas se separan y solo los títulos repetidos llevan con qué distinguirlos', () => {
   assert.equal(groupAccounts([item({ account_name: 'Trabajo' })])[0].name, 'Trabajo (…aaaa)');
+  for (const account_name of ['Trabajo', 'portal.example', 'a@b', 'https://portal.example']) {
+    const groups = groupAccounts([item({ account_name }), item({ account_name, account_id: 'b'.repeat(22) + 'aaaa' })]);
+    assert.deepEqual(groups.map(g => g.name), ['Cuenta 1 (…aaaa)', 'Cuenta 2 (…aaaa)']);
+    assert.notEqual(groups[0].key, groups[1].key);
+  }
+  assert.equal(groupAccounts([item({ account_name: 'portal.example' })])[0].name, 'Cuenta 1 (…aaaa)');
   const user = 'u'.repeat(22);
   const groups = groupAccounts([item(), item({ item_id: 'x'.repeat(22) + 'zz99', title: 'Portal ' }), item({ title: 'Otra' }), item({ user_id: `${user}AB12` }), item({ user_id: `${user}CD34` })]);
   assert.deepEqual(groups.map((group) => [group.name, group.entries.map((entry) => entry.detail)]), [
@@ -50,6 +56,32 @@ test('las cuentas se separan y solo los títulos repetidos llevan con qué disti
     ['Cuenta 2 (…AB12)', [undefined]], ['Cuenta 3 (…CD34)', [undefined]],
   ]);
   assert.ok(sameEntry(item(), item({ choice: 'otro' })) && !sameEntry(item(), item({ user_id: user })));
+});
+
+test('una etiqueta real no se confunde con un número generado con el mismo sufijo', () => {
+  const first = item({ account_name: 'Cuenta 2', choice: 'primera' });
+  const second = item({ account_id: 'b'.repeat(22) + 'aaaa', choice: 'segunda' });
+  const [a, b] = groupAccounts([first, second]);
+  assert.notEqual(a.name, b.name);
+  assert.match(a.name, /Cuenta 2/);
+  assert.notEqual(a.key, b.key);
+  assert.equal(a.entries[0].choice, first.choice);
+  assert.equal(b.entries[0].choice, second.choice);
+});
+
+test('una entrada ambigua pide revisar el listado sin aconsejar borrar una cuenta', () => {
+  const { title, text } = PROBLEMS[problemOf('ambiguous')];
+  assert.doesNotMatch(title + text, /cuenta repetida|quita|elimina|borra/i);
+  assert.match(text, /revisa el listado/i);
+});
+
+test('un mismo rechazo inesperado solo deja incertidumbre al vincular', async () => {
+  const error = new Error('detalle ficticio');
+  setTransport({ listen: async () => () => {}, invoke: async () => { throw error; } });
+  try {
+    assert.equal(problemOf((await passwordManager.select('portal.example')).state), 'unavailable');
+    assert.equal(problemOf((await passwordManager.link('c', 'Casa')).state), 'unknown');
+  } finally { setTransport(null); }
 });
 
 test('el nombre de partida no se repite y cumple las reglas del daemon', () => {
@@ -68,17 +100,46 @@ test('solo deshace un vínculo confirmado como nuevo por el daemon', () => {
   assert.equal(createdBy({ ...reply, created: true }, []), true);
   assert.equal(createdBy({ ...reply, created: true }, [link]), false);
   assert.ok(surelyNotSaved('cancelled') && surelyNotSaved('locked'));
-  for (const state of ['unknown', 'unavailable', 'timeout', 'offline', 'unsupported', 'linked'] as const) assert.equal(surelyNotSaved(state), false, state);
+  for (const state of ['revalidation_failed', 'timeout', 'save_failed'] as const) assert.equal(surelyNotSaved(state), true, state);
+  for (const state of ['unknown', 'unavailable', 'write_unknown', 'offline', 'unsupported', 'linked'] as const) assert.equal(surelyNotSaved(state), false, state);
 });
 
-test('cada estado tiene su explicación, y un minuto de espera no es «sin instalar»', () => {
-  assert.equal(problemOf('unavailable', 200), 'setup');
-  assert.equal(problemOf('unavailable', 60_000), 'timeout');
-  assert.equal(problemOf('invalid_selection', 1), 'changed');
-  assert.equal(problemOf('not_installed', 1), 'missing');
-  assert.equal(problemOf('estado_futuro' as never, 1), 'setup', 'uno desconocido es «no disponible»');
-  for (const state of ['locked', 'ambiguous', 'busy', 'timeout', 'offline', 'unsupported', 'unknown'] as const) assert.equal(problemOf(state, 1), state);
+test('cada estado tiene su explicación sin deducir causas por la demora', () => {
+  assert.equal(problemOf('unavailable'), 'unavailable');
+  assert.equal(problemOf('revalidation_failed'), 'unavailable');
+  assert.equal(problemOf('save_failed'), 'save_failed');
+  assert.equal(problemOf('write_unknown'), 'unknown');
+  assert.equal(problemOf('invalid_selection'), 'changed');
+  assert.equal(problemOf('not_installed'), 'missing');
+  assert.equal(problemOf('estado_futuro' as never), 'unavailable');
+  assert.equal(problemOf('locked'), 'unavailable');
+  for (const state of ['ambiguous', 'busy', 'timeout', 'offline', 'unsupported', 'unknown'] as const) assert.equal(problemOf(state), state);
   for (const { title, text } of Object.values(PROBLEMS)) assert.doesNotMatch(title + text, /daemon|socket|null|undefined/);
+});
+
+test('el selector distingue instalación, plazo del daemon, cancelación y error sin diagnóstico', async () => {
+  const replies = ['not_installed', 'timeout', 'cancelled', 'unavailable', 'locked'];
+  setTransport({
+    listen: async () => () => {},
+    invoke: async () => {
+      const state = replies.shift();
+      if (state === 'not_installed') throw state;
+      return { state } as never;
+    },
+  });
+  try {
+    const select = async () => (await passwordManager.select('portal.example')).state;
+    assert.equal(problemOf(await select()), 'missing');
+    assert.equal(problemOf(await select()), 'timeout');
+    assert.equal(await select(), 'cancelled');
+    for (const state of ['unavailable', 'locked']) {
+      const result = await select();
+      assert.equal(result, state);
+      const { title, text } = PROBLEMS[problemOf(result)];
+      assert.match(text, /abierto y desbloqueado.*integración con «1Password CLI» esté activada/);
+      assert.doesNotMatch(title + text, /está bloqueado|está desactivada/);
+    }
+  } finally { setTransport(null); }
 });
 
 test('el puente recibe solo la operación y un error suyo no arrastra texto', async () => {
@@ -90,6 +151,9 @@ test('el puente recibe solo la operación y un error suyo no arrastra texto', as
     assert.deepEqual(calls, [['password_manager', { req: { type: 'manager_unlink', id: 'L' } }]]);
     fail = 'busy';
     assert.deepEqual(await passwordManager.list(), { state: 'busy' });
+    fail = 'timeout';
+    assert.deepEqual(await passwordManager.select('portal.example'), { state: 'offline' });
+    assert.deepEqual(await passwordManager.link('c', 'Casa'), { state: 'unknown' });
     fail = new Error('título privado');
     assert.deepEqual(await passwordManager.list(), { state: 'unknown' });
   } finally { setTransport(null); }

@@ -91,7 +91,7 @@ impl Hub {
 
     /// Lee, aplica `change` y escribe, todo con `memory_lock`. `change` devuelve lo que
     /// quiera contar a quien llama (la entrada tocada). Emite `memory_changed`.
-    fn change_memory<T>(
+    pub(super) fn change_memory<T>(
         &self,
         bot_id: BotId,
         change: impl FnOnce(&mut Vec<Entry>) -> Result<T, Failure>,

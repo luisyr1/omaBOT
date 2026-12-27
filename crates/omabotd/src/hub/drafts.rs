@@ -67,10 +67,14 @@ pub(crate) fn draft_notice(d: &Draft) -> String {
 impl Hub {
     /// Si lo que `bot` publicaría fuera tiene que quedar como borrador, el origen del turno
     /// que lo pide: lo que no lanzan la persona ni otro bot. Fuera de un turno (o sin origen
-    /// conocido), `None`: se publica como siempre.
+    /// conocido), `None`: se publica como siempre. Un turno en marcha del que no se apuntó el
+    /// origen cuenta como del daemon: borrador (#1665).
     pub(crate) fn outward_draft_origin(&self, bot_id: omabot_proto::BotId) -> Option<TurnOrigin> {
-        self.turn_info(bot_id)
-            .origin
+        let info = self.turn_info(bot_id);
+        if info.unknown {
+            return Some(TurnOrigin::System);
+        }
+        info.origin
             .filter(|o| !matches!(o, TurnOrigin::Person | TurnOrigin::Bot))
     }
 

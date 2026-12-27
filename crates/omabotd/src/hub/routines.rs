@@ -1963,7 +1963,11 @@ impl Hub {
                         break;
                     }
                 };
-                awake = Some(hub.awake.hold(crate::awake::Work::Routine));
+                awake = Some(hub.awake.hold_for(
+                    crate::awake::Work::Routine,
+                    Some(current.bot_id),
+                    Some(current.name.clone()),
+                ));
                 run.turn_id = None;
                 end = hub.execute_routine(&current, &mut run, event.clone()).await;
             }

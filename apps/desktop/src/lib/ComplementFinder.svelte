@@ -6,14 +6,17 @@
   import { onMount } from 'svelte';
   import {
     AVAILABILITIES, CATEGORIES, findComplements, NO_FILTERS, ROUTES, situationOf, COMPLEMENTS,
-    type Complement,
+    type Complement, type Known,
   } from './complements';
   import { finder } from './complement-finder.svelte';
   import { nameOf } from './look';
   import { store } from './store.svelte';
   import type { PluginKind } from './types';
 
-  let { pluginsKnown, onForge }: { pluginsKnown: boolean; onForge: (kind: PluginKind) => void } = $props();
+  let { pluginsKnown, google, onForge, onGoogle, onAbandonPackage }: {
+    pluginsKnown: boolean; google?: Known['google']; onForge: (kind: PluginKind) => void;
+    onGoogle: (packId: string | null) => void; onAbandonPackage: () => void;
+  } = $props();
 
   let root = $state<HTMLElement>();
   let search = $state<HTMLInputElement>();
@@ -25,10 +28,17 @@
       gateways: store.gateways,
       gatewaysLoaded: store.connected && store.gatewaysLoaded,
       bots: store.bots,
+      google: store.connected ? google : undefined,
     };
     return new Map(COMPLEMENTS.map((entry) => [entry.id, situationOf(entry, known, nameOf)]));
   });
-  const found = $derived(findComplements(finder.filters, (entry) => situations.get(entry.id)!.availability));
+  const matching = $derived(findComplements(finder.filters, (entry) => situations.get(entry.id)!.availability));
+  const found = $derived.by(() => {
+    const packageEntry = finder.packageEntry && COMPLEMENTS.find((entry) => entry.id === finder.packageEntry);
+    return packageEntry && !matching.some((entry) => entry.id === packageEntry.id)
+      ? [...matching, packageEntry] : matching;
+  });
+  const packageOverride = $derived(!!finder.packageEntry && !matching.some((entry) => entry.id === finder.packageEntry));
   const filtered = $derived(Object.values(finder.filters).some((value) => value.trim() !== ''));
 
   onMount(() => {
@@ -50,10 +60,21 @@
 
   function configure(entry: Complement) {
     finder.last = entry.id;
+    const packageId = finder.packageContext?.complementId === entry.id ? finder.packageContext.packId : null;
+    finder.packageContext = null;
+    finder.packageEntry = null;
     if (entry.target.type === 'forge') onForge(entry.target.kind);
     else if (entry.target.type === 'gateway') {
       finder.gateway = entry.target.kind;
       store.view = { kind: 'gateways' };
+    } else if (entry.target.type === 'google') onGoogle(packageId);
+  }
+
+  function toggled(entryId: string, open: boolean) {
+    if (!open && finder.packageContext?.complementId === entryId) {
+      finder.packageContext = null;
+      finder.packageEntry = null;
+      onAbandonPackage();
     }
   }
 
@@ -98,7 +119,8 @@
 
   <div class="summary-row">
     <p class="hint" role="status">
-      {found.length === 0 ? 'Ningún complemento coincide con la búsqueda.'
+      {packageOverride ? 'Ficha del paquete mostrada; los filtros se conservan.'
+        : found.length === 0 ? 'Ningún complemento coincide con la búsqueda.'
         : found.length === 1 ? '1 complemento' : `${found.length} complementos`}
     </p>
     {#if filtered}<button type="button" class="btn" onclick={clear}>Quitar filtros</button>{/if}
@@ -110,7 +132,7 @@
       {@const { availability, connections } = situations.get(entry.id)!}
       {@const usable = connections.some((connection) => connection.usable)}
       <li data-complement={entry.id}>
-        <details bind:open={finder.opened[entry.id]}>
+        <details bind:open={finder.opened[entry.id]} ontoggle={(event) => toggled(entry.id, event.currentTarget.open)}>
           <summary>
             <span class="logo" class:pending={entry.target.type === 'pending'} aria-hidden="true">
               <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d={ICONS[entry.category]} /></svg>

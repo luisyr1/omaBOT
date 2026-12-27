@@ -1,5 +1,6 @@
 <!-- Una pregunta ya resuelta: su tarjeta se pliega a esta línea, que se despliega para releerla. -->
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { EASE_OUT, canMove } from './chat-follow';
   import type { SettledQuestion } from './chat-layout';
   import { lookFor, nameOf } from './look';
@@ -8,6 +9,14 @@
 
   let { item }: { item: SettledQuestion } = $props();
   const bot = $derived(store.botById(item.botId));
+
+  /** Al devolverle el navegador se alegra y vuelve a lo suyo. */
+  let cheering = $state(untrack(() => !!item.cheer));
+  $effect(() => {
+    if (!cheering) return;
+    const timer = setTimeout(() => (cheering = false), 3600);
+    return () => clearTimeout(timer);
+  });
 
   /** La sombra de la tarjeta encoge hasta la línea. Se quita sola. */
   function fold(ghost: HTMLElement) {
@@ -27,6 +36,7 @@
   <span class="ghost" aria-hidden="true" use:fold></span>
   <details>
     <summary>
+      {#if item.cheer}<Mascot {...lookFor(bot)} state={cheering ? 'celebrating' : 'idle'} size={34} pad={2} still={!cheering} />{/if}
       <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d={item.tone === 'no' ? 'M7 7l10 10M17 7L7 17' : 'M5 12.5l4.5 4.5L19 7.5'} /></svg>
       <span class="result">{item.result}</span>
       <span class="what">{item.what}</span>

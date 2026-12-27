@@ -13,6 +13,7 @@ La app y la CLI son clientes del mismo protocolo por socket. Proceso completo:
 | --- | --- |
 | `crates/omabot-proto` | Protocolo JSON por línea, tipos y capacidades (`CAP_*`). |
 | `crates/omabot-store` | SQLite: bots, canales, mensajes, tareas, preguntas. |
+| `crates/omabot-keyring` | Metadatos y borrado explícito de referencias de omaBOT en Secret Service. |
 | `crates/omabot-engines` | Motores (Claude Code, Codex, Grok, Ollama, OpenAI…) y `fake`. |
 | `crates/omabot-forge` | Forjas: Gitea y GitHub (PR, issues, revisiones). |
 | `crates/omabotd` | Daemon: hub, herramientas MCP, worktrees, log redactado. |

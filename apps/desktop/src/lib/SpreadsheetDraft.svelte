@@ -6,9 +6,9 @@
   import {
     addSheetComment, createSpreadsheetDraft, createSpreadsheetSender, editCell, extractSpreadsheet,
     readSpreadsheetProposal, spreadsheetCellName,
-    formulaCellCount, xmlInvalidCharacterCount,
+    formulaCellCount, formulaSafety, saveFormulasChoice, xmlInvalidCharacterCount,
     isSpreadsheetReviewSent,
-    hasOwnSheetWork, keepBothSheets, spreadsheetDraftShape, restoreSpreadsheetDraft, restoreSpreadsheetRevision, serializeDelimited, serializeXlsx, spreadsheetReviewMessage, type SpreadsheetDraft,
+    hasOwnSheetWork, keepBothSheets, spreadsheetDraftShape, restoreSpreadsheetDraft, restoreSpreadsheetRevision, serializeDelimited, serializeXlsx, spreadsheetReviewMessage, type SpreadsheetDraft, xlsxExportNotice,
   } from './spreadsheet-draft';
   import { decideSheetChanges, realignChanges, realignComments, sheetChangeName, sheetChangeNotes, sheetChangeState, sheetProposal, strandedFormulas, type SheetChange } from './sheet-proposal';
   import { decisionGuard } from './decision-guard';
@@ -126,11 +126,17 @@
   let replyIds = $state.raw<string[]>(untrack(() => sentSheet.open(slots.home)));
   let pastedProposal = $state('');
   let fetchingProposal = $state(false);
-  let saveFormulas = $state(false);
+  /** Lo que eligió la persona con la casilla; mientras no la toque, manda lo que dice la hoja. */
+  let formulaChoice = $state<boolean | undefined>(undefined);
   let includeChart = $state(false);
   let chartRange = $state('A1:B3');
   let lastCell = { row: 0, column: 0 };
   let formulaCount = $derived(formulaCellCount(draft.rows));
+  let formulaSafe = $derived(formulaSafety(draft.rows));
+  let saveFormulas = $derived(saveFormulasChoice(formulaChoice, draft.rows));
+  let notCalculations = $derived(formulaSafe.unsafe.length
+    ? `No son cálculos normales: ${formulaSafe.unsafe[0].cell} ${formulaSafe.unsafe[0].reason}${formulaSafe.unsafe.length > 1 ? ` (y ${formulaSafe.unsafe.length - 1} más)` : ''}.`
+    : '');
   let reviewMessage = $derived(spreadsheetReviewMessage(draft, { channelId, title: page.title }));
   // Escribir el mensaje entero cuesta en una hoja grande: solo si hay uno enviado con el que comparar.
   let sent = $derived(sentMessage !== '' && isSpreadsheetReviewSent(sentMessage, reviewMessage));
@@ -330,14 +336,13 @@
     let bytes: Uint8Array;
     try { bytes = serializeXlsx(draft.rows, { saveFormulas, ...(includeChart ? { chartRange } : {}) }); }
     catch (error) { notice = error instanceof Error ? error.message : 'El rango del gráfico no es válido.'; return; }
-    notice = omittedCharacters
-      ? `Se omitieron ${omittedCharacters} caracteres no permitidos por XML 1.0 al crear el XLSX.`
-      : '';
+    const fileName = `${page.title.replace(/[^\p{L}\p{N}._-]+/gu, '-').replace(/^-|-$/g, '') || 'hoja'}.xlsx`;
+    notice = xlsxExportNotice(fileName, { omitted: omittedCharacters, formulaCells: formulaCount, saveFormulas });
     const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement('a');
     anchor.href = url;
-    anchor.download = `${page.title.replace(/[^\p{L}\p{N}._-]+/gu, '-').replace(/^-|-$/g, '') || 'hoja'}.xlsx`;
+    anchor.download = fileName;
     anchor.click();
     URL.revokeObjectURL(url);
   }
@@ -364,11 +369,11 @@
       <button class="btn quiet" type="button" onclick={comment}>Anclar comentario</button>
     </div>
     <div class="export-bar">
-      <label class="formula-option"><input type="checkbox" bind:checked={saveFormulas} /> Guardar fórmulas</label>
+      <label class="formula-option"><input type="checkbox" checked={saveFormulas} onchange={(event) => (formulaChoice = event.currentTarget.checked)} /> Guardar fórmulas</label>
       <label class="formula-option"><input type="checkbox" bind:checked={includeChart} /> Incluir gráfico local</label>
       {#if includeChart}<label for="chart-range">Rango del gráfico</label><input id="chart-range" bind:value={chartRange} placeholder="A1:B3" />{/if}
       <button class="btn" type="button" onclick={download}>Descargar XLSX</button>
-      <span class="formulas" aria-live="polite">{formulaCount} {formulaCount === 1 ? 'celda' : 'celdas'} con «=» {saveFormulas ? 'se escribirán como fórmulas' : 'se guardarán como texto'}</span>
+      <span class="formulas" aria-live="polite">{formulaCount} {formulaCount === 1 ? 'celda' : 'celdas'} con «=» {saveFormulas ? 'se escribirán como fórmulas' : 'se guardarán como texto'}{notCalculations ? `. ${notCalculations}` : ''}</span>
     </div>
   </div>
   {#if notice}<p class="notice" role="status">{notice}</p>{/if}

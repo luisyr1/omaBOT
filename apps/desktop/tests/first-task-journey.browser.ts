@@ -153,6 +153,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
       }, driver);
       const created = await wd('POST', '/session', {
         capabilities: { alwaysMatch: { browserName: 'chrome', 'goog:chromeOptions': {
+          prefs: { 'intl.accept_languages': 'es-ES,es' },
           args: ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--hide-scrollbars', `--window-size=${width},${height}`],
         } } },
       });

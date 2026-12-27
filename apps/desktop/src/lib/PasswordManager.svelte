@@ -129,13 +129,12 @@
     siteError = formError = '';
     stale = slow = cancelling = false;
     timer = setTimeout(() => { slow = true; }, 8000);
-    const started = performance.now();
     void show('searching', '[data-wait]');
     const reply = await passwordManager.select(next.ascii);
     if (!alive || mine !== turn) return;
     clearTimeout(timer);
     if (reply.state === 'cancelled') { void show('site', '[data-site]'); return; }
-    if (reply.state !== 'choices') { fail(problemOf(reply.state, performance.now() - started)); return; }
+    if (reply.state !== 'choices') { fail(problemOf(reply.state)); return; }
     skipped = reply.skipped;
     if (!reply.items.length) { void passwordManager.cancel(); fail(skipped ? 'untitled' : 'none'); return; }
     accounts = groupAccounts(reply.items);
@@ -182,10 +181,8 @@
     timer = setTimeout(() => { slow = true; }, 8000);
     previous = picked;
     const before = links ?? [];
-    const started = performance.now();
     void show('linking', '[data-wait]');
     const reply = await passwordManager.link(picked.choice, alias.trim());
-    const elapsed = performance.now() - started;
     const known = reply.state === 'linked' && (reply.created === false || before.some((item) => item.id === reply.link.id));
     const created = createdBy(reply, before);
     if (!alive || cancelling) {
@@ -213,7 +210,8 @@
     if (reply.state === 'cancelled') { close('Cancelado. No se ha guardado nada.'); return; }
     await refresh();
     if (!alive || mine !== turn) return;
-    fail(problemOf(reply.state, elapsed));
+    // Los daemons antiguos usan unavailable también después de intentar escribir.
+    fail(reply.state === 'unavailable' ? 'unknown' : problemOf(reply.state));
   }
 
   /** Al buscar se vuelve en el acto. Al vincular se espera a saber si llegó a escribirse. */
@@ -383,7 +381,7 @@
                   <span>{group.name}<small>{group.entries.length === 1 ? '1 entrada' : `${group.entries.length} entradas`}</small></span></label>
               {/each}
             </div>
-            <p class="soft">omaBOT no recibe el nombre de tus cuentas: elige una y mira qué entradas aparecen.</p>
+            <p class="soft">Cada cuenta tiene un número. El nombre, si aparece, es una etiqueta temporal. El vínculo conserva los identificadores de la cuenta y la entrada.</p>
           </fieldset>
         {/if}
         {#if account}
@@ -414,7 +412,6 @@
         {#if problem === 'none' || problem === 'untitled'}<p class="target">Web buscada: {@render address(site)}</p>{/if}
         <p>{explained.text}</p>
         {#if explained.steps}<ol>{#each explained.steps as line (line)}<li>{line}</li>{/each}</ol>{/if}
-        {#if problem === 'setup'}<p class="soft">{CONNECT_NOTE}</p>{/if}
         {#if problem === 'untitled'}<p class="soft">Entradas que no se enseñan: {skipped}.</p>{/if}
         {#if explained.connect}
           <details><summary>{problem === 'none' ? '¿Seguro que está en 1Password? Revisa la conexión' : '¿Es la primera vez o sigue igual? Revisa la conexión'}</summary>{@render connectSteps()}</details>

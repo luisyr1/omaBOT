@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { addComment, anyVersionDraft, createDraft, documentDraftShape, editDraft, hasOwnWork, keepBoth, restoreDraft, saveVersion, type DocumentDraft } from '../src/lib/document-draft.ts';
-import { draftKeeper, forgetUnsaved, unsavedDrafts, unsavedKeys, unsavedText, type DraftView } from '../src/lib/draft-keeper.ts';
+import { addComment, anyVersionDraft, createDraft, documentDraftShape, draftStorageKey, editDraft, hasOwnWork, keepBoth, restoreDraft, saveVersion, type DocumentDraft } from '../src/lib/document-draft.ts';
+import { draftKeeper, draftPlace, forgetUnsaved, hasPending, savePending, unsavedDrafts, unsavedKeys, unsavedText, watchPending, watchUnsaved, type DraftView } from '../src/lib/draft-keeper.ts';
+import { closeGuard } from '../src/lib/close-guard.ts';
 import { addSheetComment, createSpreadsheetDraft, editCell, keepBothSheets, sanitizeSpreadsheetRevisions, spreadsheetDraftShape, type SpreadsheetDraft } from '../src/lib/spreadsheet-draft.ts';
 import { draftSlots, draftStorage, removeDraft, type DraftKin } from '../src/lib/draft-storage.ts';
 
 /** Almacenamiento con un tope de caracteres, como el del navegador. */
 function limited(quota: number) {
   const data = new Map<string, string>();
+  let capacity = quota;
   const used = () => [...data].reduce((sum, [key, value]) => sum + key.length + value.length, 0);
   return {
     data,
@@ -16,14 +18,15 @@ function limited(quota: number) {
     getItem: (key: string) => data.get(key) ?? null,
     removeItem: (key: string) => { data.delete(key); },
     setItem: (key: string, value: string) => {
-      if (used() - (data.get(key)?.length ?? -key.length) + value.length > quota) throw new DOMException('lleno', 'QuotaExceededError');
+      if (used() - (data.get(key)?.length ?? -key.length) + value.length > capacity) throw new DOMException('lleno', 'QuotaExceededError');
       data.set(key, value);
     },
+    setCapacity: (next: number) => { capacity = next; },
   };
 }
 const page = { id: 'p', version: 5, markdown: `Inicio.\n${'x'.repeat(1000)}\n` };
-const open = (storage: ReturnType<typeof limited>) => draftStorage<DocumentDraft>(() => storage, 'k', documentDraftShape);
-const reload = (storage: ReturnType<typeof limited>) => restoreDraft(open(storage).read(), page);
+const open = (storage: ReturnType<typeof limited>, key = 'k') => draftStorage<DocumentDraft>(() => storage, key, documentDraftShape);
+const reload = (storage: ReturnType<typeof limited>, key = 'k') => restoreDraft(open(storage, key).read(), page);
 
 test('con el almacenamiento lleno suelta versiones antiguas y lo escrito siempre queda guardado', () => {
   const storage = limited(14_000);
@@ -164,7 +167,11 @@ function editor(storage: ReturnType<typeof limited>, key = 'k') {
   draft = keeper.load(key);
   view = keeper.view();
   keeper.begin();
-  return { keeper, view: () => view, draft: () => draft, type: (text: string) => { draft = editDraft(draft, text); keeper.persist(); } };
+  return {
+    keeper, view: () => view, draft: () => draft,
+    edit: (text: string) => { draft = editDraft(draft, text); keeper.touch(); },
+    type: (text: string) => { draft = editDraft(draft, text); keeper.persist(); },
+  };
 }
 /** Lo que hace la versión anterior: lee la clave principal, cambia el texto y la vuelve a escribir. */
 const oldApp = (storage: ReturnType<typeof limited>, change: (draft: DocumentDraft) => DocumentDraft = (draft) => draft, at = page) =>
@@ -207,6 +214,132 @@ test('sin sitio, un aviso de otra ventana no escribe nada; al cerrar la vista se
   again.keeper.release();
   assert.deepEqual(unsavedKeys(), []);
   forgetUnsaved('k');
+});
+
+test('el cierre reintenta antes de preguntar; al volver al borrador se puede editar y guardar', async () => {
+  const previousWindow = globalThis.window;
+  const previousDocument = globalThis.document;
+  const listeners = new Map<string, Set<(event: any) => void>>();
+  const target = {
+    addEventListener(name: string, run: (event: any) => void) { if (!listeners.has(name)) listeners.set(name, new Set()); listeners.get(name)!.add(run); },
+    removeEventListener(name: string, run: (event: any) => void) { listeners.get(name)?.delete(run); },
+    fire(name: string, event: any) { for (const run of listeners.get(name) ?? []) run(event); },
+  };
+  Object.assign(globalThis, { window: target, document: { ...target, visibilityState: 'visible' } });
+  let guard: ReturnType<typeof closeGuard> | undefined;
+  let stopPending: (() => void) | undefined;
+  let stopEditor: (() => void) | undefined;
+  try {
+    const storage = limited(10);
+    let writes = 0;
+    const setItem = storage.setItem;
+    storage.setItem = (key, value) => { writes += 1; setItem(key, value); };
+    const a = editor(storage);
+    stopEditor = a.keeper.listen();
+    let closeHandler: ((event: { preventDefault: () => void }) => void | Promise<void>) | undefined;
+    let closed = false;
+    let questionOpen = false;
+    const asked: { state: DraftView['state']; pending: boolean; writes: number }[] = [];
+    guard = closeGuard({
+      window: () => ({
+        onCloseRequested: async (run) => { closeHandler = run; return () => { closeHandler = undefined; }; },
+        destroy: async () => { closed = true; },
+      }),
+      pending: hasPending,
+      save: savePending,
+      ask: () => { asked.push({ state: a.view().state, pending: hasPending(), writes }); questionOpen = true; return true; },
+      linger: 0,
+    });
+    stopPending = watchPending(() => guard?.update());
+    // Simula la edición de DocumentDraft: actualiza el estado pendiente, pero el guardado queda diferido.
+    a.edit('escrito y cierro enseguida');
+    assert.equal(writes, 0, 'editar solo llama a touch; aún no se ha intentado persistir');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.ok(closeHandler, 'el guardia nativo queda escuchando al detectar el borrador');
+    const close = async () => {
+      let prevented = false;
+      await closeHandler?.({ preventDefault() { prevented = true; } });
+      return prevented;
+    };
+    assert.equal(await close(), true);
+    assert.deepEqual([asked[0].state, asked[0].pending], ['failed', true], 'savePending falla antes de mostrar la pregunta y no marca el editor como guardado');
+    assert.ok(asked[0].writes > 0, 'el guardado final hizo intentos de escritura antes de preguntar');
+    assert.deepEqual([questionOpen, closed], [true, false]);
+    assert.equal(a.draft().markdown, 'escrito y cierro enseguida', 'cancelar conserva el texto antes de seguir editando');
+
+    questionOpen = false; // Simula «Volver al borrador» y cancelar el cierre.
+    a.edit('segunda edición mientras storage sigue lleno');
+    assert.equal(await close(), true);
+    assert.deepEqual([asked[1].state, asked[1].pending], ['failed', true]);
+    assert.ok(asked[1].writes > asked[0].writes, 'el segundo cierre vuelve a intentar guardar la nueva edición');
+    assert.deepEqual([asked.length, questionOpen, closed], [2, true, false]);
+    assert.equal(a.draft().markdown, 'segunda edición mientras storage sigue lleno', 'el segundo intento también conserva la edición');
+
+    questionOpen = false;
+    storage.setCapacity(100_000);
+    a.edit('última edición que sí se guarda');
+    assert.equal(await close(), true);
+    assert.deepEqual([asked.length, closed, hasPending()], [2, true, false], 'con espacio el último intento guarda y ya no pregunta');
+    assert.equal(reload(storage).markdown, 'última edición que sí se guarda');
+  } finally {
+    guard?.stop();
+    stopPending?.();
+    stopEditor?.();
+    forgetUnsaved('k');
+    Object.assign(globalThis, { window: previousWindow, document: previousDocument });
+  }
+});
+
+test('tras cambiar de canal el aviso global frena el cierre y recuperar sitio permite reabrir el texto', () => {
+  const previousWindow = globalThis.window;
+  const previousDocument = globalThis.document;
+  const listeners = new Map<string, Set<(event: any) => void>>();
+  const target = {
+    addEventListener(name: string, run: (event: any) => void) { if (!listeners.has(name)) listeners.set(name, new Set()); listeners.get(name)!.add(run); },
+    removeEventListener(name: string, run: (event: any) => void) { listeners.get(name)?.delete(run); },
+    fire(name: string, event: any) { for (const run of listeners.get(name) ?? []) run(event); },
+  };
+  Object.assign(globalThis, { window: target, document: { ...target, visibilityState: 'visible' } });
+  let stop: (() => void) | undefined;
+  let keeper: ReturnType<typeof draftKeeper<DocumentDraft>> | undefined;
+  const key = draftStorageKey('channel', page.id);
+  try {
+    const storage = limited(100_000);
+    let available = false;
+    let draft = createDraft(page, 1);
+    let view!: DraftView;
+    keeper = draftKeeper<DocumentDraft>({
+      getStorage: () => available ? storage : undefined, shape: documentDraftShape, get: () => draft,
+      set: (next) => { draft = next; }, show: (next) => { view = next; },
+      open: (raw) => anyVersionDraft(raw, page) ?? createDraft(page, 1), parse: (raw) => anyVersionDraft(raw, page),
+    });
+    keeper.load(key);
+    keeper.begin();
+    const notices: { key: string; cause: string }[][] = [];
+    stop = watchUnsaved((pending) => notices.push(pending));
+    draft = editDraft(draft, 'texto tras cambiar de canal');
+    keeper.persist();
+    keeper.release(); // Simula salir del editor al cambiar de canal.
+    const place = draftPlace(key);
+    assert.deepEqual(place, { key, kind: 'documento', channelId: 'channel', pageId: page.id });
+    assert.deepEqual(unsavedKeys(), [key]);
+    assert.deepEqual(notices.at(-1), [{ key, cause: 'failed' }], 'App recibe el aviso de un borrador que puede abrir');
+    let prevented = false;
+    target.fire('beforeunload', { preventDefault() { prevented = true; } });
+    assert.equal(prevented, true, 'la cancelación del cierre conserva el borrador en memoria');
+    available = true;
+    target.fire('focus', {}); // La ventana recupera acceso al storage y reintenta.
+    assert.deepEqual(unsavedKeys(), []);
+    assert.deepEqual(notices.at(-1), [], 'App recibe que el aviso se ha resuelto al recuperar el foco');
+    if (!place?.pageId) assert.fail('draftPlace debe devolver la página que se puede abrir');
+    const reopenedKey = draftStorageKey(place.channelId, place.pageId);
+    assert.equal(reload(storage, reopenedKey).markdown, 'texto tras cambiar de canal');
+  } finally {
+    keeper?.release();
+    stop?.();
+    forgetUnsaved(key);
+    Object.assign(globalThis, { window: previousWindow, document: previousDocument });
+  }
 });
 
 test('si otra ventana lo borra, lo pendiente se guarda entero y lo ya guardado se avisa', () => {

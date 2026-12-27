@@ -8,6 +8,9 @@ test('Tareas distingue carga, error y vacío, y explica cuándo un PR necesita d
     optimizeDeps: { noDiscovery: true, include: [] },
   });
   try {
+    // Cada prueba crea y cierra su propio servidor y su almacén de idioma.
+    const { languagePreference } = await vite.ssrLoadModule('/src/lib/i18n.ts');
+    languagePreference.set('es');
     const [{ default: TasksView }, { store }, { render }] = await Promise.all([
       vite.ssrLoadModule('/src/lib/TasksView.svelte'),
       vite.ssrLoadModule('/src/lib/store.svelte.ts'),
@@ -49,6 +52,65 @@ test('Tareas distingue carga, error y vacío, y explica cuándo un PR necesita d
       created_at_ms: 1, updated_at_ms: 1,
     }]);
     assert.match(pr, /El PR está listo; te toca decidir si se integra\./);
+
+    const unassigned = renderState('ready', [{
+      id: 'sin-bot', title: 'Tarea personal', state: 'pending', created_at_ms: 1, updated_at_ms: 1,
+    }]);
+    assert.match(unassigned, /Cancelar tarea/);
+    assert.match(unassigned, /conserva su historial/);
+
+    const assigned = renderState('ready', [{
+      id: 'con-bot', title: 'Tarea asignada', state: 'assigned', assigned_bot_id: bot.id,
+      created_at_ms: 1, updated_at_ms: 1,
+    }]);
+    assert.doesNotMatch(assigned, /Cancelar tarea/);
+
+    const failedWithPr = renderState('ready', [{
+      id: 'fallida-con-pr', title: 'PR pendiente de sincronización', state: 'failed',
+      pr_number: 42, created_at_ms: 1, updated_at_ms: 1,
+    }]);
+    assert.doesNotMatch(failedWithPr, /Cancelar tarea/);
+  } finally {
+    await vite.close();
+  }
+});
+
+test('Tareas conserva el error de Tauri y oculta la cancelación en web', async () => {
+  const helperServer = await createServer({
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true, include: [] },
+  });
+  try {
+    const { taskActionFailureMessage } = await helperServer.ssrLoadModule('/src/lib/tasks.ts');
+    assert.equal(taskActionFailureMessage('el turno sigue activo'), 'el turno sigue activo');
+    assert.equal(taskActionFailureMessage(new Error('conflicto al guardar')), 'conflicto al guardar');
+    assert.equal(taskActionFailureMessage(undefined), 'comprueba el estado de la tarea');
+  } finally {
+    await helperServer.close();
+  }
+
+  const vite = await createServer({
+    mode: 'web',
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true, include: [] },
+  });
+  try {
+    // Cada prueba crea y cierra su propio servidor y su almacén de idioma.
+    const { languagePreference } = await vite.ssrLoadModule('/src/lib/i18n.ts');
+    languagePreference.set('es');
+    const [{ default: TasksView }, { store }, { render }] = await Promise.all([
+      vite.ssrLoadModule('/src/lib/TasksView.svelte'),
+      vite.ssrLoadModule('/src/lib/store.svelte.ts'),
+      vite.ssrLoadModule('svelte/server'),
+    ]);
+    Object.assign(store, {
+      taskLoadState: 'ready',
+      tasks: [{ id: 'sin-bot-web', title: 'Tarea personal', state: 'pending', created_at_ms: 1, updated_at_ms: 1 }],
+      bots: [],
+      connection: { state: 'connected', socket: 'simulado' },
+    });
+    const body = render(TasksView, { props: { taskId: null, botId: null } }).body;
+    assert.doesNotMatch(body, /Cancelar tarea/);
   } finally {
     await vite.close();
   }

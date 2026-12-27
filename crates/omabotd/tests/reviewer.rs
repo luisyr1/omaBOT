@@ -215,6 +215,12 @@ async fn the_coordinator_assigns_a_reviewer_who_publishes_and_the_dev_gets_it_on
     assert!(!text.contains(omabot_proto::CAP_PAGE_PUBLISH), "{text}");
     assert!(text.contains("PR #101 de equipo/proyecto"), "{text}");
     assert!(text.contains("CI en verde"), "{text}");
+    assert!(
+        text.lines()
+            .any(|line| line.contains("PR #101 de equipo/proyecto")
+                && line.contains(&format!("cabecera {head}"))),
+        "{text}"
+    );
     assert!(text.contains("### saludo.txt (added, +1 −0)"), "{text}");
     assert!(text.contains("+    1 | hola"), "{text}");
     assert!(text.contains("<<<DATOS"), "{text}");
@@ -247,6 +253,7 @@ async fn the_coordinator_assigns_a_reviewer_who_publishes_and_the_dev_gets_it_on
     // El Coordinador le encarga la revisión: intento de revisión y tarea en revisión.
     let review = json!({
         "task_id": task_id,
+        "expected_head_sha": head,
         "event": "request_changes",
         "body": "[bloqueante] El saludo no dice a quién saluda.",
         "comments": [

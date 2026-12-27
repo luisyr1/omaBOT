@@ -243,6 +243,14 @@ impl Hub {
         }
     }
 
+    /// ¿Vale para el turno en curso de `bot` la concesión persistente de un sitio? Solo si la
+    /// tabla de [`super::outflow`] deja usar un permiso ya concedido con lo que ha leído.
+    pub(super) fn vault_granted(&self, bot: BotId, grants: &[BotId]) -> bool {
+        grants.contains(&bot)
+            && self.turn_info(bot).verdict(&super::outflow::Act::Vault)
+                == super::outflow::Verdict::Continue
+    }
+
     pub(crate) async fn vault_login(
         self: &Arc<Self>,
         bot: &Bot,
@@ -270,9 +278,9 @@ impl Hub {
             let _lock = self.vault_lock.lock().await;
             lookup()?
         };
-        // Un turno que ha leído contenido externo no hereda la concesión persistente.
-        let granted =
-            entry.public.grants.contains(&bot.id) && self.turn_info(bot.id).tainted.is_none();
+        // Un turno (o una sesión en la terminal) que ha leído contenido externo, él o quien le
+        // hizo el encargo, no hereda la concesión persistente.
+        let granted = self.vault_granted(bot.id, &entry.public.grants);
         if !granted {
             let wait = Duration::from_secs(120);
             let question = format!(
@@ -309,9 +317,7 @@ impl Hub {
             let _lock = self.vault_lock.lock().await;
             let current = lookup()?;
             if current.reference != entry.reference
-                || (granted
-                    && (!current.public.grants.contains(&bot.id)
-                        || self.turn_info(bot.id).tainted.is_some()))
+                || (granted && !self.vault_granted(bot.id, &current.public.grants))
             {
                 return Err(bad(
                     "cambió la entrada o su autorización; solicita el login de nuevo",

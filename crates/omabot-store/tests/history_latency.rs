@@ -1,5 +1,12 @@
 //! Medición local de #109 con caché caliente y sin transporte ni concurrencia.
 //! cargo test --release -p omabot-store --test history_latency -- --ignored --nocapture
+//!
+//! En una máquina sin carga, anota la revisión, el equipo y los valores p50, p95
+//! y máximo de `list_messages` para 100 mensajes entre 100 000. Si el máximo
+//! queda por debajo de 2 ms, las 200 muestras de esa ejecución cumplen la meta.
+//! Los percentiles por sí solos no lo garantizan. El millón de eventos se mide
+//! aparte. La prueba normal `history_reads_use_indexed_ranges` solo verifica
+//! los planes de SQLite y no acredita tiempos.
 
 use std::time::{Duration, Instant};
 
@@ -48,6 +55,9 @@ fn history_latency() {
         author: Author::Human,
         text: format!("Mensaje ficticio {i}"),
         client_id: None,
+        engine: None,
+        model: None,
+        notice_for: None,
         recipient_bot_id: None,
         in_reply_to: None,
         replies_to: None,

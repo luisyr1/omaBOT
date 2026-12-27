@@ -22,6 +22,36 @@ doble en memoria no significa que exista una integración con el proveedor.
 | Archivos de la biblioteca | Resuelve y lee archivos locales permitidos de la biblioteca. | No es un adaptador de Box, Dropbox o OneDrive. | `crates/omabotd/src/tools/files.rs`, `crates/omabotd/src/hub/library.rs` |
 | CSV de Holded, Quipu y Odoo | Interpreta exportaciones CSV locales para conciliación y validación. | No inicia sesión en esos servicios ni descarga o modifica datos. | `crates/omabot-proto/src/holded_csv.rs`, `quipu_csv.rs`, `odoo_csv.rs`; `crates/omabot-cli/src/local_csv.rs` |
 
+### Contactos para un borrador local (#965)
+
+| Fuente | Plataforma y requisitos | Estado |
+| --- | --- | --- |
+| vCard aportada | En cualquier sistema con el lector local, aportar un archivo UTF-8 vCard 3.0 o 4.0 de hasta 5 MiB. Elegir cuenta de agenda, fichas permitidas y dirección por índice. | Lectura local. «iCloud declarado», «otra procedencia» u origen desconocido según lo indicado por la persona. El archivo no acredita la cuenta. |
+| Libreta remota CardDAV | Para cada proveedor y sistema, verificar el acceso autorizado a la libreta con una cuenta de ensayo, el método de autenticación admitido, la custodia en el llavero y la revocación. Para iCloud queda pendiente comprobar el [acceso de terceros](https://support.apple.com/es-es/121539). | No disponible. Sin cliente de red ni credenciales. |
+| [Contacts de Apple](https://developer.apple.com/documentation/contacts) | En macOS e iOS, verificar por separado la integración nativa, el permiso del sistema, la selección limitada a fichas concretas, el origen de la libreta y la revocación. No se presupone que una ficha local sea de iCloud. | No disponible. Sin adaptador en plataformas Apple ni acceso desde Linux o Windows. |
+
+Antes, la prueba de cambio de correo alteraba una ficha privada en memoria. Ahora,
+al volver a aportar el archivo, el consumidor debe llamar a `ContactAccess::refresh`
+con la misma fuente y cuenta y las referencias permitidas del nuevo archivo.
+La actualización reemplaza la vista completa de esa agenda. Solo mantiene fichas
+autorizadas en ambas lecturas con UID único en cada archivo. Si faltan identificadores,
+hay ambigüedad o se detectan errores de análisis, se exige una nueva concesión para
+las fichas que no se puedan vincular. Un error de cuenta o fuente rechaza la operación.
+No se vigilan cambios en disco.
+
+Cambiar el nombre, las direcciones o su orden invalida la elección de esa ficha,
+incluso si después se recuperan los valores anteriores. «Para» permanece intacto
+hasta que se elija explícitamente otra dirección. Cancelar conserva el borrador.
+`consume_contact_approval` comprueba el borrador exacto, la elección esperada, el
+permiso vigente y la dirección en su posición antes de consumir una vez la revisión
+local. Una petición anterior de otra ficha con la misma dirección no la consume.
+No hay envío, sincronización de agenda ni consentimiento de marketing.
+La elección para el modelo se limita al nombre, dirección elegida y etiqueta de fuente.
+El lector descarta notas, teléfonos y fotos.
+
+Las pruebas usan fichas ficticias. Queda pendiente registrar en #935 la validación
+por plataforma con cuentas de ensayo tras #907 y #533. El envío depende de #908 y #912.
+
 ## Contratos locales y dobles de prueba
 
 Estos módulos modelan operaciones y permisos con datos en memoria. Sirven para

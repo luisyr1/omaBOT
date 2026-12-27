@@ -3,14 +3,16 @@
 import { setRunning } from './anim';
 import { trackVisibility } from './visibility';
 import { nowLine, petActivity } from './pet';
+import { HANDOFF_SOON_MS, MORE, handoffCutShort, handoffGoesOn, handoffPhase, handoffSite, isHandoff, oneHandoffPerBot } from './browser-handoff';
 import { api, onConnection, onDaemonEvent, onLink, onOpenAttention, onVisibility, type EngineCatalog } from './api';
 import { GatewaySync } from './gateway-sync';
 import { findBot, findChannel, findTask, LAST_BOT_KEY, type AppLink } from './quick';
 import { describeStop } from './stop';
 import { ReadPool, TaskSnapshots, latestWorkDispatch, openWithoutPr, taskCounts } from './tasks';
-import { applyApprovalExplanation, attentionLoadFailed, reconcileAnswered, NoticeLimiter, loadNotifySettings, noticeFor, noticeable, saveNotifySettings, type AttentionLoad, type NotifySettings } from './inbox';
+import { applyApprovalExplanation, attentionLoadFailed, reconcileAnswered, NoticeLimiter, loadNotifySettings, noticeFor, noticeable, saveNotifySettings, doneNoticeFor, finishedNoticeable, TurnOrigins, type AttentionLoad, type DoneItem, type NotifySettings } from './inbox';
 import { mergeCreatedBot } from './team-guide';
 import { templates } from './templates.svelte';
+import { orderNotices } from './notice-order';
 import {
   activeSnoozes,
   compactionNotice,
@@ -105,6 +107,10 @@ export interface UiMessage {
   channel_id: string;
   /** `null` = humano (o el sistema, si `system`). */
   bot_id: string | null;
+  engine?: string;
+  model?: string;
+  notice_for?: string;
+  attempt_id?: string;
   /** Aviso automático del daemon: se pinta como una línea discreta, sin burbuja. */
   system?: boolean;
   /** Aviso de un turno que terminó sin respuesta (#360): se puede reintentar (`retry_turn`). */
@@ -176,6 +182,9 @@ function toUi(m: Message): UiMessage {
     id: m.id,
     channel_id: m.channel_id,
     bot_id: m.author.kind === 'bot' ? m.author.bot_id : null,
+    engine: m.engine,
+    model: m.model,
+    notice_for: m.notice_for,
     system: m.author.kind === 'system',
     // Un aviso del sistema que responde a un mensaje es el de un turno sin respuesta (#360).
     retryable: m.author.kind === 'system' && !!m.in_reply_to
@@ -402,6 +411,9 @@ class OmabotStore {
   #attentionRead = 0;
   #markTimer: ReturnType<typeof setTimeout> | null = null;
   #limiter = new NoticeLimiter((items) => this.#sendNotice(items));
+  /** Fines de turno de los bots: el mismo límite de avisos que la bandeja. */
+  #doneLimiter = new NoticeLimiter<DoneItem>((items) => this.#sendDoneNotice(items));
+  #turnOrigins = new TurnOrigins();
   /** La ventana está a la vista (Hyprland) y la pestaña no está oculta. */
   visible = $state(true);
 
@@ -411,7 +423,7 @@ class OmabotStore {
   channel = $derived(this.channels.find((c) => c.name === this.current));
   /** Canales públicos (los directos se abren desde el equipo). */
   publicChannels = $derived(this.channels.filter((c) => !c.bot_id));
-  thread = $derived(this.channel ? (this.messages[this.channel.id] ?? []) : []);
+  thread = $derived(this.channel ? orderNotices(this.messages[this.channel.id] ?? []) : []);
   /** Adjuntos pendientes de enviar en el canal abierto. */
   channelDrafts = $derived(this.channel ? (this.drafts[this.channel.id] ?? []) : []);
   /** Lo que espera turno en el canal abierto (#357), bot a bot y en orden. */
@@ -428,11 +440,14 @@ class OmabotStore {
   uploading = $derived(this.channelDrafts.some((d) => d.status === 'uploading'));
   /** Preguntas pendientes que se muestran en el canal abierto. */
   channelQuestions = $derived(
-    this.questions.filter((q) => {
+    oneHandoffPerBot(this.questions.filter((q) => {
       const where = q.channel_id ?? this.botById(q.bot_id)?.channel_id;
       return !!this.channel && where === this.channel.id;
-    }),
+    })),
   );
+  /** Botón con el que se resolvió cada cesión del navegador, aquí o en otra ventana. */
+  handoffAnswers = new Map<string, string>();
+  #handoffTimers = new Map<string, ReturnType<typeof setTimeout>>();
   connected = $derived(this.connection.state === 'connected');
   /** Bots de un canal del equipo, en su orden; sin miembros (o sin ninguno activo), todo el equipo. */
   membersOf(ch: Channel | undefined): Bot[] {
@@ -1128,8 +1143,17 @@ class OmabotStore {
   }
 
   /** Quita una pregunta ya contestada desde aquí, para que una lectura en curso no la devuelva. */
-  #dropQuestion(id: string) {
+  #dropQuestion(id: string, answer?: string) {
     this.#questionTouched.set(id, ++this.#questionSeq);
+    const i = this.questions.findIndex((q) => q.id === id);
+    if (answer !== undefined && isHandoff(this.questions[i])) {
+      this.handoffAnswers.set(id, answer);
+      if (handoffGoesOn(answer)) {
+        // La cesión sigue: la tarjeta espera a la siguiente en su sitio.
+        this.questions[i] = { ...this.questions[i], handoff_answer: answer } as Question;
+        return;
+      }
+    }
     this.questions = this.questions.filter((q) => q.id !== id);
   }
 
@@ -1224,6 +1248,21 @@ class OmabotStore {
   setNotify(s: NotifySettings) {
     this.notify = s;
     saveNotifySettings(s);
+  }
+
+  /** Avisa de que un bot ha terminado, también con la ventana detrás (no enfocada). */
+  #noticeBotDone(botId: string) {
+    const focused = this.visible && document.hasFocus();
+    if (!finishedNoticeable(this.notify, focused)) return;
+    this.#doneLimiter.push([{ key: `bot-done:${botId}`, botId, channelId: this.botById(botId)?.channel_id }]);
+  }
+
+  #sendDoneNotice(items: DoneItem[]) {
+    const n = doneNoticeFor(items, (id) => this.botById(id)?.name ?? 'Un bot');
+    if (!n) return;
+    api.notify(n.title, n.body, n.key, n.urgency, n.channelId).catch(() => {
+      // Sin notify-send (o sin servidor de avisos): nada que hacer.
+    });
   }
 
   #sendNotice(items: AttentionItem[]) {
@@ -1480,6 +1519,47 @@ class OmabotStore {
     }
   }
 
+  /** Las cesiones a medias de un bot que ya no la espera (o que ha publicado la siguiente). */
+  #endHandoff(botId: string, waiting = false) {
+    clearTimeout(this.#handoffTimers.get(botId));
+    this.#handoffTimers.delete(botId);
+    // Sin otra ventana que ofrecer (se agotó la hora), queda a mano volver a pedirlo.
+    if (!waiting) {
+      this.questions = this.questions.map((q) => isHandoff(q) && q.bot_id === botId && handoffPhase(q) === 'closing' && !handoffCutShort(q)
+        ? { ...q, handoff_over: true } as Question : q);
+    }
+    const stale = (q: Question) => isHandoff(q) && q.bot_id === botId
+      && (waiting || !['asking', 'control', 'retry', 'over'].includes(handoffPhase(q)));
+    if (this.questions.some(stale)) this.questions = this.questions.filter((q) => !stale(q));
+  }
+
+  /** Avisa fuera de la app de que la ventana está a punto de cerrarse: la persona está en ella. */
+  #warnHandoff(q: Question) {
+    if (handoffPhase(q) !== 'control' || q.expires_at_ms === undefined) return;
+    const wait = q.expires_at_ms - HANDOFF_SOON_MS - Date.now();
+    if (wait <= 0) return;
+    this.#handoffTimers.set(q.bot_id, setTimeout(() => {
+      this.#handoffTimers.delete(q.bot_id);
+      if (!this.questions.some((x) => x.id === q.id && x.state === 'pending')) return;
+      if ((this.visible && document.hasFocus()) || !this.notify.enabled || this.notify.off.includes('approval')) return;
+      api.notify('omaBOT · Quedan 2 minutos', `La ventana de ${handoffSite(q)} se va a cerrar. En la tarjeta puedes pedir más tiempo.`,
+        `question:${q.id}`, 'critical', q.channel_id).catch(() => {});
+    }, wait));
+  }
+
+  /** «Ya puedo» en una cesión que caducó: un mensaje normal, en el canal donde se pidió. */
+  async resumeHandoff(q: Question, text: string): Promise<boolean> {
+    const channel = q.channel_id ?? this.botById(q.bot_id)?.channel_id;
+    if (!channel) return false;
+    try {
+      await api.sendMessage(channel, text);
+      return true;
+    } catch (e) {
+      this.notice = `No se pudo avisar al bot: ${String(e).replaceAll('Error: ', '')}`;
+      return false;
+    }
+  }
+
   /** Quita de la vista una pregunta ya caducada. */
   dismissQuestion(id: string) {
     this.questions = this.questions.filter((q) => q.id !== id);
@@ -1601,7 +1681,7 @@ class OmabotStore {
   async answer(q: Question, answer: string, grant?: GrantRequest): Promise<string | null> {
     try {
       await api.answerQuestion(q.id, answer.trim(), grant);
-      this.#dropQuestion(q.id);
+      this.#dropQuestion(q.id, answer.trim());
       return null;
     } catch (e) {
       const reason = `No se pudo responder: ${String(e).replaceAll('Error: ', '').replace(/\.$/, '')}.`;
@@ -1876,14 +1956,25 @@ class OmabotStore {
       }
       case 'message_delta': {
         const m = this.#ensure(e.channel_id, e.message_id, e.bot_id);
+        if (!m.streaming) break;
+        if (e.attempt_id && m.attempt_id && m.attempt_id !== e.attempt_id) m.text = '';
+        if (e.attempt_id) m.attempt_id = e.attempt_id;
+        if (e.engine) {
+          m.engine = e.engine;
+          m.model = e.model;
+        }
         // El historial puede haber devuelto el texto completo antes de este delta.
-        if (m.streaming) m.text += e.delta;
+        m.text += e.delta;
         break;
       }
       case 'message_done': {
         this.#replySnapshots.ended(e.message_id);
         this.#clearLivePlan(e.bot_id, e.message_id);
         const m = this.#ensure(e.channel_id, e.message_id, e.bot_id);
+        if (e.engine) {
+          m.engine = e.engine;
+          m.model = e.model;
+        }
         m.text = e.text;
         m.attachments = e.attachments ?? [];
         m.streaming = false;
@@ -1922,7 +2013,11 @@ class OmabotStore {
       case 'bot_state_changed':
         this.#stateTouched.add(e.bot_id);
         this.states[e.bot_id] = e.state;
-        if (['idle', 'sleeping', 'celebrating', 'error'].includes(e.state)) delete this.#livePlans[e.bot_id];
+        if (['idle', 'sleeping', 'celebrating', 'error'].includes(e.state)) {
+          delete this.#livePlans[e.bot_id];
+        }
+        // Mientras dura la cesión, el bot no sale de «espera».
+        if (e.state !== 'waiting_approval') this.#endHandoff(e.bot_id);
         break;
       case 'bot_created':
         this.#touchBot(e.bot.id);
@@ -1973,6 +2068,10 @@ class OmabotStore {
       }
       case 'question_asked': {
         this.#questionTouched.set(e.question.id, ++this.#questionSeq);
+        if (isHandoff(e.question)) {
+          this.#endHandoff(e.question.bot_id, true);
+          this.#warnHandoff(e.question);
+        }
         // Una pregunta escalada se vuelve a anunciar con el mismo id y el plazo nuevo.
         const i = this.questions.findIndex((q) => q.id === e.question.id);
         if (i >= 0) this.questions[i] = e.question;
@@ -1984,15 +2083,19 @@ class OmabotStore {
         break;
       }
       case 'question_answered':
-        this.#questionTouched.set(e.question.id, ++this.#questionSeq);
-        this.questions = this.questions.filter((q) => q.id !== e.question.id);
+        this.#dropQuestion(e.question.id, e.question.answer);
         break;
       case 'question_expired': {
         this.#questionTouched.set(e.question.id, ++this.#questionSeq);
+        // Se acabó el tiempo con la ventana abierta: la tarjeta espera a la siguiente, si va a haberla.
+        if (isHandoff(e.question)) {
+          this.handoffAnswers.set(e.question.id, MORE);
+        }
         // Se queda a la vista, marcada como caducada, hasta que la persona la cierra.
         const i = this.questions.findIndex((q) => q.id === e.question.id);
         if (i >= 0) this.questions[i] = e.question;
         else this.questions.push(e.question);
+        if (isHandoff(e.question) && this.stateOf(e.question.bot_id) !== 'waiting_approval') this.#endHandoff(e.question.bot_id);
         break;
       }
       case 'grants_changed':
@@ -2010,9 +2113,13 @@ class OmabotStore {
       case 'turn_cancelled': {
         this.#replySnapshots.ended(e.message_id);
         this.#clearLivePlan(e.bot_id, e.message_id);
-        const m = this.#find(e.message_id);
+        const m = this.#find(e.message_id) ?? (e.text ? this.#ensure(e.channel_id, e.message_id, e.bot_id) : undefined);
         if (m) {
-          if (e.text) m.text = e.text;
+          if (e.engine) {
+            m.engine = e.engine;
+            m.model = e.model;
+          }
+          m.text = e.text ?? '';
           m.streaming = false;
           m.tool = undefined;
           m.error = 'cancelado';
@@ -2030,10 +2137,14 @@ class OmabotStore {
         this.chatDispatches = rememberChatDispatch(this.chatDispatches, finished || d);
         break;
       }
-      case 'timeline_entry':
+      case 'timeline_entry': {
         this.#noteUsageWait(e.entry);
+        // Solo avisa si el turno que termina lo lanzó la persona (no un encargo, una rutina…).
+        const bot = this.#turnOrigins.note(e.entry);
+        if (bot) this.#noticeBotDone(bot);
         for (const cb of this.#timelineListeners) cb(e.entry);
         break;
+      }
       case 'round_changed':
         this.rounds[e.round.bot_id] = e.round;
         break;

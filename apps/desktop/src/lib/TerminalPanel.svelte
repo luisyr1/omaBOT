@@ -1,5 +1,6 @@
 <script lang="ts">
   import { api } from './api';
+  import { language, t } from './i18n';
   import { store } from './store.svelte';
 
   interface Props {
@@ -24,18 +25,18 @@
   }
 </script>
 
-<div class="terminal" role="region" aria-label="Terminal en solo lectura">
+<div class="terminal" role="region" aria-label={t('terminal.label', {}, $language)}>
   <div class="terminal-bar">
-    <strong>Solo lectura</strong>
-    <button class="btn" disabled={!botId || !store.connected || opening} onclick={takeControl}>Tomar el control</button>
+    <strong>{t('terminal.readOnly', {}, $language)}</strong>
+    <button class="btn" disabled={!botId || !store.connected || opening} onclick={takeControl}>{t('terminal.takeControl', {}, $language)}</button>
   </div>
-  <p>Órdenes y resultados que comunica el motor. Para escribir, toma la sesión del bot en una terminal externa.</p>
-  {#if !botId}<p>Esta tarea no tiene bot asignado.</p>{/if}
-  {#if error}<p role="alert">No se pudo abrir la terminal: {error}</p>{/if}
+  <p>{t('terminal.help', {}, $language)}</p>
+  {#if !botId}<p>{t('terminal.unassigned', {}, $language)}</p>{/if}
+  {#if error}<p role="alert">{t('terminal.openError', { error }, $language)}</p>{/if}
   {#await import('./ActivityPanel.svelte') then { default: ActivityPanel }}
     <ActivityPanel {target} commandsOnly />
   {:catch}
-    <p role="alert">No se pudo cargar la salida de terminal.</p>
+    <p role="alert">{t('terminal.loadError', {}, $language)}</p>
   {/await}
 </div>
 

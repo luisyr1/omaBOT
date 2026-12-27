@@ -39,7 +39,6 @@ pub(crate) enum Failure {
     Busy,
     /// Falta la herramienta de línea de órdenes del gestor.
     NotInstalled,
-    Timeout,
     /// Se envió y no hay respuesta: puede haberse hecho o no.
     Unknown,
 }
@@ -61,7 +60,7 @@ struct Slot {
     selected: Option<Session>,
 }
 
-struct Session {
+pub(crate) struct Session {
     reader: Reader,
     writer: Writer,
     next: u64,
@@ -105,7 +104,7 @@ impl Manager {
             Request::List | Request::Unlink { .. } => {
                 let (_keep, mut stop) = oneshot::channel();
                 let work = async {
-                    let mut session = Session::open(&self.socket).await?;
+                    let mut session = Session::open(&self.socket, MANAGER_CAPABILITY).await?;
                     session.ask(&request, &mut stop, SHORT).await
                 };
                 work.await
@@ -141,7 +140,7 @@ impl Manager {
             let mut session = match kept {
                 Some(session) => session,
                 None => tokio::select! {
-                    session = Session::open(&self.socket) => session?,
+                    session = Session::open(&self.socket, MANAGER_CAPABILITY) => session?,
                     _ = &mut stop => return Ok((Reply::Cancelled, None)),
                 },
             };
@@ -167,7 +166,8 @@ impl Manager {
 }
 
 impl Session {
-    async fn open(socket: &Path) -> Result<Self, Failure> {
+    /// Conexión propia con el daemon, si anuncia `capability` a esta aplicación.
+    pub(crate) async fn open(socket: &Path, capability: &str) -> Result<Self, Failure> {
         let hello = async {
             let stream = Stream::connect(socket)
                 .await
@@ -195,7 +195,7 @@ impl Session {
                 .ok_or(Failure::Offline)?;
             let offered = reply["capabilities"]
                 .as_array()
-                .is_some_and(|all| all.iter().any(|c| c == MANAGER_CAPABILITY));
+                .is_some_and(|all| all.iter().any(|c| c == capability));
             offered.then_some(session).ok_or(Failure::Unsupported)
         };
         tokio::time::timeout(SHORT, hello)
@@ -203,8 +203,35 @@ impl Session {
             .unwrap_or(Err(Failure::Offline))
     }
 
+    /// Una petición suelta de otro canal privado y su respuesta. `None` si se pierde.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn exchange(
+        &mut self,
+        req: &impl Serialize,
+        limit: Duration,
+    ) -> Option<Value> {
+        self.next += 1;
+        let id = self.next;
+        self.send(id, req).await.ok()?;
+        tokio::time::timeout(limit, answer(&mut self.reader, id))
+            .await
+            .ok()?
+    }
+
     async fn send(&mut self, id: u64, req: &impl Serialize) -> Result<(), ()> {
         write(&mut self.writer, id, req).await
+    }
+
+    /// Una pregunta suelta. `None`: se envió y no hay respuesta.
+    pub(crate) async fn once(mut self, req: &impl Serialize, limit: Duration) -> Option<Value> {
+        self.next += 1;
+        let id = self.next;
+        tokio::time::timeout(limit, async {
+            self.send(id, req).await.ok()?;
+            answer(&mut self.reader, id).await
+        })
+        .await
+        .ok()?
     }
 
     /// Pregunta y espera. Al pararla, avisa al daemon y espera un poco a la respuesta de la propia
@@ -244,7 +271,8 @@ impl Session {
                     _ => return Ok(Reply::Cancelled),
                 }
             }
-            () = tokio::time::sleep(limit) => return Err(lost(Failure::Timeout)),
+            // Solo el daemon puede confirmar que venció el plazo del gestor.
+            () = tokio::time::sleep(limit) => return Err(lost(Failure::Offline)),
         };
         // Un error del protocolo trae `type`, no `state`. Su texto no sale de aquí.
         match reply["state"].as_str() {
@@ -523,6 +551,42 @@ mod tests {
         drop(listener);
         let gone = Manager::new("/nonexistent/s".into());
         assert_eq!(gone.run(Request::List).await.unwrap_err(), Failure::Offline);
+    }
+
+    #[tokio::test]
+    async fn link_failures_keep_the_daemon_state() {
+        let (_dir, listener, manager) = setup();
+        for state in [
+            "revalidation_failed",
+            "timeout",
+            "save_failed",
+            "write_unknown",
+            "unavailable",
+        ] {
+            let task = start(&manager, select());
+            let mut peer = Peer::accept(&listener, MANAGER_CAPABILITY).await;
+            let (id, _) = peer.next().await.unwrap();
+            peer.reply(id, CHOICES).await;
+            task.await.unwrap().unwrap();
+            let task = start(&manager, link());
+            let (id, _) = peer.next().await.unwrap();
+            peer.reply(id, &json!({"state": state}).to_string()).await;
+            assert_eq!(json!(task.await.unwrap().unwrap())["state"], state);
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_link_response_is_uncertain() {
+        let (_dir, listener, manager) = setup();
+        let task = start(&manager, select());
+        let mut peer = Peer::accept(&listener, MANAGER_CAPABILITY).await;
+        let (id, _) = peer.next().await.unwrap();
+        peer.reply(id, CHOICES).await;
+        task.await.unwrap().unwrap();
+        let task = start(&manager, link());
+        peer.next().await.unwrap();
+        drop(peer);
+        assert_eq!(task.await.unwrap().unwrap_err(), Failure::Unknown);
     }
 
     #[tokio::test]

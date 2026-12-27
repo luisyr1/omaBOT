@@ -5,7 +5,8 @@
 //!   Después clona con reflink (`cp --reflink=always`) los directorios ignorados pesados del
 //!   repositorio origen (`target/`, `node_modules/`) para no compilar desde cero. En btrfs o
 //!   XFS es casi instantáneo (21 GB de `target/` en ~1,7 s); en ext4 o tmpfs no hay reflink y
-//!   se deja el worktree sin cachés (una copia completa de varios GB sería peor que compilar).
+//!   `node_modules` se copia de forma normal, hasta [`MAX_PLAIN_COPY_BYTES`] y dejando libre
+//!   [`RESERVE_BYTES`]; `target/` se deja fuera.
 //! - [`cleanup`]: `git worktree remove` solo si no hay cambios sin confirmar ni commits que no
 //!   estén en ninguna otra rama, remota o etiqueta; si los hay, se conserva y se dice por qué.
 //! - [`inspect`] y [`archive_and_remove`] (#312): estado de un worktree para
@@ -16,19 +17,31 @@
 //!
 //! Todo es síncrono (procesos `git` y `cp`): el daemon lo llama con `spawn_blocking`.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use omabot_proto::TaskId;
+use omabot_store::daily::RESERVE_BYTES;
 use serde::Serialize;
 use tokio::io::AsyncReadExt;
 use tokio::time::{Instant as Deadline, timeout_at};
 
 /// Directorios ignorados que se clonan con reflink si existen en el repositorio origen.
 pub const CACHE_DIRS: &[&str] = &["target", "node_modules"];
+/// La única caché que se copia de forma normal si no hay reflink: sin ella
+/// no se pueden pasar las pruebas de la app, y ocupa mucho menos que `target`.
+const PLAIN_COPY_DIR: &str = "node_modules";
+/// Tope de esa copia, por carpeta.
+pub(crate) const MAX_PLAIN_COPY_BYTES: u64 = 500 * 1024 * 1024;
+/// Serializa medida y copia para que varios worktrees no consuman la misma reserva.
+static PLAIN_COPY_LOCK: Mutex<()> = Mutex::new(());
 /// Profundidad máxima a la que se buscan (p. ej. `apps/desktop/node_modules` está a 3).
 const CACHE_DEPTH: usize = 3;
 /// Largo máximo del slug del título en el nombre de la rama.
@@ -66,6 +79,7 @@ pub struct Created {
 pub struct CacheCopy {
     /// Ruta relativa a la raíz del repositorio (`target`, `apps/desktop/node_modules`…).
     pub dir: String,
+    /// `false` sin `skipped`: copia normal sin reflink.
     pub reflinked: bool,
     pub millis: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -539,7 +553,7 @@ pub fn create_with<S: AsRef<str>>(
         }
     }
 
-    let caches = clone_caches(&repo, &path, cache_names);
+    let caches = clone_caches(&repo, &path, cache_names, &CopyEnv::REAL);
     Ok(Created {
         path,
         branch,
@@ -596,67 +610,609 @@ fn find_caches<S: AsRef<str>>(repo: &Path, names: &[S]) -> Vec<PathBuf> {
     found
 }
 
-/// Clona con reflink las cachés de `repo` en el worktree `dest`. Si el sistema de ficheros
-/// no admite reflink, no copia nada (ver el módulo).
-fn clone_caches<S: AsRef<str>>(repo: &Path, dest: &Path, names: &[S]) -> Vec<CacheCopy> {
-    let mut out = Vec::new();
-    let mut unsupported: Option<String> = None;
-    for rel in find_caches(repo, names) {
-        let dir = rel.to_string_lossy().into_owned();
-        let target = dest.join(&rel);
-        let skip = |reason: String| CacheCopy {
-            dir: dir.clone(),
-            reflinked: false,
-            millis: 0,
-            skipped: Some(reason),
-        };
-        if let Some(reason) = &unsupported {
-            out.push(skip(reason.clone()));
-            continue;
-        }
-        if target.exists() {
-            out.push(skip("ya existe en el worktree".into()));
-            continue;
-        }
-        if !target.parent().is_some_and(Path::is_dir) {
-            out.push(skip("su directorio no está en la rama".into()));
-            continue;
-        }
-        let started = Instant::now();
-        let copied = Command::new("cp")
-            .args(["-a", "--reflink=always"])
-            .arg(repo.join(&rel))
-            .arg(&target)
-            .output();
-        let millis = started.elapsed().as_millis() as u64;
-        match copied {
-            Ok(o) if o.status.success() => {
-                tracing::info!(dir, millis, "caché clonada con reflink");
-                out.push(CacheCopy {
-                    dir,
-                    reflinked: true,
-                    millis,
-                    skipped: None,
-                });
+/// Cómo se pueden llevar ficheros de un directorio a otro.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CloneSupport {
+    Reflink,
+    /// Están en discos (sistemas de ficheros) distintos: no hay reflink posible.
+    OtherDisk,
+    /// Es el mismo, pero no admite reflink (ext4, tmpfs…).
+    Unsupported,
+}
+
+/// Compara el disco de `source` con el del directorio `dest`.
+///
+/// No basta con `st_dev`: cada subvolumen de btrfs tiene el suyo (y el worktree puede ser uno,
+/// ver [`crate::checkpoints::prepare_worktree`]) aunque entre ellos sí hay reflink. Por eso
+/// decide el kernel, clonando un solo fichero: `EXDEV` es «otro sistema de ficheros».
+pub(crate) fn clone_support(source: &Path, dest: &Path) -> CloneSupport {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::io::Errno;
+        match clone_one_file(source, dest) {
+            Some(Ok(())) => return CloneSupport::Reflink,
+            Some(Err(Errno::XDEV)) => return CloneSupport::OtherDisk,
+            Some(Err(Errno::OPNOTSUPP | Errno::NOTTY | Errno::NOSYS)) => {
+                return CloneSupport::Unsupported;
             }
-            other => {
-                // Sin reflink (ext4, tmpfs…) o fallo: fuera la copia a medias.
-                let _ = std::fs::remove_dir_all(&target);
-                let detail = match other {
-                    Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_owned(),
-                    Err(e) => e.to_string(),
-                };
-                tracing::info!(
-                    dir,
-                    "sin reflink: el worktree compilará desde cero ({detail})"
-                );
-                let reason = "el sistema de ficheros no admite reflink: se compilará desde cero";
-                unsupported = Some(reason.into());
-                out.push(skip(reason.into()));
+            _ => {}
+        }
+    }
+    // Sin una respuesta clara: `st_dev` y, si coincide, que lo intente `cp`.
+    let dev = |p: &Path| std::fs::metadata(p).map(|m| m.dev()).ok();
+    if dev(source) == dev(dest) {
+        CloneSupport::Reflink
+    } else {
+        CloneSupport::OtherDisk
+    }
+}
+
+/// Clona el primer fichero de `source` en uno temporal sin nombre de `dest`. `None` si no hay
+/// con qué probar.
+#[cfg(target_os = "linux")]
+fn clone_one_file(source: &Path, dest: &Path) -> Option<rustix::io::Result<()>> {
+    let mut stack = vec![source.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let Ok(kind) = e.file_type() else { continue };
+            if kind.is_dir() {
+                stack.push(e.path());
+            } else if kind.is_file()
+                && let Ok(from) = std::fs::File::open(e.path())
+            {
+                let to = tempfile::tempfile_in(dest).ok()?;
+                return Some(rustix::fs::ioctl_ficlone(&to, &from));
             }
         }
     }
+    None
+}
+
+/// Espacio libre para el daemon en el disco de `path`.
+fn free_bytes(path: &Path) -> Option<u64> {
+    let fs = rustix::fs::statvfs(path).ok()?;
+    Some(fs.f_bavail.saturating_mul(fs.f_frsize))
+}
+
+/// Lo que ocupará una copia normal de `path`, o `None` si pasa de `max` (deja de contar).
+fn copy_size(path: &Path, max: u64) -> std::io::Result<Option<u64>> {
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for e in std::fs::read_dir(&dir)? {
+            let e = e?;
+            let meta = std::fs::symlink_metadata(e.path())?;
+            if meta.is_dir() {
+                stack.push(e.path());
+            }
+            // Muchos ficheros pequeños ocupan más de lo que suman: cuentan los bloques.
+            total = total.saturating_add(meta.len().max(meta.blocks().saturating_mul(512)));
+            if total > max {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(total))
+}
+
+/// Raíz abierta una vez, con su identidad y ruta canónica para detectar una sustitución.
+struct AnchoredRoot {
+    fd: OwnedFd,
+    path: PathBuf,
+    identity: (u128, u128),
+}
+
+impl AnchoredRoot {
+    fn open(path: &Path) -> Result<Self, String> {
+        let name = path
+            .file_name()
+            .ok_or_else(|| "la raíz no tiene un último componente seguro".to_owned())?;
+        let parent_path = path
+            .parent()
+            .ok_or_else(|| "la raíz no tiene un directorio padre".to_owned())?
+            .canonicalize()
+            .map_err(|e| format!("no se pudo resolver la raíz: {e}"))?;
+        let parent = crate::anchored::open_dir_no_symlinks(&parent_path)
+            .map_err(|e| format!("no se pudo anclar el padre de la raíz: {e}"))?;
+        let fd = crate::anchored::open_below(
+            &parent,
+            Path::new(name),
+            crate::anchored::DIR,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|e| format!("no se pudo anclar la raíz sin seguir enlaces: {e}"))?;
+        let path = parent_path.join(name);
+        let stat =
+            rustix::fs::fstat(&fd).map_err(|e| format!("no se pudo comprobar la raíz: {e}"))?;
+        let identity = (stat.st_dev as u128, stat.st_ino as u128);
+        if !path_has_identity(&path, identity) {
+            return Err("cambió la raíz al anclarla".into());
+        }
+        Ok(Self { fd, path, identity })
+    }
+
+    fn is_current(&self) -> bool {
+        self.path
+            .canonicalize()
+            .is_ok_and(|current| current == self.path)
+            && path_has_identity(&self.path, self.identity)
+    }
+
+    fn open_dir(&self, rel: &Path) -> rustix::io::Result<OwnedFd> {
+        if rel.as_os_str().is_empty() || rel == Path::new(".") {
+            rustix::io::fcntl_dupfd_cloexec(&self.fd, 3)
+        } else {
+            crate::anchored::open_below(
+                &self.fd,
+                rel,
+                crate::anchored::DIR,
+                rustix::fs::Mode::empty(),
+            )
+        }
+    }
+}
+
+fn path_has_identity(path: &Path, expected: (u128, u128)) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| (meta.dev() as u128, meta.ino() as u128) == expected)
+}
+
+fn fd_identity(fd: &OwnedFd) -> Result<(u128, u128), String> {
+    rustix::fs::fstat(fd)
+        .map(|stat| (stat.st_dev as u128, stat.st_ino as u128))
+        .map_err(|e| format!("no se pudo comprobar el directorio anclado: {e}"))
+}
+
+/// Temporal privado dentro del padre anclado. El nombre solo se elimina mientras siga apuntando
+/// al mismo directorio que abrimos; un sustituto queda intacto.
+struct CacheStaging<'a> {
+    parent: &'a OwnedFd,
+    name: OsString,
+    fd: OwnedFd,
+    identity: (u128, u128),
+}
+
+impl<'a> CacheStaging<'a> {
+    fn create(parent: &'a OwnedFd) -> Result<Self, String> {
+        for _ in 0..8 {
+            let name = OsString::from(format!(".omabot-cache-{}", TaskId::now_v7()));
+            match rustix::fs::mkdirat(parent, &name, rustix::fs::Mode::from_raw_mode(0o700)) {
+                Ok(()) => {}
+                Err(rustix::io::Errno::EXIST) => continue,
+                Err(e) => return Err(format!("no se pudo crear la copia temporal: {e}")),
+            }
+            let fd = crate::anchored::open_below(
+                parent,
+                Path::new(&name),
+                crate::anchored::DIR,
+                rustix::fs::Mode::empty(),
+            )
+            .map_err(|e| format!("no se pudo anclar la copia temporal: {e}"))?;
+            let stat = rustix::fs::fstat(&fd)
+                .map_err(|e| format!("no se pudo comprobar la copia temporal: {e}"))?;
+            let identity = (stat.st_dev as u128, stat.st_ino as u128);
+            if !entry_matches(parent, &name, identity) {
+                return Err("cambió la copia temporal al crearla".into());
+            }
+            return Ok(Self {
+                parent,
+                name,
+                fd,
+                identity,
+            });
+        }
+        Err("no se pudo reservar un nombre para la copia temporal".into())
+    }
+
+    /// Retira la copia solo si el nombre sigue designando el directorio que abrimos antes de
+    /// `cp`. Si hay sustitución o queda una entrada dudosa, no recorre ni borra ese contenido.
+    fn discard_owned_child(&self, name: &OsStr, identity: (u128, u128), child: &OwnedFd) -> bool {
+        if fd_identity(child).ok() != Some(identity) || !entry_matches(&self.fd, name, identity) {
+            return false;
+        }
+        clear_owned_copy_dir(child);
+        fd_identity(child).ok() == Some(identity)
+            && entry_matches(&self.fd, name, identity)
+            && rustix::fs::unlinkat(&self.fd, name, rustix::fs::AtFlags::REMOVEDIR).is_ok()
+    }
+}
+
+impl Drop for CacheStaging<'_> {
+    fn drop(&mut self) {
+        if !entry_matches(self.parent, &self.name, self.identity) {
+            return;
+        }
+        // Aparta el nombre de forma atómica antes de quitarlo. Si alguien lo sustituyó entre
+        // la comprobación y el rename, se restaura la entrada dudosa y no se borra.
+        let quarantine = OsString::from(format!(".omabot-cache-cleanup-{}", TaskId::now_v7()));
+        if rustix::fs::renameat_with(
+            self.parent,
+            &self.name,
+            self.parent,
+            &quarantine,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )
+        .is_err()
+        {
+            return;
+        }
+        if !entry_matches(self.parent, &quarantine, self.identity) {
+            let _ = rustix::fs::renameat_with(
+                self.parent,
+                &quarantine,
+                self.parent,
+                &self.name,
+                rustix::fs::RenameFlags::NOREPLACE,
+            );
+            return;
+        }
+        // `rmdir` solo quita el staging si está vacío. Un hijo parcial o sustituido queda
+        // conservado para no borrar contenido que ya no podamos atribuir con certeza.
+        if entry_matches(self.parent, &quarantine, self.identity) {
+            let _ = rustix::fs::unlinkat(self.parent, &quarantine, rustix::fs::AtFlags::REMOVEDIR);
+        }
+    }
+}
+
+fn entry_matches(dir: &OwnedFd, name: &OsStr, identity: (u128, u128)) -> bool {
+    rustix::fs::statat(dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+        .is_ok_and(|stat| (stat.st_dev as u128, stat.st_ino as u128) == identity)
+}
+
+/// Limpia una copia que conserva el descriptor e identidad capturados antes de copiar.
+/// Nunca sigue enlaces. Si una entrada cambia durante el recorrido, se deja en el directorio y
+/// el `rmdir` del hijo falla de forma segura.
+fn clear_owned_copy_dir(dir: &OwnedFd) {
+    let Ok(entries) = std::fs::read_dir(descriptor_path(dir)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        match crate::anchored::open_below(
+            dir,
+            Path::new(&name),
+            crate::anchored::DIR,
+            rustix::fs::Mode::empty(),
+        ) {
+            Ok(child) => {
+                let Ok(identity) = fd_identity(&child) else {
+                    continue;
+                };
+                if !entry_matches(dir, &name, identity) {
+                    continue;
+                }
+                clear_owned_copy_dir(&child);
+                if entry_matches(dir, &name, identity) {
+                    let _ = rustix::fs::unlinkat(dir, &name, rustix::fs::AtFlags::REMOVEDIR);
+                }
+            }
+            Err(_) => {
+                let Ok(stat) =
+                    rustix::fs::statat(dir, &name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+                else {
+                    continue;
+                };
+                let identity = (stat.st_dev as u128, stat.st_ino as u128);
+                if entry_matches(dir, &name, identity) {
+                    let _ = rustix::fs::unlinkat(dir, &name, rustix::fs::AtFlags::empty());
+                }
+            }
+        }
+    }
+}
+
+/// Copia mediante un temporal privado anclado y publica únicamente un directorio real.
+fn copy_dir(
+    args: &[&str],
+    source: &OwnedFd,
+    parent: &OwnedFd,
+    target_name: &OsStr,
+    ensure_current: impl Fn() -> Result<(), String>,
+    validate: impl FnOnce(&Path, &OwnedFd, &OsStr) -> Result<(), String>,
+) -> Result<(), String> {
+    ensure_current()?;
+    let staging = CacheStaging::create(parent)?;
+    rustix::fs::mkdirat(
+        &staging.fd,
+        target_name,
+        rustix::fs::Mode::from_raw_mode(0o700),
+    )
+    .map_err(|e| format!("no se pudo reservar el directorio temporal: {e}"))?;
+    let staged_dir = crate::anchored::open_below(
+        &staging.fd,
+        Path::new(target_name),
+        crate::anchored::DIR,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|e| format!("no se pudo anclar el directorio temporal: {e}"))?;
+    let staged_identity = fd_identity(&staged_dir)?;
+    if !entry_matches(&staging.fd, target_name, staged_identity) {
+        return Err("cambió el directorio temporal al reservarlo".into());
+    }
+    let child_source_fd = duplicate_cloexec_fd(source)?;
+    let child_staging_fd = duplicate_cloexec_fd(&staged_dir)?;
+    let child_target = descriptor_path(&child_staging_fd).join(".");
+    ensure_current()?;
+    let pass_fds = [child_source_fd.as_raw_fd(), child_staging_fd.as_raw_fd()];
+    let mut command = Command::new("cp");
+    command
+        .args(args)
+        .arg(descriptor_path(&child_source_fd).join("."))
+        .arg(&child_target);
+    // Los duplicados siguen siendo CLOEXEC en el daemon. Solo el hijo de cp los abre antes
+    // de exec, así no se filtran a otros procesos lanzados mientras dura la copia.
+    unsafe {
+        command.pre_exec(move || {
+            for raw_fd in pass_fds {
+                let fd = BorrowedFd::borrow_raw(raw_fd);
+                rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::empty())
+                    .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+            }
+            Ok(())
+        });
+    }
+    let result = match command.output() {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => {
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            Err(stderr.lines().next().unwrap_or("cp falló").to_owned())
+        }
+        Err(e) => Err(e.to_string()),
+    };
+    match result {
+        Ok(()) => {
+            if !entry_matches(&staging.fd, target_name, staged_identity) {
+                return Err("cambió el directorio temporal antes de publicarlo".into());
+            }
+            if let Err(detail) = validate(&descriptor_path(&staged_dir), &staging.fd, target_name) {
+                // La copia medida es nuestra mientras coincidan tanto el descriptor como la
+                // entrada abierta antes de cp; en ese caso se recupera espacio tras rechazarla.
+                if staging.discard_owned_child(target_name, staged_identity, &staged_dir) {
+                    return Err(detail);
+                }
+                return Err(format!(
+                    "{detail}; el temporal puede haberse conservado porque no se pudo confirmar su limpieza"
+                ));
+            }
+            if !entry_matches(&staging.fd, target_name, staged_identity) {
+                return Err("cambió el directorio temporal antes de publicarlo".into());
+            }
+            ensure_current()?;
+            if !entry_matches(&staging.fd, target_name, staged_identity) {
+                return Err("cambió el directorio temporal antes de publicarlo".into());
+            }
+            rustix::fs::renameat_with(
+                &staging.fd,
+                target_name,
+                parent,
+                target_name,
+                rustix::fs::RenameFlags::NOREPLACE,
+            )
+            .map_err(|e| format!("no se pudo publicar la copia: {e}"))
+        }
+        Err(detail) => Err(detail),
+    }
+}
+
+fn duplicate_cloexec_fd(fd: &OwnedFd) -> Result<OwnedFd, String> {
+    rustix::io::fcntl_dupfd_cloexec(fd, 3)
+        .map_err(|e| format!("no se pudo pasar el directorio anclado a cp: {e}"))
+}
+
+fn descriptor_path(fd: &OwnedFd) -> PathBuf {
+    Path::new("/dev/fd").join(fd.as_raw_fd().to_string())
+}
+
+/// De qué depende copiar las cachés; las pruebas ponen dobles.
+#[derive(Clone, Copy)]
+struct CopyEnv {
+    support: fn(&Path, &Path) -> CloneSupport,
+    free: fn(&Path) -> Option<u64>,
+    max_bytes: u64,
+}
+
+impl CopyEnv {
+    const REAL: Self = Self {
+        support: clone_support,
+        free: free_bytes,
+        max_bytes: MAX_PLAIN_COPY_BYTES,
+    };
+}
+
+/// Lleva las cachés de `repo` al worktree `dest`: con reflink o, sin reflink, solo
+/// `node_modules` con una copia normal (ver el módulo). Deja una línea en el log por carpeta.
+fn clone_caches<S: AsRef<str>>(
+    repo: &Path,
+    dest: &Path,
+    names: &[S],
+    env: &CopyEnv,
+) -> Vec<CacheCopy> {
+    let mut out = Vec::new();
+    let repo_root = AnchoredRoot::open(repo);
+    let worktree_root = AnchoredRoot::open(dest);
+    let rels = find_caches(repo, names);
+    for rel in rels {
+        let dir = rel.to_string_lossy().into_owned();
+        let started = Instant::now();
+        let copied = match (&repo_root, &worktree_root) {
+            (Ok(repo_root), Ok(worktree_root)) => {
+                clone_cache_anchored(repo_root, worktree_root, &rel, env)
+            }
+            (Err(error), _) => Err(error.clone()),
+            (_, Err(error)) => Err(error.clone()),
+        };
+        let millis = started.elapsed().as_millis() as u64;
+        out.push(match copied {
+            Ok(reflinked) => {
+                let how = if reflinked {
+                    "clonada con reflink"
+                } else {
+                    "copiada sin reflink"
+                };
+                tracing::info!(dir, millis, "caché {how}");
+                CacheCopy {
+                    dir,
+                    reflinked,
+                    millis,
+                    skipped: None,
+                }
+            }
+            Err(reason) => {
+                tracing::info!(dir, "caché sin copiar: {reason}");
+                CacheCopy {
+                    dir,
+                    reflinked: false,
+                    millis: 0,
+                    skipped: Some(reason),
+                }
+            }
+        });
+    }
     out
+}
+
+/// Una caché: `Ok(true)` con reflink, `Ok(false)` con copia normal, o por qué no se copia.
+#[cfg(test)]
+fn clone_cache(repo: &Path, worktree: &Path, rel: &Path, env: &CopyEnv) -> Result<bool, String> {
+    let repo_root = AnchoredRoot::open(repo)?;
+    let worktree_root = AnchoredRoot::open(worktree)?;
+    clone_cache_anchored(&repo_root, &worktree_root, rel, env)
+}
+
+fn clone_cache_anchored(
+    repo_root: &AnchoredRoot,
+    worktree_root: &AnchoredRoot,
+    rel: &Path,
+    env: &CopyEnv,
+) -> Result<bool, String> {
+    if !repo_root.is_current() || !worktree_root.is_current() {
+        return Err("cambió la raíz antes de copiar la caché".into());
+    }
+    let source = repo_root
+        .open_dir(rel)
+        .map_err(|e| format!("no se pudo anclar la caché origen: {e}"))?;
+    let source_identity = fd_identity(&source)?;
+    let source_path = descriptor_path(&source);
+    let parent_rel = rel
+        .parent()
+        .ok_or_else(|| "el destino sale del worktree".to_owned())?;
+    let parent = safe_cache_parent(worktree_root, rel)?;
+    let parent_identity = fd_identity(&parent)?;
+    let target_name = rel
+        .file_name()
+        .ok_or_else(|| "el destino no tiene nombre".to_owned())?;
+    match crate::anchored::open_below(
+        &parent,
+        Path::new(target_name),
+        crate::anchored::PATH,
+        rustix::fs::Mode::empty(),
+    ) {
+        Ok(_) => return Err("ya existe en el worktree".into()),
+        Err(rustix::io::Errno::NOENT) => {}
+        Err(e) => return Err(format!("no se pudo comprobar el destino: {e}")),
+    }
+    let parent_path = descriptor_path(&parent);
+    let support = (env.support)(&source_path, &parent_path);
+    let ensure_current = || {
+        if !repo_root.is_current()
+            || !worktree_root.is_current()
+            || !root_entry_matches(worktree_root, parent_rel, parent_identity)
+            || !root_entry_matches(repo_root, rel, source_identity)
+        {
+            return Err("cambió la raíz o el directorio anclado antes de publicar".into());
+        }
+        Ok(())
+    };
+    match support {
+        CloneSupport::Reflink => copy_dir(
+            &["-a", "--reflink=always"],
+            &source,
+            &parent,
+            target_name,
+            ensure_current,
+            |_, _, _| Ok(()),
+        )
+        .map(|()| true)
+        .map_err(|e| format!("no se pudo clonar con reflink ({e}): se compilará desde cero")),
+        CloneSupport::OtherDisk | CloneSupport::Unsupported
+            if rel.file_name() != Some(OsStr::new(PLAIN_COPY_DIR)) =>
+        {
+            let reason = match support {
+                CloneSupport::Unsupported => "el sistema de ficheros no admite reflink",
+                _ => "está en otro disco",
+            };
+            Err(format!(
+                "{reason} y solo se copia {PLAIN_COPY_DIR}: se compilará desde cero"
+            ))
+        }
+        CloneSupport::OtherDisk | CloneSupport::Unsupported => {
+            let _reservation = PLAIN_COPY_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            use omabot_proto::fmt_bytes;
+            let size = copy_size(&source_path, env.max_bytes)
+                .map_err(|e| format!("sin reflink y no se pudo medir: {e}"))?
+                .ok_or_else(|| {
+                    format!(
+                        "sin reflink y pasa del tope de {}",
+                        fmt_bytes(env.max_bytes)
+                    )
+                })?;
+            let free = (env.free)(&parent_path)
+                .ok_or("sin reflink y no se pudo saber el espacio libre")?;
+            if free < size.saturating_add(RESERVE_BYTES) {
+                return Err(format!(
+                    "sin reflink y no hay sitio: ocupa {}, quedan {} y se reservan {}",
+                    fmt_bytes(size),
+                    fmt_bytes(free),
+                    fmt_bytes(RESERVE_BYTES)
+                ));
+            }
+            ensure_current()?;
+            copy_dir(&["-a"], &source, &parent, target_name, ensure_current, |staged, _, _| {
+                let _final_size = copy_size(staged, env.max_bytes)
+                    .map_err(|e| format!("sin reflink y no se pudo medir la copia: {e}"))?
+                    .ok_or_else(|| {
+                        format!(
+                            "sin reflink y la copia supera el tope de {}",
+                            fmt_bytes(env.max_bytes)
+                        )
+                    })?;
+                let free = (env.free)(&parent_path)
+                    .ok_or("sin reflink y no se pudo volver a medir el espacio libre")?;
+                if free < RESERVE_BYTES {
+                    return Err(format!(
+                        "sin reflink y la copia dejaría poco espacio: quedan {} y se reservan {}",
+                        fmt_bytes(free),
+                        fmt_bytes(RESERVE_BYTES)
+                    ));
+                }
+                Ok(())
+            })
+                .map(|()| false)
+                .map_err(|e| format!("sin reflink y falló la copia: {e}"))
+        }
+    }
+}
+
+/// Abre el padre de `rel` por debajo de la raíz del worktree, sin seguir enlaces ni cruzar
+/// montajes. El descriptor conserva el directorio comprobado aunque cambie su nombre.
+fn safe_cache_parent(worktree_root: &AnchoredRoot, rel: &Path) -> Result<OwnedFd, String> {
+    let relative_parent = rel
+        .parent()
+        .ok_or_else(|| "el destino sale del worktree".to_owned())?;
+    worktree_root
+        .open_dir(relative_parent)
+        .map_err(|e| format!("el destino contiene un enlace o sale del worktree: {e}"))
+}
+
+fn root_entry_matches(root: &AnchoredRoot, rel: &Path, identity: (u128, u128)) -> bool {
+    root.is_current()
+        && root
+            .open_dir(rel)
+            .is_ok_and(|fd| fd_identity(&fd).ok() == Some(identity))
 }
 
 /// Limpia el worktree `path` de una tarea (y su rama, si no tiene nada propio).
@@ -1421,23 +1977,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn fallback_without_reflink_leaves_no_caches() {
-        // /tmp suele ser tmpfs: sin reflink, el worktree se crea igual pero sin cachés.
-        let repo = Repo::new();
-        let root = tempfile::tempdir().unwrap();
-        if reflink_supported(root.path()) {
-            eprintln!("el directorio temporal admite reflink: prueba de fallback omitida");
-            return;
-        }
-        let wt = create(root.path(), repo.path(), TaskId::now_v7(), "x", None).unwrap();
-        assert!(
-            wt.caches
-                .iter()
-                .all(|c| !c.reflinked && c.skipped.is_some())
-        );
-        assert!(!wt.path.join("target").exists());
-        assert!(!wt.path.join("app/node_modules").exists());
-        assert!(wt.path.join("app/main.rs").exists());
+    fn fallback_without_reflink_copies_node_modules_with_fixed_reserve() {
+        let env = CopyEnv {
+            support: |_, _| CloneSupport::Unsupported,
+            free: |_| Some(RESERVE_BYTES + MAX_PLAIN_COPY_BYTES),
+            max_bytes: MAX_PLAIN_COPY_BYTES,
+        };
+        let (caches, _, dest) = clone_with(env);
+        assert!(caches[0].skipped.is_none());
+        assert!(!caches[0].reflinked);
+        assert!(dest.path().join("app/node_modules/x/index.js").exists());
+        assert!(caches[1].skipped.is_some());
+        assert!(!dest.path().join("target").exists());
     }
 
     #[test]
@@ -1463,6 +2014,685 @@ pub(crate) mod tests {
             cleanup(&wt.path, Some(&wt.branch)).unwrap(),
             Cleanup::Removed
         );
+    }
+
+    /// Líneas del log que deja `f` en este hilo.
+    fn logged<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        use std::io::{Read, Seek};
+        let mut file = tempfile::tempfile().unwrap();
+        let writer = file.try_clone().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.try_clone().unwrap())
+            .finish();
+        let value = tracing::subscriber::with_default(subscriber, f);
+        let mut text = String::new();
+        file.rewind().unwrap();
+        file.read_to_string(&mut text).unwrap();
+        (value, text.lines().map(str::to_owned).collect())
+    }
+
+    #[test]
+    fn node_modules_is_copied_from_another_disk_with_one_log_line_per_dir() {
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        std::fs::create_dir_all(&parent).unwrap();
+        let shm = Path::new("/dev/shm");
+        if !shm
+            .metadata()
+            .is_ok_and(|m| m.dev() != parent.metadata().unwrap().dev())
+        {
+            eprintln!("/dev/shm no es otro disco: prueba omitida");
+            return;
+        }
+        let repo = Repo::new_in(shm);
+        for n in 0..20 {
+            let file = format!("app/node_modules/x/{n}.js");
+            std::fs::write(repo.path().join(file), "1").unwrap();
+        }
+        let root = tempfile::tempdir_in(&parent).unwrap();
+        let (wt, log) =
+            logged(|| create(root.path(), repo.path(), TaskId::now_v7(), "x", None).unwrap());
+        assert!(
+            wt.path.join("app/node_modules/x/19.js").exists(),
+            "{:?}",
+            wt.caches
+        );
+        assert!(!wt.path.join("target").exists());
+        assert_eq!(log.len(), 2, "{log:#?}");
+        assert!(log[0].contains("copiada sin reflink"), "{log:#?}");
+        assert!(log[1].contains("otro disco"), "{log:#?}");
+    }
+
+    #[test]
+    fn node_modules_is_copied_on_same_tmpfs_without_reflink() {
+        let shm = Path::new("/dev/shm");
+        if !shm.is_dir() {
+            eprintln!("/dev/shm no está disponible: prueba omitida");
+            return;
+        }
+        let repo = Repo::new_in(shm);
+        std::fs::write(repo.path().join("app/node_modules/x/index.js"), "synthetic").unwrap();
+        std::fs::write(repo.path().join("target/build-artifact"), "synthetic").unwrap();
+        let root = tempfile::tempdir_in(shm).unwrap();
+        std::fs::create_dir(root.path().join("app")).unwrap();
+        let source = repo.path().join("app/node_modules");
+        let support = clone_support(&source, root.path());
+        if support == CloneSupport::Reflink {
+            eprintln!("/dev/shm admite reflink: prueba omitida");
+            return;
+        }
+        assert_eq!(
+            support,
+            CloneSupport::Unsupported,
+            "/dev/shm en el mismo sistema de archivos no debe clasificarse como otro disco"
+        );
+        let env = CopyEnv {
+            support: clone_support,
+            free: |_| Some(RESERVE_BYTES + MAX_PLAIN_COPY_BYTES),
+            max_bytes: MAX_PLAIN_COPY_BYTES,
+        };
+        let (caches, log) = logged(|| clone_caches(repo.path(), root.path(), CACHE_DIRS, &env));
+        assert!(
+            root.path().join("app/node_modules/x/index.js").exists(),
+            "{caches:?}"
+        );
+        assert!(!root.path().join("target").exists());
+        assert_eq!(log.len(), 2, "{log:#?}");
+        assert!(log[0].contains("copiada sin reflink"), "{log:#?}");
+        assert!(log[1].contains("no admite reflink"), "{log:#?}");
+    }
+
+    #[test]
+    fn root_level_node_modules_is_copied_without_reflink() {
+        let repo = Repo::new();
+        std::fs::create_dir_all(repo.path().join("node_modules/pkg")).unwrap();
+        std::fs::write(repo.path().join("node_modules/pkg/index.js"), "synthetic").unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let env = CopyEnv {
+            support: |_, _| CloneSupport::Unsupported,
+            free: |_| Some(RESERVE_BYTES + MAX_PLAIN_COPY_BYTES),
+            max_bytes: MAX_PLAIN_COPY_BYTES,
+        };
+        let (caches, _) = logged(|| clone_caches(repo.path(), dest.path(), CACHE_DIRS, &env));
+        let node_modules = caches
+            .iter()
+            .find(|cache| cache.dir == "node_modules")
+            .unwrap();
+        assert!(node_modules.skipped.is_none(), "{caches:#?}");
+        assert!(dest.path().join("node_modules/pkg/index.js").exists());
+        assert!(!dest.path().join("target").exists());
+    }
+
+    #[test]
+    fn anchored_root_rejects_a_symlink_as_the_checkout_root() {
+        let parent = tempfile::tempdir().unwrap();
+        let real = tempfile::tempdir_in(parent.path()).unwrap();
+        let linked = parent.path().join("linked-root");
+        std::os::unix::fs::symlink(real.path(), &linked).unwrap();
+        assert!(AnchoredRoot::open(&linked).is_err());
+    }
+
+    #[test]
+    fn root_level_cache_parent_is_the_anchored_worktree_root() {
+        let worktree = tempfile::tempdir().unwrap();
+        let root = AnchoredRoot::open(worktree.path()).unwrap();
+        let parent = safe_cache_parent(&root, Path::new("target")).unwrap();
+        assert_eq!(fd_identity(&parent).unwrap(), root.identity);
+    }
+
+    #[test]
+    fn duplicate_cache_descriptors_are_not_inherited_by_other_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::anchored::open_dir_following(dir.path()).unwrap();
+        let duplicated = duplicate_cloexec_fd(&root).unwrap();
+        assert!(
+            rustix::io::fcntl_getfd(&duplicated)
+                .unwrap()
+                .contains(rustix::io::FdFlags::CLOEXEC)
+        );
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg(format!("test ! -e /dev/fd/{}", duplicated.as_raw_fd()))
+            .status()
+            .unwrap();
+        assert!(child.success());
+    }
+
+    #[test]
+    fn symlink_in_destination_does_not_copy_outside_worktree() {
+        let repo = Repo::new();
+        let dest = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("keep.txt"), "outside").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dest.path().join("app")).unwrap();
+        let env = CopyEnv {
+            support: |_, _| CloneSupport::Unsupported,
+            free: |_| Some(RESERVE_BYTES + MAX_PLAIN_COPY_BYTES),
+            max_bytes: MAX_PLAIN_COPY_BYTES,
+        };
+        let (caches, _) = logged(|| clone_caches(repo.path(), dest.path(), CACHE_DIRS, &env));
+        assert!(
+            caches[0]
+                .skipped
+                .as_deref()
+                .is_some_and(|why| why.contains("enlace"))
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("keep.txt")).unwrap(),
+            "outside"
+        );
+        assert!(!outside.path().join("node_modules").exists());
+    }
+
+    #[test]
+    fn parent_moved_outside_after_measurement_is_rejected() {
+        static SWAP: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
+        fn swap_parent(_: &Path) -> Option<u64> {
+            if let Some((parent, outside)) = SWAP.lock().unwrap().take() {
+                let moved = outside.join("app-moved");
+                std::fs::rename(&parent, moved).unwrap();
+                std::os::unix::fs::symlink(outside, parent).unwrap();
+            }
+            Some(RESERVE_BYTES + MAX_PLAIN_COPY_BYTES)
+        }
+
+        let repo = Repo::new();
+        let dest = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dest.path().join("app")).unwrap();
+        std::fs::write(dest.path().join("app/witness"), "keep").unwrap();
+        *SWAP.lock().unwrap() = Some((dest.path().join("app"), outside.path().to_path_buf()));
+        let env = CopyEnv {
+            support: |_, _| CloneSupport::Unsupported,
+            free: swap_parent,
+            max_bytes: MAX_PLAIN_COPY_BYTES,
+        };
+
+        let (caches, _) = logged(|| clone_caches(repo.path(), dest.path(), CACHE_DIRS, &env));
+        assert!(!outside.path().join("app-moved/node_modules").exists());
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("app-moved/witness")).unwrap(),
+            "keep"
+        );
+        assert!(caches[0].skipped.is_some(), "{caches:#?}");
+    }
+
+    #[test]
+    fn worktree_root_redirect_does_not_copy_outside_the_checkout() {
+        static SWAP: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
+        fn redirect_root(_: &Path) -> Option<u64> {
+            if let Some((root, outside)) = SWAP.lock().unwrap().take() {
+                std::fs::rename(&root, outside.join("moved-worktree")).unwrap();
+                std::os::unix::fs::symlink(outside, root).unwrap();
+            }
+            Some(RESERVE_BYTES + MAX_PLAIN_COPY_BYTES)
+        }
+
+        let repo = Repo::new();
+        let dest = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dest.path().join("app")).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("witness"), "keep").unwrap();
+        let moved_root = outside.path().join("moved-worktree");
+        *SWAP.lock().unwrap() = Some((dest.path().to_path_buf(), outside.path().to_path_buf()));
+        let env = CopyEnv {
+            support: |_, _| CloneSupport::Unsupported,
+            free: redirect_root,
+            max_bytes: MAX_PLAIN_COPY_BYTES,
+        };
+
+        let (caches, _) = logged(|| clone_caches(repo.path(), dest.path(), CACHE_DIRS, &env));
+        assert!(caches[0].skipped.is_some(), "{caches:#?}");
+        assert!(!moved_root.join("app/node_modules").exists());
+        assert!(!outside.path().join("app/node_modules").exists());
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("witness")).unwrap(),
+            "keep"
+        );
+
+        std::fs::remove_file(dest.path()).unwrap();
+        std::fs::rename(&moved_root, dest.path()).unwrap();
+    }
+
+    #[test]
+    fn source_swap_after_measurement_is_rejected_without_copying_external_data() {
+        static SWAP: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
+        fn swap_source(_: &Path) -> Option<u64> {
+            if let Some((source, outside)) = SWAP.lock().unwrap().take() {
+                let moved = source.with_file_name("node_modules-anchored");
+                std::fs::rename(&source, moved).unwrap();
+                std::os::unix::fs::symlink(outside, source).unwrap();
+            }
+            Some(RESERVE_BYTES + MAX_PLAIN_COPY_BYTES)
+        }
+
+        let repo = Repo::new();
+        let dest = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dest.path().join("app")).unwrap();
+        std::fs::write(outside.path().join("outside.js"), "outside").unwrap();
+        *SWAP.lock().unwrap() = Some((
+            repo.path().join("app/node_modules"),
+            outside.path().to_path_buf(),
+        ));
+        let env = CopyEnv {
+            support: |_, _| CloneSupport::Unsupported,
+            free: swap_source,
+            max_bytes: MAX_PLAIN_COPY_BYTES,
+        };
+
+        let (caches, _) = logged(|| clone_caches(repo.path(), dest.path(), CACHE_DIRS, &env));
+        assert!(!dest.path().join("app/node_modules").exists());
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("outside.js")).unwrap(),
+            "outside"
+        );
+        assert!(caches[0].skipped.is_some(), "{caches:#?}");
+    }
+
+    #[test]
+    fn staging_cleanup_preserves_replacement_after_failure_or_publish() {
+        for publish in [false, true] {
+            let parent_dir = tempfile::tempdir().unwrap();
+            let parent = crate::anchored::open_dir_following(parent_dir.path()).unwrap();
+            let staging = CacheStaging::create(&parent).unwrap();
+            if publish {
+                rustix::fs::mkdirat(
+                    &staging.fd,
+                    "node_modules",
+                    rustix::fs::Mode::from_raw_mode(0o700),
+                )
+                .unwrap();
+                rustix::fs::renameat_with(
+                    &staging.fd,
+                    "node_modules",
+                    &parent,
+                    "node_modules",
+                    rustix::fs::RenameFlags::NOREPLACE,
+                )
+                .unwrap();
+            } else {
+                std::fs::write(descriptor_path(&staging.fd).join("partial"), "partial").unwrap();
+            }
+            let replaced = staging.name.clone();
+            let saved = replaced.to_string_lossy().to_string() + "-owned";
+            rustix::fs::renameat_with(
+                &parent,
+                &replaced,
+                &parent,
+                saved.as_str(),
+                rustix::fs::RenameFlags::NOREPLACE,
+            )
+            .unwrap();
+            rustix::fs::mkdirat(&parent, &replaced, rustix::fs::Mode::from_raw_mode(0o700))
+                .unwrap();
+            std::fs::write(
+                descriptor_path(&parent).join(&replaced).join("witness"),
+                "keep",
+            )
+            .unwrap();
+
+            drop(staging);
+
+            assert_eq!(
+                std::fs::read_to_string(descriptor_path(&parent).join(&replaced).join("witness"))
+                    .unwrap(),
+                "keep"
+            );
+        }
+    }
+
+    #[test]
+    fn staged_replacement_during_final_root_check_is_never_published() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let parent_dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+        let parent = crate::anchored::open_dir_following(parent_dir.path()).unwrap();
+        let source = crate::anchored::open_dir_following(source_dir.path()).unwrap();
+        std::fs::write(outside.path().join("witness"), "keep").unwrap();
+        std::fs::write(source_dir.path().join("file"), "synthetic").unwrap();
+        let outside_path = outside.path().to_path_buf();
+        let checks = AtomicUsize::new(0);
+        let ensure_current = || {
+            if checks.fetch_add(1, Ordering::SeqCst) == 2 {
+                let staging_name = std::fs::read_dir(descriptor_path(&parent))
+                    .unwrap()
+                    .find_map(|entry| {
+                        let name = entry.unwrap().file_name();
+                        let is_staging = name.to_string_lossy().starts_with(".omabot-cache-");
+                        is_staging.then_some(name)
+                    })
+                    .unwrap();
+                let staging = crate::anchored::open_below(
+                    &parent,
+                    Path::new(&staging_name),
+                    crate::anchored::DIR,
+                    rustix::fs::Mode::empty(),
+                )
+                .unwrap();
+                rustix::fs::renameat_with(
+                    &staging,
+                    "node_modules",
+                    &staging,
+                    "owned-original",
+                    rustix::fs::RenameFlags::NOREPLACE,
+                )
+                .unwrap();
+                rustix::fs::symlinkat(&outside_path, &staging, "node_modules").unwrap();
+            }
+            Ok(())
+        };
+        let result = copy_dir(
+            &["-a"],
+            &source,
+            &parent,
+            OsStr::new("node_modules"),
+            ensure_current,
+            |_, _, _| Ok(()),
+        );
+        assert!(result.is_err());
+        assert!(!parent_dir.path().join("node_modules").exists());
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("witness")).unwrap(),
+            "keep"
+        );
+    }
+
+    #[test]
+    fn replacing_staged_directory_during_validation_preserves_unowned_data() {
+        for replace_with_link in [false, true] {
+            let parent_dir = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let source_dir = tempfile::tempdir().unwrap();
+            let parent = crate::anchored::open_dir_following(parent_dir.path()).unwrap();
+            let source = crate::anchored::open_dir_following(source_dir.path()).unwrap();
+            std::fs::write(outside.path().join("witness"), "keep").unwrap();
+            std::fs::write(source_dir.path().join("file"), "synthetic").unwrap();
+            let outside_path = outside.path().to_path_buf();
+            let result = copy_dir(
+                &["-a"],
+                &source,
+                &parent,
+                OsStr::new("node_modules"),
+                || Ok(()),
+                move |_, staging, name| {
+                    rustix::fs::renameat_with(
+                        staging,
+                        name,
+                        staging,
+                        "owned-original",
+                        rustix::fs::RenameFlags::NOREPLACE,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if replace_with_link {
+                        rustix::fs::symlinkat(&outside_path, staging, name)
+                            .map_err(|e| e.to_string())?;
+                    } else {
+                        rustix::fs::mkdirat(staging, name, rustix::fs::Mode::from_raw_mode(0o700))
+                            .map_err(|e| e.to_string())?;
+                        std::fs::write(descriptor_path(staging).join(name).join("witness"), "keep")
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Err("rechazo simulado por reserva".into())
+                },
+            );
+            let reason = result.unwrap_err();
+            assert!(reason.contains("rechazo simulado por reserva"), "{reason}");
+            assert!(
+                reason.contains("temporal puede haberse conservado"),
+                "{reason}"
+            );
+            assert!(!parent_dir.path().join("node_modules").exists());
+            assert_eq!(
+                std::fs::read_to_string(outside.path().join("witness")).unwrap(),
+                "keep"
+            );
+            if !replace_with_link {
+                let staging = std::fs::read_dir(parent_dir.path())
+                    .unwrap()
+                    .find_map(|entry| {
+                        let entry = entry.unwrap();
+                        (entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(".omabot-cache-cleanup-"))
+                        .then_some(entry.path())
+                    })
+                    .expect("el staging dudoso se conserva");
+                assert_eq!(
+                    std::fs::read_to_string(staging.join("node_modules/witness")).unwrap(),
+                    "keep"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn plain_copy_accepts_exact_reserve_and_rejects_one_byte_less() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static CHECKS: AtomicUsize = AtomicUsize::new(0);
+        static ONE_BYTE_SHORT: AtomicUsize = AtomicUsize::new(0);
+        fn shrinking_free(_: &Path) -> Option<u64> {
+            if CHECKS.fetch_add(1, Ordering::SeqCst) == 0 {
+                Some(RESERVE_BYTES + MAX_PLAIN_COPY_BYTES)
+            } else if ONE_BYTE_SHORT.load(Ordering::SeqCst) == 1 {
+                Some(RESERVE_BYTES - 1)
+            } else {
+                Some(RESERVE_BYTES)
+            }
+        }
+
+        for one_byte_short in [false, true] {
+            CHECKS.store(0, Ordering::SeqCst);
+            ONE_BYTE_SHORT.store(usize::from(one_byte_short), Ordering::SeqCst);
+            let repo = Repo::new();
+            let dest = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dest.path().join("app")).unwrap();
+            let env = CopyEnv {
+                support: |_, _| CloneSupport::Unsupported,
+                free: shrinking_free,
+                max_bytes: MAX_PLAIN_COPY_BYTES,
+            };
+            let (caches, _) = logged(|| clone_caches(repo.path(), dest.path(), CACHE_DIRS, &env));
+            if one_byte_short {
+                assert!(
+                    caches[0]
+                        .skipped
+                        .as_deref()
+                        .is_some_and(|why| why.contains("dejaría poco espacio"))
+                );
+                assert!(!dest.path().join("app/node_modules").exists());
+                assert!(
+                    std::fs::read_dir(dest.path().join("app"))
+                        .unwrap()
+                        .all(|entry| !entry
+                            .unwrap()
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(".omabot-cache")),
+                    "la copia rechazada por espacio debe liberar su temporal"
+                );
+            } else {
+                assert!(caches[0].skipped.is_none(), "{caches:#?}");
+                assert!(dest.path().join("app/node_modules/x/index.js").exists());
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_plain_copies_serialize_the_reservation_check() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+        static MAX_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+        static CHECKS: AtomicUsize = AtomicUsize::new(0);
+        fn measured_free(_: &Path) -> Option<u64> {
+            let active = ACTIVE.fetch_add(1, Ordering::SeqCst) + 1;
+            MAX_ACTIVE.fetch_max(active, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(25));
+            ACTIVE.fetch_sub(1, Ordering::SeqCst);
+            match CHECKS.fetch_add(1, Ordering::SeqCst) {
+                0 | 1 => Some(RESERVE_BYTES + MAX_PLAIN_COPY_BYTES),
+                _ => Some(RESERVE_BYTES),
+            }
+        }
+
+        let repo = Repo::new();
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        std::fs::create_dir(first.path().join("app")).unwrap();
+        std::fs::create_dir(second.path().join("app")).unwrap();
+        let env = CopyEnv {
+            support: |_, _| CloneSupport::Unsupported,
+            free: measured_free,
+            max_bytes: MAX_PLAIN_COPY_BYTES,
+        };
+        let destinations = [first, second];
+        let start = Arc::new(Barrier::new(destinations.len() + 1));
+        let handles: Vec<_> = destinations
+            .iter()
+            .map(|dest| {
+                let source_repo = repo.path().to_path_buf();
+                let dest_path = dest.path().to_path_buf();
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    clone_cache(
+                        &source_repo,
+                        &dest_path,
+                        Path::new("app/node_modules"),
+                        &env,
+                    )
+                })
+            })
+            .collect();
+        start.wait();
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| **result == Ok(false))
+                .count(),
+            1
+        );
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, Err(reason) if reason.contains("no hay sitio")))
+                .count(),
+            1
+        );
+        assert_eq!(CHECKS.load(Ordering::SeqCst), 3);
+        assert_eq!(MAX_ACTIVE.load(Ordering::SeqCst), 1);
+    }
+
+    /// `clone_caches` con dobles sobre un worktree vacío: el resultado, el log y el destino.
+    fn clone_with(env: CopyEnv) -> (Vec<CacheCopy>, Vec<String>, tempfile::TempDir) {
+        let repo = Repo::new();
+        let dest = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dest.path().join("app")).unwrap();
+        let (caches, log) = logged(|| clone_caches(repo.path(), dest.path(), CACHE_DIRS, &env));
+        assert_eq!(log.len(), caches.len(), "{log:#?}");
+        (caches, log, dest)
+    }
+
+    #[test]
+    fn another_disk_copies_only_node_modules_within_cap_and_reserve() {
+        let env = |support| CopyEnv {
+            support,
+            free: |_| Some(RESERVE_BYTES + MAX_PLAIN_COPY_BYTES),
+            max_bytes: MAX_PLAIN_COPY_BYTES,
+        };
+        let node_modules = "app/node_modules/x/index.js";
+
+        let (caches, _, dest) = clone_with(env(|_, _| CloneSupport::OtherDisk));
+        assert_eq!(caches[0].dir, "app/node_modules");
+        assert!(!caches[0].reflinked && caches[0].skipped.is_none());
+        assert!(dest.path().join(node_modules).exists());
+        assert!(caches[1].skipped.is_some());
+        assert!(!dest.path().join("target").exists());
+
+        let over_cap = CopyEnv {
+            max_bytes: 0,
+            ..env(|_, _| CloneSupport::OtherDisk)
+        };
+        // Cabe el fichero, pero no sin tocar la reserva.
+        let no_space = CopyEnv {
+            free: |_| Some(RESERVE_BYTES),
+            ..env(|_, _| CloneSupport::OtherDisk)
+        };
+        let unknown_space = CopyEnv {
+            free: |_| None,
+            ..env(|_, _| CloneSupport::OtherDisk)
+        };
+        for (env, why) in [
+            (over_cap, "pasa del tope"),
+            (no_space, "no hay sitio"),
+            (unknown_space, "no se pudo saber el espacio libre"),
+        ] {
+            let (caches, log, dest) = clone_with(env);
+            let reason = caches[0].skipped.as_deref().unwrap();
+            assert!(reason.contains(why), "{reason}");
+            assert!(log[0].contains(why), "{log:#?}");
+            assert!(!dest.path().join("app/node_modules").exists());
+        }
+
+        let unsupported = |free, max_bytes| CopyEnv {
+            support: |_, _| CloneSupport::Unsupported,
+            free,
+            max_bytes,
+        };
+        for (env, why) in [
+            (
+                unsupported(|_| Some(RESERVE_BYTES + MAX_PLAIN_COPY_BYTES), 0),
+                "pasa del tope",
+            ),
+            (
+                unsupported(|_| Some(RESERVE_BYTES), MAX_PLAIN_COPY_BYTES),
+                "no hay sitio",
+            ),
+        ] {
+            let (caches, _, dest) = clone_with(env);
+            assert!(caches[0].skipped.as_deref().unwrap().contains(why));
+            assert!(!dest.path().join("app/node_modules").exists());
+        }
+    }
+
+    #[test]
+    fn without_reflink_copies_only_node_modules_and_each_dir_logs_once() {
+        // Tanto si se sabe antes de copiar como si falla `cp` fichero a fichero.
+        let (caches, log, dest) = clone_with(CopyEnv {
+            support: |_, _| CloneSupport::Unsupported,
+            free: |_| Some(RESERVE_BYTES + MAX_PLAIN_COPY_BYTES),
+            ..CopyEnv::REAL
+        });
+        assert!(caches[0].skipped.is_none());
+        assert!(dest.path().join("app/node_modules/x/index.js").exists());
+        assert!(caches[1].skipped.is_some());
+        assert!(!dest.path().join("target").exists());
+        assert_eq!(log.len(), 2, "{log:#?}");
+        assert!(log[1].contains("no admite reflink"), "{log:#?}");
+
+        // Con una opción falsa, `cp` escribe varias líneas.
+        let dir = tempfile::tempdir().unwrap();
+        let parent = crate::anchored::open_dir_following(dir.path()).unwrap();
+        let source = crate::anchored::open_dir_following(dir.path()).unwrap();
+        let error = copy_dir(
+            &["--opcion-falsa"],
+            &source,
+            &parent,
+            OsStr::new("copy"),
+            || Ok(()),
+            |_, _, _| Ok(()),
+        );
+        assert_eq!(error.unwrap_err().lines().count(), 1);
     }
 
     #[test]

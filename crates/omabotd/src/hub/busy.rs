@@ -5,7 +5,7 @@
 //!
 //! - **Orden.** Primero lo urgente (un mensaje de la persona en modo «interrumpir»), luego los
 //!   mensajes de la persona y después lo demás (otros bots, avisos de rutinas, PR, revisiones),
-//!   cada grupo por orden de llegada. El que va primero es el único que espera al cerrojo; si
+//!   cada grupo por orden de llegada; los avisos que esperan salen juntos (ver `notices.rs`). El que va primero es el único que espera al cerrojo; si
 //!   llega algo con más prioridad, le cede el sitio ([`Hub::acquire_turn`]).
 //! - **Mensajes de la persona a un bot ocupado** (canal directo o del equipo en modo
 //!   `single`). Según el modo de [`Request::SendMessage`](omabot_proto::Request):
@@ -25,7 +25,7 @@
 //!   apagado no los cancela y el siguiente arranque los vuelve a encolar en su orden
 //!   ([`Hub::resume_queue`]). Lo demás que esperaba se cancela al apagar, como siempre (#25).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -208,6 +208,8 @@ pub(super) struct BusyState {
     /// Mensajes de la persona en cola, por orden de llegada (y `queue.json`).
     items: Mutex<Vec<QueuedItem>>,
     file: PathBuf,
+    /// Turnos que otro se ha llevado de la cola (#1649): los termina él.
+    absorbed: Mutex<HashSet<TurnId>>,
     steer: Mutex<HashMap<BotId, SteerSlot>>,
     directed_messages: Mutex<HashMap<TurnId, Vec<MessageId>>>,
     orientation_writes: watch::Sender<usize>,
@@ -239,6 +241,7 @@ impl BusyState {
             changed: watch::channel(0).0,
             items: Mutex::new(items),
             file,
+            absorbed: Mutex::new(HashSet::new()),
             steer: Mutex::new(HashMap::new()),
             directed_messages: Mutex::new(HashMap::new()),
             orientation_writes: watch::channel(0).0,
@@ -323,6 +326,37 @@ impl BusyState {
         left
     }
 
+    /// Lo que espera a `bot_id`, en su orden.
+    pub(super) fn waiting_ids(&self, bot_id: BotId) -> Vec<Uuid> {
+        self.waiting(bot_id).iter().map(|w| w.key).collect()
+    }
+
+    /// Saca `keys` de la cola de `bot_id` para atenderlos en el turno que los pide. Devuelve los
+    /// que aún estaban: de esos, y solo de esos, responde ya ese turno.
+    pub(super) fn absorb(&self, bot_id: BotId, keys: &[Uuid]) -> HashSet<Uuid> {
+        let mut taken = HashSet::new();
+        if keys.is_empty() {
+            return taken;
+        }
+        let mut map = lock(&self.waiters);
+        if let Some(list) = map.get_mut(&bot_id) {
+            list.retain(|w| !(keys.contains(&w.key) && taken.insert(w.key)));
+            if list.is_empty() {
+                map.remove(&bot_id);
+            }
+        }
+        // Con el cerrojo de la cola: quien esperaba y ya no se encuentra lo ve apuntado.
+        lock(&self.absorbed).extend(&taken);
+        drop(map);
+        self.bump();
+        taken
+    }
+
+    /// ¿Se ha llevado otro turno a `key`? (una sola vez).
+    pub(super) fn take_absorbed(&self, key: Uuid) -> bool {
+        lock(&self.absorbed).remove(&key)
+    }
+
     /// Posición de `key` en la cola de `bot_id` (`None` si ya no está).
     fn position(&self, bot_id: BotId, key: Uuid, updating: bool) -> Option<usize> {
         lock(&self.waiters).get(&bot_id).and_then(|l| {
@@ -365,6 +399,35 @@ impl BusyState {
             .filter(|i| i.bot_id == bot_id)
             .cloned()
             .collect()
+    }
+
+    /// Con el alta y la agrupación detenidas por task_message_gate. Si falla
+    /// el disco, la cola en memoria sigue igual y no se confirma la retirada.
+    pub(super) fn remove_items(
+        &self,
+        bot: BotId,
+        selected: impl Fn(Uuid) -> bool,
+    ) -> Result<Vec<Uuid>, Failure> {
+        let mut items = lock(&self.items);
+        let mut remaining = items.clone();
+        let mut removed = Vec::new();
+        remaining.retain(|i| {
+            if i.bot_id == bot && selected(i.id) {
+                removed.push(i.id);
+                return false;
+            }
+            true
+        });
+        if !removed.is_empty() {
+            save_items(&self.file, &remaining).map_err(|e| {
+                (
+                    ErrorCode::Internal,
+                    format!("no se pudo guardar la cola: {e}"),
+                )
+            })?;
+            *items = remaining;
+        }
+        Ok(removed)
     }
 
     /// Cambia la lista de mensajes de la persona y la guarda.
@@ -617,9 +680,11 @@ impl Hub {
                     } else {
                         self.update.track()
                     };
-                    if self.busy.leave(bot_id, key) {
-                        self.emit_queue(bot_id);
+                    // El grupo pudo absorberlo justo antes de soltar el cerrojo.
+                    if !self.busy.leave(bot_id, key) {
+                        return None;
                     }
+                    self.emit_queue(bot_id);
                     return Some((guard, admission));
                 }
                 Some(None) => {}
@@ -628,6 +693,18 @@ impl Hub {
     }
 
     // ───────────────────────────── Mensajes a un bot ocupado ─────────────────────────────
+
+    fn interrupt_previous(&self, bot: BotId, previous: Option<TurnId>) -> Result<bool, Failure> {
+        let Some(previous) = previous else {
+            return Ok(false);
+        };
+        let _registration = lock(&self.quiet.recovery);
+        let cancelled = self.signal_cancel(true, |id, t| {
+            id == previous && t.bot_id == bot && *t.status.borrow() == TurnStatus::Running
+        });
+        self.discard_queued_notices(bot, &cancelled)?;
+        Ok(!cancelled.is_empty())
+    }
 
     /// Mensaje de la persona a `bot`, que está ocupado: parar, dirigir, encolar o interrumpir
     /// (ver el módulo). `None` si el bot no está ocupado y el mensaje sigue el camino normal.
@@ -674,17 +751,24 @@ impl Hub {
             }
         }
         let urgent = !updating && mode == SendMode::Interrupt;
+        // enqueue puede arrancar el mensaje nuevo antes de devolver el control.
+        let previous = if urgent {
+            self.current_turn(bot.id)
+        } else {
+            None
+        };
         let item = self.enqueue(bot, channel, text, attachments, urgent, context)?;
         if urgent {
-            let running = self.request_cancel(|_, t| {
-                t.bot_id == bot.id && *t.status.borrow() == TurnStatus::Running
-            });
-            if running.is_empty() {
-                note = Some(format!(
+            note = match self.interrupt_previous(bot.id, previous) {
+                Ok(true) => None,
+                Ok(false) => Some(format!(
                     "{} no tenía un turno en marcha: tu mensaje va el primero de la cola",
                     bot.name
-                ));
-            }
+                )),
+                Err((_, reason)) => Some(format!(
+                    "Mensaje aceptado. No se pudo confirmar la interrupción anterior. {reason}"
+                )),
+            };
         }
         Ok(Some((
             Reply::MessageAccepted {
@@ -844,6 +928,9 @@ impl Hub {
             author: Author::Human,
             text: text.to_owned(),
             client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
             recipient_bot_id: None,
             in_reply_to,
             replies_to: None,
@@ -1228,6 +1315,9 @@ impl Hub {
                 author: Author::Human,
                 text: it.text.clone(),
                 client_id: it.client_id.clone(),
+                engine: None,
+                model: None,
+                notice_for: None,
                 recipient_bot_id: None,
                 in_reply_to: it.in_reply_to,
                 replies_to: None,
@@ -1273,6 +1363,8 @@ impl Hub {
         };
         // Igual que un turno directo: sin origen, lo que lea de fuera no contaminaría el turno.
         self.begin_origin(id, TurnOrigin::Person);
+        // Escribir en el canal del propio turno es responder (#1653), también desde la cola.
+        self.set_turn_channel(id, prompt.channel_id);
         // Con varios mensajes juntos, el juez solo vería el último: que pregunte a la persona.
         if batch.len() == 1 {
             self.set_approval_request_message(id, prompt.id);
@@ -1306,7 +1398,7 @@ impl Hub {
         }
         self.bind_turn_task(id, task);
         self.clone()
-            .run_locked(bot, channel, prompt, id, cancel, guard)
+            .run_locked(bot, channel, prompt, id, cancel, guard, Ok(false))
             .await;
         finish_merged(&self);
     }
@@ -1502,11 +1594,18 @@ impl Hub {
 
     /// `remove_queued`: quita un mensaje de la persona o cancela un turno que espera.
     pub(super) fn remove_queued(&self, id: MessageId) -> Result<Vec<QueuedMessage>, Failure> {
-        // Cancelar su turno lo saca de la cola (y, si es de la persona, de `queue.json`).
+        let _gate = self.task_message_gate();
+        let registration = lock(&self.quiet.recovery);
         let Some(bot_id) = self.busy_item_bot(id).or_else(|| self.waiter_bot(id)) else {
             return Err(not_found(format!("no hay nada en cola con el id {id}")));
         };
-        self.request_cancel(|t, _| t == id);
+        {
+            let removed = self.busy.remove_items(bot_id, |key| key == id)?;
+            let cancelled = self.signal_cancel(true, |t, _| t == id);
+            self.finish_removed_items(bot_id, removed);
+            self.discard_queued_notices(bot_id, &cancelled)?;
+        }
+        drop(registration);
         Ok(self
             .queue_of(bot_id)
             .into_iter()
@@ -1518,32 +1617,54 @@ impl Hub {
     pub(super) fn send_queued_now(&self, id: MessageId) -> Result<Vec<QueuedMessage>, Failure> {
         // Con la lista de mensajes tomada, `run_queued` no puede sacarlo a la vez: el turno que
         // se para es siempre el anterior, nunca el que lleva este mensaje.
-        let bot_id = self.busy.update_items(|items| {
+        let registration = lock(&self.quiet.recovery);
+        let promoted = self.busy.update_items(|items| {
             let item = items.iter_mut().find(|i| i.id == id)?;
             item.urgent = true;
             let bot_id = item.bot_id;
             self.busy.promote(bot_id, id);
-            self.request_cancel(|_, t| {
+            let cancelled = self.signal_cancel(true, |_, t| {
                 t.bot_id == bot_id && *t.status.borrow() == TurnStatus::Running
             });
-            Some(bot_id)
+            Some((bot_id, cancelled))
         });
-        let Some(bot_id) = bot_id else {
+        let Some((bot_id, cancelled)) = promoted else {
             return Err(if self.waiter_bot(id).is_some() {
                 bad("solo se pueden adelantar los mensajes de la persona")
             } else {
                 not_found(format!("no hay nada en cola con el id {id}"))
             });
         };
+        self.discard_queued_notices(bot_id, &cancelled)?;
+        drop(registration);
         self.emit_queue(bot_id);
         Ok(self.queue_of(bot_id))
+    }
+
+    // El ejecutor puede no haber leído aún su mensaje cuando se retira.
+    pub(super) fn finish_removed_items(&self, bot: BotId, removed: Vec<Uuid>) {
+        if removed.is_empty() {
+            return;
+        }
+        for id in removed {
+            self.busy.leave(bot, id);
+            self.set_turn(id, TurnStatus::Cancelled);
+        }
+        self.emit_queue(bot);
     }
 
     /// `clear_queue`: vacía la cola del bot (su turno en curso sigue).
     pub(super) fn clear_queue(&self, bot_id: BotId) -> Result<Vec<QueuedMessage>, Failure> {
         self.dbx(|s| s.get_bot(bot_id))?
             .ok_or_else(|| not_found(format!("no existe el bot {bot_id}")))?;
-        self.request_cancel(|_, t| t.bot_id == bot_id && *t.status.borrow() == TurnStatus::Queued);
+        let _gate = self.task_message_gate();
+        let _registration = lock(&self.quiet.recovery);
+        let removed = self.busy.remove_items(bot_id, |_| true)?;
+        let cancelled = self.signal_cancel(true, |_, t| {
+            t.bot_id == bot_id && *t.status.borrow() == TurnStatus::Queued
+        });
+        self.finish_removed_items(bot_id, removed);
+        self.discard_queued_notices(bot_id, &cancelled)?;
         Ok(Vec::new())
     }
 
@@ -1611,6 +1732,9 @@ mod tests {
             author: Author::Human,
             text: request.text,
             client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
             recipient_bot_id: None,
             in_reply_to: None,
             replies_to: None,
@@ -1662,6 +1786,9 @@ mod tests {
                 author: Author::Human,
                 text: "sin confirmar".into(),
                 client_id: None,
+                engine: None,
+                model: None,
+                notice_for: None,
                 recipient_bot_id: None,
                 in_reply_to: None,
                 replies_to: None,
@@ -1698,6 +1825,9 @@ mod tests {
             author: Author::Human,
             text: "sin confirmar".into(),
             client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
             recipient_bot_id: None,
             in_reply_to: None,
             replies_to: None,
@@ -1734,6 +1864,9 @@ mod tests {
                 author: Author::Human,
                 text: text.into(),
                 client_id: None,
+                engine: None,
+                model: None,
+                notice_for: None,
                 recipient_bot_id: None,
                 in_reply_to: None,
                 replies_to: None,
@@ -1779,6 +1912,9 @@ mod tests {
             author: Author::Human,
             text: request.text,
             client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
             recipient_bot_id: None,
             in_reply_to: None,
             replies_to: None,
@@ -2309,6 +2445,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn absorbed_waiter_cannot_run_when_the_lock_also_becomes_ready() {
+        let hub = Hub::for_tests();
+        let bot = hub.test_front();
+        let turn_lock = lock(&hub.bot_turns).entry(bot.id).or_default().clone();
+        let guard = turn_lock.lock_owned().await;
+        hub.post_notice(&bot, "Aviso".into(), false).unwrap();
+        let channel = bot.channel_id.unwrap();
+        let prompt = hub
+            .db(|s| s.recent_messages(channel, 1))
+            .unwrap()
+            .pop()
+            .unwrap();
+        let id = hub.new_turn(bot.id);
+        let mut cancel = hub.cancel_signal(id).unwrap();
+        let waiting = hub.turn_slot(bot.id, channel, id, &prompt, &mut cancel);
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("cerrojo ocupado"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(hub.busy.absorb(bot.id, &[id]).contains(&id));
+        drop(guard);
+        assert!(waiting.await.is_none());
+    }
+
+    #[tokio::test]
     async fn queued_team_notices_do_not_silence_a_persons_message() {
         let hub = Hub::for_tests();
         let bot = hub.test_bot("Agenda", &[]);
@@ -2446,6 +2609,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interrupt_never_cancels_the_replacement_turn() {
+        let hub = Hub::for_tests();
+        let bot = hub.test_front();
+        let old = hub.live_turn_for_tests(bot.id);
+        hub.set_turn(old, TurnStatus::Running);
+        let previous = hub.current_turn(bot.id);
+        // El anterior acaba y el urgente ya corre cuando vuelve enqueue.
+        hub.set_turn(
+            old,
+            TurnStatus::Done {
+                text: String::new(),
+            },
+        );
+        let urgent = hub.live_turn_for_tests(bot.id);
+        hub.set_turn(urgent, TurnStatus::Running);
+        assert!(!hub.interrupt_previous(bot.id, previous).unwrap());
+        assert!(hub.turn_is_live(urgent));
+        hub.set_turn(
+            urgent,
+            TurnStatus::Done {
+                text: String::new(),
+            },
+        );
+        let later = hub.live_turn_for_tests(bot.id);
+        hub.set_turn(later, TurnStatus::Running);
+        assert!(!hub.interrupt_previous(bot.id, previous).unwrap());
+        assert!(hub.turn_is_live(later));
+    }
+
+    #[tokio::test]
     async fn interrupting_cancels_the_turn_and_goes_first() {
         let hub = Hub::for_tests();
         let (bot, running) = busy_bot(&hub, "/espera-sordo 30").await;
@@ -2476,6 +2669,34 @@ mod tests {
             .unwrap()
             .1;
         assert!(matches!(from_bot, TurnStatus::Done { .. }), "{from_bot:?}");
+    }
+
+    #[tokio::test]
+    async fn failed_queue_removal_keeps_the_message_and_reports_the_error() {
+        let hub = Hub::for_tests();
+        let bot = hub.test_front();
+        let _slot = hub.hold_dispatch_turn_for_tests(bot.id).await;
+        let (id, _, _) = accepted(send(&hub, &bot, "primero", SendMode::Queue).await);
+        let (later, _, _) = accepted(send(&hub, &bot, "segundo", SendMode::Queue).await);
+        // La ruta temporal ocupada impide reemplazar la cola incluso como root.
+        std::fs::create_dir(hub.busy.file.with_extension("json.tmp")).unwrap();
+        assert!(matches!(
+            hub.cancel_turns(None, Some(id)).await,
+            Err((ErrorCode::Internal, _))
+        ));
+        assert!(!hub.turn_stopping(id));
+        assert!(matches!(
+            hub.remove_queued(id),
+            Err((ErrorCode::Internal, _))
+        ));
+        assert!(hub.turn_is_live(id));
+        assert_eq!(
+            hub.queue_of(bot.id)
+                .iter()
+                .map(|q| q.id)
+                .collect::<Vec<_>>(),
+            [id, later]
+        );
     }
 
     #[tokio::test]

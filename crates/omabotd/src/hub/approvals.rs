@@ -95,6 +95,8 @@ pub(crate) struct AskOptions {
     /// Origen de la pregunta para la bandeja cuando no se deduce de ella (p. ej.
     /// `worktree_setup`, que es una aprobación sin `approval`).
     pub source: Option<&'static str>,
+    /// Quien pregunta ya tiene el turno en pausa y recuperará él la plaza al acabar.
+    pub seat_held: bool,
     /// Petición de secreto (`secret_request`, #340): la pregunta se responde con
     /// `provide_secret` y nunca admite concesiones.
     pub secret: Option<omabot_proto::SecretAsk>,
@@ -1038,10 +1040,34 @@ impl Hub {
         approval: Option<&Approval>,
         measurement: Option<&ApprovalOpening>,
     ) -> Result<Option<Grant>, Failure> {
+        self.use_task_grant_with_store_hook(q, turn, approval, measurement, || {})
+    }
+
+    #[cfg(test)]
+    pub(super) fn use_task_grant_with_test_store_hook(
+        &self,
+        q: &mut Question,
+        turn: Option<TurnId>,
+        approval: Option<&Approval>,
+        measurement: Option<&ApprovalOpening>,
+        before_turn_lookup: impl FnOnce(),
+    ) -> Result<Option<Grant>, Failure> {
+        self.use_task_grant_with_store_hook(q, turn, approval, measurement, before_turn_lookup)
+    }
+
+    fn use_task_grant_with_store_hook(
+        &self,
+        q: &mut Question,
+        turn: Option<TurnId>,
+        approval: Option<&Approval>,
+        measurement: Option<&ApprovalOpening>,
+        before_turn_lookup: impl FnOnce(),
+    ) -> Result<Option<Grant>, Failure> {
         let (Some(turn), Some(approval)) = (turn.filter(|_| q.grantable), approval) else {
             return Ok(None);
         };
         let used = self.dbx(|s| {
+            before_turn_lookup();
             let Some((task_id, identity)) = self.grant_turn_task(s, q.bot_id, turn)? else {
                 return Ok(None);
             };

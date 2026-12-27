@@ -587,6 +587,22 @@ mod linux {
                     .and_then(|theme| theme.font.as_deref()),
                 Some("Fuente Uno")
             );
+            // Con el contexto ya activo, mide otro cambio sin el bloqueo artificial.
+            // El segundo es una referencia, no un límite para un runner compartido.
+            let next = link.with_file_name("next");
+            symlink(&second, &next).unwrap();
+            let start = std::time::Instant::now();
+            fs::rename(next, &link).unwrap();
+            while seen.borrow().len() < 5 && !timed_out.get() {
+                context.iteration(true);
+            }
+            let elapsed = start.elapsed();
+            assert!(!timed_out.get(), "no se publicó el segundo tema");
+            assert_eq!(seen.borrow()[4], seen.borrow()[1]);
+            eprintln!(
+                "Omarchy temporal, cambio de enlace → publicación GIO: {elapsed:?}, < 1 s = {}",
+                elapsed < Duration::from_secs(1)
+            );
             watchdog.remove();
             let monitors = watcher.borrow().monitors.clone();
             assert!(!monitors.is_empty());

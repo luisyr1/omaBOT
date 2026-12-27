@@ -1,7 +1,7 @@
 // Uso, cuotas y coste (#38): textos y cuentas de la vista «Uso» y del medidor de contexto,
 // sin interfaz. omaBOT nunca inventa precios: sin coste informado por el motor, «—».
 
-import type { BudgetStatus, UsageRecord, UsageTotals } from './types';
+import type { BudgetStatus, TurnOrigin, TurnsByOrigin, UsageRecord, UsageTotals } from './types';
 
 /** «830», «12 k», «1,2 M» (como la CLI). */
 export function fmtTokens(n: number): string {
@@ -95,4 +95,43 @@ export function untilText(ms: number, now: number): string {
   if (h >= 48) return `en ${Math.round(h / 24)} días`;
   if (!h) return `en ${m} min`;
   return m ? `en ${h} h ${m} min` : `en ${h} h`;
+}
+
+/** Por qué hubo un turno que la persona no pidió. */
+const AUTOMATIC: Partial<Record<TurnOrigin, string>> = {
+  system: 'avisos de omaBOT',
+  event: 'novedades de la forja',
+  bot: 'encargos de otros agentes',
+  routine: 'rutinas',
+  round: 'rondas',
+  api: 'la API local',
+  resume: 'trabajo retomado tras una pausa',
+};
+
+export interface AskedTurns {
+  person: number;
+  automatic: number;
+  /** Motivos de los automáticos, de más a menos. */
+  reasons: { label: string; turns: number }[];
+}
+
+/** Cuántos turnos pidió la persona y cuántos salieron solos, y por qué (de un bot, si se dice). */
+export function askedTurns(origins: TurnsByOrigin[] | undefined, bot?: string): AskedTurns | null {
+  const own = (origins ?? []).filter((o) => !bot || o.bot_id === bot);
+  if (!own.length) return null;
+  const by = new Map<TurnOrigin, number>();
+  for (const o of own) by.set(o.origin, (by.get(o.origin) ?? 0) + o.turns);
+  const person = by.get('person') ?? 0;
+  by.delete('person');
+  const reasons = [...by]
+    .map(([origin, turns]) => ({ label: AUTOMATIC[origin] ?? 'otros motivos', turns }))
+    .sort((a, b) => b.turns - a.turns);
+  return { person, automatic: reasons.reduce((n, r) => n + r.turns, 0), reasons };
+}
+
+/** «3 pedidos por ti · 14 automáticos (9 por avisos de omaBOT, 5 por rutinas)». */
+export function askedText(a: AskedTurns): string {
+  const why = a.reasons.map((r) => `${r.turns} por ${r.label}`).join(', ');
+  return `${a.person} ${a.person === 1 ? 'pedido' : 'pedidos'} por ti · ${a.automatic} ${
+    a.automatic === 1 ? 'automático' : 'automáticos'}${why ? ` (${why})` : ''}`;
 }

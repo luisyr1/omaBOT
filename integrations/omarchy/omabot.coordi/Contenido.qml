@@ -5,7 +5,7 @@ import qs.Ui
 import "modelo.js" as Modelo
 
 // El panel: qué hace tu bot principal, qué te espera, quién trabaja y un campo para escribirle.
-// Las decisiones no se toman aquí: se toman en omaBOT, donde se ve la orden completa.
+// Lo sencillo se decide en su tarjeta (Tarjeta.qml); lo demás, en omaBOT.
 FocusScope {
   id: root
 
@@ -38,6 +38,8 @@ FocusScope {
   }
 
   implicitHeight: columna.implicitHeight
+  /** Lo más alto que puede ser el panel sin desplazarse; 0 si no se sabe. */
+  property real altoMaximo: 0
 
   function envia() {
     var que = servicio ? servicio.envia(campo.text) : ""
@@ -46,8 +48,8 @@ FocusScope {
     if (que === "enviando") campo.text = ""
   }
 
-  function abre() {
-    if (servicio) servicio.abre()
+  function abre(bot) {
+    if (servicio) servicio.abre(bot)
     cerrar()
   }
 
@@ -63,6 +65,7 @@ FocusScope {
       if (root.abierto) root.aviso = "enviado"
       mascota.celebra()
     }
+    function onDecidido(id, fin) { if (fin.que === "done") mascota.alivia() }
     function onNoEntregado(que, texto) {
       root.aviso = que
       // Que no se pierda lo escrito, sin pisar lo que ya esté escribiendo.
@@ -171,8 +174,33 @@ FocusScope {
         }
       }
 
+      Tarjeta {
+        id: tarjeta
+        width: parent.width
+        servicio: root.servicio
+        strings: root.strings
+        vista: root.vista
+        abierto: root.abierto
+        texto: root.texto
+        tenue: root.tenue
+        hueco: root.altoMaximo > 0 ? root.altoMaximo : rollo.height
+        enVista: y >= rollo.contentY - 1 && y + height <= rollo.contentY + rollo.height + 1
+        // El alto del panel mueve los botones con la barra abajo o a un lado.
+        entorno: Math.round(columna.implicitHeight) + "|" + Math.round(rollo.height) + "|" + Math.round(rollo.contentY)
+        onAbrir: function(bot) { root.abre(bot) }
+        onSale: function(paso) { (paso > 0 && campo.visible ? campo : abrir).forceActiveFocus() }
+        onMostrar: rollo.contentY = Math.max(0, Math.min(tarjeta.y, rollo.contentHeight - rollo.height))
+      }
+
+      Seccion {
+        readonly property int resto: root.vista.decide ? root.vista.total - root.vista.tarjetas.length : 0
+        visible: resto > 0
+        text: root.strings.tn("yMas", resto).arg(Commons.I18n.formatNumber(resto))
+      }
+
+      // Con un `omabot` anterior no hay tarjetas: solo quién y qué clase de cosa.
       Column {
-        visible: root.vista.total > 0
+        visible: root.vista.total > 0 && !root.vista.decide
         width: parent.width
 
         Seccion { text: root.strings.t("seccion.espera") }
@@ -195,6 +223,25 @@ FocusScope {
           topPadding: Style.space(4)
           text: root.strings.t("decide")
           wrapMode: Text.Wrap
+        }
+      }
+
+      Column {
+        visible: root.vista.recientes.length > 0 && !tarjeta.visible
+        width: parent.width
+        spacing: Style.space(4)
+
+        Seccion { text: root.strings.t("seccion.antes") }
+        Repeater {
+          model: root.vista.recientes
+          Texto {
+            required property var modelData
+            width: columna.width
+            wrapMode: Text.Wrap
+            maximumLineCount: 2
+            color: root.tenue
+            text: Qt.formatTime(new Date(modelData.cuando), "HH:mm") + "  " + modelData.texto
+          }
         }
       }
 
@@ -249,6 +296,8 @@ FocusScope {
           readonly property string ayuda: Modelo.conNombre(root.strings.t("escribe"), root.nombreEnFrase)
           Accessible.name: ayuda
           KeyNavigation.tab: abrir
+          Keys.onBacktabPressed: tarjeta.visible ? tarjeta.enfocaFinal() : abrir.forceActiveFocus()
+          Keys.onUpPressed: if (tarjeta.visible) tarjeta.enfocaFinal()
           KeyNavigation.down: abrir
           onAccepted: root.envia()
           onTextEdited: root.aviso = ""
@@ -281,6 +330,7 @@ FocusScope {
           foreground: root.texto
           text: root.strings.t("abrir")
           KeyNavigation.backtab: campo
+          Keys.onTabPressed: tarjeta.visible ? tarjeta.enfoca() : campo.forceActiveFocus()
           KeyNavigation.up: campo
           onClicked: root.abre()
         }

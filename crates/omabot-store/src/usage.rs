@@ -1,6 +1,6 @@
 //! Uso de los motores (#38): un informe por turno, sumas y el último de un bot.
 
-use omabot_proto::{BotId, ChannelId, UsageRecord, UsageTotals};
+use omabot_proto::{BotId, ChannelId, TurnOrigin, TurnsByOrigin, UsageRecord, UsageTotals};
 use rusqlite::{OptionalExtension, params};
 
 use crate::{Result, RowResult, Store, parse_uuid};
@@ -111,6 +111,41 @@ impl Store {
         ))?;
         let rows = st.query_map([since_ms, until_ms], usage_from_row)?;
         rows.map(|r| r?).collect()
+    }
+
+    /// Quién puso en marcha los turnos con uso informado en `[since_ms, until_ms)` (#1649): el
+    /// origen va en el mensaje que abre cada turno en la línea de tiempo.
+    pub fn turns_by_origin(&self, since_ms: i64, until_ms: i64) -> Result<Vec<TurnsByOrigin>> {
+        // Un turno que informa hoy pudo empezar ayer: se mira desde un día antes.
+        let mut st = self.conn.prepare_cached(
+            "SELECT bot_id, json_extract(payload, '$.origin') AS origin, COUNT(DISTINCT turn_id)
+             FROM timeline
+             WHERE ts_ms >= ?1 - 86400000 AND ts_ms < ?2 AND kind = 'message'
+               AND bot_id IS NOT NULL AND origin IS NOT NULL
+               AND turn_id IN (SELECT turn_id FROM engine_usage
+                               WHERE ts_ms >= ?1 AND ts_ms < ?2 AND turn_id IS NOT NULL)
+             GROUP BY bot_id, origin ORDER BY 3 DESC, 1, 2",
+        )?;
+        let rows = st.query_map([since_ms, until_ms], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (bot, origin, turns) = row?;
+            // Un origen de una versión más nueva se ignora.
+            if let Some(origin) = TurnOrigin::parse(&origin) {
+                out.push(TurnsByOrigin {
+                    bot_id: parse_uuid(&bot)?,
+                    origin,
+                    turns: u32::try_from(turns).unwrap_or(u32::MAX),
+                });
+            }
+        }
+        Ok(out)
     }
 
     /// Suma del uso desde `since_ms` de un motor y/o de un bot (sin filtro, todo).

@@ -71,6 +71,10 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0058_pack_removals.sql"),
     include_str!("../migrations/0059_message_replies_to.sql"),
     include_str!("../migrations/0060_password_manager_links.sql"),
+    include_str!("../migrations/0061_turn_notice_origin.sql"),
+    include_str!("../migrations/0062_readings.sql"),
+    include_str!("../migrations/0063_connections.sql"),
+    include_str!("../migrations/0064_message_ai.sql"),
 ];
 
 /// Versión que deja aplicada la migración que contiene `fragment` (tests de una migración

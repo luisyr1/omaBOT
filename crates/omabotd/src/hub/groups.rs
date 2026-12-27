@@ -647,6 +647,9 @@ impl Hub {
             author: Author::Bot { bot_id: from.id },
             text,
             client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
             recipient_bot_id: None,
             in_reply_to: None,
             replies_to: None,
@@ -654,6 +657,8 @@ impl Hub {
             attachments: vec![],
         };
         self.dbx(|s| s.insert_message(&prompt))?;
+        // Quien responda a este mensaje hereda lo que su autor había leído (#1665).
+        self.sign_message(from.id, prompt.id);
         self.emit(Event::MessageCreated {
             message: prompt.clone(),
         });
@@ -708,6 +713,14 @@ impl Hub {
             .collect();
         if fresh.is_empty() {
             return None;
+        }
+        // Lo que dijeron otros bots entra en este turno con lo que ellos habían leído (#1665).
+        if let Some(turn) = self.current_turn(bot.id) {
+            for m in &fresh[fresh.len().saturating_sub(RECENT_MAX)..] {
+                if matches!(m.author, Author::Bot { .. }) {
+                    self.inherit_stored(m.id, turn);
+                }
+            }
         }
         let names: std::collections::HashMap<BotId, String> = self
             .db(|s| s.list_bots())
@@ -1046,6 +1059,9 @@ mod tests {
             author: Author::System,
             text: "El PR #7 se ha fusionado".into(),
             client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
             recipient_bot_id: None,
             in_reply_to: None,
             replies_to: None,
@@ -1234,6 +1250,52 @@ mod tests {
         let r = say(&hub, "equipo", "lo que sea").await;
         assert_eq!(who(&r), writer.id);
         assert!(thread(&hub, &ch).len() >= 8);
+    }
+
+    /// Quien responde a lo que un bot escribe en un canal hereda lo que ese bot había leído
+    /// (#1665), lo cree el turno quien lo cree: va apuntado en el mensaje.
+    #[tokio::test]
+    async fn a_reply_in_a_team_channel_inherits_what_the_poster_read() {
+        use crate::hub::outflow::Source;
+        let hub = Hub::for_tests();
+        let coordi = hub.test_front();
+        let lumi = hub.test_bot("Lumi", &[]);
+        let pixel = hub.test_bot("Pixel", &[]);
+        group(
+            &hub,
+            &[&coordi, &lumi, &pixel],
+            ReplyMode::Mentioned,
+            Some(3),
+        );
+        // Sin nada leído, la respuesta nace limpia.
+        hub.fake_turn(&lumi, omabot_proto::TurnOrigin::Person);
+        let posted = hub
+            .post_from_bot(&lumi, "#equipo", "@Pixel, ¿lo revisas?".into(), None)
+            .unwrap();
+        let reply = posted.responders[0].reply_id;
+        let _ = hub.await_turn(reply, Duration::from_secs(5)).await;
+        assert_eq!(hub.stored_reading(reply), None);
+        // Tras leer una web, quien responde lo hereda, y de forma estricta.
+        hub.fake_turn(&lumi, omabot_proto::TurnOrigin::Person);
+        hub.note_tool_for_taint(lumi.id, "mcp__omabot__web_fetch");
+        let posted = hub
+            .post_from_bot(&lumi, "#equipo", "@Pixel, mira esta web".into(), None)
+            .unwrap();
+        assert_eq!(posted.responders[0].bot_id, pixel.id);
+        let reply = posted.responders[0].reply_id;
+        let _ = hub.await_turn(reply, Duration::from_secs(5)).await;
+        let (read, strict) = hub.stored_reading(reply).expect("hereda lo leído");
+        assert!(read.has(Source::Web) && strict.is_some(), "{read:?}");
+        // Y lo que diga después en el canal lo lee el siguiente como conversación reciente.
+        let channel = hub.db(|s| s.find_channel("equipo")).unwrap().unwrap();
+        let prompt = hub
+            .db(|s| s.get_message(posted.message_id))
+            .unwrap()
+            .unwrap();
+        let turn = hub.fake_turn(&coordi, omabot_proto::TurnOrigin::Person);
+        assert!(hub.recent_section(&channel, &coordi, &prompt).is_some());
+        let (read, _) = hub.reading_for_tests(turn).unwrap();
+        assert!(read.has(Source::Web), "{read:?}");
     }
 
     #[tokio::test]

@@ -2,37 +2,67 @@
 //!
 //! `MemoryTodoist` es un doble determinista: no usa red, cuentas ni credenciales.
 //!
-//! La selección se construye dentro del crate y la aprobación del borrador solo la
-//! puede emitir código de confianza del crate. El contrato sigue siendo un doble local;
-//! no implementa autenticación ni una política de permisos por usuario. El doble
-//! tampoco revalida concesiones ni su ámbito por instancia en cada operación: esa
-//! garantía queda pendiente de un rediseño separado.
+//! En la base de #1410 (`7521286809ea`), la selección era un conjunto de IDs,
+//! `find` solo comprobaba lectura y un reintento podía devolver otra carga.
+//! Ahora cada doble conserva una única selección vigente. Revocarla o sustituirla
+//! invalida sus copias y aprobaciones incluso si se vuelven a elegir los mismos IDs.
+//! La emisión está limitada a pruebas. No hay autenticación de usuarios.
+//!
+//! Para reproducir solo las pruebas de Todoist, ejecuta `cargo test -p omabotd --lib todoist`
+//! y `cargo test -p omabotd --doc todoist`. La CI las incluye en la suite general con
+//! `cargo test --locked --workspace --exclude omabot-desktop`.
+//!
+//! El consumidor puede consultar con una selección recibida del emisor:
+//!
+//! ```
+//! use omabotd::todoist::{MemoryTodoist, ProjectSelection, TodoistStore};
+//! fn read(store: &MemoryTodoist, selection: &ProjectSelection) {
+//!     let _ = store.projects(selection);
+//! }
+//! ```
 //!
 //! Un consumidor externo no puede construir una selección:
 //!
-//! ```compile_fail
+//! ```compile_fail,E0451
 //! use omabotd::todoist::ProjectSelection;
-//! let _ = ProjectSelection::new(["proyecto"]);
+//! let _ = ProjectSelection { ids: Default::default() };
+//! ```
+//!
+//! Ni obtenerla por defecto:
+//!
+//! ```compile_fail,E0599
+//! use omabotd::todoist::ProjectSelection;
+//! let _ = ProjectSelection::default();
+//! ```
+//!
+//! Ni emitirla en su propio doble:
+//!
+//! ```compile_fail,E0599
+//! use omabotd::todoist::MemoryTodoist;
+//! let _ = MemoryTodoist::default().select(["proyecto"]);
 //! ```
 //!
 //! Tampoco puede autoemitir una aprobación:
 //!
-//! ```compile_fail
-//! use omabotd::todoist::{CreateAuthorization, TaskDraft};
-//! fn approve(draft: &TaskDraft) {
-//!     let _ = CreateAuthorization::approve(draft, true);
+//! ```compile_fail,E0599
+//! use omabotd::todoist::{ProjectSelection, TaskDraft};
+//! fn approve(selection: &ProjectSelection, draft: &TaskDraft) {
+//!     let _ = selection.approve(draft, true);
 //! }
 //! ```
 //!
 //! Tampoco puede construir la autorización opaca:
 //!
-//! ```compile_fail
-//! use omabotd::todoist::CreateAuthorization;
-//! let _ = CreateAuthorization { draft: todo!() };
+//! ```compile_fail,E0451
+//! use omabotd::todoist::{CreateAuthorization, ProjectSelection, TaskDraft};
+//! fn forge(selection: ProjectSelection, draft: TaskDraft) -> CreateAuthorization {
+//!     CreateAuthorization { selection, draft }
+//! }
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct Project {
@@ -47,19 +77,19 @@ impl fmt::Debug for Project {
 }
 
 /// Ámbito elegido explícitamente para enumerar proyectos y crear tareas.
-#[derive(Clone, Default, Eq, PartialEq)]
+#[derive(Clone, Eq)]
 pub struct ProjectSelection {
-    ids: BTreeSet<String>,
+    ids: Arc<BTreeSet<String>>,
+}
+
+impl PartialEq for ProjectSelection {
+    fn eq(&self, other: &Self) -> bool {
+        // Cada emisión tiene identidad propia, incluso con los mismos proyectos.
+        Arc::ptr_eq(&self.ids, &other.ids)
+    }
 }
 
 impl ProjectSelection {
-    #[cfg(test)]
-    pub(crate) fn new(ids: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        Self {
-            ids: ids.into_iter().map(Into::into).collect(),
-        }
-    }
-
     fn contains(&self, id: &str) -> bool {
         self.ids.contains(id)
     }
@@ -160,14 +190,16 @@ impl fmt::Debug for TodoistError {
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct CreateAuthorization {
+    selection: ProjectSelection,
     draft: TaskDraft,
 }
 
-impl CreateAuthorization {
+impl ProjectSelection {
     /// Autoriza solo tras una decisión explícita, ligada al borrador íntegro aprobado.
     #[cfg(test)]
-    pub(crate) fn approve(draft: &TaskDraft, explicit: bool) -> Option<Self> {
-        explicit.then(|| Self {
+    pub(crate) fn approve(&self, draft: &TaskDraft, explicit: bool) -> Option<CreateAuthorization> {
+        explicit.then(|| CreateAuthorization {
+            selection: self.clone(),
             draft: draft.clone(),
         })
     }
@@ -181,7 +213,11 @@ impl fmt::Debug for CreateAuthorization {
 /// Los permisos de lectura y creación son independientes.
 pub trait TodoistStore {
     fn projects(&self, selection: &ProjectSelection) -> Result<Vec<Project>, TodoistError>;
-    fn find(&self, source: &SourceKey) -> Result<Option<Task>, TodoistError>;
+    fn find(
+        &self,
+        source: &SourceKey,
+        selection: &ProjectSelection,
+    ) -> Result<Option<Task>, TodoistError>;
     fn create(
         &mut self,
         draft: TaskDraft,
@@ -197,9 +233,10 @@ pub enum CreateFault {
     LoseResponseAfterCommit,
 }
 
-/// Estado completamente sintético. Repetir un origen+id remoto devuelve la misma tarea.
+/// Estado sintético. Recuperar una creación exige lectura y el mismo borrador.
 #[derive(Default)]
 pub struct MemoryTodoist {
+    current: Option<ProjectSelection>,
     projects: BTreeMap<String, Project>,
     tasks: BTreeMap<SourceKey, Task>,
     permissions: Permissions,
@@ -222,11 +259,30 @@ impl MemoryTodoist {
         }
     }
 
-    pub fn set_fault(&mut self, fault: CreateFault) {
+    #[cfg(test)]
+    pub(crate) fn select(
+        &mut self,
+        ids: impl IntoIterator<Item = impl Into<String>>,
+    ) -> ProjectSelection {
+        let selection = ProjectSelection {
+            ids: Arc::new(ids.into_iter().map(Into::into).collect()),
+        };
+        self.current = Some(selection.clone());
+        selection
+    }
+
+    #[cfg(test)]
+    pub(crate) fn revoke(&mut self) {
+        self.current = None;
+    }
+
+    #[cfg(test)]
+    fn set_fault(&mut self, fault: CreateFault) {
         self.fault = fault;
     }
 
-    pub fn task_count(&self) -> usize {
+    #[cfg(test)]
+    fn task_count(&self) -> usize {
         self.tasks.len()
     }
 
@@ -255,32 +311,57 @@ impl MemoryTodoist {
             .collect())
     }
 
-    pub fn mark_state(&mut self, source: &SourceKey, state: TaskState) {
+    fn check_read(&self, selection: &ProjectSelection) -> Result<(), TodoistError> {
+        if !self.permissions.read || self.current.as_ref() != Some(selection) {
+            return Err(TodoistError::ReadDenied);
+        }
+        Ok(())
+    }
+
+    // Simula un cambio en el origen solo en las pruebas.
+    #[cfg(test)]
+    pub(crate) fn mark_state(
+        &mut self,
+        source: &SourceKey,
+        state: TaskState,
+        selection: &ProjectSelection,
+    ) -> Result<(), TodoistError> {
+        self.check_read(selection)?;
+        if !self.permissions.create {
+            return Err(TodoistError::CreateDenied);
+        }
         if let Some(task) = self.tasks.get_mut(source) {
+            if !selection.contains(&task.draft.project_id) {
+                return Err(TodoistError::CreateDenied);
+            }
             task.state = state;
         }
+        Ok(())
     }
 }
 
 impl TodoistStore for MemoryTodoist {
     fn projects(&self, selection: &ProjectSelection) -> Result<Vec<Project>, TodoistError> {
-        self.permissions
-            .read
-            .then(|| {
-                self.projects
-                    .values()
-                    .filter(|project| selection.contains(&project.id))
-                    .cloned()
-                    .collect()
-            })
-            .ok_or(TodoistError::ReadDenied)
+        self.check_read(selection)?;
+        Ok(self
+            .projects
+            .values()
+            .filter(|project| selection.contains(&project.id))
+            .cloned()
+            .collect())
     }
 
-    fn find(&self, source: &SourceKey) -> Result<Option<Task>, TodoistError> {
-        if !self.permissions.read {
-            return Err(TodoistError::ReadDenied);
-        }
-        Ok(self.tasks.get(source).cloned())
+    fn find(
+        &self,
+        source: &SourceKey,
+        selection: &ProjectSelection,
+    ) -> Result<Option<Task>, TodoistError> {
+        self.check_read(selection)?;
+        Ok(self
+            .tasks
+            .get(source)
+            .filter(|task| selection.contains(&task.draft.project_id))
+            .cloned())
     }
 
     fn create(
@@ -289,10 +370,10 @@ impl TodoistStore for MemoryTodoist {
         authorization: &CreateAuthorization,
         selection: &ProjectSelection,
     ) -> Result<Task, TodoistError> {
-        if !self.permissions.create {
+        if !self.permissions.create || self.current.as_ref() != Some(selection) {
             return Err(TodoistError::CreateDenied);
         }
-        if authorization.draft != draft {
+        if authorization.selection != *selection || authorization.draft != draft {
             return Err(TodoistError::MissingAuthorization);
         }
         if draft.project_id.is_empty() {
@@ -301,13 +382,17 @@ impl TodoistStore for MemoryTodoist {
         if Self::draft_state(&draft) == DraftState::PendingUnreproducibleRecurrence {
             return Err(TodoistError::RecurrencePending);
         }
-        if !self.projects.contains_key(&draft.project_id) {
-            return Err(TodoistError::UnknownProject(draft.project_id));
-        }
         if !selection.contains(&draft.project_id) {
             return Err(TodoistError::ProjectNotSelected(draft.project_id));
         }
+        if !self.projects.contains_key(&draft.project_id) {
+            return Err(TodoistError::UnknownProject(draft.project_id));
+        }
         if let Some(existing) = self.tasks.get(&draft.source) {
+            self.check_read(selection)?;
+            if existing.draft != draft {
+                return Err(TodoistError::CreateDenied);
+            }
             return Ok(existing.clone());
         }
         self.next_id += 1;
@@ -369,22 +454,18 @@ mod tests {
         }
     }
 
-    fn all_projects() -> ProjectSelection {
-        ProjectSelection::new(["p1", "p2"])
-    }
-
     #[test]
     fn identity_uses_origin_and_remote_id_not_title() {
         let mut store = fixture(Permissions {
             read: true,
             create: true,
         });
+        let selection = store.select(["p1", "p2"]);
         let a = draft("42", "igual");
-        let auth = CreateAuthorization::approve(&a, true).unwrap();
-        let selection = all_projects();
+        let auth = selection.approve(&a, true).unwrap();
         let first = store.create(a.clone(), &auth, &selection).unwrap();
         let same_title_other_id = draft("43", "igual");
-        let other_auth = CreateAuthorization::approve(&same_title_other_id, true).unwrap();
+        let other_auth = selection.approve(&same_title_other_id, true).unwrap();
         let second = store
             .create(same_title_other_id, &other_auth, &selection)
             .unwrap();
@@ -398,16 +479,130 @@ mod tests {
             read: true,
             create: true,
         });
+        let selection = store.select(["p1", "p2"]);
         let d = draft("42", "preparar parte");
-        let auth = CreateAuthorization::approve(&d, true).unwrap();
-        let selection = all_projects();
+        let auth = selection.approve(&d, true).unwrap();
         store.set_fault(CreateFault::LoseResponseAfterCommit);
         assert_eq!(
             store.create(d.clone(), &auth, &selection),
             Err(TodoistError::ResponseLost)
         );
-        assert_eq!(store.find(&d.source).unwrap().unwrap().draft, d);
+        assert_eq!(store.find(&d.source, &selection).unwrap().unwrap().draft, d);
         assert_eq!(store.create(d, &auth, &selection).unwrap().id, "memory-1");
+        assert_eq!(store.task_count(), 1);
+    }
+
+    #[test]
+    fn revoked_or_foreign_selection_cannot_read_or_retry_with_identical_ids() {
+        let permissions = Permissions {
+            read: true,
+            create: true,
+        };
+        let mut store = fixture(permissions);
+        let mut other = fixture(permissions);
+        let selection = store.select(["p1"]);
+        let foreign = other.select(["p1"]);
+        let d = draft("42", "tarea");
+        assert!(selection.approve(&d, false).is_none());
+        let auth = selection.approve(&d, true).unwrap();
+        let foreign_auth = foreign.approve(&d, true).unwrap();
+        let task = other.create(d.clone(), &foreign_auth, &foreign).unwrap();
+        store.set_fault(CreateFault::LoseResponseAfterCommit);
+        assert_eq!(
+            store.create(d.clone(), &foreign_auth, &selection),
+            Err(TodoistError::MissingAuthorization)
+        );
+        assert_eq!(store.task_count(), 0);
+        assert_eq!(
+            store.create(d.clone(), &auth, &selection),
+            Err(TodoistError::ResponseLost)
+        );
+        assert_eq!(
+            store.find(&d.source, &selection).unwrap(),
+            Some(task.clone())
+        );
+        store.revoke();
+        for target in [&mut store, &mut other] {
+            assert_eq!(target.projects(&selection), Err(TodoistError::ReadDenied));
+            assert_eq!(
+                target.projects_named("Trabajo", &selection),
+                Err(TodoistError::ReadDenied)
+            );
+            assert_eq!(
+                target.find(&d.source, &selection),
+                Err(TodoistError::ReadDenied)
+            );
+            assert_eq!(
+                target.create(d.clone(), &auth, &selection),
+                Err(TodoistError::CreateDenied)
+            );
+            assert_eq!(
+                target.mark_state(&d.source, TaskState::Completed, &selection),
+                Err(TodoistError::ReadDenied)
+            );
+            assert_eq!(target.task_count(), 1);
+        }
+        let renewed = store.select(["p1"]);
+        assert_eq!(
+            store.find(&d.source, &selection),
+            Err(TodoistError::ReadDenied)
+        );
+        assert_eq!(
+            store.create(d.clone(), &auth, &renewed),
+            Err(TodoistError::MissingAuthorization)
+        );
+        let fresh = renewed.approve(&d, true).unwrap();
+        assert_eq!(store.create(d, &fresh, &renewed).unwrap(), task);
+        assert_eq!(store.task_count(), 1);
+    }
+
+    #[test]
+    fn narrower_scope_hides_existing_task_even_on_source_collision() {
+        let mut store = fixture(Permissions {
+            read: true,
+            create: true,
+        });
+        let first = store.select(["p1", "p2"]);
+        let mut d = draft("42", "original");
+        let auth = first.approve(&d, true).unwrap();
+        let task = store.create(d.clone(), &auth, &first).unwrap();
+        let restricted = store.select(["p2"]);
+        assert_eq!(store.find(&d.source, &first), Err(TodoistError::ReadDenied));
+        assert_eq!(store.find(&d.source, &restricted), Ok(None));
+        assert_eq!(
+            store.mark_state(&d.source, TaskState::Completed, &restricted),
+            Err(TodoistError::CreateDenied)
+        );
+        d.project_id = "p2".into();
+        let auth = restricted.approve(&d, true).unwrap();
+        assert_eq!(
+            store.create(d.clone(), &auth, &restricted),
+            Err(TodoistError::CreateDenied)
+        );
+        let renewed = store.select(["p1"]);
+        assert_eq!(store.find(&d.source, &renewed), Ok(Some(task)));
+        assert_eq!(store.task_count(), 1);
+    }
+
+    #[test]
+    fn same_source_and_project_reject_newly_approved_title_change() {
+        let mut store = fixture(Permissions {
+            read: true,
+            create: true,
+        });
+        let selection = store.select(["p1"]);
+        let mut d = draft("42", "original");
+        let auth = selection.approve(&d, true).unwrap();
+        let original = store.create(d.clone(), &auth, &selection).unwrap();
+
+        d.title = "título distinto".into();
+        let new_auth = selection.approve(&d, true).unwrap();
+        assert_eq!(
+            store.create(d, &new_auth, &selection),
+            Err(TodoistError::CreateDenied)
+        );
+        let found = store.find(&original.draft.source, &selection).unwrap();
+        assert_eq!(found, Some(original));
         assert_eq!(store.task_count(), 1);
     }
 
@@ -417,9 +612,9 @@ mod tests {
             read: true,
             create: true,
         });
+        let selection = store.select(["p1", "p2"]);
         let approved = draft("42", "texto confirmado");
-        let authorization = CreateAuthorization::approve(&approved, true).unwrap();
-        let selection = all_projects();
+        let authorization = selection.approve(&approved, true).unwrap();
 
         let mut changed_title = approved.clone();
         changed_title.title = "texto distinto".into();
@@ -448,7 +643,7 @@ mod tests {
             read: true,
             create: true,
         });
-        let selection = all_projects();
+        let selection = store.select(["p1", "p2"]);
         let projects = store.projects(&selection).unwrap();
         assert_eq!(
             ambiguous_project_ids(&projects, "Trabajo"),
@@ -457,7 +652,7 @@ mod tests {
         assert_eq!(projects[1].shared_with, ["equipo ficticio"]);
         let mut d = draft("42", "tarea");
         d.project_id.clear();
-        let auth = CreateAuthorization::approve(&d, true).unwrap();
+        let auth = selection.approve(&d, true).unwrap();
         assert_eq!(
             store.create(d, &auth, &selection),
             Err(TodoistError::ProjectRequired)
@@ -500,9 +695,10 @@ mod tests {
             read: true,
             create: true,
         });
-        let auth = CreateAuthorization::approve(&c, true).unwrap();
+        let selection = store.select(["p1", "p2"]);
+        let auth = selection.approve(&c, true).unwrap();
         assert_eq!(
-            store.create(c, &auth, &all_projects()),
+            store.create(c, &auth, &selection),
             Err(TodoistError::RecurrencePending)
         );
         assert_eq!(store.task_count(), 0);
@@ -515,20 +711,29 @@ mod tests {
             create: true,
         });
         let d = draft("42", "tarea");
-        let selection = all_projects();
+        let selection = write_only.select(["p1", "p2"]);
         assert_eq!(
             write_only.projects(&selection),
             Err(TodoistError::ReadDenied)
         );
-        assert_eq!(write_only.find(&d.source), Err(TodoistError::ReadDenied));
-        let auth = CreateAuthorization::approve(&d, true).unwrap();
-        assert!(write_only.create(d, &auth, &selection).is_ok());
+        assert_eq!(
+            write_only.find(&d.source, &selection),
+            Err(TodoistError::ReadDenied)
+        );
+        let auth = selection.approve(&d, true).unwrap();
+        assert!(write_only.create(d.clone(), &auth, &selection).is_ok());
+        assert_eq!(
+            write_only.create(d, &auth, &selection),
+            Err(TodoistError::ReadDenied)
+        );
+        assert_eq!(write_only.task_count(), 1);
         let mut read_only = fixture(Permissions {
             read: true,
             create: false,
         });
+        let selection = read_only.select(["p1", "p2"]);
         let d = draft("43", "tarea");
-        let auth = CreateAuthorization::approve(&d, true).unwrap();
+        let auth = selection.approve(&d, true).unwrap();
         assert_eq!(
             read_only.create(d, &auth, &selection),
             Err(TodoistError::CreateDenied)
@@ -542,17 +747,22 @@ mod tests {
             read: true,
             create: true,
         });
+        let selection = store.select(["p1", "p2"]);
         let d = draft("42", "tarea");
-        let auth = CreateAuthorization::approve(&d, true).unwrap();
-        store.create(d.clone(), &auth, &all_projects()).unwrap();
-        store.mark_state(&d.source, TaskState::Completed);
+        let auth = selection.approve(&d, true).unwrap();
+        store.create(d.clone(), &auth, &selection).unwrap();
+        store
+            .mark_state(&d.source, TaskState::Completed, &selection)
+            .unwrap();
         assert_eq!(
-            store.find(&d.source).unwrap().unwrap().state,
+            store.find(&d.source, &selection).unwrap().unwrap().state,
             TaskState::Completed
         );
-        store.mark_state(&d.source, TaskState::Unknown);
+        store
+            .mark_state(&d.source, TaskState::Unknown, &selection)
+            .unwrap();
         assert_eq!(
-            store.find(&d.source).unwrap().unwrap().state,
+            store.find(&d.source, &selection).unwrap().unwrap().state,
             TaskState::Unknown
         );
     }
@@ -563,7 +773,7 @@ mod tests {
             read: true,
             create: true,
         });
-        let selection = ProjectSelection::new(["p2"]);
+        let selection = store.select(["p2"]);
         assert_eq!(
             store.projects(&selection).unwrap(),
             vec![Project {
@@ -578,7 +788,7 @@ mod tests {
         );
 
         let d = draft("44", "destino no seleccionado");
-        let auth = CreateAuthorization::approve(&d, true).unwrap();
+        let auth = selection.approve(&d, true).unwrap();
         assert_eq!(
             store.create(d, &auth, &selection),
             Err(TodoistError::ProjectNotSelected("p1".into()))
@@ -588,12 +798,13 @@ mod tests {
 
     #[test]
     fn named_projects_require_read_permission() {
-        let store = fixture(Permissions {
+        let mut store = fixture(Permissions {
             read: false,
             create: true,
         });
+        let selection = store.select(["p1", "p2"]);
         assert_eq!(
-            store.projects_named("Trabajo", &all_projects()),
+            store.projects_named("Trabajo", &selection),
             Err(TodoistError::ReadDenied)
         );
     }
@@ -605,13 +816,12 @@ mod tests {
             name: "SENTINEL_PROJECT_NAME".into(),
             shared_with: vec!["SENTINEL_PERSON".into()],
         };
-        let selection = ProjectSelection::new(["SENTINEL_PROJECT_ID"]);
         let task_draft = TaskDraft {
             source: SourceKey {
                 origin: "SENTINEL_ORIGIN".into(),
                 remote_id: "SENTINEL_REMOTE_ID".into(),
             },
-            title: "SENTINEL_TASK_TITLE".into(),
+            title: "SENTINEL_TASK_TITLE 4827,19 EUR".into(),
             project_id: "SENTINEL_PROJECT_ID".into(),
             due: Some(Due {
                 value: "SENTINEL_DUE_VALUE".into(),
@@ -625,7 +835,6 @@ mod tests {
             draft: task_draft.clone(),
             state: TaskState::Active,
         };
-        let authorization = CreateAuthorization::approve(&task_draft, true).unwrap();
         let error = TodoistError::UnknownProject("SENTINEL_ERROR_PROJECT".into());
         let mut store = MemoryTodoist::new(
             [project.clone()],
@@ -634,6 +843,8 @@ mod tests {
                 create: true,
             },
         );
+        let selection = store.select(["SENTINEL_PROJECT_ID"]);
+        let authorization = selection.approve(&task_draft, true).unwrap();
         store.tasks.insert(task_draft.source.clone(), task.clone());
 
         let values = [
@@ -674,6 +885,7 @@ mod tests {
             "SENTINEL_ORIGIN",
             "SENTINEL_REMOTE_ID",
             "SENTINEL_TASK_TITLE",
+            "4827,19",
             "SENTINEL_DUE_VALUE",
             "SENTINEL_TIME_ZONE",
             "SENTINEL_RECURRENCE",

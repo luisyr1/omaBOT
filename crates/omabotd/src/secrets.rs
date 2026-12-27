@@ -54,6 +54,10 @@ pub trait SecretStore: Send + Sync {
     fn check_access(&self, _reference: &str) -> Result<()> {
         Ok(())
     }
+    /// Pide a la persona que desbloquee el llavero si está cerrado. Solo tras una acción suya.
+    fn unlock(&self) -> Result<()> {
+        Ok(())
+    }
     /// `label` es una descripción legible para el gestor del llavero (sin el secreto).
     fn set(&self, reference: &str, label: &str, value: &str) -> Result<()>;
     /// La referencia todavía no pertenece a ninguna configuración.
@@ -71,6 +75,8 @@ pub fn new_reference() -> String {
 const PROVIDER: &str = "org.freedesktop.secrets";
 const PROBE_DEADLINE: Duration = Duration::from_secs(2);
 const OPERATION_DEADLINE: Duration = Duration::from_secs(10);
+/// Lo que tiene la persona para escribir la contraseña del llavero.
+const UNLOCK_DEADLINE: Duration = Duration::from_secs(45);
 
 /// Solo textos propios. Una respuesta del proveedor puede contener datos privados.
 pub(crate) fn guidance(
@@ -581,6 +587,17 @@ impl SecretStore for KeyringStore {
             }
             Ok(())
         })
+    }
+
+    fn unlock(&self) -> Result<()> {
+        tokio::runtime::Handle::current().block_on(bounded(UNLOCK_DEADLINE, async {
+            let service = Self::connect().await?;
+            let collection = Self::collection(&service).await?;
+            if collection.is_locked().await.map_err(service_error)? {
+                collection.unlock().await.map_err(service_error)?;
+            }
+            Ok(())
+        }))
     }
 
     fn set(&self, reference: &str, _label: &str, value: &str) -> Result<()> {

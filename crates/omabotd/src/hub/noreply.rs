@@ -71,9 +71,16 @@ impl Hub {
             author: Author::System,
             text: format!("El turno de {} terminó sin respuesta: {reason}", bot.name),
             client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
             recipient_bot_id: None,
             in_reply_to: Some(prompt.id),
-            replies_to: None,
+            // Conserva los mensajes agrupados, excepto los destinos de una respuesta de bot
+            // usada como traspaso. Los avisos agrupados de sistema tienen su propia ruta.
+            replies_to: (!matches!(prompt.author, Author::Bot { .. }))
+                .then(|| prompt.replies_to.clone())
+                .flatten(),
             created_at_ms: now_ms(),
             attachments: vec![],
         };
@@ -91,6 +98,12 @@ impl Hub {
             tracing::warn!(bot = %bot.id, turn = %reply_id, "no se pudo avisar del turno sin respuesta: {e}");
             return;
         }
+        // Para que «Reintentar» no pierda quién lo lanzó ni lo que había leído (#1665).
+        if let Some(saved) = self.turn_provenance(reply_id)
+            && let Err(e) = self.db(|s| s.set_turn_notice_origin(notice.id, &saved))
+        {
+            tracing::warn!(turn = %reply_id, "no se pudo guardar el origen del turno: {e}");
+        }
         tracing::info!(bot = %bot.id, turn = %reply_id, "aviso de turno sin respuesta");
         self.emit(Event::MessageCreated { message: notice });
     }
@@ -107,7 +120,7 @@ impl Hub {
         let prompt_id = notice
             .in_reply_to
             .ok_or_else(|| bad("ese aviso no dice a qué mensaje respondía"))?;
-        let prompt = self
+        let mut prompt = self
             .dbx(|s| s.get_message(prompt_id))?
             .ok_or_else(|| not_found("el mensaje al que respondía ya no existe"))?;
         let bot = self
@@ -116,6 +129,39 @@ impl Hub {
         let channel = self
             .dbx(|s| s.find_channel(&prompt.channel_id.to_string()))?
             .ok_or_else(|| not_found("ese canal ya no existe"))?;
+        if matches!(prompt.author, Author::Human)
+            && let Some(ids) = notice.replies_to.as_ref().filter(|ids| ids.len() > 1)
+        {
+            let mut messages = ids
+                .iter()
+                .map(|id| {
+                    self.dbx(|s| s.get_message(*id))?
+                        .ok_or_else(|| not_found("un mensaje del turno ya no existe"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if !ids.contains(&prompt.id)
+                || messages.iter().any(|message| {
+                    message.channel_id != channel.id || !matches!(message.author, Author::Human)
+                })
+            {
+                return Err(bad("los mensajes del turno ya no pertenecen a este canal"));
+            }
+            messages.sort_by_key(|message| message.id);
+            prompt.text = messages
+                .iter()
+                .filter(|message| !message.text.trim().is_empty())
+                .map(|message| {
+                    self.with_reply_context(bot_id, message.in_reply_to, message.text.trim())
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            prompt.attachments = messages
+                .into_iter()
+                .flat_map(|message| message.attachments)
+                .collect();
+            prompt.in_reply_to = None;
+            prompt.replies_to = Some(ids.clone());
+        }
         if channel.archived {
             return Err(bad(format!(
                 "#{} está archivado: recupéralo para reintentar",
@@ -131,10 +177,64 @@ impl Hub {
         }
         let task = self.dbx(|s| s.turn_notice_task(message_id))?;
         let team_notice = self.dbx(|s| s.is_team_notice(prompt.id))?;
+        let prompt = if prompt.author == Author::System {
+            self.retry_prompt(prompt, notice.replies_to.as_deref())?
+        } else {
+            prompt
+        };
+        // El reintento es el mismo turno otra vez (#1665): mismo origen y lo mismo leído. Si
+        // no se guardó (avisos anteriores), nace contaminado.
+        let saved = self
+            .dbx(|s| s.turn_notice_origin(message_id))?
+            .as_deref()
+            .and_then(Self::parse_provenance);
+        let (origin, read, strict) = saved.unwrap_or_else(|| {
+            let origin = if team_notice {
+                // Tras una caída puede quedar solo la traza de entrada. Conservar
+                // el origen externo del lote sin conceder autoridad de la persona.
+                self.db(|s| s.timeline_of_turn(message_id))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find_map(|e| match e.item {
+                        omabot_proto::TimelineItem::Message {
+                            message_id: id,
+                            author: Author::System,
+                            origin: Some(origin),
+                            ..
+                        } if origin.is_external()
+                            && (id == prompt.id
+                                || prompt
+                                    .replies_to
+                                    .as_ref()
+                                    .is_some_and(|ids| ids.contains(&id))) =>
+                        {
+                            Some(origin)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(omabot_proto::TurnOrigin::System)
+            } else if matches!(prompt.author, Author::Human) {
+                omabot_proto::TurnOrigin::Person
+            } else {
+                omabot_proto::TurnOrigin::System
+            };
+            (
+                origin,
+                super::outflow::Read::direct(super::outflow::Source::Third),
+                Some("reintenta un turno del que no se guardó el origen".into()),
+            )
+        });
         let reply_id = self.new_turn(bot.id);
+        self.born_reading(reply_id, read, strict);
         self.bind_turn_task(reply_id, task);
         if team_notice {
             self.mark_published_notice(reply_id);
+            let ids = prompt.replies_to.clone().unwrap_or_else(|| vec![prompt.id]);
+            self.restore_reading(message_id, reply_id);
+            for id in &ids {
+                self.restore_reading(*id, reply_id);
+            }
+            self.link_pending(reply_id, ids);
         }
         tracing::info!(bot = %bot.id, turn = %reply_id, notice = %message_id, "reintento de un turno sin respuesta");
         Ok((
@@ -143,13 +243,14 @@ impl Hub {
                 channel_id: channel.id,
                 reply_id,
             },
-            // Lo reintenta la persona desde la app (#342: turno suyo).
+            // Lo pide la persona desde la app, pero lo que se repite es el turno de quien lo
+            // lanzó (#1665).
             After::RunTurn(Box::new(TurnJob {
                 bot,
                 channel,
                 prompt,
                 reply_id,
-                origin: omabot_proto::TurnOrigin::Person,
+                origin,
             })),
         ))
     }
@@ -234,6 +335,9 @@ mod tests {
                     author: Author::System,
                     text: "[fake] /say NO_REPLY".into(),
                     client_id: None,
+                    engine: None,
+                    model: None,
+                    notice_for: None,
                     recipient_bot_id: None,
                     in_reply_to: None,
                     replies_to: None,
@@ -319,6 +423,211 @@ mod tests {
     fn thread(hub: &Hub, bot: &Bot) -> Vec<Message> {
         hub.db(|s| s.recent_messages(bot.channel_id.unwrap(), 100))
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn retry_replays_every_message_from_a_failed_batch_in_order_once() {
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Agenda", &[]);
+        let channel_id = bot.channel_id.unwrap();
+        let parent = Message {
+            id: uuid::Uuid::now_v7(),
+            channel_id,
+            author: Author::Human,
+            text: "mensaje anterior al que responde el segundo".into(),
+            client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
+            recipient_bot_id: None,
+            in_reply_to: None,
+            replies_to: None,
+            created_at_ms: now_ms(),
+            attachments: vec![],
+        };
+        hub.db(|s| s.insert_message(&parent)).unwrap();
+        let Reply::Attachment { attachment } = hub
+            .handle(Request::UploadAttachment {
+                upload_id: None,
+                name: "informe.txt".into(),
+                mime: Some("text/plain".into()),
+                size: 4,
+                offset: 0,
+                data: "aG9sYQ==".into(),
+                last: true,
+            })
+            .await
+            .0
+        else {
+            panic!("falta el adjunto de prueba");
+        };
+        let make_message = |text: &str| Message {
+            id: uuid::Uuid::now_v7(),
+            channel_id,
+            author: Author::Human,
+            text: text.into(),
+            client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
+            recipient_bot_id: None,
+            in_reply_to: None,
+            replies_to: None,
+            created_at_ms: now_ms(),
+            attachments: vec![],
+        };
+        let first = make_message("primer mensaje del lote");
+        let second = Message {
+            in_reply_to: Some(parent.id),
+            attachments: vec![attachment.clone()],
+            ..make_message("segundo mensaje del lote")
+        };
+        hub.db(|s| s.insert_message(&first)).unwrap();
+        hub.db(|s| s.insert_message(&second)).unwrap();
+        let combined = Message {
+            text: format!(
+                "{}\n\n{}",
+                hub.with_reply_context(bot.id, first.in_reply_to, first.text.trim()),
+                hub.with_reply_context(bot.id, second.in_reply_to, second.text.trim())
+            ),
+            replies_to: Some(vec![first.id, second.id]),
+            ..second.clone()
+        };
+        let failed = hub.new_turn(bot.id);
+        hub.begin_origin(failed, omabot_proto::TurnOrigin::Person);
+        let channel = hub
+            .db(|s| s.find_channel(&channel_id.to_string()))
+            .unwrap()
+            .unwrap();
+        hub.post_turn_failed(&bot, &channel, &combined, failed, "fallo ficticio", true);
+
+        let (Reply::TurnRetried { .. }, After::RunTurn(job)) = hub.retry_turn(failed).unwrap()
+        else {
+            panic!("esperaba un reintento");
+        };
+        assert_eq!(job.prompt.text, combined.text);
+        assert_eq!(job.prompt.replies_to, Some(vec![first.id, second.id]));
+        assert_eq!(job.prompt.text.matches("mensaje del lote").count(), 2);
+        assert_eq!(
+            job.prompt
+                .text
+                .matches("mensaje anterior al que responde el segundo")
+                .count(),
+            1
+        );
+        assert_eq!(job.prompt.attachments, vec![attachment]);
+        assert_eq!(job.prompt.in_reply_to, None);
+        assert_eq!(
+            hub.decorate_prompt(bot.id, job.prompt.clone()).text,
+            job.prompt.text
+        );
+
+        let reply_id = job.reply_id;
+        let slot = hub.hold_dispatch_turn_for_tests(bot.id).await;
+        let worker = tokio::spawn(hub.clone().run_turn(job));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !hub
+                .queue_of(bot.id)
+                .iter()
+                .any(|queued| queued.id == reply_id)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("el reintento no entró en la cola");
+        assert!(hub.clean_person_turn(reply_id));
+        assert!(hub.approval_request_text(reply_id).is_none());
+        drop(slot);
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retry_keeps_system_batch_metadata_without_treating_it_as_human_messages() {
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Agenda", &[]);
+        let channel_id = bot.channel_id.unwrap();
+        let make_notice = |text: &str| Message {
+            id: uuid::Uuid::now_v7(),
+            channel_id,
+            author: Author::System,
+            text: text.into(),
+            client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
+            recipient_bot_id: None,
+            in_reply_to: None,
+            replies_to: None,
+            created_at_ms: now_ms(),
+            attachments: vec![],
+        };
+        let first = make_notice("primer aviso agrupado");
+        let mut last = make_notice("último aviso agrupado");
+        last.replies_to = Some(vec![first.id, last.id]);
+        hub.db(|s| s.insert_message(&first)).unwrap();
+        hub.db(|s| s.insert_message(&last)).unwrap();
+        let channel = hub
+            .db(|s| s.find_channel(&channel_id.to_string()))
+            .unwrap()
+            .unwrap();
+        let failed = hub.new_turn(bot.id);
+        hub.post_turn_failed(&bot, &channel, &last, failed, "fallo ficticio", true);
+
+        let notice = hub.db(|s| s.get_message(failed)).unwrap().unwrap();
+        assert_eq!(notice.replies_to, Some(vec![first.id, last.id]));
+        let (Reply::TurnRetried { .. }, After::RunTurn(job)) = hub.retry_turn(failed).unwrap()
+        else {
+            panic!("el lote de sistema no debe rechazarse como lote humano");
+        };
+        assert_eq!(job.prompt.id, last.id);
+    }
+
+    #[tokio::test]
+    async fn retry_does_not_copy_reply_targets_from_a_bot_handoff() {
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Agenda", &[]);
+        let channel_id = bot.channel_id.unwrap();
+        let human = Message {
+            id: uuid::Uuid::now_v7(),
+            channel_id,
+            author: Author::Human,
+            text: "petición original".into(),
+            client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
+            recipient_bot_id: None,
+            in_reply_to: None,
+            replies_to: None,
+            created_at_ms: now_ms(),
+            attachments: vec![],
+        };
+        let handoff = Message {
+            id: uuid::Uuid::now_v7(),
+            channel_id,
+            author: Author::Bot { bot_id: bot.id },
+            text: "traspaso al bot".into(),
+            client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
+            recipient_bot_id: None,
+            in_reply_to: Some(human.id),
+            replies_to: Some(vec![human.id]),
+            created_at_ms: now_ms(),
+            attachments: vec![],
+        };
+        hub.db(|s| s.insert_message(&human)).unwrap();
+        hub.db(|s| s.insert_message(&handoff)).unwrap();
+        let channel = hub
+            .db(|s| s.find_channel(&channel_id.to_string()))
+            .unwrap()
+            .unwrap();
+        let failed = hub.new_turn(bot.id);
+        hub.post_turn_failed(&bot, &channel, &handoff, failed, "fallo ficticio", true);
+        let notice = hub.db(|s| s.get_message(failed)).unwrap().unwrap();
+        assert_eq!(notice.replies_to, None);
     }
 
     #[tokio::test]
@@ -556,6 +865,55 @@ mod tests {
         assert!(!visible_tool("mcp__omabot__task_list", ""));
         assert!(!visible_tool("Bash", "echo"));
         assert!(!visible_tool("mcp_tool_call", "otro:channel_post"));
+    }
+
+    /// #1665, punto 2: «Reintentar» repite el turno de quien lo lanzó, con lo que había leído;
+    /// no lo convierte en un turno limpio de la persona.
+    #[tokio::test]
+    async fn a_retry_keeps_the_origin_and_what_the_turn_had_read() {
+        use crate::hub::outflow::{Read, Source};
+        use omabot_proto::TurnOrigin;
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Agenda", &[]);
+        let turn = hub
+            .post_notice(&bot, "Aviso de la forja\n[fake] /fail prueba".into(), true)
+            .unwrap()
+            .unwrap();
+        hub.born_reading(
+            turn,
+            Read::of(Source::Forge),
+            Some("trae una revisión de fuera".into()),
+        );
+        let (_, status) = hub
+            .await_turn(turn, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(matches!(status, TurnStatus::Failed { .. }), "{status:?}");
+        let (reply, after) = hub.handle(Request::RetryTurn { message_id: turn }).await;
+        let Reply::TurnRetried { reply_id, .. } = reply else {
+            panic!("{reply:?}")
+        };
+        let After::RunTurn(job) = after else {
+            panic!("esperaba un turno")
+        };
+        assert_eq!(job.origin, TurnOrigin::System);
+        assert_eq!(
+            hub.reading_for_tests(reply_id),
+            Some((
+                Read::of(Source::Forge),
+                Some("trae una revisión de fuera".into())
+            ))
+        );
+        // Un aviso anterior, sin origen guardado: el reintento nace contaminado.
+        hub.db(|s| s.set_turn_notice_origin(turn, "ilegible"))
+            .unwrap();
+        let (reply, after) = hub.handle(Request::RetryTurn { message_id: turn }).await;
+        let Reply::TurnRetried { reply_id, .. } = reply else {
+            panic!("{reply:?}")
+        };
+        assert!(matches!(after, After::RunTurn(_)));
+        let (read, strict) = hub.reading_for_tests(reply_id).unwrap();
+        assert!(read.has(Source::Third) && strict.is_some());
     }
 
     #[tokio::test]

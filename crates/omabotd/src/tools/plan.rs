@@ -74,6 +74,17 @@ impl PlanConfig {
         }
     }
 
+    /// Como [`PlanConfig::skips_question`], en el turno en curso: sin saber quién lo lanzó no
+    /// vale la delegación (#1665).
+    fn skips_in_turn(
+        &self,
+        repo: &str,
+        confirm: Option<bool>,
+        info: &crate::hub::origin::TurnInfo,
+    ) -> bool {
+        !info.unknown && self.skips_question(repo, confirm, info.origin)
+    }
+
     fn skips_question(
         &self,
         repo: &str,
@@ -869,10 +880,11 @@ fn plan_issues() -> Tool {
                         }
                     }
                 }
-                None if config.skips_question(
+                // Sin saber quién lanzó el turno no vale la delegación (#1665).
+                None if config.skips_in_turn(
                     &repo_name,
                     a.confirm,
-                    ctx.hub.turn_info(ctx.bot.id).origin,
+                    &ctx.hub.turn_info(ctx.bot.id),
                 ) =>
                 {
                     None
@@ -1452,6 +1464,15 @@ mod tests {
         for origin in [TurnOrigin::Api, TurnOrigin::Routine, TurnOrigin::Event] {
             assert!(!c.skips_question("equipo/app", None, Some(origin)));
         }
+        // En un turno del que no se sabe quién lo lanzó no vale la delegación (#1665).
+        let mut info = crate::hub::origin::TurnInfo {
+            origin: person,
+            ..Default::default()
+        };
+        assert!(c.skips_in_turn("equipo/app", None, &info));
+        info.unknown = true;
+        assert!(!c.skips_in_turn("equipo/app", None, &info));
+        assert!(!c.skips_in_turn("equipo/app", Some(false), &info));
         // El modo anterior sigue pidiendo que el modelo lo diga.
         let c = PlanConfig::parse("1");
         assert!(c.skips_question("equipo/app", Some(false), person));

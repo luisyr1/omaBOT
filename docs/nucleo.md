@@ -297,6 +297,13 @@ peticiones, respuestas, eventos y códigos de error, con ejemplos JSON validados
 
 Una línea JSON por mensaje.
 
+La petición `cancel_unassigned_task {task_id}` solo la admite la app de escritorio presentada
+y ligada a su ejecutable instalado. Cancela y conserva el historial de una tarea sin bot; el
+daemon rechaza estados distintos de pendiente, fallido o parado, tareas asignadas, cualquier
+PR pendiente de sincronización, objetivos, intentos, preguntas vinculadas y turnos vivos o en
+cola. Esta cancelación no es una acción alta de ADR 0007 y no pide polkit; `task_update` conserva
+su capacidad y sus guardas existentes.
+
 ```jsonc
 // cliente → daemon
 {"id":1,"req":{"type":"hello","protocol_version":1,"client":"omabot-cli","client_version":"0.0.1"}}
@@ -342,6 +349,8 @@ Una línea JSON por mensaje.
   Bóveda (#208): `vault_list`, `vault_save`, `vault_remove` y `vault_grant` devuelven
   `vault_entries` con metadatos. La herramienta `vault_login {site}` requiere
   `vault` y nunca devuelve valores (ver [Bóveda de logins](boveda.md)).
+  La cuenta de Google (#1654) no está en este protocolo: va por un canal privado de la
+  aplicación (ver [Canal privado de la cuenta de Google](protocolo-google.md)).
 - Línea de tiempo: `bot_timeline {bot_id, limit?, before?}` y `task_timeline {task_id, limit?,
   before?}` → `timeline {entries, next_before?}` (ver [Línea de tiempo](#línea-de-tiempo)).
 - Herramientas de los bots: `tool_list` y `tool_call` (las usa `omabotd mcp`; ver `docs/herramientas.md`).
@@ -470,9 +479,59 @@ consulta.
   con `count` e `items` ordenados por id. Cada elemento contiene `id`,
   `bot_id` (o `null`) y un `title` fijo según el tipo. Se omiten el texto
   libre, el comando, el alcance, las opciones y cualquier detalle.
+- Con `--detalle` (#92), `state` lleva además `cards` y `recent_messages`. Es
+  optativo porque contiene órdenes y textos de los bots: quien lo pida no debe
+  guardarlo. Una CLI anterior ignora la opción y manda el resumen de siempre.
+  - `cards`: una por pregunta o aprobación pendiente, en el orden de la bandeja.
+    `kind` es `approval` o `question`. `can` dice qué se puede hacer sin abrir la
+    app: `open` (nada), `deny` (solo denegar) o `decide`. `action` es la petición
+    entera o la pregunta. `clipped` avisa de que falta algo, y entonces `can` nunca
+    es `decide`. Si constan, van `summary`, `risk`, `effect`, `task`, `said` (lo que
+    dice el bot, sin comprobar), `prompt`, `cwd`, `why`, `warnings`, `options` (para leerlas) y
+    `expires_at_ms`. Sin
+    `risk`, la petición está sin clasificar. `view` es la huella de todo lo anterior.
+  - `recent_messages`: los tres últimos mensajes del bot principal en `#general`,
+    redactados y recortados como `last_message`, con `text` y `created_at_ms`.
 - Al perder la conexión, o si no se puede abrir al arrancar, se emite un
   solo `connected:false` por interrupción. Los reintentos van de 100 ms a
   5 s. Cerrar la tubería de salida termina la orden sin error.
+
+### Decidir desde un complemento (#92)
+
+El daemon clasifica cada permiso pendiente en `AttentionItem.quick`: `decide`, `deny` u
+`open`, que se omite. Sin el campo, o con un valor que no se conoce, es `open`. Lo calcula el
+puente de permisos con la entrada original (`tools/quick_permission.rs`) y es una lista de lo
+permitido, no de lo prohibido.
+
+- `decide`: riesgo bajo o medio, sin turno contaminado ni nada oculto, y una entrada que la tarjeta enseña
+  entera: solo el campo principal y `description`, sin redactar ni marcar nada. Además tiene que
+  ser una de estas:
+  - `Read`, o una orden de lectura del catálogo automático, con rutas absolutas que, ya
+    resueltas, quedan en el proyecto y no parecen sensibles. Con rutas relativas no, porque la
+    shell del motor puede haber cambiado de carpeta;
+  - `WebSearch`, o `WebFetch` a una dirección `https` pública, sin puerto ni usuario. Si trae
+    `prompt`, tiene que caber entero (`explain.prompt`, 300 caracteres en una línea). La red local se
+    descarta por el nombre, como en `web_fetch`, pero sin consultar el DNS: un nombre público que
+    apunte a ella no se detecta.
+- `deny`: los demás permisos clasificados. Compilar o pasar pruebas (`cargo`, `npm`,
+  `scripts/check.sh`) y `curl`, porque obedecen a ficheros que la tarjeta no enseña y que el bot
+  puede haber cambiado. Las ediciones, el riesgo alto, un parámetro de más
+  (`dangerouslyDisableSandbox`, `timeout`, el patrón de `Grep`…), los enlaces hacia fuera, los
+  nombres de clave o un turno contaminado.
+- `open`: lo que no está clasificado, las fusiones y las rutas protegidas (instrucciones,
+  permisos, CI). También todo lo que no es un permiso del motor: las preguntas de los bots, los
+  secretos, los formularios, el setup de un worktree, el navegador, la bóveda y las propuestas.
+
+`omabot decidir ID --vista HUELLA permitir|denegar` vuelve a leer la tarjeta, exige que siga
+pendiente, sin caducar y con la misma huella (`view`), y responde con `answer_question`, sin
+concesión. Sale con una línea JSON, `{"result":…}`: `done` y `gone` (ya resuelta en otro sitio) con
+su `answer`, `expired`, `changed`, `app` (se decide en la app), `offline` (no se ha enviado) o `unknown` (no
+se sabe si llegó; sale con 75).
+
+No es una autorización nueva: `quick` guía al cliente y `answer_question` admite lo mismo que
+desde la app o `omabot answer`. Tampoco demuestra que haya una persona delante
+([ADR 0007](adr/0007-autorizacion-humana-no-es-uid.md)). Si el daemon responde `forbidden`,
+`omabot decidir` contesta `app` y no insiste.
 
 ### Versionado del cable (#19)
 
@@ -1469,6 +1528,12 @@ se pueden recuperar devolviendo esa carpeta a `<datos>/skills/<nombre>`. Si el d
 antes de anotar el movimiento, una retirada repetida encuentra la carpeta apartada y registra el
 resultado sin volver a moverla.
 
+#### Traer un agente de OpenClaw o de Hermes (#1604)
+
+La aplicación de escritorio lee la carpeta y crea un bot nuevo por un canal privado, con la
+capacidad `agent_import_v2`. La revisión del original exige actualizar juntos el daemon y
+el escritorio. Qué viene, límites y protocolo en [Traer un agente](traer-agentes.md).
+
 #### Convertir agentes de otros productos (#205)
 
 En **Ajustes → Plantillas compartidas → Importar**, elige el formato y el fichero
@@ -1649,11 +1714,14 @@ afectar a clientes antiguos. En ambas, `channel` es un nombre (con o sin `#`) o 
   `not_found`, igual que un ID que no existe.
 
 En el chat, **Páginas** abre la vista de solo lectura y **Actualizar** vuelve a consultar
-la lista o el documento seleccionado. El renderizador de mensajes escapa el HTML del
-bot y genera solo marcado de presentación, sin botones de fichero, diagramas, enlaces
-activos ni cargas de red. La CLI ofrece `omabot paginas listar CANAL` y
-`omabot paginas leer CANAL ID`. Quedan fuera del corte el HTML aislado en páginas,
-las tablas y gráficos como artefactos, el acceso a revisiones previas y compartir páginas.
+la lista o el documento seleccionado. Por defecto, Markdown muestra el HTML del bot
+como texto escapado. **Ver HTML sin red** conserva solo texto y etiquetas de presentación
+en un marco aislado, sin scripts, navegación, acceso a archivos locales, red, puente
+de Tauri ni acciones del bot. Abrir la vista no exporta ni comparte la página.
+**Ver Markdown** vuelve a la vista inicial, que también se recupera al cambiar de
+revisión o canal. La CLI ofrece `omabot paginas listar CANAL` y
+`omabot paginas leer CANAL ID`. Quedan fuera del corte las tablas y gráficos como
+artefactos, el acceso a revisiones previas y compartir páginas.
 
 ### Motores
 
@@ -2139,7 +2207,8 @@ persiste en `daemon_settings` y el secreto en el llavero.
   dice que es un aviso automático de omaBOT, y en `# Conversación reciente` figura como
   «Sistema». Si el aviso lanza un turno lo decide `OMABOT_NOTICE_TURNS`: `coordinator` (por
   defecto) solo despierta al bot principal, que es quien reparte; `all`, a todos los avisados;
-  `none`, a nadie (el aviso queda en el chat y no gasta tokens). Quien llama a `task_check` no
+  `none`, a nadie (el aviso queda en el chat y no gasta tokens). Los que esperan a la vez van en
+  un solo turno (ver [Avisos agrupados](#avisos-agrupados-1649)). Quien llama a `task_check` no
   recibe aviso aparte: lo ve en el resultado.
 - **De vuelta al bot programador (#67, #52)**: con el PR abierto y la tarea en `in_progress`,
   `pr_open`, `in_review`, `awaiting_merge` o `changes_requested` de un bot con `dev`, cada
@@ -2193,6 +2262,32 @@ persiste en `daemon_settings` y el secreto en el llavero.
     esta transición. La tarjeta queda como sugerencia compatible con clientes antiguos,
     que ya saben aceptar un empujón. Aceptarla vuelve a validar el PR y el worktree.
     La app consulta `check_task_resume` para mostrar el botón en las fallidas elegibles.
+<a id="avisos-agrupados-1649"></a>
+- **Avisos agrupados (#1649)** (`crates/omabotd/src/hub/notices.rs`). Cada turno gasta cuota, así
+  que al ir a gastarlo en un aviso de sistema se llevan en el mismo los que esperan a ese bot:
+  - Con el bot libre, el aviso sale al momento y solo: no se espera a que lleguen más.
+  - Con el bot ocupado, el primero que consigue su turno se lleva los demás de su cola, por orden
+    de llegada (hasta 20 o 48 KiB; el resto, en el siguiente), en un turno nuevo cuyo id es
+    posterior al de todos. Su respuesta los enlaza en `replies_to` y los turnos juntados acaban
+    como él. Los mensajes de la persona van siempre delante, en su propio turno.
+  - Se quitan los repetidos y los superados: los de una tarea que se cerró después (un PR
+    fusionado anula sus avisos anteriores), los que otro más nuevo del mismo tema deja viejos y
+    las preguntas de `ask_coordinator` ya respondidas. Si no queda ninguno, no hay turno.
+  - Los que solo informan no abren turno: un turno cortado por atasco o parado por la persona, un
+    PR con cambios pedidos que ya corrige su bot, una solicitud de merge anulada, el corte del
+    guardián de bucles si el intento ya pide decidir. Se apuntan (`notices.pending:<bot>` en
+    `daemon_settings`, los 20 más nuevos) y viajan con el siguiente turno de avisos.
+  - Van solos los que necesitan su propia respuesta: el resumen de un PR listo para fusionar, el
+    recordatorio de un informe, las notas del diff, «Retomar» y lo que la persona acaba de aceptar.
+    Tampoco se juntan avisos de tareas distintas a un programador, ni los de `omabot run`.
+  - Si alguno viene de la forja, el turno entero cuenta como de fuera (#342).
+  - Si el apagado impide abrir un turno o una caída deja la entrega sin confirmar, al arrancar
+    aparece un aviso de interrupción en el canal del bot. Esto también se aplica a las acciones
+    individuales y a las que esperaban por cuota. Revisa el historial antes de pulsar
+    **«Reintentar»**. Solo entonces se envía de nuevo la acción o el lote completo, en orden.
+    Las notas del diff que no llegaron a admitirse siguen pendientes en el editor.
+  - Solo se reanudan automáticamente las acciones pendientes de versiones anteriores que
+    quedaron sin reserva de turno. Las acciones descartadas por la persona no se reanudan.
 - **Cadena de grupos**: un mensaje de sistema no es un mensaje de la persona. No pasa por
   `send_message`, así que no abre una cadena de respuestas con respuestas directas gratis ni
   elige quién responde por el modo del canal.
@@ -2424,8 +2519,12 @@ llamado con `spawn_blocking`).
   con esos motores. Codex conserva su sandbox configurado y Claude sus reglas y su puente.
 - **Cachés con reflink.** `target/` y `node_modules/` ignorados del repositorio origen se
   clonan con `cp -a --reflink=always`. No se usa `--reflink=auto` a propósito: en ext4 o tmpfs
-  haría una copia completa de muchos GB. Sin reflink, el worktree se crea sin cachés y se
-  compila desde cero (probado con tmpfs).
+  haría una copia completa de muchos GB. Sin reflink, `node_modules` se copia de forma normal,
+  hasta 500 MiB por carpeta y solo si después queda libre 1 GiB (la reserva de la copia diaria);
+  `target/` no se copia. Esto también se aplica en el mismo disco cuando no admite reflink.
+  Lo decide el kernel al clonar un fichero, no `st_dev`, que también cambia entre subvolúmenes
+  del mismo btrfs. El log
+  lleva una línea por carpeta, con el motivo si no se copia.
 - **Medidas** (btrfs, este repositorio, 2026-12): clonar `target/` (21 GB, 55 670 entradas)
   tarda **1,7 s** y `apps/desktop/node_modules` (80 MB) **0,06 s**. Con el `target/` clonado,
   `cargo build --workspace` en el worktree tarda **10,8 s** (solo recompila los crates propios,
@@ -3428,7 +3527,9 @@ apunte, los límites y las peticiones, en `hub/usage.rs`.
   `day`. Trae los límites con lo gastado en su ventana (`budgets`) y los motores que han avisado
   de su límite de uso (#39) y aún no se han reiniciado (`limits`, en memoria desde que arrancó
   el daemon; sin hora de reinicio conocida se enseñan 5 h; un turno con uso de ese motor los
-  borra).
+  borra Agrupado por `bot` trae además `origins` (#1649): por bot, cuántos turnos con uso
+  informado puso en marcha cada origen (`person`, `system`, `event`…, #342). Sale de la línea de
+  tiempo, así que no cuenta los que su retención ya haya podado.
 - **Límites de la persona** (`set_usage_budgets {budgets}`, la lista entera, como mucho 64; en
   `daemon_settings`, clave `usage_budgets`): cada uno es de un motor (`engine`) **o** de un bot
   (`bot_id`), en una ventana (`window`: `day`, `week` o `month`) y con `max_tokens` (entrada más
@@ -3687,7 +3788,8 @@ El resto lo hace el daemon con la petición `doctor` (`crates/omabotd/src/doctor
 - `client_identity`: si el daemon puede comprobar qué programa hace cada petición. Es un aviso, no
   un fallo crítico (ver [servicio](servicio.md#identificar-a-los-clientes)).
 - `log`: destinos que abrió el log (#316) y si alguno falló. `git`, `keyring`, `disk` y
-  `reflink`.
+  `reflink`, que también avisa si las copias de trabajo están en otro disco que los
+  repositorios y qué implica (#1690).
 - `disk.threshold` (no crítica): espacio libre frente al umbral del aviso, lo que más ocupa y
   lo que se puede liberar (#388). `processes` (no crítica): procesos de los bots que siguen
   vivos sin nada en marcha (#389). `forge.cache`: consultas a la forja con ETag y cuántas han
@@ -4262,6 +4364,34 @@ las tres de la mañana. Código: `TurnOrigin` en `omabot-permissions` (y `omabot
   concesiones de sesión ni «siempre». Lo que Claude Code tiene permitido de antemano en sus
   argumentos (las órdenes de desarrollo del programador, las `allow` exactas) no llega al
   puente y no cambia a mitad de turno.
+- **De dónde viene lo leído (#1665, #1653).** Además del sí o no anterior, el turno apunta
+  la procedencia de lo leído: de casa (la forja firmada por gente del equipo, otro bot), la
+  forja sin comprobar quién firma, una web pública, un tercero (MCP externo, API) o datos
+  privados de la persona. Lo trae al nacer si su aviso lleva texto de la forja (las
+  revisiones, comentarios, el cuerpo del PR y la CI que pasa el daemon siguen siendo turnos
+  `system`, ni desatendidos ni a borrador), si lo hereda de otro bot o si es un reintento,
+  que repite el turno con el origen de quien lo lanzó. Entre bots hereda todo turno que
+  abra la herramienta de otro, quien responde a su mensaje en un canal, quien espera su
+  respuesta con `bot_await_turn`, quien lee lo dicho como conversación reciente y quien
+  trabaja una tarea que otro escribió; lo leído se guarda con el id del mensaje, del turno
+  o de la tarea (tabla `readings`, 30 días desde la última vez que se suma algo; si no se
+  puede leer cuenta como de un tercero), así que vale aunque el turno ya haya acabado y
+  tras un reinicio. De cada fuente se guarda además si la leyó el propio turno: solo eso
+  deja contaminado de forma estricta a quien reciba su texto, y el encargo siguiente ya
+  hereda lo leído sin la marca estricta. La sesión en la
+  terminal lo apunta sin turno, y un turno sin origen conocido se da por contaminado. La
+  tabla de [`hub/outflow.rs`](../crates/omabotd/src/hub/outflow.rs) decide con ello qué
+  sigue, qué se pregunta y qué se niega: está copiada en
+  [amenazas](amenazas.md#defensas-en-capas). La consultan el puente de permisos, la bóveda,
+  las órdenes en segundo plano, el juez automático y, antes de ejecutarse, las herramientas
+  de omaBOT que sacan algo (`web_fetch`, `browser_open`, `browser_write`, las que escriben
+  en la forja, incluidas `task_commit_push` e `issue_assign`, `channel_post`, `memory_add`,
+  `memory_edit`, `page_publish`, `bot_create`, `routine_wait`, `approval_answer`). Las que
+  abren un turno en otro bot o escriben en una tarea (`bot_send`, `task_report`,
+  `task_create`, `task_note`, `question_answer`…) no preguntan: ese turno hereda lo leído.
+  Toda herramienta está clasificada en `class_of`; una nueva sin clasificar hace fallar
+  `every_omabot_tool_is_classified`. Sin nadie delante, la negativa deja una tarjeta
+  (`salida:<tipo>`) y un «sí» tardío vale para el turno en el que el bot lo repita.
 - **Base y CI de la tarea (#472).** `task_sync_base` no contamina: devuelve el estado local
   de git y la lista de conflictos del worktree, que sigue pasando por el escáner.
   `pr_ci_log` consulta la CI del PR vinculado a la tarea activa o al encargo de revisión.
@@ -5280,6 +5410,10 @@ systemd-inhibit --what=sleep:handle-lid-switch --who=omaBOT \
 - **Límite de uso** (#39): un turno dormido esperando al reinicio del límite de uso del motor
   no cuenta hasta los últimos cinco minutos antes del reinicio; mientras, el equipo puede
   suspenderse.
+- **Atascado o esperando a la persona** (#1649): tampoco cuenta un turno dado por atascado, hasta
+  que dé señales o la persona elija seguir esperando, ni uno que espera su respuesta más de cinco
+  minutos. Las esperas más cortas (un permiso en un turno desatendido) sí cuentan: el trabajo
+  sigue en cuanto acaban. Con el equipo suspendido no se puede responder desde el móvil.
 - **Al acabar** se espera `OMABOT_KEEP_AWAKE_DEBOUNCE_S` (30 s) sin trabajo antes de soltarlo, para
   no encender y apagar entre un turno y el siguiente.
 - **Si el daemon muere** de golpe, el `cat` del inhibidor ve el fin de fichero de su entrada (una
@@ -5985,7 +6119,8 @@ El [navegador aislado](navegador.md) usa un perfil de Chromium por bot, bajo la 
 optativa `browser`. Solo el daemon puede transportar la navegación a los dominios
 permitidos. Las páginas son contenido externo no fiable y cada formulario requiere
 aprobación humana de un solo uso. Con `browser_handoff` (#207), el mismo turno espera
-la aceptación y la devolución en dos tarjetas de un solo uso. Durante el traspaso,
+a la persona con tarjetas de un solo uso y le vuelve a ofrecer la ventana si caduca o se
+cierra, hasta una hora en total (#1607). Durante el traspaso,
 el bot no puede invocar herramientas MCP de omaBOT y solo la persona usa el Chromium
 visible. Nunca conviven dos instancias de Chromium sobre un mismo perfil.
 
@@ -6186,15 +6321,34 @@ no cuenta. Código: `crates/omabotd/src/hub/stall.rs`.
   no ha dicho nada, la actividad `engine_quiet` («Sin novedades del modelo en 20 s») sale en la
   app bajo el mensaje que se escribe. No se guarda ni avisa a nadie.
 - **Atascado.** Tras `OMABOT_STUCK_MINUTES` (10) sin eventos, o `OMABOT_STUCK_TOOL_MINUTES`
-  (30) con una herramienta del motor en marcha (un `ToolUse` sin su resultado: una compilación
-  larga), el daemon avisa: la actividad `engine_stalled` en la línea de tiempo, un mensaje de
-  sistema en el canal del turno («Pixel lleva 10 min sin respuesta del modelo…»), un aviso al
-  Coordinador (si no es él) y una pregunta en la bandeja (origen `stuck_turn`) con «Seguir
-  esperando» y «Cancelar el turno». **No corta el turno por sí mismo.** «Cancelar el turno» lo
-  cancela como `cancel_turn`; «Seguir esperando» (o que caduque) vuelve a contar, y si el
-  silencio dura otro tanto, se avisa otra vez. Si el modelo vuelve a hablar o el turno acaba, la
-  pregunta se retira sola (caduca como «Seguir esperando»); una respuesta tardía nunca se le
-  manda al bot. El motor falso se calla con `/silencio <segundos>`.
+  (30) con una herramienta del motor en marcha (un `ToolUse` sin su resultado), el daemon avisa:
+  la actividad `engine_stalled` en la línea de tiempo, un mensaje de sistema en el canal del
+  turno («Pixel lleva 10 min sin respuesta del modelo…») y una pregunta en la bandeja (origen
+  `stuck_turn`) con «Seguir esperando» y «Cancelar el turno», que lo cancela como `cancel_turn`.
+  Si el modelo vuelve a hablar o el turno acaba, la pregunta se retira sola (caduca como «Seguir
+  esperando»); una respuesta tardía nunca se le manda al bot.
+- **Trabajar en silencio no es estar atascado (#1649).** Con una herramienta en marcha se miran
+  los procesos del turno (por su etiqueta, #389): si entre dos medidas gastan más de un 2 % de un
+  núcleo o mueven más de 16 KiB/s (una compilación, una descarga), se da otro plazo sin avisar.
+  Como mucho seis plazos de herramienta (tres horas de fábrica), por si es un bucle sin fin. Una
+  orden que solo espera (`sleep`, algo que pide una contraseña) no gasta nada y sí se avisa.
+- **Tiene final (#1649).** Si la pregunta caduca (`OMABOT_QUESTION_EXPIRY_S`) y el silencio dura
+  otro plazo, llega el segundo y último aviso, que lo dice. Si también caduca, el daemon corta el
+  turno como si lo parara la persona: guarda lo escrito, el worktree y la rama se quedan como
+  estaban y la tarea pasa a `stopped`. Con los valores de fábrica, a las 2 h 20 min de la última
+  señal. «Te necesita» trae entonces «Tarea parada: …» (`task_failed`, origen `stuck_turn`) con
+  «Retomar» (`resume_task`). Un turno de chat sin tarea deja el aviso de turno sin respuesta, con
+  «Reintentar». Lo que ese bot hubiera encargado a otros sigue.
+- **«Seguir esperando» lo decide la persona, no el reloj.** Si lo elige ella, los avisos sin
+  respuesta vuelven a cero: harían falta otros dos seguidos para cortarlo. Que caduque no cuenta
+  como una decisión.
+- **El Coordinador** no recibe nada mientras decide la persona. Del corte se entera una vez, por
+  el cierre del intento que encargó, y sin turno; solo lo abre si le toca a él decidir (una
+  revisión cortada, que no deja una tarea que la persona pueda retomar).
+- **El equipo se puede suspender** mientras el turno está atascado (ver [Mantener despierto el
+  equipo](#mantener-despierto-el-equipo-386)).
+
+El motor falso se calla con `/silencio <segundos>`.
 
 ### Turnos sin respuesta (#360)
 

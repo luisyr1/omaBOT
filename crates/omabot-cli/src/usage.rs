@@ -1,8 +1,8 @@
 //! `omabot uso …`: uso, cuotas y coste de los motores (#38).
 
 use omabot_proto::{
-    BUDGET_WARN, Reply, Request, UsageBudget, UsageGroup, UsageRange, UsageReport, UsageTotals,
-    fmt_tokens, to_line,
+    BUDGET_WARN, Reply, Request, TurnOrigin, UsageBudget, UsageGroup, UsageRange, UsageReport,
+    UsageTotals, fmt_tokens, to_line,
 };
 
 use crate::{Conn, Res, bot_by_ref, unexpected};
@@ -135,6 +135,38 @@ pub fn render(r: &UsageReport, now: i64) -> String {
             "  {:<width$}  {}\n",
             "Total",
             totals_line(&r.total)
+        ));
+    }
+    if !r.origins.is_empty() {
+        let sum = |person: bool| -> u32 {
+            r.origins
+                .iter()
+                .filter(|o| (o.origin == TurnOrigin::Person) == person)
+                .map(|o| o.turns)
+                .sum()
+        };
+        let mut why: Vec<(&str, u32)> = Vec::new();
+        for origin in TurnOrigin::ALL {
+            let n = r
+                .origins
+                .iter()
+                .filter(|o| o.origin == origin && origin != TurnOrigin::Person)
+                .map(|o| o.turns)
+                .sum();
+            if n > 0 {
+                why.push((origin.label(), n));
+            }
+        }
+        let why: Vec<String> = why.iter().map(|(l, n)| format!("{n} por {l}")).collect();
+        out.push_str(&format!(
+            "  Turnos pedidos por ti: {} · automáticos: {}{}\n",
+            sum(true),
+            sum(false),
+            if why.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", why.join(", "))
+            }
         ));
     }
     if r.total.unpriced > 0 || r.rows.iter().any(|row| row.totals.unpriced > 0) {
@@ -347,6 +379,13 @@ mod tests {
                 at_ms: 0,
                 resets_at_ms: Some(30 * 60_000),
             }],
+            origins: [(TurnOrigin::Person, 1), (TurnOrigin::System, 2)]
+                .map(|(origin, turns)| omabot_proto::TurnsByOrigin {
+                    bot_id: Default::default(),
+                    origin,
+                    turns,
+                })
+                .into(),
         };
         let text = render(&report, 0);
         assert!(text.starts_with("Uso de hoy por motor\n"), "{text}");
@@ -359,6 +398,10 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("omaBOT no inventa precios"), "{text}");
+        assert!(
+            text.contains("Turnos pedidos por ti: 1 · automáticos: 2 (2 por un aviso del daemon)"),
+            "{text}"
+        );
         assert!(
             text.contains(" 88 %  claude (25 k tokens al día) · cerca del límite"),
             "{text}"
