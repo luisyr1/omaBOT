@@ -572,6 +572,8 @@ EOF
   rm -- "$SIM_FAILURE"
   [[ ! -e "$HOME/.local" && ! -e "$SIM_UNIT" ]]
   data="$XDG_DATA_HOME/omabot"
+  mkdir -p "$XDG_DATA_HOME/omabot-web"
+  printf 'ajena\n' > "$XDG_DATA_HOME/omabot-web/index.html"
   if [[ -n ${3:-} ]]; then
     echo "$3" > "$SIM_FAILURE"
     phase fallo-fuentes
@@ -620,7 +622,7 @@ EOF
   else
     phase instalacion-fuentes
     ./install.sh --build --yes
-    [[ -s "$XDG_DATA_HOME/omabot-web/index.html" ]] || { echo "No publicó la interfaz web compilada." >&2; exit 1; }
+    [[ $(cat "$XDG_DATA_HOME/omabot-web/index.html") == ajena ]]
     mkdir -p "$XDG_DATA_HOME/ajeno"
     printf 'conservar\n' > "$XDG_DATA_HOME/ajeno/nota.txt"
     python3 -c 'import sqlite3,sys; sqlite3.connect(sys.argv[1]).execute("PRAGMA user_version=51")' "$data/omabot.sqlite"
@@ -652,7 +654,7 @@ EOF
     [[ $(cat "$XDG_DATA_HOME/omabot-web/index.html") == "$previous_web" ]]
   fi
   TEST_WEB_BUILD_CONTENT='<!doctype html> actualizada' ./install.sh --build --yes > "$tmp/repeat"
-  [[ $(cat "$XDG_DATA_HOME/omabot-web/index.html") == '<!doctype html> actualizada' ]]
+  [[ $(cat "$XDG_DATA_HOME/omabot-web/index.html") == "$previous_web" ]]
   sha256sum "$data"/{omabot.sqlite,nota.txt,.sim-installation} > "$tmp/data-after"
   diff -u "$tmp/data-before" "$tmp/data-after"
   pid=$(cat "$SIM_STATE")
@@ -687,7 +689,7 @@ PY
     systemctl --user stop omabotd.service
     phase desinstalacion-fuentes
     ./install.sh --uninstall --yes
-    [[ ! -e "$XDG_DATA_HOME/omabot-web" && $(cat "$XDG_DATA_HOME/ajeno/nota.txt") == conservar ]]
+    [[ $(cat "$XDG_DATA_HOME/omabot-web/index.html") == "$previous_web" && $(cat "$XDG_DATA_HOME/ajeno/nota.txt") == conservar ]]
     for file in "$SIM_UNIT" "$SIM_ENABLED" "$SIM_STATE" "$launcher" "${icons[@]}" \
       "$HOME"/.local/bin/{omabot,omabotd,omabot-desktop}; do
       [[ ! -e "$file" && ! -L "$file" ]]

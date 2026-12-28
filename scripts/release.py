@@ -161,6 +161,13 @@ def read_packaged_changelog(archive: Path, version: str) -> bytes:
             prefix = f"omabot-{version}-linux-x86_64/"
             expected = {*BINARIES, *(archive_path(path) for path in ASSETS)}
             members = tar.getmembers()
+            names = [item.name for item in members]
+            if any(any(ord(char) < 32 or ord(char) == 127 for char in name) for name in names):
+                raise ReleaseError("El tarball contiene caracteres de control en una ruta.")
+            paths = set(names)
+            if any("/".join(name.split("/")[:i]) in paths
+                   for name in names for i in range(1, len(name.split("/")))):
+                raise ReleaseError("El tarball contiene una ruta que es fichero y carpeta.")
             if len(members) != len(expected) or {item.name for item in members} != {
                 prefix + name for name in expected
             }:
