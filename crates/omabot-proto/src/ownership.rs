@@ -445,6 +445,8 @@ fn open_directory_for_read(path: &Path) -> io::Result<OpenDirectoryRead> {
             Err(error) => return Err(error),
         }
     }
+    // La que contiene la carpeta sí se lee: quien mueve los datos sincroniza este descriptor.
+    let parent = openat_dir(parent.as_raw_fd(), c".")?;
     let name = names.pop().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "falta el nombre de la carpeta")
     })?;
@@ -1045,11 +1047,16 @@ mod tests {
         let marked = read(&profile);
         let private = (parent_is_private(&profile), directory_is_private(&profile));
         let through_link = parent_is_private(&root.path().join("enlace/persona/omabot"));
+        let synced = match open_directory_for_read(&profile).unwrap() {
+            OpenDirectoryRead::Open(opened) => opened.parent.sync_all(),
+            _ => panic!("la carpeta existe"),
+        };
         fs::set_permissions(&passage, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(created.unwrap());
         assert!(matches!(marked.unwrap(), ReadResult::Valid(_)));
         assert!(private.0.unwrap() && private.1.unwrap());
         assert!(through_link.is_err(), "sigue sin pasar por enlaces");
+        synced.expect("mover los datos sincroniza la carpeta que los contiene");
     }
 
     #[cfg(target_os = "linux")]

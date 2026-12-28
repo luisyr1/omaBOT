@@ -4,9 +4,14 @@ name: Paquete de Linux (prueba)
 # A mano. Compila el paquete, lo prueba en varias distribuciones y lo guarda. No publica
 # nada ni necesita secretos.
 on:
-  workflow_dispatch:
   push:
     branches: [prueba-paquetes]
+  workflow_dispatch:
+    inputs:
+      anterior:
+        description: Número de la ejecución cuyo paquete se usa como versión anterior (por defecto, la última correcta)
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -206,10 +211,15 @@ jobs:
       - name: Descargar el paquete anterior
         env:
           GH_TOKEN: ${{ github.token }}
+          ELEGIDA: ${{ inputs.anterior }}
         run: |
-          # El último paquete correcto de esta misma rama. Un fallo al descargarlo es un fallo.
+          # La elegida a mano o el último paquete correcto de esta misma rama. Un fallo al descargarlo es un fallo.
           mkdir -p anterior
           ids=$(gh run list -R "$GITHUB_REPOSITORY" --workflow "$GITHUB_WORKFLOW" --branch "$GITHUB_REF_NAME" --status success --limit 20 --json databaseId --jq '.[].databaseId')
+          if [ -n "$ELEGIDA" ]; then
+            [[ $ELEGIDA =~ ^[0-9]+$ ]]
+            ids=$ELEGIDA
+          fi
           for id in $ids; do
             [ "$id" != "$GITHUB_RUN_ID" ] || continue
             caducado=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/artifacts" --jq '.artifacts[] | select(.name == "omabot-linux-x86_64") | .expired')
@@ -320,18 +330,9 @@ jobs:
           cat > /tmp/ensayo.sh <<'ENSAYO'
           set -euo pipefail
           uid=$(id -u "$1")
-          # Rastrea el servicio tal como lo arranca systemd: a mano no se reproduce.
-          command -v strace > /dev/null || sudo apt-get install -y strace > /dev/null
-          gestor=$(systemctl show "user@$uid.service" -p MainPID --value)
-          sudo strace -f -qq -e trace=file,openat2,connect,flock -p "$gestor" -o "/tmp/traza-$1" &
-          sleep 1
           sudo -i -u "$1" env "XDG_RUNTIME_DIR=/run/user/$uid" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" bash /tmp/servicio.sh "$2" "$3" || {
             echo "== Registro del servicio de $1"
             sudo journalctl "_UID=$uid" _SYSTEMD_USER_UNIT=omabotd.service --no-pager -n 30 -o cat
-            command -v strace > /dev/null || sudo apt-get install -y strace > /dev/null
-            echo "== Qué se le deniega al arrancar"
-            pid=$(sudo grep -m1 'execve(.*bin/omabotd"' "/tmp/traza-$1" | awk '{print $1}')
-            sudo grep "^$pid " "/tmp/traza-$1" | cut -c1-200 | tail -45
             sudo ls -la "/home/$1/.local/share" "/home/$1/.local/share/omabot" "/run/user/$uid/omabot" || true
             exit 1
           }

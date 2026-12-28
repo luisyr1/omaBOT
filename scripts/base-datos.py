@@ -185,19 +185,45 @@ def comprobar_descriptores(proc: Path, raiz_datos: str, inodos: set[tuple[int, i
 
 
 def es_de_otra_cuenta(proc: Path) -> bool:
-    """El proceso es de otra persona del equipo: su omaBOT no usa estos datos.
+    """El proceso es de otra persona del equipo, ni de esta cuenta ni de root.
 
-    Se mira `Uid:` y no el dueño de /proc/PID, que es root en los procesos protegidos. Root
-    puede abrir cualquier carpeta, y sin poder leerlo no se sabe: en ambos casos, que no.
+    Se mira `Uid:` y no el dueño de /proc/PID, que es root en los procesos protegidos. El
+    nombre lo elige el proceso: solo vale una fila `Uid:` única, separada por saltos de línea
+    del núcleo y con sus cuatro números. Ante cualquier duda, que no.
     """
     try:
-        for linea in (proc / "status").read_text(encoding="utf-8", errors="replace").splitlines():
-            if linea.startswith("Uid:"):
-                uids = {int(uid) for uid in linea.split()[1:]}
-                return bool(uids) and not uids & {0, os.geteuid()}
-    except (OSError, ValueError):
-        pass
-    return False
+        filas = [f for f in (proc / "status").read_bytes().split(b"\n") if f.startswith(b"Uid:")]
+    except OSError:
+        return False
+    if len(filas) != 1:
+        return False
+    fila = re.fullmatch(rb"Uid:\t(\d{1,10})\t(\d{1,10})\t(\d{1,10})\t(\d{1,10})", filas[0])
+    return fila is not None and not {int(uid) for uid in fila.groups()} & {0, os.geteuid()}
+
+
+def datos_aislados(datos: Path) -> bool:
+    """Ninguna otra cuenta, salvo root, puede tener abierto lo que hay en `datos`.
+
+    La carpeta es privada (con ACL, la máscara también es la del grupo) y sus ficheros son de
+    esta cuenta y no tienen otro nombre fuera de ella. Sin carpeta no hay nada que abrir.
+    """
+    try:
+        info = datos.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        return False
+    try:
+        with os.scandir(datos) as entradas:
+            for entrada in entradas:
+                info = entrada.stat(follow_symlinks=False)
+                if info.st_uid != os.geteuid() or (stat.S_ISREG(info.st_mode) and info.st_nlink != 1):
+                    return False
+    except OSError:
+        return False
+    return True
 
 
 def usa_otros_datos(proc: Path, raiz_datos: str) -> bool:
@@ -252,7 +278,8 @@ def comprobar_procesos(datos: Path, *, admitir_ausente=False):
                 continue
             if estado == "omabotd":
                 # Otra instancia con sus propios datos no estorba, pero tiene que quedar probado.
-                if es_de_otra_cuenta(proc):
+                if es_de_otra_cuenta(proc) and datos_aislados(datos):
+                    # Sus descriptores no suelen poder leerse; si se puede, se miran igual.
                     comprobar_descriptores(proc, raiz_datos, inodos)
                     continue
                 if usa_otros_datos(proc, raiz_datos) and not comprobar_descriptores(proc, raiz_datos, inodos):
