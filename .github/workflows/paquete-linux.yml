@@ -318,28 +318,23 @@ jobs:
           cat > /tmp/ensayo.sh <<'ENSAYO'
           set -euo pipefail
           uid=$(id -u "$1")
+          # Rastrea el servicio tal como lo arranca systemd: a mano no se reproduce.
+          command -v strace > /dev/null || sudo apt-get install -y strace > /dev/null
+          gestor=$(systemctl show "user@$uid.service" -p MainPID --value)
+          sudo strace -f -qq -e trace=file,openat2,connect,flock -p "$gestor" -o "/tmp/traza-$1" &
+          sleep 1
           sudo -i -u "$1" env "XDG_RUNTIME_DIR=/run/user/$uid" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" bash /tmp/servicio.sh "$2" "$3" || {
             echo "== Registro del servicio de $1"
             sudo journalctl "_UID=$uid" _SYSTEMD_USER_UNIT=omabotd.service --no-pager -n 30 -o cat
             command -v strace > /dev/null || sudo apt-get install -y strace > /dev/null
             echo "== Qué se le deniega al arrancar"
-            sudo -i -u "$1" env "XDG_RUNTIME_DIR=/run/user/$uid" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" bash /tmp/rastro.sh || true
+            pid=$(sudo grep -m1 'execve(.*bin/omabotd"' "/tmp/traza-$1" | awk '{print $1}')
+            sudo grep "^$pid " "/tmp/traza-$1" | cut -c1-200 | tail -45
+            sudo ls -la "/home/$1/.local/share" "/home/$1/.local/share/omabot" "/run/user/$uid/omabot" || true
             exit 1
           }
           ENSAYO
-          cat > /tmp/rastro.sh <<'RASTRO'
-          systemctl --user stop omabotd.service
-          entorno=$(systemctl --user show omabotd.service -p Environment --value)
-          printf 'unidad: %s\n' "$entorno"
-          echo "variables de la sesión: $(systemctl --user show-environment | cut -d= -f1 | tr '\n' ' ')"
-          opciones=()
-          for variable in $entorno; do opciones+=("--setenv=$variable"); done
-          rastro=$(mktemp)
-          systemd-run --user --quiet --pipe --wait -p RuntimeMaxSec=15 "${opciones[@]}" \
-            strace -f -o "$rastro" "$HOME/.local/bin/omabotd" || true
-          grep -E 'EACCES|EPERM' "$rastro" | cut -c1-220 | head -30
-          RASTRO
-          chmod 0644 /tmp/servicio.sh /tmp/ensayo.sh /tmp/rastro.sh
+          chmod 0644 /tmp/servicio.sh /tmp/ensayo.sh
 
       - name: Instalación limpia con los permisos habituales de Ubuntu
         run: bash /tmp/ensayo.sh limpio limpia 002
