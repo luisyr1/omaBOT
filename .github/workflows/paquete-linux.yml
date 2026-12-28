@@ -49,14 +49,14 @@ jobs:
           if [ -n "$orden" ]; then
             sudo apt-get update
             read -r -a partes <<< "$orden"
-            for parte in "${partes[@]}"; do [[ $parte =~ ^[A-Za-z0-9.+:_-]+$ ]] || exit 1; done
-            "${partes[@]}" -y
+            [[ "${partes[*]:0:3}" =~ ^sudo\ apt(-get)?\ install$ ]]
+            sudo apt-get install -y -- "${partes[@]:3}"
           fi
           scripts/entorno-linux.sh --build --sin-servicio
 
       - name: Compilar la interfaz y los programas
         run: |
-          (cd apps/desktop && npm ci --no-audit --no-fund && npm run build && npm run build:web)
+          (cd apps/desktop && npm ci --no-audit --no-fund && npm run build)
           export OMABOT_REQUIRE_WEB=1
           cargo build --locked --release -p omabotd -p omabot-cli -p omabot-desktop --features omabot-desktop/custom-protocol
 
@@ -88,7 +88,7 @@ jobs:
           - { sistema: Arch, imagen: "archlinux:latest", base: "pacman -Syu --noconfirm --needed python git" }
           - { sistema: Debian 12, imagen: "debian:12", base: "apt-get update && apt-get install -y python3 git" }
           - { sistema: Ubuntu 24.04, imagen: "ubuntu:24.04", base: "apt-get update && apt-get install -y python3 git" }
-          - { sistema: Fedora, imagen: "fedora:latest", base: "dnf install -y python3 git tar gzip diffutils" }
+          - { sistema: Fedora, imagen: "fedora:latest", base: "dnf install -y python3 git tar gzip diffutils util-linux" }
     steps:
       - name: Descargar el paquete
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -113,18 +113,20 @@ jobs:
           cd omabot-*-linux-x86_64
           chown -R amigo /home/amigo/descarga
           # La orden la propone el propio paquete; aquí se ejecuta ya como root.
-          orden=$(bash scripts/entorno-linux.sh --sin-servicio 2>&1 | grep -oE 'sudo (pacman|apt|apt-get|dnf) .*' | head -1 | sed 's/^sudo //' || true)
+          orden=$(su - amigo -c "bash \"$PWD/scripts/entorno-linux.sh\" --sin-servicio" 2>&1 | grep -oE 'sudo (pacman|apt|apt-get|dnf) .*' | head -1 | sed 's/^sudo //' || true)
           echo "Orden propuesta: ${orden:-ninguna}"
           if [ -n "$orden" ]; then
             # Se ejecuta por partes, sin volver a pasar por una shell.
             read -r -a partes <<< "$orden"
-            for parte in "${partes[@]}"; do
-              [[ $parte =~ ^[A-Za-z0-9.+:_-]+$ ]] || { echo "Orden inesperada"; exit 1; }
-            done
-            case ${partes[0]} in pacman) partes+=(--noconfirm) ;; *) partes+=(-y) ;; esac
-            "${partes[@]}" > /tmp/deps.log 2>&1 || { tail -20 /tmp/deps.log; exit 1; }
+            case "${partes[*]:0:3}" in
+              "pacman -S --needed") instalar=(pacman -S --needed --noconfirm --) ; paquetes=("${partes[@]:3}") ;;
+              "apt install"*|"apt-get install"*) instalar=(apt-get install -y --) ; paquetes=("${partes[@]:2}") ;;
+              "dnf install"*) instalar=(dnf install -y --) ; paquetes=("${partes[@]:2}") ;;
+              *) echo "Orden inesperada"; exit 1 ;;
+            esac
+            "${instalar[@]}" "${paquetes[@]}" > /tmp/deps.log 2>&1 || { tail -20 /tmp/deps.log; exit 1; }
           fi
-          bash scripts/entorno-linux.sh --sin-servicio
+          su - amigo -c "bash \"$PWD/scripts/entorno-linux.sh\" --sin-servicio"
           cat > /tmp/web.py <<'PY'
           import re, time, urllib.error, urllib.request
           base = "http://127.0.0.1:18080"
@@ -136,8 +138,12 @@ jobs:
                   time.sleep(1)
           else:
               raise SystemExit("sin respuesta")
-          recurso = re.search(r'<script[^>]+src="\.?(/[^"]+)"', indice).group(1)
-          assert urllib.request.urlopen(base + recurso, timeout=5).read()
+          # El módulo de la aplicación y sus estilos, no el guion de arranque.
+          modulo = re.search(r'<script type="module"[^>]* src="\.?(/assets/[^"]+\.js)"', indice).group(1)
+          estilos = re.search(r'<link rel="stylesheet"[^>]* href="\.?(/assets/[^"]+\.css)"', indice).group(1)
+          for recurso, tipo in ((modulo, "javascript"), (estilos, "css")):
+              respuesta = urllib.request.urlopen(base + recurso, timeout=5)
+              assert tipo in respuesta.headers["content-type"] and len(respuesta.read()) > 1000, recurso
           try:
               urllib.request.urlopen(urllib.request.Request(base + "/", headers={"Host": "ajeno.example"}), timeout=5)
           except urllib.error.HTTPError as error:
@@ -163,8 +169,8 @@ jobs:
             if timeout 10 "$preparado/omabot" status; then listo=1; break; fi
             sleep 1
           done
-          # La salida de «omabot web» lleva un token local: no se imprime.
-          "$preparado/omabot" web --puerto 18080 > /tmp/web.log 2>&1 &
+          # La salida de «omabot web» lleva un token local: no se guarda ni se imprime.
+          "$preparado/omabot" web --puerto 18080 > /dev/null 2>&1 &
           web=$!
           python3 -I /tmp/web.py || { echo "La web no responde"; listo=0; }
           kill "$web" || true

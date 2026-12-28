@@ -37,10 +37,12 @@ jobs:
 
       - name: Instalar las dependencias de la interfaz
         working-directory: apps/desktop
-        run: npm ci --no-audit --no-fund
+        run: npm ci --no-audit --no-fund && npm run build:web
 
       - name: Compilar daemon y CLI
-        run: cargo build --release --locked -p omabotd -p omabot-cli
+        env:
+          OMABOT_REQUIRE_WEB: "1"
+        run: cargo build --release --locked --keep-going -p omabotd -p omabot-cli
 
       # La firma «-» es ad hoc: sin ella, un Mac con Apple Silicon no ejecuta el programa.
       # No acredita al desarrollador ni sustituye la firma y la notarización (#167).

@@ -98,7 +98,7 @@ pub fn prepare_candidate_in(
         cmd
     };
 
-    // Mismo contrato que build_release en scripts/install.sh.
+    // Mismo contrato que build_release en scripts/install.sh. `build` genera también la web.
     for args in [&["ci", "--no-audit", "--no-fund"][..], &["run", "build"]] {
         let status = command("npm")
             .current_dir(tree.join("apps/desktop"))
@@ -118,6 +118,8 @@ pub fn prepare_candidate_in(
     let status = command("cargo")
         .env("CARGO_BUILD_BUILD_DIR", &cargo_target)
         .env("RUSTUP_AUTO_INSTALL", "0")
+        // Sin la web dentro, la CLI nueva la buscaría en una carpeta ajena a la actualización.
+        .env("OMABOT_REQUIRE_WEB", "1")
         .env("CARGO_BUILD_JOBS", build_jobs().to_string())
         .args(["build", "--release", "--locked", "--target-dir"])
         .arg(&cargo_target)

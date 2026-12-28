@@ -294,6 +294,7 @@ paso 'Pruebas del informe de tamaño' python3 -B -m unittest discover -s scripts
 # La recuperación real se prueba después del build actual, con el daemon recién compilado.
 paso 'Pruebas de preparación de releases' env "CARGO_TARGET_DIR=$temporal/release-target" \
   python3 -B -m unittest discover -s scripts -p test_release.py
+paso 'Pruebas del CHANGELOG' python3 -B -m unittest discover -s scripts -p test_changelog.py
 paso 'Pruebas de requisitos por distribución' python3 -B -m unittest discover -s scripts -p test_entorno_linux.py
 paso 'Pruebas del lanzador de Omarchy' python3 -B -m unittest discover -s scripts -p test_desktop_launcher.py
 if (( npm_completo )) || "${limpio[@]}" "${node_check[@]}" 2>/dev/null; then

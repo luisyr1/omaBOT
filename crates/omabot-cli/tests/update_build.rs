@@ -61,6 +61,7 @@ fi
 [ "$PWD" = "$HOME/tree" ]
 [ "$RUSTUP_AUTO_INSTALL" = 0 ]
 [ "$CARGO_BUILD_JOBS" -ge 1 ]
+[ "$OMABOT_REQUIRE_WEB" = 1 ]
 [ "$(/usr/bin/nice)" = 19 ]
 [ "$*" = "build --release --locked --target-dir $CARGO_BUILD_BUILD_DIR -p omabotd -p omabot-cli -p omabot-desktop --features omabot-desktop/custom-protocol" ]
 echo cargo >> "$HOME/log"
