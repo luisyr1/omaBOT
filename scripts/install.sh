@@ -2,8 +2,8 @@
 # Compila, instala o retira la instalación local de omaBOT.
 set -euo pipefail
 # Ubuntu usa 002: las carpetas que se crean aquí serían escribibles por el grupo y el
-# daemon rechazaría el perfil por no ser privado.
-umask 022
+# daemon rechazaría el perfil por no ser privado. Solo restringe: respeta 027 o 077.
+umask go-w
 
 usage() {
   echo "Uso: $0 [--build] [--sin-servicio] [--yes] | $0 [--sin-servicio] DIRECTORIO | $0 --uninstall [--yes]" >&2
@@ -1418,6 +1418,17 @@ if ((complete)); then
     fi
     confirm_install "¿Actualizar omaBOT?"
   else
+    # Antes de tocar nada: el daemon rechazaría después un perfil nuevo en una carpeta compartida.
+    data_parent=${data_dir%/*}
+    if [[ ! -e "$data_dir" && -d "$data_parent" ]]; then
+      [[ -O "$data_parent" ]] ||
+        fail_install "La carpeta $data_parent no es tuya. No se ha cambiado nada."
+      if [[ -n $(find -L "$data_parent" -maxdepth 0 -perm /022) ]]; then
+        printf 'Otras cuentas pueden escribir en %s y omaBOT necesita que sea privada. No se ha cambiado nada.\n' "$data_parent" >&2
+        printf 'Si no la compartes a propósito, ejecuta esto y repite la instalación:\n  chmod go-w -- %q\n' "$data_parent" >&2
+        exit 1
+      fi
+    fi
     echo "Se instalarán omaBOT y su lanzador en tu cuenta y se comprobará que responde."
     confirm_install "¿Instalar omaBOT?"
   fi

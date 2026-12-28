@@ -94,7 +94,7 @@ pub fn reserve_installation_profile(dir: &Path, id: uuid::Uuid) -> anyhow::Resul
     let staging = parent.join(format!(".omabot-reserve-{}", uuid::Uuid::now_v7()));
     anyhow::ensure!(
         create_for_installation(&staging, id)?,
-        "la carpeta contenedora del perfil no es privada: {0}. Si es tuya, quita la escritura a otros con: chmod go-w '{0}'",
+        "la carpeta contenedora del perfil no es privada: {}. Debe ser tuya y sin escritura para otros",
         parent.display()
     );
     let receipt = staging.join(INSTALLATION_CHECK);
@@ -1838,7 +1838,7 @@ mod tests {
         let error = reserve_installation_profile(&shared.join("omabot"), uuid::Uuid::now_v7())
             .unwrap_err()
             .to_string();
-        assert!(error.contains("chmod go-w"), "{error}");
+        assert!(error.contains("sin escritura para otros"), "{error}");
         assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 0);
     }
 
