@@ -364,6 +364,16 @@ if ((complete)); then
     else
       fail_install "Ya hay una configuración de arranque de omaBOT que no se puede reconocer. No se cambiará."
     fi
+    # Antes de tocar nada: el daemon rechazaría después un perfil nuevo en una carpeta compartida.
+    data_parent=${data_dir%/*}
+    if ((!without_service)) && [[ ! -e "$data_dir" && -d "${data_parent:-/}" ]]; then
+      [[ -O "$data_parent" ]] || fail_install "La carpeta $data_parent no es tuya. No se ha cambiado nada."
+      if [[ -n $(find -L "$data_parent" -maxdepth 0 -perm /022) ]]; then
+        printf 'Otras cuentas pueden escribir en %s y omaBOT necesita que sea privada. No se ha cambiado nada.\n' "$data_parent" >&2
+        printf 'Si no la compartes a propósito, ejecuta esto y repite la instalación:\n  chmod go-w -- %q\n' "$data_parent" >&2
+        exit 1
+      fi
+    fi
   fi
   if ((without_service)); then
     echo "Se preparará una copia separada de omaBOT, sin modificar los programas instalados, el lanzador ni el servicio."
@@ -1418,17 +1428,6 @@ if ((complete)); then
     fi
     confirm_install "¿Actualizar omaBOT?"
   else
-    # Antes de tocar nada: el daemon rechazaría después un perfil nuevo en una carpeta compartida.
-    data_parent=${data_dir%/*}
-    if [[ ! -e "$data_dir" && -d "$data_parent" ]]; then
-      [[ -O "$data_parent" ]] ||
-        fail_install "La carpeta $data_parent no es tuya. No se ha cambiado nada."
-      if [[ -n $(find -L "$data_parent" -maxdepth 0 -perm /022) ]]; then
-        printf 'Otras cuentas pueden escribir en %s y omaBOT necesita que sea privada. No se ha cambiado nada.\n' "$data_parent" >&2
-        printf 'Si no la compartes a propósito, ejecuta esto y repite la instalación:\n  chmod go-w -- %q\n' "$data_parent" >&2
-        exit 1
-      fi
-    fi
     echo "Se instalarán omaBOT y su lanzador en tu cuenta y se comprobará que responde."
     confirm_install "¿Instalar omaBOT?"
   fi

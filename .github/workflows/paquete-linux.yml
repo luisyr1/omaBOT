@@ -209,7 +209,8 @@ jobs:
         run: |
           # El último paquete correcto de esta misma rama. Un fallo al descargarlo es un fallo.
           mkdir -p anterior
-          for id in $(gh run list -R "$GITHUB_REPOSITORY" --workflow "$GITHUB_WORKFLOW" --branch "$GITHUB_REF_NAME" --limit 20 --json databaseId --jq '.[].databaseId'); do
+          ids=$(gh run list -R "$GITHUB_REPOSITORY" --workflow "$GITHUB_WORKFLOW" --branch "$GITHUB_REF_NAME" --status success --limit 20 --json databaseId --jq '.[].databaseId')
+          for id in $ids; do
             [ "$id" != "$GITHUB_RUN_ID" ] || continue
             caducado=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/artifacts" --jq '.artifacts[] | select(.name == "omabot-linux-x86_64") | .expired')
             [ "$caducado" = false ] || continue
@@ -223,7 +224,7 @@ jobs:
           set -euo pipefail
           # La imagen de GitHub fija para todos las carpetas de su propio usuario.
           sudo sed -i -E '/^XDG_/d; /^[A-Z_]+=.*(\/home\/runner|\/run\/user\/)/{/^PATH=/!d}' /etc/environment
-          for usuario in limpio estricto actualiza; do
+          for usuario in limpio estricto compartido actualiza; do
             sudo useradd -m -s /bin/bash "$usuario"
             for carpeta in nuevo anterior; do
               [ -n "$(ls "$carpeta")" ] || continue
@@ -261,22 +262,30 @@ jobs:
             for programa in omabot omabotd omabot-desktop; do test ! -e "$HOME/.local/bin/$programa"; done
             test ! -e "$HOME/.config/systemd/user/omabotd.service"
           }
-          if [ "$1" = limpia ]; then
-            paso "Una carpeta compartida se rechaza sin dejar restos"
-            mkdir -p "$HOME/.local/share"
-            chmod 0775 "$HOME/.local/share"
-            if instala nuevo > /tmp/rechazo-"$USER".txt 2>&1; then echo "Debió rechazarla"; exit 1; fi
-            grep -q 'chmod go-w' /tmp/rechazo-"$USER".txt || { cat /tmp/rechazo-"$USER".txt; exit 1; }
-            sin_programas
-            test ! -e "$datos"
-            rmdir "$HOME/.local/share"
-          else
-            paso "Instalar la versión anterior"
-            # La anterior aún no crea privada esta carpeta.
-            install -d -m 700 "$HOME/.local" "$HOME/.local/share"
-            instala anterior
-            activo
-          fi
+          case $1 in
+            limpia) test ! -e "$HOME/.local" ;; # De verdad, desde cero.
+            compartida)
+              paso "Una carpeta compartida se rechaza sin tocar nada, también con los programas ya copiados"
+              install -d -m 700 "$HOME/.local"
+              install -d -m 775 "$HOME/.local/share"
+              for vuelta in vacio programas; do
+                [ "$vuelta" = vacio ] || (cd "$HOME/nuevo" && ./install.sh "$HOME/nuevo")
+                antes=$(find "$HOME/.local" "$HOME/.config" -printf '%p %m %T@\n' 2>/dev/null | sort)
+                if instala nuevo > /tmp/rechazo-"$USER".txt 2>&1; then echo "Debió rechazarla"; exit 1; fi
+                grep -q 'chmod go-w' /tmp/rechazo-"$USER".txt || { cat /tmp/rechazo-"$USER".txt; exit 1; }
+                test "$antes" = "$(find "$HOME/.local" "$HOME/.config" -printf '%p %m %T@\n' 2>/dev/null | sort)"
+              done
+              # La orden que propone el instalador, sobre la misma carpeta.
+              chmod go-w -- "$HOME/.local/share"
+              ;;
+            actualiza)
+              paso "Instalar la versión anterior"
+              # La anterior aún no crea privada esta carpeta.
+              install -d -m 700 "$HOME/.local" "$HOME/.local/share"
+              instala anterior
+              activo
+              ;;
+          esac
           paso "Instalar esta versión con umask $2"
           instala nuevo
           activo
@@ -313,6 +322,10 @@ jobs:
       - name: Instalación limpia con permisos estrictos
         if: ${{ !cancelled() }}
         run: bash /tmp/ensayo.sh estricto limpia 077
+
+      - name: Rechazo de una carpeta compartida y reintento
+        if: ${{ !cancelled() }}
+        run: bash /tmp/ensayo.sh compartido compartida 002
 
       - name: Actualización desde el paquete anterior
         if: ${{ !cancelled() }}
