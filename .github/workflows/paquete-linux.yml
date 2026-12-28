@@ -220,6 +220,10 @@ jobs:
           set -euo pipefail
           sudo useradd -m -s /bin/bash amigo
           sudo loginctl enable-linger amigo
+          uid=$(id -u amigo)
+          sudo systemctl start "user@$uid.service"
+          for _ in {1..30}; do sudo test -S "/run/user/$uid/bus" && break; sleep 1; done
+          sudo test -S "/run/user/$uid/bus" || { sudo ls -la /run/user "/run/user/$uid"; systemctl status "user@$uid.service" --no-pager; exit 1; }
           for carpeta in nuevo anterior; do
             [ -n "$(ls "$carpeta")" ] || continue
             sudo install -d -o amigo "/home/amigo/$carpeta"
@@ -235,8 +239,8 @@ jobs:
           fi
           cat > /tmp/servicio.sh <<'AMIGO'
           set -euo pipefail
-          export XDG_RUNTIME_DIR=/run/user/$(id -u)
-          export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
+          id
+          ls -ld "$XDG_RUNTIME_DIR"
           export PATH=$HOME/.local/bin:$PATH
           paso() { printf '\n== %s\n' "$1"; }
           activo() {
@@ -275,4 +279,4 @@ jobs:
           paso "Los datos siguen y no queda ningún programa"
           AMIGO
           chmod 0644 /tmp/servicio.sh
-          sudo -u amigo -H bash -c 'cd && bash /tmp/servicio.sh'
+          sudo -i -u amigo env "XDG_RUNTIME_DIR=/run/user/$uid" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" bash /tmp/servicio.sh
