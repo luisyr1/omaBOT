@@ -129,13 +129,11 @@ assert_path_entry() {
 # Dos instalaciones conservan el contenido y no fallan, incluso con espacios en las rutas.
 new_case idempotente
 echo "Probando instalación repetida..."
-mkdir -p "$XDG_DATA_HOME/omabot-web"
-printf 'contenido ajeno\n' > "$XDG_DATA_HOME/omabot-web/index.html"
 output=$("$repo_root/scripts/install.sh" "$case_root/origen binarios" 2>&1)
 [[ "$output" != *omabot-desktop* && "$output" != *install-links.sh* ]] ||
   fail "se anunció el escritorio sin instalarlo"
-[[ "$output" == *'ya no se usa y se conserva'* ]] || fail "no avisó de la carpeta anterior"
-[[ $(cat "$XDG_DATA_HOME/omabot-web/index.html") == 'contenido ajeno' ]] || fail "cambió la web ajena"
+[[ "$output" == *'no hay una interfaz web compilada'* ]] ||
+  fail "no avisó que la interfaz web no está disponible en el paquete"
 [[ "$output" == *'no se podrá actualizar después'*'Binarios instalados en'* ]] ||
   fail "no avisó, antes de copiar, de que esta instalación no se puede actualizar"
 echo "Primera instalación completada."
@@ -144,7 +142,6 @@ assert_path_entry omabotd "$HOME/.local/bin/omabotd"
 assert_path_entry omabot "$HOME/.local/bin/omabot"
 first_entry=$(stat -c '%i' "$registry/omabot/path-v1")
 "$repo_root/scripts/install.sh" "$case_root/origen binarios" >/dev/null
-[[ $(cat "$XDG_DATA_HOME/omabot-web/index.html") == 'contenido ajeno' ]] || fail "cambió la web ajena al actualizar"
 echo "Segunda instalación completada."
 second=$(sha256sum "$HOME/.local/bin/omabotd" "$HOME/.local/bin/omabot")
 assert_eq "$second" "$first" "la segunda instalación debe dejar los mismos binarios"
@@ -245,8 +242,6 @@ grep -Fq "Para instalar el lanzador opcional: $expected_launcher" "$tmp/newline-
 new_case desinstalacion
 echo "Probando desinstalación..."
 mkdir -p "$XDG_STATE_HOME/omabot"
-mkdir -p "$XDG_DATA_HOME/omabot-web"
-printf 'contenido ajeno\n' > "$XDG_DATA_HOME/omabot-web/index.html"
 "$repo_root/scripts/install.sh" "$case_root/origen binarios" >/dev/null
 mkdir -p "$HOME/.local/share/omabot" "$HOME/.config/omabot"
 printf 'dato ficticio\n' > "$HOME/.local/share/omabot/dato"
@@ -258,7 +253,6 @@ if "$repo_root/scripts/install.sh" --uninstall </dev/null >"$tmp/noninteractive.
 fi
 [[ -f "$HOME/.local/bin/omabotd" ]] || fail "el rechazo no interactivo retiró el binario"
 "$repo_root/scripts/install.sh" --uninstall --yes >/dev/null
-[[ $(cat "$XDG_DATA_HOME/omabot-web/index.html") == 'contenido ajeno' ]] || fail "cambió la web ajena al desinstalar"
 for name in omabotd omabot; do
   [[ ! -e "$HOME/.local/bin/$name" ]] || fail "no se retiró $name"
 done
@@ -870,7 +864,6 @@ cp -- "$repo_root/packaging/desktop/install-links.sh" "$checkout/packaging/deskt
 cp -- "$repo_root/packaging/desktop/install-links.py" "$checkout/packaging/desktop/install-links.py"
 cp -- "$repo_root/packaging/desktop/omabot.desktop" "$checkout/packaging/desktop/omabot.desktop"
 cp -- "$repo_root/Cargo.toml" "$checkout/Cargo.toml"
-cp -- "$repo_root/apps/desktop/package.json" "$checkout/apps/desktop/package.json"
 mkdir -p "$checkout/apps/desktop/src-tauri"
 cp -a -- "$repo_root/apps/desktop/src-tauri/icons" "$checkout/apps/desktop/src-tauri/"
 
@@ -909,7 +902,6 @@ target=$5
 shift 5
 [[ "$*" == '-p omabotd -p omabot-cli -p omabot-desktop --features omabot-desktop/custom-protocol' ]]
 [[ "$target" == "$TMPDIR"/omabot-release.*/target && -f apps/desktop/frontend-listo ]]
-[[ ${OMABOT_REQUIRE_WEB:-} == 1 && -f apps/desktop/dist-web/index.html ]]
 [[ "$CARGO_HOME" == "$HOME/cargo-cache" && "$CARGO_BUILD_BUILD_DIR" == "$target" ]]
 [[ "$target" != "$CARGO_TARGET_DIR" && ! -e "$target/release" ]]
 [[ "${TEST_BUILD_FAIL:-}" != sin-artefactos ]] || exit 0
@@ -1019,7 +1011,7 @@ chmod +x "$fake_tools/cargo" "$fake_tools/npm"
     assert_eq "$("$CARGO_TARGET_DIR/release/$name")" "señuelo-$name" "se sobrescribió el target configurado"
   done
   for version in "${staged[@]}"; do
-    [[ ! -e "$version/web" ]] || fail "se preparó una carpeta web separada"
+    assert_eq "$(cat "$version/web/index.html")" '<!doctype html>' "no se preparó la interfaz web"
   done
   [[ ! -e "$XDG_DATA_HOME/omabot-web" ]] || fail "la preparación publicó la interfaz fuera del staging"
   "$installer" --uninstall --yes >/dev/null

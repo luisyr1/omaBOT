@@ -945,8 +945,7 @@ fn openat_file(
     parent: &File,
     name: &std::ffi::CStr,
     flags: libc::c_int,
-    // Argumento variádico de openat: mode_t es u16 en macOS y C lo promueve.
-    mode: libc::c_uint,
+    mode: libc::mode_t,
 ) -> std::io::Result<File> {
     use std::os::fd::{AsRawFd, FromRawFd};
     // SAFETY: el descriptor parent es válido y name está terminado en NUL.

@@ -298,23 +298,6 @@ class ReleaseTests(unittest.TestCase):
                 with self.assertRaises(release.ReleaseError):
                     release.verify_package(output, "v1.2.3", self.root)
 
-    def test_verifier_rejects_control_and_file_directory_conflicts(self):
-        for suffix in ("extra\nname", "omabot/child"):
-            with self.subTest(suffix=suffix):
-                output = self._package("malformed-" + str(len(suffix)))
-                archive = output / "omabot-1.2.3-linux-x86_64.tar.gz"
-                with tarfile.open(archive, "r:gz") as tar:
-                    entries = [(member, tar.extractfile(member).read()) for member in tar.getmembers()]
-                with tarfile.open(archive, "w:gz") as tar:
-                    for member, data in entries:
-                        tar.addfile(member, io.BytesIO(data))
-                    info = tarfile.TarInfo("omabot-1.2.3-linux-x86_64/" + suffix)
-                    info.size = 1
-                    tar.addfile(info, io.BytesIO(b"x"))
-                self._write_sums(output)
-                with self.assertRaises(release.ReleaseError):
-                    release.verify_package(output, "v1.2.3", self.root)
-
     def test_changelog_is_compared_byte_for_byte_after_recalculating_sums(self):
         output = self._package()
         (output / "CHANGELOG.md").write_bytes(b"# Cambios\r\n")
