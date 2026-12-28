@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Compila, instala o retira la instalación local de omaBOT.
 set -euo pipefail
+# Ubuntu usa 002: las carpetas que se crean aquí serían escribibles por el grupo y el
+# daemon rechazaría el perfil por no ser privado.
+umask 022
 
 usage() {
   echo "Uso: $0 [--build] [--sin-servicio] [--yes] | $0 [--sin-servicio] DIRECTORIO | $0 --uninstall [--yes]" >&2
