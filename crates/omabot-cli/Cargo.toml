@@ -28,8 +28,6 @@ http-body-util = "0.1"
 omabot-transport = { path = "../omabot-transport" }
 omabot-keyring.workspace = true
 rusqlite.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
 dirs.workspace = true
 
 [dev-dependencies]
