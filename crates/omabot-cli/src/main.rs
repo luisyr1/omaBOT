@@ -849,6 +849,9 @@ fn wants_help(args: &[String]) -> bool {
 
 /// Ayuda de una orden: sus líneas de [`USAGE`] más la nota común. `None` si no existe.
 fn command_help(cmd: &str) -> Option<String> {
+    if let Some(help) = app::command_help(cmd) {
+        return Some(help.into());
+    }
     let prefix = format!("  omabot {cmd}");
     let mut lines = USAGE.lines().skip_while(|l| {
         !(l.starts_with(&prefix) && l[prefix.len()..].chars().next().is_none_or(|c| c == ' '))
@@ -2708,11 +2711,15 @@ fn cmd_watch(args: &[String]) -> Res<()> {
             ),
             Event::BotProposalChanged { proposal } => format!(
                 "✎ propuesta de {} para la configuración de {} ({}){}",
-                name(&proposal.proposed_by),
+                if proposal.from_phrase() {
+                    "tu frase".into()
+                } else {
+                    name(&proposal.proposed_by)
+                },
                 name(&proposal.bot_id),
                 proposal.state.as_str(),
                 if proposal.sensitive() {
-                    " · ¡toca dev o coordination, o da más permiso!"
+                    " · ¡cambio sensible de capacidades o permisos!"
                 } else {
                     ""
                 }
@@ -2787,10 +2794,14 @@ fn proposal_text(p: &BotProposal, names: &HashMap<BotId, String>) -> String {
     format!(
         "{}  {} → {}{}{state}\n    Motivo: {}{}",
         short_id(&p.id),
-        name(&p.proposed_by),
+        if p.from_phrase() {
+            "tu frase".into()
+        } else {
+            name(&p.proposed_by)
+        },
         name(&p.bot_id),
         if p.sensitive() {
-            " · ¡toca dev o coordination!"
+            " · ¡cambio sensible de capacidades o permisos!"
         } else {
             ""
         },
@@ -3414,12 +3425,26 @@ mod tests {
             changes: diff_configs(&BotConfig::default(), &after),
         };
         let text = proposal_text(&p, &names);
-        assert!(text.contains("Coordi → Pixel · ¡toca dev"), "{text}");
+        assert!(text.contains("Coordi → Pixel · ¡cambio sensible"), "{text}");
         assert!(
             text.contains("+ Prueba antes.") && text.contains("+ dev"),
             "{text}"
         );
         assert!(text.contains("Capacidades  ¡SENSIBLE!"), "{text}");
+        let mut vault = p.clone();
+        vault.changes = diff_configs(
+            &BotConfig::default(),
+            &BotConfig {
+                capabilities: vec![omabot_proto::CAP_VAULT.into()],
+                ..BotConfig::default()
+            },
+        );
+        let text = proposal_text(&vault, &names);
+        assert!(
+            text.contains("+ vault") && text.contains("cambio sensible"),
+            "{text}"
+        );
+        assert!(!text.contains("dev o coordination"), "{text}");
         let list = [p.clone()];
         assert_eq!(find_proposal(&list, &short_id(&p.id)).unwrap().id, p.id);
         assert!(find_proposal(&list, "zzzz").is_err());

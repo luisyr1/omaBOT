@@ -98,8 +98,12 @@ pub(super) fn request_receipt(req: &Request) -> Option<ReceiptDraft> {
         RejectRoutineProposal { id } => ("aprobacion", "rechazar_rutina", None, Some(*id)),
         DeleteBot { id, .. } => ("configuracion", "retirar_bot", Some(*id), None),
         SetBotSkills { bot_id, .. } => ("configuracion", "skills_activas", Some(*bot_id), None),
-        UpdateBot { id, .. } => ("configuracion", "bot", Some(*id), None),
-        AcceptBotProposal { id } => ("configuracion", "aceptar_propuesta", None, Some(*id)),
+        UpdateBot { id, .. } | UpdateBotChecked { id, .. } | UpdateBotComposite { id, .. } => {
+            ("configuracion", "bot", Some(*id), None)
+        }
+        AcceptBotProposal { id } | AcceptBotEdit { id } => {
+            ("configuracion", "aceptar_propuesta", None, Some(*id))
+        }
         RejectBotProposal { id } => ("aprobacion", "rechazar_propuesta", None, Some(*id)),
         RevertBot { bot_id, .. } => ("configuracion", "revertir_bot", Some(*bot_id), None),
         SetFront { bot_id, .. } => ("configuracion", "bot_principal", Some(*bot_id), None),

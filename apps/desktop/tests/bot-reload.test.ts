@@ -12,7 +12,7 @@ const bot = (id: string, name: string, extra: Json = {}) => ({
   id, name, is_front: id === 'bot-coordi', engine: 'claude', mascot_seed: 1, created_at_ms: 1,
   channel_id: `canal-${id}`, template: 'writer', capabilities: ['memory'], ...extra,
 });
-const channel = (id: string, name: string) => ({ id, name, kind: 'dm', created_at_ms: 1, members: [] });
+const channel = (id: string, name: string) => ({ id, name, kind: 'dm', created_at_ms: 1, members: [], ...(id.startsWith('canal-bot-') ? { bot_id: id.slice(6) } : {}) });
 
 /** Daemon ficticio: lo que contesta, qué lecturas de bots retiene y los oyentes de eventos. */
 function fakeBridge() {
@@ -89,7 +89,7 @@ function fakeBridge() {
     held,
     listBotsCalls: () => listBotsCalls,
     event: (payload: Json) => emit('omabot:event', payload),
-    connect: () => emit('omabot:connection', { state: 'connected', socket: 'simulado' }),
+    connect: () => emit('omabot:connection', { state: 'connected', socket: 'simulado', capabilities: ['bot_update_checked', 'bot_update_composite'] }),
     disconnect: () => emit('omabot:connection', { state: 'disconnected', socket: 'simulado', error: 'Corte ficticio', retry_in_ms: 1 }),
   };
 }
@@ -114,8 +114,17 @@ function storeAtRef() {
       if (!id.endsWith('/src/lib/AgentEditor.svelte')) return;
       // SSR desmonta el editor al terminar de renderizar. En su lugar dejamos el formulario
       // abierto y exponemos su guardado real al puente de prueba, sin necesitar navegador.
-      return code.replace('onDestroy(() => (gone = true));', `
+      // SSR fija los derivados al renderizar: este doble observa el acuse y la conciliación,
+      // pero no demuestra reactividad, límites del formulario ni bloqueo visual.
+      const guard = "if (blocked || tab === 'files') return;";
+      const destroy = 'onDestroy(() => (gone = true));';
+      if (code.split(guard).length !== 2 || code.split(destroy).length !== 2) throw new Error('Cambió el editor: revisa el doble SSR');
+      if (code.includes("let fileState = $state")) {
+        code = code.replace(guard, "if (saving || deleting || applyingHistory || !store.connected || fileState !== 'ready' || tab === 'files') return;");
+      }
+      return code.replace(destroy, `
         window.saveEditor = async (value: string) => {
+          if (original) await loadFiles(original.id);
           name = value;
           await save(new Event('submit'));
           if (error) throw new Error(error);
@@ -152,6 +161,89 @@ async function withStore(run: (ctx: { store: Json; bridge: ReturnType<typeof fak
 
 const ids = (store: Json) => store.bots.map(({ id }: Json) => id);
 const channelIds = (store: Json) => store.channels.map(({ id }: Json) => id);
+
+test('una ficha que está guardando no se puede abandonar hasta resolver el acuse', async () => {
+  await withStore(async ({ store }) => {
+    store.view = { kind: 'agent', botId: 'bot-redactor' };
+    store.hold = { name: 'Redactor', canSave: false, inFlight: true, blocks: () => true, save: () => {} };
+    store.view = { kind: 'chat' };
+    assert.equal(store.view.kind, 'agent');
+    assert.equal(store.pendingView, null);
+    store.hold = { ...store.hold, inFlight: false };
+    store.view = { kind: 'chat' };
+    assert.equal(store.view.kind, 'agent');
+    assert.equal(store.pendingView.kind, 'chat');
+  });
+});
+
+for (const announced of [true, false]) test(`la baja del principal conserva general con lectura anterior (${announced ? 'saliente anunciado' : 'servidor anterior'})`, async () => {
+  await withStore(async ({ store, bridge }) => {
+    const principal = bot('bot-coordi', 'Coordi', { channel_id: 'general' });
+    const successor = bot('bot-redactor', 'Redactor', { is_front: true });
+    bridge.event({ type: 'bot_updated', bot: principal });
+    bridge.server.bots = bridge.server.bots.map(b => b.id === principal.id ? principal : b);
+    store.current = 'general';
+    bridge.holdListBots();
+    const loading = store.reload();
+    await until(() => bridge.held.length === 1, 'lectura anterior retenida');
+    bridge.server.bots = bridge.server.bots.filter(b => b.id !== principal.id).map(b => b.id === successor.id ? successor : b);
+    bridge.event({ type: 'bot_updated', bot: successor });
+    if (announced) bridge.event({ type: 'bot_updated', bot: { ...principal, is_front: false, channel_id: null } });
+    bridge.event({ type: 'bot_deleted', bot_id: principal.id });
+    const [read] = bridge.held;
+    read.resolve(read.snapshot);
+    await loading;
+    assert.ok(channelIds(store).includes('general'));
+    assert.equal(store.current, 'general');
+    assert.equal(store.channel?.id, 'general');
+    assert.equal(store.front.id, successor.id);
+    assert.ok(channelIds(store).includes(successor.channel_id));
+  });
+});
+
+test('carga inicial obsoleta conserva general con cliente anterior y eventos actuales', async () => {
+  const bridge = fakeBridge();
+  const principal = bot('bot-coordi', 'Coordi', { channel_id: 'general' });
+  const successor = bot('bot-redactor', 'Redactor', { is_front: true });
+  bridge.server.bots = bridge.server.bots.map(b => b.id === principal.id ? principal : b);
+  bridge.holdListBots();
+  const vite = await createServer({
+    server: { middlewareMode: true, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true, include: [] }, logLevel: 'silent', plugins: [storeAtRef()],
+  });
+  try {
+    const { store } = await vite.ssrLoadModule('/src/lib/store.svelte.ts');
+    await store.start();
+    bridge.connect();
+    await until(() => bridge.held.length === 1, 'primera lectura retenida');
+    assert.deepEqual(channelIds(store), []);
+    bridge.server.bots = bridge.server.bots.filter(b => b.id !== principal.id).map(b => b.id === successor.id ? successor : b);
+    bridge.event({ type: 'bot_updated', bot: successor });
+    bridge.event({ type: 'channel_updated', channel: channel('general', 'general') });
+    bridge.event({ type: 'bot_updated', bot: { ...principal, is_front: false, channel_id: null } });
+    bridge.event({ type: 'bot_deleted', bot_id: principal.id });
+    const held = bridge.held.shift()!;
+    held.resolve(held.snapshot);
+    await until(() => store.teamLoad === 'ready', 'primera lectura aplicada');
+    assert.ok(channelIds(store).includes('general'));
+    assert.equal(store.channel?.id, 'general');
+    assert.equal(store.front.id, successor.id);
+    assert.ok(channelIds(store).includes(successor.channel_id));
+  } finally { await vite.close(); }
+});
+
+test('conciliar una baja sin evento conserva el canal compartido', async () => {
+  await withStore(async ({ store }) => {
+    const principal = { ...store.botById('bot-coordi'), channel_id: 'general' };
+    const successor = { ...store.botById('bot-redactor'), is_front: true };
+    store.bots = [principal, ...store.bots.filter((b: Json) => b.id !== principal.id)];
+    store.current = 'general';
+    store.bots = [successor, ...store.bots.filter((b: Json) => b.id !== principal.id && b.id !== successor.id)];
+    assert.ok(channelIds(store).includes('general'));
+    assert.equal(store.channel?.id, 'general');
+    assert.equal(store.current, 'general');
+  });
+});
 
 test('una recarga global antigua no repone bajas, no deshace cambios ni oculta altas (#760)', async () => {
   await withStore(async ({ store, bridge }) => {
@@ -287,15 +379,23 @@ for (const creating of [true, false]) {
       bridge.holdListBots();
       const loading = store.reload();
       await until(() => bridge.held.length === 1, 'la lectura retenida');
-      api.createBot = api.updateBot = async () => {
+      api.getBotEditSnapshot = async () => ({ bot: JSON.parse(JSON.stringify(store.botById(id))), files: ['SOUL.md', 'AGENTS.md'].map(name => ({ name, content: '', exists: false, max_bytes: 16384, path: '' })) });
+      let used = '';
+      const save = (method: string) => async () => {
+        used = method;
         bridge.server.bots = [...bridge.server.bots.filter(b => b.id !== id), saved];
         if (creating) bridge.server.channels.push(direct);
         return saved;
       };
+      api.createBot = save('create');
+      api.updateBot = save('update');
+      api.updateBotChecked = save('checked');
+      api.updateBotComposite = save('composite');
       const { default: Editor } = await vite.ssrLoadModule('/src/lib/AgentEditor.svelte');
       const { render } = await vite.ssrLoadModule('svelte/server');
       void render(Editor, { props: { botId: creating ? null : id } }).body;
       await (window as Json).saveEditor(saved.name);
+      if (!process.env.BOT_RELOAD_STORE_REF) assert.equal(used, creating ? 'create' : 'composite');
       assert.equal(store.activeBot.id, id);
       const [old] = bridge.held;
       old.resolve(old.snapshot);
@@ -443,6 +543,36 @@ test('sin directo confirmado para ese bot se conserva el chat y se avisa', async
     assert.equal(store.current, 'investigador');
     assert.match(store.notice, /Asistente/);
     assert.ok(!channelIds(store).includes(wrong.id));
+  });
+});
+
+test('la apertura libera la navegación solo cuando el directo está confirmado', async () => {
+  await withStore(async ({ store, bridge, vite }) => {
+    const alta = bot('bot-asistente', 'Asistente');
+    store.bots = [...store.bots, alta];
+    store.view = { kind: 'agent', botId: null };
+    store.hold = { inFlight: true, blocks: () => true };
+    const beforeNavigate = () => { store.hold = null; };
+    assert.equal(await store.openBot(alta, { welcome: true, beforeNavigate }), false);
+    assert.ok(store.hold);
+    assert.equal(store.view.kind, 'agent');
+
+    const direct = { ...channel(alta.channel_id, 'asistente'), bot_id: alta.id };
+    const { api } = await vite.ssrLoadModule('/src/lib/api.ts');
+    let release!: (channels: Json[]) => void;
+    api.listChannels = () => new Promise(resolve => { release = resolve; });
+    const opening = store.openBot(alta, { welcome: true, beforeNavigate });
+    const previous = store.current;
+    await store.open('investigador');
+    assert.equal(await store.openBot(store.botById('bot-coordi')), false);
+    assert.equal(await store.openBot(store.botById('bot-redactor')), false);
+    assert.equal(store.view.kind, 'agent');
+    assert.equal(store.current, previous);
+    assert.ok(store.hold);
+    release([...bridge.server.channels, direct]);
+    assert.equal(await opening, true);
+    assert.equal(store.view.kind, 'chat');
+    assert.equal(store.current, 'asistente');
   });
 });
 

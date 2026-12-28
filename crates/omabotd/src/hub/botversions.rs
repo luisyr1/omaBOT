@@ -55,6 +55,27 @@ fn append_rule(instructions: &str, rule: &str) -> String {
     }
 }
 
+fn restore_files(files: &mut [crate::identity::PreparedText], failure: Failure) -> Failure {
+    let mut errors = Vec::new();
+    for file in files.iter_mut().rev() {
+        if let Err(e) = file.restore() {
+            errors.push(e.to_string());
+        }
+    }
+    if errors.is_empty() {
+        failure
+    } else {
+        (
+            ErrorCode::Internal,
+            format!(
+                "{} No se pudo restaurar todo: {}. Revisa la recuperación antes de continuar.",
+                failure.1,
+                errors.join("; ")
+            ),
+        )
+    }
+}
+
 /// Caracteres de una regla que un bot propone para sus instrucciones (#377).
 pub(crate) const MAX_RULE_CHARS: usize = 500;
 
@@ -70,26 +91,19 @@ impl Hub {
     ) -> Result<BotProposal, Failure> {
         let rule = clean_text(rule, MAX_RULE_CHARS).map_err(|e| bad(format!("la regla: {e}")))?;
         let rule = rule.lines().collect::<Vec<_>>().join(" ");
-        let current = self.ensure_version(bot)?.config.instructions;
-        let instructions = append_rule(&current, &rule);
-        self.propose_bot_update(
-            bot,
-            &bot.id.to_string(),
-            BotPatch {
-                instructions: Some(instructions),
-                ..Default::default()
-            },
-            reason,
-        )
+        self.propose_config(bot, bot, reason, |before| BotPatch {
+            instructions: Some(append_rule(&before.instructions, &rule)),
+            ..Default::default()
+        })
     }
 
     /// Configuración actual de un bot: motor, modelo y capacidades del store, y alma e
     /// instrucciones de sus ficheros (la fuente de verdad).
-    fn bot_config(&self, bot: &Bot) -> Result<BotConfig, Failure> {
+    pub(super) fn bot_config(&self, bot: &Bot) -> Result<BotConfig, Failure> {
         let text = |name| -> Result<String, Failure> {
             let file = self
                 .identity
-                .bot_file(bot.id, name)
+                .complete_bot_file(bot.id, name)
                 .map_err(identity_failure)?;
             Ok(file.content.trim().to_owned())
         };
@@ -156,6 +170,110 @@ impl Hub {
     pub(super) fn update_bot(&self, id: BotId, spec: BotSpec) -> Result<Reply, Failure> {
         let _guard = lock(&self.config_lock);
         self.update_bot_locked(id, spec)
+    }
+
+    pub(super) fn update_bot_checked(
+        &self,
+        id: BotId,
+        spec: BotSpec,
+        expected: &Bot,
+    ) -> Result<Reply, Failure> {
+        if spec.soul.is_some() || spec.instructions.is_some() {
+            return Err(bad(
+                "Para modificar los archivos de identidad usa el guardado compuesto.",
+            ));
+        }
+        let _guard = lock(&self.config_lock);
+        let current = self.active_bot(id)?;
+        if &current != expected {
+            return Err((
+                ErrorCode::Conflict,
+                "La configuración del agente ha cambiado. Revisa antes de guardar.".into(),
+            ));
+        }
+        let previous = self.bot_config(&current)?;
+        let bot = self.apply_bot_spec_checked(id, spec, Some(expected), Some(&previous))?;
+        self.record_version_logged(id, BotVersionSource::Manual);
+        Ok(Reply::Bot { bot })
+    }
+
+    pub(super) fn update_bot_composite(
+        &self,
+        id: BotId,
+        spec: BotSpec,
+        expected: &Bot,
+        expected_files: [&omabot_proto::IdentitySnapshot; 2],
+        texts: [&str; 2],
+    ) -> Result<Reply, Failure> {
+        self.update_bot_composite_with(id, spec, expected, expected_files, texts, || Ok(()))
+    }
+
+    fn update_bot_composite_with(
+        &self,
+        id: BotId,
+        mut spec: BotSpec,
+        expected: &Bot,
+        expected_files: [&omabot_proto::IdentitySnapshot; 2],
+        texts: [&str; 2],
+        before_transaction: impl FnOnce() -> Result<(), Failure>,
+    ) -> Result<Reply, Failure> {
+        let _guard = lock(&self.config_lock);
+        let current = self.active_bot(id)?;
+        if &current != expected {
+            return Err((
+                ErrorCode::Conflict,
+                "La configuración ha cambiado. Revisa antes de guardar.".into(),
+            ));
+        }
+        let names = [BOT_FILE_SOUL, BOT_FILE_AGENTS];
+        let check_files = || -> Result<(), Failure> {
+            for (name, expected) in names.iter().zip(expected_files) {
+                let file = self
+                    .identity
+                    .complete_bot_file(id, name)
+                    .map_err(identity_failure)?;
+                if file.exists != expected.exists || file.content != expected.content {
+                    return Err((
+                        ErrorCode::Conflict,
+                        format!("{name} ha cambiado. Revisa antes de guardar."),
+                    ));
+                }
+            }
+            Ok(())
+        };
+        check_files()?;
+        let previous = self.bot_config(&current)?;
+        let mut files = Vec::new();
+        for ((name, expected), text) in names.iter().zip(expected_files).zip(texts) {
+            if expected.content != text {
+                files.push(
+                    self.identity
+                        .prepare_snapshot(id, name, expected, text)
+                        .map_err(identity_failure)?,
+                );
+            }
+        }
+        check_files()?;
+        let result = (|| {
+            for file in &mut files {
+                file.install().map_err(identity_failure)?;
+            }
+            before_transaction()?;
+            // Los archivos instalados son la fuente de verdad; no se vuelven a escribir.
+            spec.soul = None;
+            spec.instructions = None;
+            self.apply_bot_spec_checked(id, spec, Some(expected), Some(&previous))
+        })();
+        match result {
+            Ok(bot) => {
+                for file in files {
+                    file.commit();
+                }
+                self.record_version_logged(id, BotVersionSource::Manual);
+                Ok(Reply::Bot { bot })
+            }
+            Err(failure) => Err(restore_files(&mut files, failure)),
+        }
     }
 
     /// Variante para quien ya tiene el cerrojo de configuración.
@@ -244,7 +362,8 @@ impl Hub {
         })?;
         let reason = self.redact(&reason);
         let _guard = lock(&self.config_lock);
-        let base = self.ensure_version(target)?;
+        let target = self.active_bot(target.id)?;
+        let base = self.ensure_version(&target)?;
         let before = base.config.clone();
         let patch = patch(&before);
 
@@ -318,7 +437,7 @@ impl Hub {
             soul: Some(after.soul.clone()),
             instructions: Some(after.instructions.clone()),
             capabilities: after.capabilities.clone(),
-            ..BotSpec::from(target)
+            ..BotSpec::from(&target)
         })?;
         let after = BotConfig {
             engine: spec.engine.unwrap_or_default(),
@@ -338,6 +457,17 @@ impl Hub {
             )));
         }
 
+        self.store_config_proposal(proposer.id, &target, reason, base, after)
+    }
+
+    pub(super) fn store_config_proposal(
+        &self,
+        proposer: BotId,
+        target: &Bot,
+        reason: String,
+        base: StoredBotVersion,
+        after: BotConfig,
+    ) -> Result<BotProposal, Failure> {
         let pending = self.dbx(|s| s.list_bot_proposals(true, None))?;
         if pending
             .iter()
@@ -350,7 +480,7 @@ impl Hub {
         }
         let mine = pending
             .iter()
-            .filter(|p| p.proposal.proposed_by == proposer.id)
+            .filter(|p| p.proposal.proposed_by == proposer)
             .count();
         if mine >= MAX_PENDING_BOT_PROPOSALS {
             return Err(bad(format!(
@@ -362,7 +492,7 @@ impl Hub {
             proposal: BotProposal {
                 id: omabot_store::new_id(),
                 bot_id: target.id,
-                proposed_by: proposer.id,
+                proposed_by: proposer,
                 reason,
                 state: BotProposalState::Pending,
                 base_version: Some(base.version.version),
@@ -371,12 +501,12 @@ impl Hub {
                 decided_at_ms: None,
                 changes: vec![],
             },
-            before,
+            before: base.config,
             after,
         };
         self.dbx(|s| s.insert_bot_proposal(&stored))?;
         let proposal = with_changes(stored);
-        tracing::info!(proposer = %proposer.id, bot = %target.id, proposal = %proposal.id,
+        tracing::info!(%proposer, bot = %target.id, proposal = %proposal.id,
             sensitive = proposal.sensitive(), "propuesta de configuración");
         self.emit(Event::BotProposalChanged {
             proposal: proposal.clone(),
@@ -402,40 +532,46 @@ impl Hub {
         &self,
         id: BotProposalId,
     ) -> Result<(BotProposal, Bot), Failure> {
+        self.decide_config(id, false)
+    }
+
+    pub(super) fn decide_config(
+        &self,
+        id: BotProposalId,
+        phrase: bool,
+    ) -> Result<(BotProposal, Bot), Failure> {
         let _guard = lock(&self.config_lock);
         let stored = self.pending_bot_proposal(id)?;
+        if stored.proposal.from_phrase() != phrase {
+            return Err(bad(
+                "Revisa la propuesta en el historial con una aplicación actualizada.",
+            ));
+        }
         let target = self.active_bot(stored.proposal.bot_id).map_err(|_| {
             (
                 ErrorCode::Conflict,
                 "el bot de esa propuesta ya no está en el equipo: recházala".to_owned(),
             )
         })?;
-        let current = self.ensure_version(&target)?.config;
-        let mut next = current.clone();
-        for change in diff_configs(&stored.before, &stored.after) {
-            let field = change.field;
-            let (now, was, wanted) = (
-                field_value(&current, field),
-                field_value(&stored.before, field),
-                field_value(&stored.after, field),
-            );
-            if now != was && now != wanted {
-                return Err((
-                    ErrorCode::Conflict,
-                    format!(
-                        "{} de {} ha cambiado desde la propuesta: recházala y pide otra sobre \
-                         la configuración actual",
-                        field.label(),
-                        target.name
-                    ),
-                ));
-            }
-            set_field(&mut next, &stored.after, field);
-        }
-        let bot = if next != current {
-            self.apply_config(&target, &next)?
+        let current = self.bot_config(&target)?;
+        let next = if phrase {
+            self.merge_bot_edit(&target, &stored.before, &stored.after, &current)?
         } else {
+            Self::merge_config(&stored, &target, &current)?
+        };
+        if self.ensure_version(&target)?.config != current {
+            return Err((
+                ErrorCode::Conflict,
+                "La configuración ha cambiado durante la revisión.".into(),
+            ));
+        }
+        if phrase && next != current {
+            return self.apply_phrase(id, &target, &current, &next);
+        }
+        let bot = if next == current {
             target
+        } else {
+            self.apply_config(&target, &next)?
         };
         let version = self.record_version(bot.id, BotVersionSource::Proposal, Some(id), None)?;
         let decided = self
@@ -454,6 +590,97 @@ impl Hub {
             proposal: proposal.clone(),
         });
         Ok((proposal, bot))
+    }
+
+    fn apply_phrase(
+        &self,
+        id: BotProposalId,
+        target: &Bot,
+        current: &BotConfig,
+        next: &BotConfig,
+    ) -> Result<(BotProposal, Bot), Failure> {
+        self.apply_phrase_with(id, target, current, next, || Ok(()))
+    }
+
+    fn apply_phrase_with(
+        &self,
+        id: BotProposalId,
+        target: &Bot,
+        current: &BotConfig,
+        next: &BotConfig,
+        before_transaction: impl FnOnce() -> Result<(), Failure>,
+    ) -> Result<(BotProposal, Bot), Failure> {
+        super::check_chosen_folder(
+            target.workdir.as_deref(),
+            target.workdir.as_deref(),
+            super::writes_in_folder(&next.capabilities),
+        )?;
+        let mut files = Vec::new();
+        for (name, old, new) in [
+            (BOT_FILE_SOUL, &current.soul, &next.soul),
+            (BOT_FILE_AGENTS, &current.instructions, &next.instructions),
+        ] {
+            if old != new {
+                files.push(
+                    self.identity
+                        .prepare_text(target.id, name, old, new)
+                        .map_err(identity_failure)?,
+                );
+            }
+        }
+        if self.bot_config(target)? != *current {
+            return Err((ErrorCode::Conflict, "La configuración ha cambiado.".into()));
+        }
+        // Hasta confirmar la transacción, cualquier salida anticipada restaura
+        // los originales y no se anuncia ningún cambio a los clientes.
+        let result = (|| {
+            for file in &mut files {
+                file.install().map_err(identity_failure)?;
+            }
+            before_transaction()?;
+            self.dbx(|s| s.accept_bot_edit(id, target.id, target, next))?
+                .ok_or_else(|| (ErrorCode::Conflict, "Revisa de nuevo la propuesta.".into()))
+        })();
+        let (stored, bot) = result.map_err(|failure| restore_files(&mut files, failure))?;
+        for file in files {
+            file.commit();
+        }
+        lock(&self.engines).remove(&bot.id);
+        self.emit(Event::BotUpdated { bot: bot.clone() });
+        let proposal = with_changes(stored);
+        self.emit(Event::BotProposalChanged {
+            proposal: proposal.clone(),
+        });
+        Ok((proposal, bot))
+    }
+
+    fn merge_config(
+        stored: &StoredBotProposal,
+        target: &Bot,
+        current: &BotConfig,
+    ) -> Result<BotConfig, Failure> {
+        let mut next = current.clone();
+        for change in diff_configs(&stored.before, &stored.after) {
+            let field = change.field;
+            let (now, was, wanted) = (
+                field_value(current, field),
+                field_value(&stored.before, field),
+                field_value(&stored.after, field),
+            );
+            if now != was && now != wanted {
+                return Err((
+                    ErrorCode::Conflict,
+                    format!(
+                        "{} de {} ha cambiado desde la propuesta: recházala y pide otra sobre \
+                         la configuración actual",
+                        field.label(),
+                        target.name
+                    ),
+                ));
+            }
+            set_field(&mut next, &stored.after, field);
+        }
+        Ok(next)
     }
 
     /// Rechaza una propuesta pendiente. La configuración no cambia.
@@ -491,11 +718,11 @@ impl Hub {
         bot_id: BotId,
         limit: Option<u32>,
     ) -> Result<Vec<BotVersion>, Failure> {
-        let bot = self.active_bot(bot_id)?;
         let limit = limit
             .unwrap_or(DEFAULT_BOT_VERSIONS)
             .clamp(1, MAX_BOT_VERSIONS);
         let _guard = lock(&self.config_lock);
+        let bot = self.active_bot(bot_id)?;
         self.ensure_version(&bot)?;
         // Una más para el diff de la más antigua que se devuelve.
         let stored = self.dbx(|s| s.list_bot_versions(bot_id, limit + 1))?;
@@ -520,8 +747,8 @@ impl Hub {
         bot_id: BotId,
         version: u32,
     ) -> Result<(Bot, BotVersion), Failure> {
-        let bot = self.active_bot(bot_id)?;
         let _guard = lock(&self.config_lock);
+        let bot = self.active_bot(bot_id)?;
         let current = self.ensure_version(&bot)?;
         let target = self
             .dbx(|s| s.get_bot_version(bot_id, version))?
@@ -596,6 +823,430 @@ mod tests {
     use super::*;
     use omabot_proto::{CAP_COORDINATION, CAP_DEV, CAP_MEMORY, Request};
     use uuid::Uuid;
+
+    #[test]
+    fn phrase_rejects_plugin_removal_during_commit_and_restores_files() {
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Faro", &[]);
+        let mut spec = BotSpec::from(&bot);
+        spec.capabilities.push("plugin:prueba".into());
+        let target = hub.dbx(|s| s.update_bot(bot.id, &spec)).unwrap().unwrap();
+        let current = hub.bot_config(&target).unwrap();
+        let original_soul = hub
+            .identity
+            .complete_bot_file(bot.id, BOT_FILE_SOUL)
+            .unwrap();
+        let original_agents = hub
+            .identity
+            .complete_bot_file(bot.id, BOT_FILE_AGENTS)
+            .unwrap();
+        let mut next = current.clone();
+        next.soul = "Alma nueva".into();
+        next.instructions = "Reglas nuevas".into();
+        let base = hub.ensure_version(&target).unwrap();
+        let proposal = hub
+            .store_config_proposal(Uuid::nil(), &target, "Editar".into(), base, next.clone())
+            .unwrap();
+        let result = hub.apply_phrase_with(proposal.id, &target, &current, &next, || {
+            hub.dbx(|s| s.delete_plugin("prueba"))?;
+            Ok(())
+        });
+        assert!(matches!(result, Err((ErrorCode::Conflict, _))));
+        assert!(
+            !hub.active_bot(bot.id)
+                .unwrap()
+                .capabilities
+                .contains(&"plugin:prueba".into())
+        );
+        assert_eq!(
+            hub.identity
+                .complete_bot_file(bot.id, BOT_FILE_SOUL)
+                .unwrap(),
+            original_soul
+        );
+        assert_eq!(
+            hub.identity
+                .complete_bot_file(bot.id, BOT_FILE_AGENTS)
+                .unwrap(),
+            original_agents
+        );
+        assert!(
+            hub.bot_proposals(false, Some(bot.id))
+                .unwrap()
+                .iter()
+                .any(|p| p.id == proposal.id)
+        );
+    }
+
+    #[test]
+    fn phrase_reports_failed_recovery_and_keeps_proposal_pending() {
+        let hub = Hub::for_tests();
+        let target = hub.test_bot("Faro", &[]);
+        hub.identity
+            .write_bot_file(target.id, BOT_FILE_SOUL, "Alma original")
+            .unwrap();
+        let current = hub.bot_config(&target).unwrap();
+        let mut next = current.clone();
+        next.soul = "Alma nueva".into();
+        let base = hub.ensure_version(&target).unwrap();
+        let proposal = hub
+            .store_config_proposal(Uuid::nil(), &target, "Editar".into(), base, next.clone())
+            .unwrap();
+        let path = hub.identity.bot_dir(target.id).join(BOT_FILE_SOUL);
+        let result = hub.apply_phrase_with(proposal.id, &target, &current, &next, || {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            Err(bad("fallo simulado"))
+        });
+        assert!(
+            matches!(result, Err((ErrorCode::Internal, message)) if message.contains("copia de recuperación"))
+        );
+        assert_eq!(hub.active_bot(target.id).unwrap(), target);
+        assert!(
+            hub.bot_proposals(false, Some(target.id))
+                .unwrap()
+                .iter()
+                .any(|p| p.id == proposal.id)
+        );
+        assert!(
+            std::fs::read_dir(hub.identity.bot_dir(target.id))
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|entry| std::fs::read_to_string(entry.path())
+                    .is_ok_and(|text| text == "Alma original"))
+        );
+    }
+
+    #[test]
+    fn review_own_rule_uses_current_config_instead_of_stale_bot() {
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Faro", &[omabot_proto::CAP_VAULT]);
+        hub.put_bot_file(bot.id, BOT_FILE_AGENTS.into(), "Reglas vigentes".into())
+            .unwrap();
+        let current = hub.active_bot(bot.id).unwrap();
+        let mut spec = BotSpec::from(&current);
+        spec.capabilities.clear();
+        hub.update_bot(bot.id, spec).unwrap();
+        let proposal = hub
+            .propose_own_rule(&bot, "Añadir una regla", "Actualizar")
+            .unwrap();
+        let stored = hub
+            .dbx(|s| s.get_bot_proposal(proposal.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.before.instructions, "Reglas vigentes");
+        assert!(stored.before.capabilities.is_empty());
+        assert!(stored.after.instructions.contains("Añadir una regla"));
+    }
+
+    #[test]
+    fn review_revert_preserves_current_name_and_workdir() {
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Faro", &[]);
+        hub.put_bot_file(bot.id, BOT_FILE_AGENTS.into(), "Antes".into())
+            .unwrap();
+        let version = hub.bot_versions(bot.id, None).unwrap()[0].version;
+        hub.put_bot_file(bot.id, BOT_FILE_AGENTS.into(), "Después".into())
+            .unwrap();
+        let current = hub.active_bot(bot.id).unwrap();
+        let mut renamed = BotSpec::from(&current);
+        renamed.name = "Faro nuevo".into();
+        hub.update_bot(bot.id, renamed).unwrap();
+        let (restored, _) = hub.revert_bot(bot.id, version).unwrap();
+        assert_eq!(restored.name, "Faro nuevo");
+        assert_eq!(restored.workdir, current.workdir);
+        assert_eq!(
+            hub.identity
+                .complete_bot_file(bot.id, BOT_FILE_AGENTS)
+                .unwrap()
+                .content,
+            "Antes"
+        );
+    }
+
+    #[test]
+    fn review_checked_update_rejects_identity_texts_without_changing_state() {
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Faro", &[omabot_proto::CAP_VAULT]);
+        let file = hub
+            .identity
+            .complete_bot_file(bot.id, BOT_FILE_SOUL)
+            .unwrap();
+        let before = hub.bot_versions(bot.id, None).unwrap();
+        for is_soul in [true, false] {
+            let mut spec = BotSpec::from(&bot);
+            spec.soul = is_soul.then(|| "Otra alma".into());
+            spec.instructions = (!is_soul).then(|| "Otras reglas".into());
+            spec.capabilities.clear();
+            assert!(hub.update_bot_checked(bot.id, spec, &bot).is_err());
+            assert_eq!(hub.active_bot(bot.id).unwrap(), bot);
+            assert_eq!(
+                hub.identity
+                    .complete_bot_file(bot.id, BOT_FILE_SOUL)
+                    .unwrap(),
+                file
+            );
+            assert_eq!(hub.bot_versions(bot.id, None).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn review_composite_and_front_grant_preserve_capability_changes_in_both_orders() {
+        use omabot_proto::IdentitySnapshot;
+        use std::sync::{Arc, Barrier};
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Faro", &[omabot_proto::CAP_VAULT]);
+        let guard = lock(&hub.config_lock);
+        let barrier = Arc::new(Barrier::new(2));
+        let worker_barrier = barrier.clone();
+        let worker_hub = hub.clone();
+        let id = bot.id;
+        let worker = std::thread::spawn(move || {
+            worker_barrier.wait();
+            worker_hub.set_front(id, true)
+        });
+        barrier.wait();
+        let mut removed = BotSpec::from(&bot);
+        removed.capabilities.clear();
+        hub.dbx(|s| s.update_bot(bot.id, &removed)).unwrap();
+        drop(guard);
+        worker.join().unwrap().unwrap();
+        let current = hub.active_bot(bot.id).unwrap();
+        assert!(current.capabilities.contains(&CAP_COORDINATION.to_owned()));
+        assert!(
+            !current
+                .capabilities
+                .contains(&omabot_proto::CAP_VAULT.to_owned())
+        );
+        let snapshot = |name| {
+            let f = hub.identity.complete_bot_file(bot.id, name).unwrap();
+            IdentitySnapshot {
+                exists: f.exists,
+                content: f.content,
+            }
+        };
+        let soul = snapshot(BOT_FILE_SOUL);
+        let agents = snapshot(BOT_FILE_AGENTS);
+        assert!(matches!(
+            hub.update_bot_composite(
+                bot.id,
+                removed,
+                &bot,
+                [&soul, &agents],
+                [&soul.content, &agents.content]
+            ),
+            Err((ErrorCode::Conflict, _))
+        ));
+        assert_eq!(hub.active_bot(bot.id).unwrap(), current);
+    }
+
+    #[test]
+    fn review_composite_reports_failed_restore_and_preserves_backup_and_database() {
+        use omabot_proto::IdentitySnapshot;
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Faro", &[]);
+        hub.identity
+            .write_bot_file(bot.id, BOT_FILE_SOUL, "Alma original")
+            .unwrap();
+        let snapshot = |name| {
+            let f = hub.identity.complete_bot_file(bot.id, name).unwrap();
+            IdentitySnapshot {
+                exists: f.exists,
+                content: f.content,
+            }
+        };
+        let soul = snapshot(BOT_FILE_SOUL);
+        let agents = snapshot(BOT_FILE_AGENTS);
+        let before = hub.bot_versions(bot.id, None).unwrap();
+        let path = hub.identity.bot_dir(bot.id).join(BOT_FILE_SOUL);
+        let result = hub.update_bot_composite_with(
+            bot.id,
+            BotSpec::from(&bot),
+            &bot,
+            [&soul, &agents],
+            ["Alma nueva", "Reglas nuevas"],
+            || {
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir(&path).unwrap();
+                Err(bad("fallo simulado"))
+            },
+        );
+        assert!(
+            matches!(result, Err((ErrorCode::Internal, message)) if message.contains("copia de recuperación"))
+        );
+        assert_eq!(hub.active_bot(bot.id).unwrap(), bot);
+        assert_eq!(snapshot(BOT_FILE_AGENTS), agents);
+        assert!(
+            std::fs::read_dir(hub.identity.bot_dir(bot.id))
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|entry| std::fs::read_to_string(entry.path())
+                    .is_ok_and(|text| text == soul.content))
+        );
+        std::fs::remove_dir(&path).unwrap();
+        hub.identity
+            .write_bot_file(bot.id, BOT_FILE_SOUL, &soul.content)
+            .unwrap();
+        assert_eq!(hub.bot_versions(bot.id, None).unwrap(), before);
+    }
+
+    #[test]
+    fn composite_save_commits_both_files_and_keeps_history() {
+        use omabot_proto::IdentitySnapshot;
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Faro", &[]);
+        let snapshot = |name| {
+            let file = hub.identity.complete_bot_file(bot.id, name).unwrap();
+            IdentitySnapshot {
+                exists: file.exists,
+                content: file.content,
+            }
+        };
+        let before = hub.bot_versions(bot.id, None).unwrap();
+        let soul = snapshot(BOT_FILE_SOUL);
+        let agents = snapshot(BOT_FILE_AGENTS);
+        let mut spec = BotSpec::from(&bot);
+        spec.name = "Faro nuevo".into();
+        let result = hub
+            .update_bot_composite(
+                bot.id,
+                spec,
+                &bot,
+                [&soul, &agents],
+                ["Alma nueva", "Reglas nuevas"],
+            )
+            .unwrap();
+        assert!(matches!(result, Reply::Bot { bot } if bot.name == "Faro nuevo"));
+        assert_eq!(snapshot(BOT_FILE_SOUL).content, "Alma nueva");
+        assert_eq!(snapshot(BOT_FILE_AGENTS).content, "Reglas nuevas");
+        assert_ne!(hub.bot_versions(bot.id, None).unwrap(), before);
+    }
+
+    #[test]
+    fn composite_save_sees_capability_removal_while_waiting_for_lock() {
+        use omabot_proto::IdentitySnapshot;
+        use std::sync::{Arc, Barrier};
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Faro", &[omabot_proto::CAP_VAULT]);
+        let snapshot = |name| {
+            let file = hub.identity.complete_bot_file(bot.id, name).unwrap();
+            IdentitySnapshot {
+                exists: file.exists,
+                content: file.content,
+            }
+        };
+        let soul = snapshot(BOT_FILE_SOUL);
+        let agents = snapshot(BOT_FILE_AGENTS);
+        let guard = lock(&hub.config_lock);
+        let barrier = Arc::new(Barrier::new(2));
+        let worker_barrier = barrier.clone();
+        let worker_hub = hub.clone();
+        let expected = bot.clone();
+        let worker = std::thread::spawn(move || {
+            worker_barrier.wait();
+            worker_hub.update_bot_composite(
+                expected.id,
+                BotSpec::from(&expected),
+                &expected,
+                [&soul, &agents],
+                ["Alma nueva", "Reglas nuevas"],
+            )
+        });
+        barrier.wait();
+        let mut removal = BotSpec::from(&bot);
+        removal.capabilities.clear();
+        hub.dbx(|store| store.update_bot(bot.id, &removal)).unwrap();
+        drop(guard);
+        assert!(matches!(
+            worker.join().unwrap(),
+            Err((ErrorCode::Conflict, _))
+        ));
+        assert!(hub.active_bot(bot.id).unwrap().capabilities.is_empty());
+    }
+
+    #[test]
+    fn composite_save_checks_files_and_restores_them_on_database_failure() {
+        use omabot_proto::IdentitySnapshot;
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Faro", &[]);
+        hub.test_bot("Nombre ocupado", &[]);
+        let snapshot = |name| {
+            let file = hub.identity.complete_bot_file(bot.id, name).unwrap();
+            IdentitySnapshot {
+                exists: file.exists,
+                content: file.content,
+            }
+        };
+        let soul = snapshot(BOT_FILE_SOUL);
+        let agents = snapshot(BOT_FILE_AGENTS);
+        let before = hub.bot_versions(bot.id, None).unwrap();
+        let mut duplicate = BotSpec::from(&bot);
+        duplicate.name = "Nombre ocupado".into();
+        assert!(
+            hub.update_bot_composite(
+                bot.id,
+                duplicate,
+                &bot,
+                [&soul, &agents],
+                ["Alma nueva", "Reglas nuevas"]
+            )
+            .is_err()
+        );
+        assert_eq!(snapshot(BOT_FILE_SOUL), soul);
+        assert_eq!(snapshot(BOT_FILE_AGENTS), agents);
+        assert_eq!(hub.active_bot(bot.id).unwrap(), bot);
+        assert_eq!(hub.bot_versions(bot.id, None).unwrap(), before);
+
+        hub.identity
+            .write_bot_file(bot.id, BOT_FILE_AGENTS, "Cambio concurrente")
+            .unwrap();
+        let result = hub.update_bot_composite(
+            bot.id,
+            BotSpec::from(&bot),
+            &bot,
+            [&soul, &agents],
+            ["Alma nueva", "Reglas nuevas"],
+        );
+        assert!(matches!(result, Err((ErrorCode::Conflict, _))));
+        assert_eq!(snapshot(BOT_FILE_SOUL), soul);
+        assert_eq!(snapshot(BOT_FILE_AGENTS).content, "Cambio concurrente");
+        assert_eq!(hub.active_bot(bot.id).unwrap(), bot);
+    }
+
+    #[tokio::test]
+    async fn checked_editor_never_restores_a_capability_removed_by_another_client() {
+        let hub = Hub::for_tests();
+        let coordi = hub.test_front();
+        let bot = hub.test_bot("Faro", &[omabot_proto::CAP_VAULT]);
+        let proposal = hub
+            .propose_bot_update(
+                &coordi,
+                "Faro",
+                BotPatch {
+                    remove_capabilities: vec![omabot_proto::CAP_VAULT.into()],
+                    ..Default::default()
+                },
+                "Retirar acceso",
+            )
+            .unwrap();
+        let (_, updated) = hub.accept_bot_proposal(proposal.id).unwrap();
+        let before = hub.bot_versions(bot.id, None).unwrap();
+        let mut stale = BotSpec::from(&bot);
+        stale.name = "Faro nuevo".into();
+        let failure = hub.update_bot_checked(bot.id, stale, &bot).unwrap_err();
+        assert_eq!(failure.0, ErrorCode::Conflict);
+        assert_eq!(hub.active_bot(bot.id).unwrap(), updated);
+        assert_eq!(hub.bot_versions(bot.id, None).unwrap(), before);
+        assert!(
+            !updated
+                .capabilities
+                .contains(&omabot_proto::CAP_VAULT.into())
+        );
+        let result = hub
+            .update_bot_checked(bot.id, BotSpec::from(&updated), &updated)
+            .unwrap();
+        assert!(matches!(result, Reply::Bot { bot } if bot == updated));
+    }
 
     fn caps_patch(add: &[&str]) -> BotPatch {
         BotPatch {

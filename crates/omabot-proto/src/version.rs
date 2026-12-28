@@ -14,6 +14,11 @@ pub const CAP_CREATE_INITIAL_TEAM: &str = "create_initial_team";
 
 /// Proponer un bot a partir de una frase (`draft_bot`, #1605).
 pub const CAP_BOT_DRAFT: &str = "bot_draft";
+pub const CAP_BOT_EDIT: &str = "bot_edit";
+/// Guardado de ficha condicionado a la configuración que vio el cliente.
+pub const CAP_BOT_UPDATE_CHECKED: &str = "bot_update_checked";
+/// Guardado coordinado de ficha y archivos de identidad.
+pub const CAP_BOT_UPDATE_COMPOSITE: &str = "bot_update_composite";
 
 /// `expected_updated_at_ms` al cambiar, borrar o ejecutar una rutina (#647). Un daemon que no
 /// la anuncia ignora el campo y actúa sin comprobar nada.
@@ -33,6 +38,9 @@ pub const PROTOCOL_CAPABILITIES: &[&str] = &[
     CAP_ROUTINE_EXPECTED_VERSION,
     CAP_CREATE_INITIAL_TEAM,
     CAP_BOT_DRAFT,
+    CAP_BOT_EDIT,
+    CAP_BOT_UPDATE_CHECKED,
+    CAP_BOT_UPDATE_COMPOSITE,
 ];
 
 pub fn supports_protocol(version: u32) -> bool {

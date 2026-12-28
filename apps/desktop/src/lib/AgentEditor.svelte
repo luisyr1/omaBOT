@@ -26,6 +26,7 @@
   import MemoryTab from './MemoryTab.svelte';
   import BotFromPhrase from './BotFromPhrase.svelte';
   import BotHistory from './BotHistory.svelte';
+  import BotEditPhrase from './BotEditPhrase.svelte';
   import { botDraft } from './bot-draft-session.svelte';
   import PermissionsTab from './PermissionsTab.svelte';
   import ApprovalStats from './ApprovalStats.svelte';
@@ -102,9 +103,12 @@
   // Valores iniciales: los del bot (al editar) o los de «En blanco». El panel se recrea al
   // cambiar de bot ({#key} en App.svelte), así que basta con leerlos una vez.
   const original = untrack(() => (botId ? store.botById(botId) : undefined));
-  const wasFront = !!original?.is_front;
+  let baseBot = $state.raw<Bot | undefined>(original ? structuredClone($state.snapshot(original)) : undefined);
+  const initialFront = !!original?.is_front;
+  let wasFront = $state(initialFront);
   /** Su aspecto al abrir el editor, para no tocar la mascota guardada si no se cambia. */
-  const opened = original ? editable(lookFor(original)) : undefined;
+  const initialLook = original ? editable(lookFor(original)) : undefined;
+  let opened = $state.raw(initialLook);
 
   /** Al crear: primero la plantilla, luego el formulario. */
   let step = $state<'pick' | 'form'>(original ? 'form' : 'pick');
@@ -118,8 +122,8 @@
     if (store.connected) canDraft = store.connection.capabilities?.includes('bot_draft') ?? false;
   });
   let name = $state(original ? nameOf(original) : '');
-  let isFront = $state(wasFront);
-  let mascot = $state<EditedLook>({ ...(opened ?? BLANK) });
+  let isFront = $state(initialFront);
+  let mascot = $state<EditedLook>({ ...(initialLook ?? BLANK) });
   let engine = $state(untrack(() => original?.engine ?? initialEngine ?? 'default'));
   let model = $state(original?.model ?? '');
   let effort = $state(original?.effort ?? '');
@@ -137,19 +141,28 @@
   );
   /** Ficheros tal como están en disco (al editar), para saber cuáles cambian y dónde están. */
   let files = $state<Record<string, IdentityFile>>({});
+  let fileState = $state<'loading' | 'ready' | 'error'>(original ? 'loading' : 'ready');
+  let fileError = $state('');
   /** Al retirar al principal: quién pasa a serlo. */
   let successor = $state(untrack(() => store.bots.find((b) => b.id !== botId)?.id ?? ''));
 
   let saving = $state(false);
   let created = $state<Bot | null>(null);
   let error = $state<string | null>(null);
+  let savedDraftNotice = $state('');
   /** Se intentó guardar sin nombre: el aviso va junto al campo, que recibe el foco. */
   let nameMissing = $state(false);
   let armedDelete = $state(false);
   let disarmTimer: ReturnType<typeof setTimeout> | undefined;
   let deleting = $state(false);
   /** Ni guardar ni retirar pueden enviarse. Va con `aria-disabled`: `disabled` soltaría el foco a la página. */
-  const blocked = $derived(saving || deleting || !store.connected);
+  let applyingHistory = $state(false);
+  let phraseDraft = $state(false);
+  function updatePhraseDraft(value: boolean) {
+    phraseDraft = value;
+    if (!value) savedDraftNotice = '';
+  }
+  const blocked = $derived(saving || deleting || applyingHistory || !store.connected || fileState !== 'ready');
   let picker = $state<HTMLElement>();
   let nameInput = $state<HTMLInputElement>();
   let nameNotice = $state<HTMLElement>();
@@ -176,7 +189,7 @@
   // Al editar, el alma y las instrucciones se leen de sus ficheros (pueden haber cambiado a
   // mano desde la última copia que tiene la app).
   $effect(() => {
-    if (original) loadFiles(original.id);
+    if (original) void loadFiles(original.id);
   });
 
   // Rondas (#219): solo al editar. Lo editable se lee una vez; cómo fue la última llega en vivo.
@@ -352,15 +365,32 @@
     }
   }
 
-  function loadFiles(id: string) {
-    void api
-      .getBotFiles(id)
-      .then((list) => {
-        files = Object.fromEntries(list.map((f) => [f.name, f]));
-        soul = files[BOT_FILE_SOUL]?.content ?? soul;
-        instructions = files[BOT_FILE_AGENTS]?.content ?? instructions;
-      })
-      .catch((err) => (error = `No se pudieron leer sus ficheros: ${err}`));
+  async function loadFiles(id: string) {
+    fileState = 'loading';
+    fileError = '';
+    try {
+      const result = await api.getBotEditSnapshot(id);
+      if (!result.bot) throw new Error('Actualiza el daemon para cargar la ficha de forma segura.');
+      const comparable = (bot: Bot) => {
+        const { soul: _soul, instructions: _instructions, ...rest } = bot;
+        return JSON.stringify(Object.entries(rest).sort(([a], [b]) => a.localeCompare(b)));
+      };
+      if (!baseBot || comparable(result.bot) !== comparable(baseBot)) {
+        throw new Error('La ficha cambió mientras se abría. Ciérrala y vuelve a abrirla.');
+      }
+      const next = Object.fromEntries(result.files.map((f) => [f.name, f]));
+      if (!next[BOT_FILE_SOUL] || !next[BOT_FILE_AGENTS]) throw new Error('Faltan archivos de identidad en la respuesta.');
+      files = next;
+      soul = next[BOT_FILE_SOUL].content;
+      instructions = next[BOT_FILE_AGENTS].content;
+      baseBot = structuredClone($state.snapshot(result.bot));
+      fileState = 'ready';
+      await tick();
+      if (document.activeElement === document.body && tab === 'general') nameInput?.focus();
+    } catch (err) {
+      fileError = `No se pudo cargar la ficha: ${err}`;
+      fileState = 'error';
+    }
   }
 
   /** El bot tal como está ahora en el daemon (cambia con `bot_updated`). */
@@ -397,10 +427,11 @@
   });
   // Crearlo es otra cosa que guardar: aquí solo se avisa de que se pierde (#1668).
   $effect(() => {
-    if (original || step !== 'form' || saving || created || !untouched || written === untouched) return;
+    if (original || step !== 'form' || (!saving && (created || !untouched || written === untouched))) return;
     store.hold = {
       name: '',
       canSave: false,
+      inFlight: saving,
       blocks: (next) => !(store.view.kind === 'agent' && next.kind === 'agent' && next.botId === null),
       save: () => {},
     };
@@ -410,11 +441,12 @@
   let leavingTo: View | undefined;
   // Mientras quede algo sin guardar, salir de la ficha se pregunta (#1668).
   $effect(() => {
-    if (!original || !live || !unsaved || saving || deleting) return;
+    if (!original || !live || (!unsaved && !phraseDraft && !saving) || deleting) return;
     const { id } = original;
     store.hold = {
       name: nameOf(live),
-      canSave: !blocked,
+      canSave: !blocked && !phraseDraft,
+      inFlight: saving,
       // Volver a pedir la misma pestaña de la misma ficha no la cierra.
       blocks: (next) => {
         const now = store.view;
@@ -430,13 +462,18 @@
   });
   /** «Cancelar» ya dice que los cambios se descartan. */
   function cancel(bot: Bot) {
-    store.hold = null;
     void store.openBot(bot);
   }
   const pendingProposals = $derived(original ? store.botProposals.filter((p) => p.bot_id === original.id).length : 0);
 
   /** Tras aceptar una propuesta o volver a una versión: el formulario pasa a mostrar lo aplicado. */
-  function applied(bot: Bot) {
+  async function applied(bot: Bot) {
+    name = nameOf(bot);
+    workdir = bot.workdir ?? '';
+    template = bot.template;
+    isFront = wasFront = !!bot.is_front;
+    opened = editable(lookFor(bot));
+    mascot = { ...opened };
     engine = bot.engine;
     model = bot.model ?? '';
     effort = bot.effort ?? '';
@@ -444,7 +481,8 @@
     capabilities = [...(bot.capabilities ?? [])];
     const i = store.bots.findIndex((b) => b.id === bot.id);
     if (i >= 0) store.bots[i] = bot;
-    loadFiles(bot.id);
+    baseBot = structuredClone($state.snapshot(bot));
+    await loadFiles(bot.id);
   }
 
   const soulLimit = $derived(files[BOT_FILE_SOUL]?.max_bytes ?? 16 * 1024);
@@ -590,7 +628,7 @@
       soul: original ? undefined : soul.trim() || undefined,
       instructions: original ? undefined : instructions.trim() || undefined,
       workdir: workdir.trim() || undefined,
-      ...mascotToSave(original?.mascot, opened, mascot),
+      ...mascotToSave(baseBot?.mascot, opened, mascot),
       capabilities: original ? capabilities : capabilities.filter(shown),
     }, engine);
   }
@@ -604,7 +642,7 @@
     saving = true;
     error = null;
     try {
-      const opened = await store.openBot(bot, { welcome: true, cancelled: () => gone });
+      const opened = await store.openBot(bot, { welcome: true, cancelled: () => gone, beforeNavigate: () => (store.hold = null) });
       if (!opened) error = 'Agente creado. No se pudo abrir su chat.';
     } finally {
       saving = false;
@@ -671,23 +709,38 @@
     }
     saving = true;
     error = null;
+    savedDraftNotice = '';
     const saved = name.trim();
     let fromDraft = false;
     try {
       if (original) {
-        const bot = await store.saveAgent(original.id, spec());
-        for (const [file, text] of [
-          [BOT_FILE_SOUL, soul],
-          [BOT_FILE_AGENTS, instructions],
-        ] as const) {
-          if (text !== (files[file]?.content ?? '')) files[file] = await api.putBotFile(bot.id, file, text);
+        const soulFile = files[BOT_FILE_SOUL];
+        const agentsFile = files[BOT_FILE_AGENTS];
+        if (!store.connection.capabilities?.includes('bot_update_composite') || !baseBot || !soulFile || !agentsFile) {
+          throw new Error('Actualiza el daemon antes de guardar. Tu borrador permanece abierto.');
         }
+        const sentSoul = soul;
+        const sentInstructions = instructions;
+        const bot = await store.saveAgent(original.id, spec(), baseBot, {
+          expected_soul: { exists: soulFile.exists, content: soulFile.content },
+          expected_agents: { exists: agentsFile.exists, content: agentsFile.content },
+          new_soul: sentSoul,
+          new_agents: sentInstructions,
+        });
+        baseBot = structuredClone($state.snapshot(bot));
+        wasFront = !!bot.is_front;
+        opened = editable(lookFor(bot));
+        mascot = { ...opened };
+        if (sentSoul !== soulFile.content) files[BOT_FILE_SOUL] = { ...soulFile, exists: true, content: sentSoul };
+        if (sentInstructions !== agentsFile.content) files[BOT_FILE_AGENTS] = { ...agentsFile, exists: true, content: sentInstructions };
         if (watchSt.dirty) await saveWatch();
         await saveRound(bot.id);
         await saveFallback(bot.id);
         await saveInjection(bot.id);
-        if (!gone && leavingTo) store.view = leavingTo;
-        else if (!gone) await store.openBot(bot, { cancelled: () => gone });
+        if (!gone && phraseDraft) {
+          savedDraftNotice = 'Cambios guardados. El borrador por frase sigue abierto en Historial.';
+        } else if (!gone && leavingTo) { store.hold = null; store.view = leavingTo; }
+        else if (!gone) { store.hold = null; await store.openBot(bot, { cancelled: () => gone }); }
       } else {
         const skills = drafted && capabilities.includes(CAP_SKILLS) ? [...drafted.skills] : [];
         if (drafted) {
@@ -698,6 +751,7 @@
         if (!bot) return;
         if (fromDraft) await finishDraft(bot, skills);
         if (onReturn) {
+          store.hold = null;
           if (!gone) onReturn();
           return;
         }
@@ -768,6 +822,12 @@
   function ignoreRepeat(e: KeyboardEvent) {
     if (e.repeat && e.key === 'Enter') e.preventDefault();
   }
+
+  function blockWhileSaving(event: Event) {
+    if (!saving || (event instanceof KeyboardEvent && event.key === 'Tab')) return;
+    event.preventDefault();
+    event.stopPropagation();
+  }
 </script>
 
 {#snippet shield()}
@@ -783,7 +843,7 @@
 
 {#snippet toggle(checked: boolean, onchange: () => void, label: string, hint: string, disabled = false)}
   <label class="toggle" class:disabled>
-    <input type="checkbox" {checked} {onchange} {disabled} />
+    <input type="checkbox" {checked} {onchange} disabled={disabled || saving} />
     <span class="switch" aria-hidden="true"></span>
     <span class="tl">
       <span class="pname">{label}</span>
@@ -797,9 +857,9 @@
     <label class="field">
       <span>{file}</span>
       {#if file === BOT_FILE_SOUL}
-        <textarea class="textarea mono-ish" {rows} bind:value={soul} {placeholder}></textarea>
+        <textarea class="textarea mono-ish" {rows} bind:value={soul} {placeholder} readonly={saving}></textarea>
       {:else}
-        <textarea class="textarea mono-ish" {rows} bind:value={instructions} {placeholder}></textarea>
+        <textarea class="textarea mono-ish" {rows} bind:value={instructions} {placeholder} readonly={saving}></textarea>
       {/if}
       <small class:over={bytes > limit}>
         {what} Markdown libre · {(bytes / 1024).toFixed(1)} de {limit / 1024} KiB
@@ -892,7 +952,13 @@
     </div>
   </div>
 {:else}
-<form class="page" onsubmit={save}>
+<form class="page" onsubmit={save} aria-busy={saving} onkeydowncapture={blockWhileSaving} onpointerdowncapture={blockWhileSaving} onclickcapture={blockWhileSaving} onbeforeinputcapture={blockWhileSaving}>
+  {#if fileState === 'loading'}<p role="status">Cargando la ficha y sus archivos…</p>{/if}
+  {#if fileState === 'error'}
+    <p role="alert">{fileError}</p>
+    {#if original}<button type="button" onclick={() => loadFiles(original.id)}>Reintentar</button><button type="button" onclick={() => cancel(original)}>Cerrar ficha</button>{/if}
+  {/if}
+  <fieldset class="history-lock" disabled={applyingHistory || fileState !== 'ready'}>
   <div class="page-inner">
     <header>
       <div>
@@ -912,6 +978,7 @@
         <button type="button" class="btn" onclick={() => store.openBot(original)}>Volver al chat</button>
       {/if}
     </header>
+    {#if savedDraftNotice}<p role="status">{savedDraftNotice}</p>{/if}
 
     <div class="layout" class:library-layout={tab === 'files'}>
       {#if tab !== 'files'}
@@ -965,8 +1032,17 @@
           {/if}
         </div>
 
+        {#if original}
+          {#key original.id}
+            <div hidden={tab !== 'history'}>
+              <BotEditPhrase botId={original.id} disabled={unsaved || blocked} readonly={saving} onDraftChange={updatePhraseDraft} />
+            </div>
+          {/key}
+        {/if}
         {#if tab === 'history' && original}
-          <BotHistory botId={original.id} dirty={configDirty} onApplied={applied} />
+          {#key original.id}
+            <BotHistory botId={original.id} dirty={unsaved || blocked} onApplied={applied} onApplying={(value) => applyingHistory = value} />
+          {/key}
         {:else if tab === 'permissions' && original}
           <PermissionsTab botId={original.id} botName={name.trim() || nameOf(original)} developer={isDeveloper(original)} />
           <ApprovalStats front={store.front?.name} />
@@ -1037,6 +1113,7 @@
                     <label class="check">
                       <input
                         type="checkbox"
+                        disabled={saving}
                         checked={v !== null}
                         onchange={() =>
                           (instructions = v === null ? addRuleSet(instructions, r) : removeRuleSet(instructions, r.id))}
@@ -1062,7 +1139,7 @@
             <label class="field">
               <span>Nombre</span>
               <!-- svelte-ignore a11y_autofocus -->
-              <input class="input" bind:this={nameInput} bind:value={name} oninput={() => (nameMissing = false)} maxlength="40"
+              <input class="input" bind:this={nameInput} bind:value={name} oninput={() => (nameMissing = false)} maxlength="40" readonly={saving}
                 placeholder="Pixel, Agenda, Brújula…" autofocus={!original}
                 aria-invalid={nameMissing ? 'true' : undefined} aria-describedby={nameMissing ? 'agent-name-error' : undefined} />
             </label>
@@ -1097,14 +1174,14 @@
           </div>
         </section>
 
-        <MascotEditor bind:look={mascot} />
+        <MascotEditor bind:look={mascot} disabled={saving} />
 
         <section class="card">
           {@render sectionHead('IA', 'Con qué motor piensa y cuánto se lo piensa.')}
           <div class="grid2">
           <label class="field">
             <span>Motor</span>
-            <select class="select" bind:value={engine}>
+            <select class="select" bind:value={engine} disabled={saving}>
               <option value="default">Predeterminado{catalog ? ` (${catalog.default_engine})` : ''}</option>
               {#each catalog?.engines ?? [] as e (e.id)}
                 <option value={e.id}>{engineOption(e)}</option>
@@ -1130,7 +1207,7 @@
           </label>
           <label class="field">
             <span>Modelo</span>
-            <input class="input mono" bind:value={model} list="agent-models" placeholder="El del motor" />
+            <input class="input mono" bind:value={model} list="agent-models" placeholder="El del motor" readonly={saving} />
             <datalist id="agent-models">
               {#each models as m (m.id)}
                 <option value={m.id}>{m.display_name}</option>
@@ -1140,7 +1217,7 @@
           </label>
           <label class="field">
             <span>Esfuerzo de razonamiento</span>
-            <select class="select" bind:value={effort}>
+            <select class="select" bind:value={effort} disabled={saving}>
               <option value="">El del motor</option>
               {#each EFFORT_LEVELS as level (level)}
                 <option value={level}>{EFFORT_LABELS[level]}</option>
@@ -1183,7 +1260,7 @@
             {#if quotaOnly}
               <label class="field">
                 <span>Motor auxiliar si se agota la cuota</span>
-                <select class="select" bind:value={auxiliary}>
+                <select class="select" bind:value={auxiliary} disabled={saving}>
                   <option value="">Ninguno</option>
                   {#each candidates as candidate (candidate.id)}
                     <option value={candidate.id} disabled={!candidate.available && candidate.status.state !== 'unchecked'}>{engineOption(candidate)}</option>
@@ -1206,6 +1283,7 @@
                 <input
                   class="input mono"
                   bind:value={fallbackText}
+                  readonly={saving}
                   placeholder="codex, ollama:qwen3 (opcional)"
                 />
                 <small>
@@ -1257,7 +1335,7 @@
           {@render sectionHead('Dónde trabaja')}
           <label class="field">
             <span>Directorio de trabajo</span>
-            <input class="input mono" bind:value={workdir} placeholder="~/Documentos/proyecto (opcional)" />
+            <input class="input mono" bind:value={workdir} placeholder="~/Documentos/proyecto (opcional)" readonly={saving} />
             <small>Carpeta local donde trabaja con ficheros. Es opcional si solo usarás el chat; si la indicas, tiene que existir.</small>
           </label>
         </section>
@@ -1405,14 +1483,14 @@
             <div class="grid2 rounds">
               <label class="field">
                 <span>Cada (minutos)</span>
-                <input class="input" type="number" min={MIN_ROUND_INTERVAL_MIN} max={MAX_ROUND_INTERVAL_MIN} step="5" bind:value={roundEvery} disabled={!roundOn} />
+                <input class="input" type="number" min={MIN_ROUND_INTERVAL_MIN} max={MAX_ROUND_INTERVAL_MIN} step="5" bind:value={roundEvery} disabled={!roundOn} readonly={saving} />
               </label>
               <div class="field">
                 <span>Entre</span>
                 <span class="hours">
-                  <input class="input" type="time" bind:value={roundFrom} disabled={!roundOn} />
+                  <input class="input" type="time" bind:value={roundFrom} disabled={!roundOn} readonly={saving} />
                   <span>y</span>
-                  <input class="input" type="time" bind:value={roundTo} disabled={!roundOn} />
+                  <input class="input" type="time" bind:value={roundTo} disabled={!roundOn} readonly={saving} />
                 </span>
               </div>
             </div>
@@ -1430,6 +1508,7 @@
                 class="textarea mono-ish"
                 rows="5"
                 bind:value={watchText}
+                readonly={saving}
                 oninput={() => (watchSaved = false)}
                 placeholder={'- Que la CI de main siga en verde.\n- PR de más de dos días sin revisar.'}
               ></textarea>
@@ -1485,7 +1564,7 @@
               <!-- El principal solo se retira si otro ocupa su puesto. -->
               <label class="successor">
                 <span>Nuevo principal</span>
-                <select class="select" bind:value={successor}>
+                <select class="select" bind:value={successor} disabled={saving}>
                   {#each others as b (b.id)}
                     <option value={b.id}>{nameOf(b)}</option>
                   {/each}
@@ -1506,7 +1585,7 @@
               <p class="result bad" role="alert" bind:this={errorNotice}>{error}</p>
             {/if}
           <div class="actions">
-            {#if original}
+            {#if original && fileState === 'ready'}
               <span class="saved" class:dirty={unsaved} role="status">
                 {unsaved ? 'Tienes cambios sin guardar' : 'Todo guardado'}
               </span>
@@ -1524,10 +1603,12 @@
       </div>
     </div>
   </div>
+  </fieldset>
 </form>
 {/if}
 
 <style>
+  .history-lock { display: contents; }
   /* El reparto depende del hueco que dejan las barras, no de la ventana. Y contiene los controles
      ocultos de los interruptores: si no, al enfocarlos se desplaza la aplicación entera. */
   .page {

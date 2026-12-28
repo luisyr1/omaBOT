@@ -454,6 +454,14 @@ pub struct IdentityFile {
     pub path: String,
 }
 
+/// Instantánea completa de un archivo de identidad, incluida su existencia.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentitySnapshot {
+    pub exists: bool,
+    pub content: String,
+}
+
 /// Identidad persistente de un bot.
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1775,6 +1783,24 @@ pub enum Request {
         #[serde(flatten)]
         spec: BotSpec,
     },
+    /// Actualiza solo si el bot aún coincide con la instantánea del cliente.
+    UpdateBotChecked {
+        id: BotId,
+        expected: Box<Bot>,
+        #[serde(flatten)]
+        spec: BotSpec,
+    },
+    /// Compara ficha y archivos antes de guardar el conjunto.
+    UpdateBotComposite {
+        id: BotId,
+        expected: Box<Bot>,
+        expected_soul: IdentitySnapshot,
+        expected_agents: IdentitySnapshot,
+        new_soul: String,
+        new_agents: String,
+        #[serde(flatten)]
+        spec: BotSpec,
+    },
     /// Cierra el primer arranque sin cambiar la configuración de Coordi.
     DismissOnboarding {
         bot_id: BotId,
@@ -1964,6 +1990,20 @@ pub enum Request {
         current: Option<Box<BotDraft>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         change: Option<String>,
+    },
+    DraftBotEdit {
+        request_id: Uuid,
+        bot_id: BotId,
+        phrase: String,
+        expected_engine: String,
+    },
+    ProposeBotEdit {
+        bot_id: BotId,
+        request_id: Uuid,
+        edit: Box<bot_draft::BotEdit>,
+    },
+    AcceptBotEdit {
+        id: BotProposalId,
     },
     /// Cancela una propuesta en marcha. Responde [`Reply::BotDraftCancelled`].
     CancelBotDraft {
@@ -3176,6 +3216,7 @@ impl Request {
                 | Request::SetUtilityModel { .. }
                 | Request::TestUtilityModel { .. }
                 | Request::DraftBot { .. }
+                | Request::DraftBotEdit { .. }
                 | Request::ListReceipts { .. }
                 | Request::VerifyReceipts
                 | Request::ExportTemplate { .. }
@@ -3558,6 +3599,9 @@ pub enum Reply {
     BotFiles {
         bot_id: BotId,
         files: Vec<IdentityFile>,
+        /// Ficha leída bajo el mismo cerrojo, tras sincronizar la caché.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot: Option<Bot>,
     },
     /// Un fichero de identidad de un bot recién escrito.
     BotFile {
@@ -3624,6 +3668,12 @@ pub enum Reply {
     BotDraft {
         request_id: Uuid,
         outcome: BotDraftOutcome,
+    },
+    BotEditDraft {
+        request_id: Uuid,
+        bot_id: BotId,
+        before: Box<bot_draft::BotEdit>,
+        edit: Box<bot_draft::BotEdit>,
     },
     BotDraftCancelled {
         request_id: Uuid,
@@ -5031,6 +5081,23 @@ mod tests {
         assert_eq!(identity_file_limit(USER_FILE), Some(MAX_USER_BYTES));
         assert_eq!(identity_file_limit("../etc/passwd"), None);
         assert!(BOT_FILES.iter().all(|f| identity_file_limit(f).is_some()));
+    }
+
+    #[test]
+    fn checked_bot_update_requires_an_explicit_snapshot() {
+        let frame = r#"{"id":1,"req":{"type":"update_bot_checked","id":"00000000-0000-0000-0000-000000000000","expected":{"id":"00000000-0000-0000-0000-000000000000","name":"Faro","engine":"fake","mascot_seed":1,"created_at_ms":0},"name":"Faro nuevo"}}"#;
+        let parsed: ClientMessage = serde_json::from_str(frame).unwrap();
+        assert!(
+            matches!(&parsed.req, Request::UpdateBotChecked { expected, spec, .. }
+            if expected.name == "Faro" && spec.name == "Faro nuevo")
+        );
+        assert_eq!(
+            serde_json::from_str::<ClientMessage>(&to_line(&parsed)).unwrap(),
+            parsed
+        );
+        assert!(serde_json::from_str::<ClientMessage>(
+            r#"{"id":1,"req":{"type":"update_bot_checked","id":"00000000-0000-0000-0000-000000000000","name":"Faro"}}"#
+        ).is_err());
     }
 
     #[test]

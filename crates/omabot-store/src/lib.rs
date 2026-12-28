@@ -87,6 +87,10 @@ pub enum StoreError {
     /// El estado actual no admite el cambio. El texto se enseña tal cual.
     #[error("{0}")]
     Rejected(String),
+    #[error("{0}")]
+    InvalidRequest(String),
+    #[error("{0}")]
+    NotFound(String),
     #[error("dato corrupto: {0}")]
     Corrupt(String),
     #[error("{0}")]
@@ -1065,7 +1069,43 @@ impl Store {
     /// en `None` no se tocan (`Some("")` quita el esfuerzo). Con `keep_mascot`, la mascota
     /// guardada se queda byte a byte como está; sin él, `mascot` la sustituye o la quita.
     pub fn update_bot(&self, id: BotId, spec: &BotSpec) -> Result<Option<Bot>> {
-        let tx = self.conn.unchecked_transaction()?;
+        self.update_bot_checked(id, spec, None, None)
+    }
+
+    /// Compara y escribe en la misma transacción, también frente a otros clientes SQLite.
+    pub fn update_bot_checked(
+        &self,
+        id: BotId,
+        spec: &BotSpec,
+        expected: Option<&Bot>,
+        previous: Option<&BotConfig>,
+    ) -> Result<Option<Bot>> {
+        let tx = if expected.is_some() {
+            rusqlite::Transaction::new_unchecked(
+                &self.conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?
+        } else {
+            self.conn.unchecked_transaction()?
+        };
+        if let Some(expected) = expected
+            && self.get_bot(id)?.as_ref() != Some(expected)
+        {
+            return Err(StoreError::Rejected(
+                "La configuración del agente ha cambiado. Revisa antes de guardar.".into(),
+            ));
+        }
+        if let Some(previous) = previous {
+            let latest = self.latest_bot_version(id)?;
+            if latest.as_ref().is_none_or(|v| v.config != *previous) {
+                let source = if latest.is_some() {
+                    BotVersionSource::Manual
+                } else {
+                    BotVersionSource::Initial
+                };
+                Self::insert_version_in(&tx, id, previous, source, None, None)?;
+            }
+        }
         if spec.is_front {
             self.conn.execute(
                 "UPDATE bots SET is_front = 0 WHERE is_front = 1 AND id != ?1",
@@ -1113,8 +1153,9 @@ impl Store {
         {
             self.dismiss_onboarding(id)?;
         }
+        let bot = self.get_bot(id)?;
         tx.commit()?;
-        self.get_bot(id)
+        Ok(bot)
     }
 
     /// Convierte un bot activo en el principal (y quita la marca al anterior), en una
@@ -1133,6 +1174,63 @@ impl Store {
         }
         tx.commit()?;
         Ok(true)
+    }
+
+    /// Cambia el principal y, si procede, concede coordinación en la misma transacción.
+    pub fn set_front_with_grant(&self, id: BotId, grant: bool) -> Result<Option<Bot>> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let Some(mut bot) = self.get_bot(id)? else {
+            return Ok(None);
+        };
+        self.clear_front()?;
+        bot.is_front = true;
+        if grant && !bot.capabilities.iter().any(|c| c == "coordination") {
+            bot.capabilities.push("coordination".to_owned());
+        }
+        self.conn.execute(
+            "UPDATE bots SET is_front = 1, capabilities = ?2 WHERE id = ?1 AND deleted_at_ms IS NULL",
+            params![id.to_string(), serde_json::to_string(&bot.capabilities)?],
+        )?;
+        tx.commit()?;
+        Ok(Some(bot))
+    }
+
+    /// Retira un bot y traspasa el principal, si es necesario, en una sola transacción.
+    pub fn delete_bot_with_successor(
+        &self,
+        id: BotId,
+        successor: Option<BotId>,
+    ) -> Result<Option<(Bot, Option<Bot>)>> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let Some(bot) = self.get_bot(id)? else {
+            return Ok(None);
+        };
+        let replacement = if bot.is_front {
+            let other = successor.filter(|other| *other != id).ok_or_else(|| {
+                StoreError::InvalidRequest("Designa otro bot principal antes de retirarlo.".into())
+            })?;
+            let mut replacement = self
+                .get_bot(other)?
+                .ok_or_else(|| StoreError::NotFound("No existe el nuevo bot principal.".into()))?;
+            self.clear_front()?;
+            self.conn.execute(
+                "UPDATE bots SET is_front = 1 WHERE id = ?1 AND deleted_at_ms IS NULL",
+                [other.to_string()],
+            )?;
+            replacement.is_front = true;
+            Some(replacement)
+        } else {
+            None
+        };
+        self.soft_delete_bot(id)?;
+        tx.commit()?;
+        Ok(Some((bot, replacement)))
     }
 
     /// Actualiza la copia en caché del alma y las instrucciones (la fuente de verdad son
@@ -1184,6 +1282,11 @@ impl Store {
             &self.conn,
             rusqlite::TransactionBehavior::Immediate,
         )?;
+        if self.get_bot(id)?.is_some_and(|bot| bot.is_front) {
+            return Err(StoreError::Rejected(
+                "Designa otro bot principal antes de retirarlo.".into(),
+            ));
+        }
         let removed = self.soft_delete_bot(id)?;
         tx.commit()?;
         Ok(removed)
@@ -3842,6 +3945,19 @@ impl Store {
             &self.conn,
             rusqlite::TransactionBehavior::Immediate,
         )?;
+        let version = Self::insert_version_in(&tx, bot, config, source, proposal_id, reverted_to)?;
+        tx.commit()?;
+        Ok(version)
+    }
+
+    fn insert_version_in(
+        tx: &rusqlite::Transaction<'_>,
+        bot: BotId,
+        config: &BotConfig,
+        source: BotVersionSource,
+        proposal_id: Option<BotProposalId>,
+        reverted_to: Option<u32>,
+    ) -> Result<StoredBotVersion> {
         let next: u32 = tx.query_row(
             "SELECT COALESCE(MAX(version), 0) + 1 FROM bot_versions WHERE bot_id = ?1",
             [bot.to_string()],
@@ -3861,7 +3977,6 @@ impl Store {
                 created_at_ms
             ],
         )?;
-        tx.commit()?;
         Ok(StoredBotVersion {
             version: BotVersion {
                 bot_id: bot,
@@ -3874,6 +3989,63 @@ impl Store {
             },
             config: config.clone(),
         })
+    }
+
+    /// Los permisos de una edición por frase solo se hacen visibles junto con
+    /// su versión y su decisión. El hub conserva los originales hasta el commit.
+    pub fn accept_bot_edit(
+        &self,
+        id: BotProposalId,
+        bot: BotId,
+        expected: &Bot,
+        config: &BotConfig,
+    ) -> Result<Option<(StoredBotProposal, Bot)>> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        if self.get_bot(bot)?.as_ref() != Some(expected) {
+            return Err(StoreError::Rejected(
+                "La configuración del agente ha cambiado. Revisa antes de guardar.".into(),
+            ));
+        }
+        let updated = tx.execute(
+            "UPDATE bots SET engine = ?2, model = ?3, soul = NULLIF(?4, ''),
+                    instructions = NULLIF(?5, ''), capabilities = ?6
+             WHERE id = ?1 AND deleted_at_ms IS NULL",
+            params![
+                bot.to_string(),
+                config.engine,
+                config.model,
+                config.soul,
+                config.instructions,
+                serde_json::to_string(&config.capabilities)?,
+            ],
+        )?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        if config.engine != "default" {
+            self.dismiss_onboarding(bot)?;
+        }
+        let version =
+            Self::insert_version_in(&tx, bot, config, BotVersionSource::Proposal, Some(id), None)?;
+        let Some(decision) = self.decide_bot_proposal(
+            id,
+            BotProposalState::Accepted,
+            Some(version.version.version),
+        )?
+        else {
+            return Ok(None);
+        };
+        if decision.proposal.bot_id != bot || !decision.proposal.from_phrase() {
+            return Ok(None);
+        }
+        let Some(bot) = self.get_bot(bot)? else {
+            return Ok(None);
+        };
+        tx.commit()?;
+        Ok(Some((decision, bot)))
     }
 
     /// Una versión concreta de un bot.
@@ -3963,13 +4135,13 @@ impl Store {
         let q = &p.proposal;
         self.conn.execute(
             &format!(
-                "INSERT INTO bot_proposals ({BOT_PROPOSAL_COLS}) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+                "INSERT INTO bot_proposals ({BOT_PROPOSAL_COLS}, origin) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
             ),
             params![
                 q.id.to_string(),
                 q.bot_id.to_string(),
-                q.proposed_by.to_string(),
+                (!q.from_phrase()).then(|| q.proposed_by.to_string()),
                 q.reason,
                 serde_json::to_string(&p.before)?,
                 serde_json::to_string(&p.after)?,
@@ -3977,7 +4149,8 @@ impl Store {
                 q.base_version,
                 q.applied_version,
                 q.created_at_ms,
-                q.decided_at_ms
+                q.decided_at_ms,
+                if q.from_phrase() { "phrase" } else { "bot" }
             ],
         )?;
         Ok(())
@@ -4749,7 +4922,7 @@ const BOT_PROPOSAL_COLS: &str = "id, bot_id, proposed_by, reason, before, after,
 fn bot_proposal_from_row(r: &rusqlite::Row<'_>) -> RowResult<StoredBotProposal> {
     let id: String = r.get(0)?;
     let bot_id: String = r.get(1)?;
-    let proposed_by: String = r.get(2)?;
+    let proposed_by: Option<String> = r.get(2)?;
     let reason: String = r.get(3)?;
     let before: String = r.get(4)?;
     let after: String = r.get(5)?;
@@ -4763,7 +4936,11 @@ fn bot_proposal_from_row(r: &rusqlite::Row<'_>) -> RowResult<StoredBotProposal> 
             proposal: BotProposal {
                 id: parse_uuid(&id)?,
                 bot_id: parse_uuid(&bot_id)?,
-                proposed_by: parse_uuid(&proposed_by)?,
+                proposed_by: proposed_by
+                    .as_deref()
+                    .map(parse_uuid)
+                    .transpose()?
+                    .unwrap_or_default(),
                 reason,
                 state: BotProposalState::parse(&state)
                     .ok_or_else(|| StoreError::Corrupt(format!("estado de propuesta: {state}")))?,
@@ -5607,6 +5784,80 @@ fn message_from_row(r: &rusqlite::Row<'_>) -> RowResult<Message> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn review_v3_delete_waits_for_concurrent_front_change() {
+        use std::sync::{Arc, Barrier};
+        let dir = tempfile::tempdir().unwrap();
+        let first = super::Store::open(dir.path()).unwrap();
+        let second = super::Store::open(dir.path()).unwrap();
+        let old_front = first.create_bot("Primero", "fake").unwrap();
+        let promoted = first.create_bot("Segundo", "fake").unwrap();
+        first.set_front(old_front.id).unwrap();
+        first
+            .conn
+            .execute_batch("BEGIN IMMEDIATE; UPDATE bots SET is_front = 0 WHERE is_front = 1;")
+            .unwrap();
+        first
+            .conn
+            .execute(
+                "UPDATE bots SET is_front = 1 WHERE id = ?1",
+                [promoted.id.to_string()],
+            )
+            .unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let other_barrier = barrier.clone();
+        let worker = std::thread::spawn(move || {
+            other_barrier.wait();
+            second.delete_bot_with_successor(promoted.id, None)
+        });
+        barrier.wait();
+        first.conn.execute_batch("COMMIT").unwrap();
+        assert!(worker.join().unwrap().is_err());
+        assert!(first.get_bot(promoted.id).unwrap().unwrap().is_front);
+    }
+
+    #[test]
+    fn review_v3_failed_delete_rolls_back_front_transfer() {
+        let store = super::Store::open_in_memory().unwrap();
+        let first = store.create_bot("Primero", "fake").unwrap();
+        let second = store.create_bot("Segundo", "fake").unwrap();
+        store.set_front(first.id).unwrap();
+        store.conn.execute_batch("CREATE TRIGGER fail_delete BEFORE UPDATE OF deleted_at_ms ON bots BEGIN SELECT RAISE(FAIL, 'fallo simulado'); END;").unwrap();
+        assert!(
+            store
+                .delete_bot_with_successor(first.id, Some(second.id))
+                .is_err()
+        );
+        assert!(store.get_bot(first.id).unwrap().unwrap().is_front);
+        assert!(!store.get_bot(second.id).unwrap().unwrap().is_front);
+    }
+    #[test]
+    fn review_v3_front_change_rolls_back_if_grant_fails() {
+        let store = super::Store::open_in_memory().unwrap();
+        let first = store.create_bot("Primero", "fake").unwrap();
+        let second = store.create_bot("Segundo", "fake").unwrap();
+        store.set_front(first.id).unwrap();
+        store.conn.execute_batch("CREATE TRIGGER fail_grant BEFORE UPDATE OF capabilities ON bots BEGIN SELECT RAISE(FAIL, 'fallo simulado'); END;").unwrap();
+        assert!(store.set_front_with_grant(second.id, true).is_err());
+        assert!(store.get_bot(first.id).unwrap().unwrap().is_front);
+        assert!(!store.get_bot(second.id).unwrap().unwrap().is_front);
+    }
+
+    #[test]
+    fn review_v3_deletion_rechecks_front_and_transfers_atomically() {
+        let store = super::Store::open_in_memory().unwrap();
+        let first = store.create_bot("Primero", "fake").unwrap();
+        let second = store.create_bot("Segundo", "fake").unwrap();
+        store.set_front(first.id).unwrap();
+        store.set_front(second.id).unwrap();
+        assert!(store.delete_bot_with_successor(second.id, None).is_err());
+        assert!(store.get_bot(second.id).unwrap().unwrap().is_front);
+        store
+            .delete_bot_with_successor(second.id, Some(first.id))
+            .unwrap();
+        assert!(store.get_bot(second.id).unwrap().is_none());
+        assert!(store.get_bot(first.id).unwrap().unwrap().is_front);
+    }
     use super::*;
     use omabot_proto::{BotState, CAP_COORDINATION};
 
@@ -7087,6 +7338,76 @@ mod tests {
             .pragma_query_value(None, "foreign_keys", |r| r.get(0))
             .unwrap();
         assert_eq!(fk, 1);
+    }
+
+    #[test]
+    fn checked_bot_update_rejects_stale_capabilities_without_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = Store::open(dir.path()).unwrap();
+        let second = Store::open(dir.path()).unwrap();
+        let mut initial = BotSpec::new("Faro");
+        initial.capabilities = vec!["vault".into()];
+        let (base, _) = first.create_bot_with_channel(&initial).unwrap();
+        let mut external = BotSpec::from(&base);
+        external.capabilities.clear();
+        let changed = second.update_bot(base.id, &external).unwrap().unwrap();
+        let mut stale = BotSpec::from(&base);
+        stale.name = "Faro nuevo".into();
+        assert!(matches!(
+            first.update_bot_checked(base.id, &stale, Some(&base), Some(&BotConfig::default())),
+            Err(StoreError::Rejected(_))
+        ));
+        assert_eq!(first.get_bot(base.id).unwrap(), Some(changed.clone()));
+        assert!(first.list_bot_versions(base.id, 10).unwrap().is_empty());
+        let mut current = BotSpec::from(&changed);
+        current.name = "Faro nuevo".into();
+        let saved = first
+            .update_bot_checked(base.id, &current, Some(&changed), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.name, "Faro nuevo");
+        assert!(saved.capabilities.is_empty());
+        assert_eq!(
+            first
+                .update_bot_checked(base.id, &current, Some(&saved), None)
+                .unwrap()
+                .unwrap(),
+            saved
+        );
+    }
+
+    #[test]
+    fn checked_bot_update_serializes_with_a_simultaneous_capability_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = Store::open(dir.path()).unwrap();
+        let second = Store::open(dir.path()).unwrap();
+        let mut initial = BotSpec::new("Faro");
+        initial.capabilities = vec!["vault".into()];
+        let (base, _) = first.create_bot_with_channel(&initial).unwrap();
+        let mut stale = BotSpec::from(&base);
+        stale.name = "Faro nuevo".into();
+        let mut removal = BotSpec::from(&base);
+        removal.capabilities.clear();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let other_barrier = barrier.clone();
+        let id = base.id;
+        let first_thread = std::thread::spawn(move || {
+            barrier.wait();
+            first.update_bot_checked(id, &stale, Some(&base), None)
+        });
+        let second_thread = std::thread::spawn(move || {
+            other_barrier.wait();
+            second.update_bot(id, &removal)
+        });
+        let edited = first_thread.join().unwrap();
+        assert!(edited.is_ok() || matches!(edited, Err(StoreError::Rejected(_))));
+        second_thread.join().unwrap().unwrap().unwrap();
+        let final_bot = Store::open(dir.path())
+            .unwrap()
+            .get_bot(id)
+            .unwrap()
+            .unwrap();
+        assert!(!final_bot.capabilities.contains(&"vault".to_owned()));
     }
 
     #[test]

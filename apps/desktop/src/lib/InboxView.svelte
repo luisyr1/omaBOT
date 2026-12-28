@@ -645,7 +645,7 @@
     if (item.kind === 'disk_low' || item.source === 'backup') return void (store.view = { kind: 'system' });
     if (item.task_id) return store.openTasks({ taskId: item.task_id });
     if (item.kind === 'proposal' && item.source === 'profile') return void (store.view = { kind: 'user' });
-    if (item.kind === 'proposal' && item.source === 'bot_config' && item.bot_id)
+    if (item.kind === 'proposal' && (item.source === 'bot_config' || item.source === 'bot_edit') && item.bot_id)
       return void (store.view = { kind: 'agent', botId: item.bot_id, tab: 'history' });
     if (item.channel_id) return void store.openChannelId(item.channel_id);
     const bot = store.botById(item.bot_id);
@@ -1128,7 +1128,7 @@
                   onclick={() => dismiss(item)}>Descartar</button>
               {/if}
               <button class="btn" onclick={() => open(item)}
-                >{item.kind === 'pr_ready'
+                >{item.source === 'bot_edit' ? 'Revisar cambios' : item.kind === 'pr_ready'
                   ? 'Revisar PR'
                   : item.kind === 'disk_low'
                     ? 'Liberar espacio…'

@@ -5,6 +5,8 @@ omaBOT is a team of bots for Omarchy. You talk to a main bot, **Coordi**, which 
 > **Status: alpha.** It can break and change without notice. Bots run as your user and can read and change your files; see [SECURITY.md](SECURITY.md). omaBOT is an independent project, not affiliated with Omarchy. You build it from source. The documentation is written in Spanish; this page is a short English overview. Read this page in Spanish: [README.md](README.md).
 >
 > **Known issue (27 December 2026):** the `zbus` 6.6.0 library has a medium-severity security advisory, [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724.html). Another program on your own computer can cut omaBOT off from the keyring and notifications until you restart it; it does not expose your data. The fixed version will land from 2 January, once it meets our seven-day wait for any new dependency.
+>
+> **Known issue (28 December 2026):** the author of `field-offset` has withdrawn version 0.3.6, used by the Linux window, without giving a reason. The part we know to be affected is for window templates, which omaBOT does not use. We will move to 0.3.8 from 3 January, after the same seven-day wait.
 
 ## What works today
 

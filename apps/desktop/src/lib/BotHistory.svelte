@@ -10,6 +10,8 @@
 -->
 <script lang="ts">
   import { api } from './api';
+  import { fromPhrase } from './bot-edit';
+  import { permissionInfo } from './bot-draft';
   import SectionHead from './SectionHead.svelte';
   import { store } from './store.svelte';
   import { CONFIG_FIELD_LABELS, type Bot, type BotProposal, type BotVersion, type ConfigChange } from './types';
@@ -17,17 +19,20 @@
   interface Props {
     botId: string;
     /** Se ha aplicado una configuración nueva (propuesta aceptada o vuelta atrás). */
-    onApplied: (bot: Bot) => void;
+    onApplied: (bot: Bot) => void | Promise<void>;
+    onApplying?: (value: boolean) => void;
     /** ¿Hay cambios sin guardar en el formulario? Se perderían al aplicar otra configuración. */
     dirty: boolean;
   }
-  let { botId, onApplied, dirty }: Props = $props();
+  let { botId, onApplied, dirty, onApplying = () => {} }: Props = $props();
 
   let versions = $state<BotVersion[]>([]);
   let error = $state<string | null>(null);
   let busy = $state(false);
   /** Propuesta pendiente de confirmar el rechazo. */
   let rejecting = $state<string | null>(null);
+  let accepting = $state<string | null>(null);
+  let edits = $state<string[]>([]);
   /** Versión pendiente de confirmar la vuelta atrás. */
   let reverting = $state<number | null>(null);
   /** Versiones desplegadas (con su diff a la vista). */
@@ -46,6 +51,9 @@
   async function load() {
     try {
       versions = await api.listBotVersions(botId);
+      if (versions.some(v => v.proposal_id) && store.connection.capabilities?.includes('bot_edit')) {
+        edits = (await api.listBotProposals(true, botId)).filter(p => fromPhrase(p.proposed_by)).map(p => p.id);
+      }
       error = null;
     } catch (err) {
       error = `No se pudo leer su historial: ${err}`;
@@ -67,7 +75,7 @@
       case 'manual':
         return 'Cambio tuyo';
       case 'proposal':
-        return 'Propuesta aceptada';
+        return v.proposal_id && edits.includes(v.proposal_id) ? 'Cambio por frase aceptado' : 'Propuesta aceptada';
       case 'revert':
         return v.reverted_to ? `Vuelta a la versión ${v.reverted_to}` : 'Vuelta atrás';
       case 'approval':
@@ -94,10 +102,16 @@
 
   const accept = (p: BotProposal) =>
     run(async () => {
-      const res = await api.acceptBotProposal(p.id);
-      store.botProposals = store.botProposals.filter((x) => x.id !== p.id);
-      onApplied(res.bot);
-      done = `Aplicada: ahora está en la versión ${res.proposal.applied_version ?? '—'}.`;
+      if (dirty || !store.connected) return;
+      onApplying(true);
+      try {
+        const res = await (fromPhrase(p.proposed_by) ? api.acceptBotEdit(p.id) : api.acceptBotProposal(p.id));
+        store.botProposals = store.botProposals.filter((x) => x.id !== p.id);
+        await onApplied(res.bot);
+        done = `Aplicada: ahora está en la versión ${res.proposal.applied_version ?? '—'}.`;
+      } finally {
+        onApplying(false);
+      }
     });
 
   const reject = (p: BotProposal) =>
@@ -110,10 +124,16 @@
 
   const revert = (v: BotVersion) =>
     run(async () => {
-      const res = await api.revertBot(botId, v.version);
-      reverting = null;
-      onApplied(res.bot);
-      done = `Vuelta a la versión ${v.version}: queda como versión ${res.version.version}.`;
+      if (dirty || !store.connected) return;
+      onApplying(true);
+      try {
+        const res = await api.revertBot(botId, v.version);
+        reverting = null;
+        await onApplied(res.bot);
+        done = `Vuelta a la versión ${v.version}: queda como versión ${res.version.version}.`;
+      } finally {
+        onApplying(false);
+      }
     });
 </script>
 
@@ -123,7 +143,7 @@
       <span class="field">
         {CONFIG_FIELD_LABELS[c.field] ?? c.field}
         {#if c.sensitive}<span class="pill bad"
-            >{c.field === 'permissions' ? 'Sensible: afloja los permisos' : 'Sensible: dev o coordination'}</span
+            >{c.field === 'permissions' ? 'Sensible: afloja los permisos' : 'Sensible: cambia capacidades'}</span
           >{/if}
       </span>
       <pre class="diff">{#each c.diff as l, i (i)}<span class="l {l.op}"
@@ -146,18 +166,32 @@
       {#each proposals as p (p.id)}
         <li class:sensitive={p.changes.some((c) => c.sensitive)}>
           <div class="meta">
-            <span class="who">{who(p.proposed_by)}</span>
+            <span class="who">{fromPhrase(p.proposed_by) ? 'Tu cambio por frase' : who(p.proposed_by)}</span>
             <span>{when(p.created_at_ms)}</span>
             {#if p.proposed_by === p.bot_id}<span class="self">para sí mismo</span>{/if}
           </div>
           <p class="reason"><span>Por qué:</span> {p.reason}</p>
           {@render diff(p.changes)}
-          {#if rejecting === p.id}
+          {#if fromPhrase(p.proposed_by)}
+            {#each p.changes.filter(c => c.field === 'capabilities') as change}
+              {#each change.diff.filter(line => line.op === 'add' || line.op === 'remove') as line}
+                <p>{line.op === 'add' ? 'Conceder' : 'Retirar'} · {line.text} — {permissionInfo(line.text, [])?.allows}</p>
+              {/each}
+            {/each}
+          {/if}
+          {#if accepting === p.id}
+            <div class="row confirm">
+              <span>¿Aplicar todos los cambios que ves arriba, incluidos los permisos indicados?</span>
+              <button type="button" class="btn" onclick={() => accepting = null}>Cancelar</button>
+              <button type="button" class="btn primary" disabled={busy || dirty || !store.connected}
+                onclick={() => accept(p)}>Confirmar y aplicar</button>
+            </div>
+          {:else if rejecting === p.id}
             <div class="row confirm" role="alert">
               <span>¿Rechazar este cambio? Su configuración no cambiará.</span>
               <span class="spacer"></span>
               <button type="button" class="btn" onclick={() => (rejecting = null)}>Cancelar</button>
-              <button type="button" class="btn danger armed" disabled={busy} onclick={() => reject(p)}>Rechazar</button>
+              <button type="button" class="btn danger armed" disabled={busy || !store.connected} onclick={() => reject(p)}>Rechazar</button>
             </div>
           {:else}
             <div class="row">
@@ -165,7 +199,7 @@
                 type="button"
                 class="btn primary"
                 disabled={busy || dirty || !store.connected}
-                onclick={() => accept(p)}>Aceptar</button
+                onclick={() => fromPhrase(p.proposed_by) ? accepting = p.id : accept(p)}>Aceptar</button
               >
               <span class="spacer"></span>
               <button type="button" class="link danger" onclick={() => (rejecting = p.id)}>Rechazar</button>

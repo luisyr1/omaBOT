@@ -522,6 +522,11 @@ pub struct BotProposal {
 }
 
 impl BotProposal {
+    /// En el cable v1 el UUID nulo reserva el origen humano sin inventar un bot.
+    pub fn from_phrase(&self) -> bool {
+        self.proposed_by.is_nil()
+    }
+
     /// ¿Toca alguna capacidad sensible (`dev`, `coordination`)?
     pub fn sensitive(&self) -> bool {
         self.changes.iter().any(|c| c.sensitive)

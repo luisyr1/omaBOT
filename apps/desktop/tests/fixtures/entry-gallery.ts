@@ -162,15 +162,18 @@ async function reply(req: Record<string, unknown>): Promise<unknown> {
       await emit('omabot:event', { type: 'bot_created', bot });
       return { bot };
     }
-    case 'update_bot': {
+    case 'update_bot':
+    case 'update_bot_composite':
+    case 'update_bot_checked': {
       const failure = failures.shift();
       if (failure) throw failure;
-      const { type: _type, id: bot_id, ...patch } = req;
+      const { type: _type, id: bot_id, expected: _expected, ...patch } = req;
       const given = Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined && value !== null));
       const bot = { ...bots.find(({ id }) => id === bot_id), ...given };
       bots = bots.map((entry) => entry.id === bot_id ? bot : entry);
       return { bot };
     }
+    case 'get_bot_files': return { bot: bots.find(b => b.id === req.bot_id), files: ['SOUL.md', 'AGENTS.md'].map(name => ({ name, content: '', exists: false, max_bytes: 16384, path: '' })) };
     case 'dismiss_onboarding': onboarding = undefined; return empty;
     default: return empty;
   }
@@ -191,7 +194,7 @@ mockWindows('main');
 mockIPC((command, args) => {
   switch (command) {
     case 'visibility': return true;
-    case 'connection': return { state: 'connected', socket: 'simulado', daemon_version: '0.0.0-prueba', capabilities: ['utility_models'] };
+    case 'connection': return { state: 'connected', socket: 'simulado', daemon_version: '0.0.0-prueba', capabilities: ['utility_models', 'bot_update_checked', 'bot_update_composite'] };
     case 'status': return {
       type: 'status', daemon_version: '0.0.0-prueba', protocol_version: 1, uptime_ms: 60_000, bots: bots.length,
       channels: channels.length, default_engine: 'claude', onboarding_bot_id: onboarding,

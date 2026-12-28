@@ -136,7 +136,7 @@ test('Tareas: dos encargos terminados a la vez conservan cada uno su informe al 
             title: titles[0].textContent.trim(),
             who: article.querySelector('.who')?.textContent.trim() ?? null,
             label: article.querySelector('.state')?.textContent.trim(),
-            column: col?.tagName === 'DETAILS' ? 'tasks-done' : col?.querySelector(':scope > h2')?.id ?? null,
+            column: col?.tagName === 'DETAILS' ? col.querySelector('summary')?.id.replace('-summary', '') : col?.querySelector(':scope > h2')?.id ?? null,
           } : { copies: titles.length };
         }
         return { cards, order: [...document.querySelectorAll('.board article.card .title')].map((b) => b.id.replace('task-title-', '')),
@@ -157,12 +157,14 @@ test('Tareas: dos encargos terminados a la vez conservan cada uno su informe al 
       const expected = await api('expected') as Expected;
       const label = (id: string, opened: boolean) => expected[id].outcome === 'failed'
         ? 'fallida' : opened ? 'informe visto' : 'informe por revisar';
-      const column = (id: string) => (expected[id].outcome === 'failed' ? 'tasks-done' : 'tasks-delivered');
+      const column = (id: string) => (expected[id].outcome === 'failed' ? 'tasks-other' : 'tasks-done');
 
       /** «Terminadas» empieza plegada: se despliega como la persona, con un clic en su resumen. */
       const unfoldClosed = async () => {
-        if (await execute(`return document.querySelector('details.col')?.open === false`)) {
-          await click('details.col > summary', 'Terminadas');
+        for (const id of ['tasks-done-summary', 'tasks-other-summary']) {
+          if (await execute(`return document.getElementById(arguments[0])?.parentElement.open === false`, [id])) {
+            await execute(`document.getElementById(arguments[0]).click()`, [id]);
+          }
         }
       };
       const verifyBoard = async (when: string, opened: Record<string, boolean>) => {

@@ -520,6 +520,9 @@ pub struct Hub {
     webhooks: webhooks::Runtime,
     approval_review: approval_review::ReviewState,
     bot_drafts: bot_draft::Active,
+    bot_edits: Mutex<HashMap<Uuid, bot_draft::EditBase>>,
+    #[cfg(test)]
+    bot_edit_engine: Mutex<Option<Arc<dyn omabot_engines::Engine>>>,
     #[cfg(test)]
     approval_description_engine: Mutex<Option<Arc<dyn omabot_engines::Engine>>>,
     /// Borradores que se están enviando (#346).
@@ -859,6 +862,9 @@ impl Hub {
             webhooks: webhooks::Runtime::default(),
             approval_review: Default::default(),
             bot_drafts: Default::default(),
+            bot_edits: Default::default(),
+            #[cfg(test)]
+            bot_edit_engine: Default::default(),
             #[cfg(test)]
             approval_description_engine: Default::default(),
             drafts_sending: Default::default(),
@@ -2132,7 +2138,17 @@ impl Hub {
 
     /// Aplica una configuración nueva a un bot, sin versionarla: lo hacen quien la llama
     /// (`update_bot`, aceptar una propuesta o revertir, ver `hub/botversions.rs`).
-    fn apply_bot_spec(&self, id: BotId, mut spec: BotSpec) -> Result<Bot, Failure> {
+    fn apply_bot_spec(&self, id: BotId, spec: BotSpec) -> Result<Bot, Failure> {
+        self.apply_bot_spec_checked(id, spec, None, None)
+    }
+
+    fn apply_bot_spec_checked(
+        &self,
+        id: BotId,
+        mut spec: BotSpec,
+        expected: Option<&Bot>,
+        previous: Option<&omabot_proto::BotConfig>,
+    ) -> Result<Bot, Failure> {
         let current = self
             .dbx(|s| s.get_bot(id))?
             .ok_or_else(|| not_found(format!("no existe el bot {id}")))?;
@@ -2177,7 +2193,7 @@ impl Hub {
             false => None,
         };
         let bot = self
-            .dbx(|s| s.update_bot(id, &spec))?
+            .dbx(|s| s.update_bot_checked(id, &spec, expected, previous))?
             .ok_or_else(|| not_found(format!("no existe el bot {id}")))?;
         // Su CLI cambia de carpeta de configuración (#372): las sesiones de antes ya no se
         // encuentran desde la nueva, así que empieza conversaciones nuevas.
@@ -2230,6 +2246,7 @@ impl Hub {
     /// `set_front`: cambia de bot principal. Con `grant_coordination`, le da además la
     /// capacidad `coordination` si no la tiene (no se traspasa sola).
     fn set_front(&self, id: BotId, grant_coordination: bool) -> Result<Reply, Failure> {
+        let _guard = lock(&self.config_lock);
         let bot = self
             .dbx(|s| s.get_bot(id))?
             .ok_or_else(|| not_found(format!("no existe el bot {id}")))?;
@@ -2237,22 +2254,15 @@ impl Hub {
             true => None,
             false => self.dbx(|s| s.front_bot())?,
         };
-        if !bot.is_front && !self.dbx(|s| s.set_front(id))? {
-            return Err(not_found(format!("no existe el bot {id}")));
-        }
         if grant_coordination && !bot.capabilities.iter().any(|c| c == CAP_COORDINATION) {
-            let _guard = lock(&self.config_lock);
             self.ensure_version(&bot)?;
-            let mut spec = BotSpec::from(&bot);
-            spec.is_front = true;
-            spec.keep_mascot = true;
-            spec.capabilities.push(CAP_COORDINATION.into());
-            self.dbx(|s| s.update_bot(id, &spec))?;
-            self.record_version_logged(id, omabot_proto::BotVersionSource::Manual);
         }
         let bot = self
-            .dbx(|s| s.get_bot(id))?
+            .dbx(|s| s.set_front_with_grant(id, grant_coordination))?
             .ok_or_else(|| not_found(format!("no existe el bot {id}")))?;
+        if grant_coordination {
+            self.record_version_logged(id, omabot_proto::BotVersionSource::Manual);
+        }
         if previous.is_some() || grant_coordination {
             tracing::info!(bot = %bot.id, "{} es ahora el bot principal", bot.name);
             self.emit(Event::BotUpdated { bot: bot.clone() });
@@ -2263,26 +2273,28 @@ impl Hub {
 
     /// Retira un bot. El principal solo si a la vez se designa otro (`new_front`).
     fn delete_bot(&self, id: BotId, new_front: Option<BotId>) -> Result<Reply, Failure> {
-        let bot = self
-            .dbx(|s| s.get_bot(id))?
+        let _guard = lock(&self.config_lock);
+        let team_channels = self.dbx(|s| s.list_channels())?;
+        let (mut bot, replacement) = self
+            .dbx(|s| s.delete_bot_with_successor(id, new_front))?
             .ok_or_else(|| not_found(format!("no existe el bot {id}")))?;
-        if bot.is_front {
-            match new_front {
-                None => {
-                    return Err(bad(format!(
-                        "{} es el bot principal: designa otro (new_front) antes de retirarlo",
-                        bot.name
-                    )));
-                }
-                Some(other) if other == id => {
-                    return Err(bad("el nuevo principal tiene que ser otro bot"));
-                }
-                Some(other) => {
-                    self.set_front(other, false)?;
-                }
+        if let Some(replacement) = replacement {
+            self.emit(Event::BotUpdated { bot: replacement });
+            self.refresh_turn_queue_front();
+            if let Some(channel) = bot.channel_id.and_then(|id| {
+                team_channels
+                    .iter()
+                    .find(|c| c.id == id && c.bot_id.is_none())
+                    .cloned()
+            }) {
+                // Un cliente antiguo puede estar cargando su primera lista de canales.
+                self.emit(Event::ChannelUpdated { channel });
+                // El saliente deja de atender el canal compartido antes de anunciar su baja.
+                bot.is_front = false;
+                bot.channel_id = None;
+                self.emit(Event::BotUpdated { bot });
             }
         }
-        self.dbx(|s| s.delete_bot(id))?;
         self.finish_bot_deletion(id);
         tracing::info!(bot = %id, "bot retirado");
         self.emit(Event::BotDeleted { bot_id: id });
@@ -2391,6 +2403,7 @@ impl Hub {
     /// `USER.md` y `MEMORY.md`, leídos de disco en cada turno (un cambio a mano vale desde el
     /// siguiente). `None` si están todos vacíos.
     pub(crate) fn identity_sections(&self, bot: &Bot) -> Option<String> {
+        let _guard = lock(&self.config_lock);
         let sections = self.identity.sections(bot.id);
         self.sync_identity_cache(bot, &sections);
         identity::compose(&sections)
@@ -2402,17 +2415,24 @@ impl Hub {
     }
 
     fn get_bot_files(&self, bot_id: BotId) -> Result<Reply, Failure> {
+        let _guard = lock(&self.config_lock);
         let bot = self.active_bot(bot_id)?;
         let files = self.identity.bot_files(bot_id).map_err(identity_failure)?;
         self.sync_identity_cache(&bot, &self.identity.sections(bot_id));
-        Ok(Reply::BotFiles { bot_id, files })
+        let bot = self.active_bot(bot_id)?;
+        Ok(Reply::BotFiles {
+            bot_id,
+            files,
+            bot: Some(bot),
+        })
     }
 
     fn put_bot_file(&self, bot_id: BotId, name: String, content: String) -> Result<Reply, Failure> {
-        let bot = self.active_bot(bot_id)?;
         // Alma e instrucciones son configuración versionada; la memoria, no.
-        let versioned = (name != BOT_FILE_MEMORY).then(|| lock(&self.config_lock));
-        if versioned.is_some() {
+        let _guard = lock(&self.config_lock);
+        let versioned = name != BOT_FILE_MEMORY;
+        let bot = self.active_bot(bot_id)?;
+        if versioned {
             self.ensure_version(&bot)?;
         }
         let file = self
@@ -2425,7 +2445,7 @@ impl Hub {
             self.emit(Event::MemoryChanged { bot_id });
         }
         self.sync_identity_cache(&bot, &self.identity.sections(bot_id));
-        if versioned.is_some() {
+        if versioned {
             self.record_version_logged(bot_id, omabot_proto::BotVersionSource::Manual);
         }
         Ok(Reply::BotFile { bot_id, file })
@@ -3027,6 +3047,24 @@ impl Hub {
                 members,
             } => self.create_initial_team(request_id, members)?,
             Request::UpdateBot { id, spec } => self.update_bot(id, spec)?,
+            Request::UpdateBotChecked { id, expected, spec } => {
+                self.update_bot_checked(id, spec, &expected)?
+            }
+            Request::UpdateBotComposite {
+                id,
+                expected,
+                expected_soul,
+                expected_agents,
+                new_soul,
+                new_agents,
+                spec,
+            } => self.update_bot_composite(
+                id,
+                spec,
+                &expected,
+                [&expected_soul, &expected_agents],
+                [&new_soul, &new_agents],
+            )?,
             Request::DismissOnboarding { .. } => {
                 return Err((
                     ErrorCode::Forbidden,
@@ -3145,6 +3183,26 @@ impl Hub {
                     change.as_deref(),
                 )
                 .await?
+            }
+            Request::DraftBotEdit {
+                request_id,
+                bot_id,
+                phrase,
+                expected_engine,
+            } => {
+                self.draft_bot_edit(request_id, bot_id, &phrase, &expected_engine)
+                    .await?
+            }
+            Request::ProposeBotEdit {
+                bot_id,
+                request_id,
+                edit,
+            } => Reply::BotProposal {
+                proposal: self.propose_bot_edit(bot_id, request_id, *edit)?,
+            },
+            Request::AcceptBotEdit { id } => {
+                let (proposal, bot) = self.decide_config(id, true)?;
+                Reply::BotProposalAccepted { proposal, bot }
             }
             Request::CancelBotDraft { request_id } => self.cancel_bot_draft(request_id),
             Request::GetApprovalDescription => self.approval_description_settings(None)?,
@@ -8718,6 +8776,8 @@ fn store_failure(e: omabot_store::StoreError) -> Failure {
     match e {
         omabot_store::StoreError::Conflict(m) => (ErrorCode::Conflict, format!("ya existe: {m}")),
         omabot_store::StoreError::Rejected(m) => (ErrorCode::Conflict, m),
+        omabot_store::StoreError::InvalidRequest(m) => (ErrorCode::BadRequest, m),
+        omabot_store::StoreError::NotFound(m) => (ErrorCode::NotFound, m),
         e => {
             tracing::error!("store: {e}");
             (ErrorCode::Internal, e.to_string())
@@ -8952,6 +9012,83 @@ impl Hub {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn review_v4_removing_initial_front_announces_departure_before_deletion() {
+        let hub = super::Hub::for_tests();
+        let principal = hub.test_front();
+        let general = general(&hub);
+        assert_eq!(principal.channel_id, Some(general.id));
+        let successor = hub.test_bot("Sucesor", &[]);
+        let direct = successor.channel_id;
+        assert_ne!(direct, Some(general.id));
+        let mut events = hub.subscribe();
+        hub.delete_bot(principal.id, Some(successor.id)).unwrap();
+        let mut sequence = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            sequence.push(event);
+        }
+        let updated = sequence.iter().position(|event| matches!(event, Event::BotUpdated { bot } if bot.id == successor.id && bot.is_front && bot.channel_id == direct)).unwrap();
+        let departed = sequence.iter().position(|event| matches!(event, Event::BotUpdated { bot } if bot.id == principal.id && !bot.is_front && bot.channel_id.is_none())).unwrap();
+        let deleted = sequence
+            .iter()
+            .position(
+                |event| matches!(event, Event::BotDeleted { bot_id } if *bot_id == principal.id),
+            )
+            .unwrap();
+        let channel = sequence.iter().position(|event| matches!(event, Event::ChannelUpdated { channel } if channel.id == general.id && channel.bot_id.is_none())).unwrap();
+        assert!(updated < channel && channel < departed && departed < deleted);
+        assert!(
+            hub.dbx(|s| s.find_channel(&general.id.to_string()))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(hub.active_bot(successor.id).unwrap().channel_id, direct);
+    }
+
+    #[test]
+    fn review_v4_delete_reports_distinct_successor_errors() {
+        let hub = super::Hub::for_tests();
+        let principal = hub.test_front();
+        for successor in [None, Some(principal.id)] {
+            assert!(matches!(
+                hub.delete_bot(principal.id, successor),
+                Err((ErrorCode::BadRequest, _))
+            ));
+        }
+        assert!(matches!(
+            hub.delete_bot(principal.id, Some(Uuid::now_v7())),
+            Err((ErrorCode::NotFound, _))
+        ));
+        assert!(hub.active_bot(principal.id).unwrap().is_front);
+    }
+    #[test]
+    fn review_v3_file_snapshot_contains_the_synchronized_bot() {
+        let hub = super::Hub::for_tests();
+        let bot = hub.test_bot("Faro", &[]);
+        hub.identity
+            .write_bot_file(bot.id, omabot_proto::BOT_FILE_SOUL, "Alma actual")
+            .unwrap();
+        let reply = hub.get_bot_files(bot.id).unwrap();
+        match reply {
+            omabot_proto::Reply::BotFiles {
+                bot: Some(current),
+                files,
+                ..
+            } => {
+                assert_eq!(current.soul.as_deref(), Some("Alma actual"));
+                assert_eq!(
+                    files
+                        .iter()
+                        .find(|f| f.name == omabot_proto::BOT_FILE_SOUL)
+                        .unwrap()
+                        .content,
+                    "Alma actual"
+                );
+                assert_eq!(hub.active_bot(bot.id).unwrap(), current);
+            }
+            other => panic!("respuesta inesperada: {other:?}"),
+        }
+    }
     use super::*;
 
     #[tokio::test]

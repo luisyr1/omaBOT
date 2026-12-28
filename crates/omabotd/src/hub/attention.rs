@@ -585,7 +585,11 @@ impl Hub {
                     self,
                     &format!(
                         "{} propone cambiar {} de {}",
-                        bot_name(&p.proposed_by),
+                        if p.from_phrase() {
+                            "Tu frase".into()
+                        } else {
+                            bot_name(&p.proposed_by)
+                        },
                         if fields.is_empty() {
                             "la configuración".to_owned()
                         } else {
@@ -597,9 +601,18 @@ impl Hub {
                 ),
                 p.created_at_ms,
             );
-            item.source = "bot_config".into();
+            item.source = if p.from_phrase() {
+                "bot_edit"
+            } else {
+                "bot_config"
+            }
+            .into();
             item.detail = detail(self, &p.reason, MAX_ATTENTION_DETAIL_CHARS);
-            item.bot_id = Some(p.proposed_by);
+            item.bot_id = Some(if p.from_phrase() {
+                p.bot_id
+            } else {
+                p.proposed_by
+            });
             item.ref_id = Some(p.id.to_string());
             items.push(item);
         }

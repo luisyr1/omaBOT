@@ -40,6 +40,8 @@ async fn hub_with(server: &MockServer) -> Arc<Hub> {
     hub
 }
 
+mod edits;
+
 async fn choose(hub: &Hub, entry: &str) {
     let choice = UtilityChoice::Engine {
         entry: entry.into(),

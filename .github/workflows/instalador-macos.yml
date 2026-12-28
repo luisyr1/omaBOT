@@ -1,0 +1,112 @@
+name: Instalador de macOS (prueba)
+
+# Solo sirve en el repositorio público de GitHub: Gitea usa .gitea/workflows.
+# A mano. Compila, comprueba y guarda un .dmg sin firma de desarrollador.
+# No publica nada ni necesita secretos.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: instalador-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compilar:
+    name: Apple Silicon
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: "0"
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - name: Obtener el código
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Mostrar el entorno
+        run: |
+          sw_vers
+          test "$(uname -m)" = arm64
+          node --version
+          rustup toolchain install
+          rustc --version
+
+      - name: Instalar las dependencias de la interfaz
+        working-directory: apps/desktop
+        run: npm ci --no-audit --no-fund
+
+      - name: Compilar daemon y CLI
+        run: cargo build --release --locked -p omabotd -p omabot-cli
+
+      # La firma «-» es ad hoc: sin ella, un Mac con Apple Silicon no ejecuta el programa.
+      # No acredita al desarrollador ni sustituye la firma y la notarización (#167).
+      - name: Preparar la app y el .dmg
+        working-directory: apps/desktop
+        run: |
+          cat > "$RUNNER_TEMP/macos.json" <<'JSON'
+          {
+            "bundle": {
+              "targets": ["app", "dmg"],
+              "icon": ["icons/icon.icns"],
+              "macOS": {
+                "minimumSystemVersion": "12.0",
+                "signingIdentity": "-",
+                "files": {
+                  "MacOS/omabotd": "../../../target/release/omabotd",
+                  "MacOS/omabot": "../../../target/release/omabot"
+                }
+              }
+            }
+          }
+          JSON
+          npm run tauri -- build --ci --features custom-protocol --config "$RUNNER_TEMP/macos.json" -- --locked
+
+      - name: Comprobar el contenido del .dmg
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          dmg=(target/release/bundle/dmg/*.dmg)
+          test "${#dmg[@]}" = 1
+          mkdir -p paquete "$RUNNER_TEMP/dmg"
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg" "${dmg[0]}"
+          trap 'hdiutil detach "$RUNNER_TEMP/dmg"' EXIT
+          app="$RUNNER_TEMP/dmg/omaBOT.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          for programa in omabot omabotd omabot-desktop; do
+            test -x "$app/Contents/MacOS/$programa"
+            lipo -archs "$app/Contents/MacOS/$programa" | grep -qx arm64
+          done
+          # Ruta corta y sin enlaces: ver «Compilar y arrancar en macOS» en docs/desarrollo.md.
+          mkdir -p /private/tmp/ob
+          t=$(mktemp -d /private/tmp/ob/run.XXXX)
+          export OMABOT_ENGINE=fake OMABOT_SECRETS=memory
+          export OMABOT_DATA_DIR="$t/d" OMABOT_SOCKET="$t/s.sock"
+          "$app/Contents/MacOS/omabotd" > "$t/log" 2>&1 &
+          daemon=$!
+          listo=0
+          for _ in {1..60}; do
+            # macOS no trae «timeout»: la alarma corta una consulta sin respuesta.
+            if perl -e 'alarm 10; exec @ARGV or exit 127' "$app/Contents/MacOS/omabot" status; then listo=1; break; fi
+            kill -0 "$daemon" || break
+            sleep 1
+          done
+          # Debe seguir en marcha después de responder.
+          sleep 5
+          kill -0 "$daemon" || listo=0
+          kill "$daemon" || true
+          wait "$daemon" || true
+          test "$listo" = 1 || { cat "$t/log"; exit 1; }
+          cp "${dmg[0]}" paquete/omaBOT-macos-arm64-sin-firma.dmg
+          cd paquete && shasum -a 256 omaBOT-macos-arm64-sin-firma.dmg > SHA256SUMS
+
+      - name: Guardar el .dmg
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: omabot-macos-arm64-sin-firma
+          path: paquete/
+          if-no-files-found: error
+          retention-days: 7

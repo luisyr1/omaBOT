@@ -17,7 +17,7 @@
   store.channels = [{ id: 'general', name: 'general', created_at_ms: 0 }];
   store.current = 'general';
   store.view = { kind: 'chat' };
-  store.connection = { state: 'connected', socket: 'prueba', capabilities: [] };
+  store.connection = { state: 'connected', socket: 'prueba', capabilities: ['bot_update_checked', 'bot_update_composite'] };
   store.status = { bots: 1 } as typeof store.status;
   store.teamLoad = 'ready';
   store.engines = { engines: [], default_engine: 'fake', checked_at_ms: 0 };
@@ -49,7 +49,8 @@
   fake.mergeReadiness = async () => ({ task_id: 't', repo: 'o/r', pr_number: 7, pr_url: 'https://forja.example/7', pr_title: 'Cambio', head: 'rama', base: 'main', head_sha: 'abc1234',
     draft: false, merged: false, open: true, ci: 'success', conflicts: false, changes_requested: false, ready: true });
   fake.provideSecret = (id: string) => decide('secreto', id)();
-  fake.getBotFiles = async () => [];
+  fake.getBotFiles = async () => ['SOUL.md', 'AGENTS.md'].map(name => ({ name, content: '', exists: false, max_bytes: 16384, path: '' }));
+  fake.getBotEditSnapshot = async () => ({ bot, files: ['SOUL.md', 'AGENTS.md'].map(name => ({ name, content: '', exists: false, max_bytes: 16384, path: '' })) });
   fake.updateBot = async (_id: string, spec: unknown) => { Object.assign(window, { __saved: spec }); return bot; };
   store.saveAgent = (async (_id: string, spec: unknown) => { Object.assign(window, { __saved: spec }); return bot; }) as unknown as typeof store.saveAgent;
   store.openBot = (async () => true) as unknown as typeof store.openBot;

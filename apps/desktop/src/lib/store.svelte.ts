@@ -8,7 +8,7 @@ import { api, onConnection, onDaemonEvent, onLink, onOpenAttention, onVisibility
 import { GatewaySync } from './gateway-sync';
 import { findBot, findChannel, findTask, LAST_BOT_KEY, type AppLink } from './quick';
 import { describeStop } from './stop';
-import { ReadPool, TaskSnapshots, latestWorkDispatch, openWithoutPr, taskCounts } from './tasks';
+import { ReadPool, TaskSnapshots, latestWorkDispatch, openWithoutPr, rememberSeenResult, taskCounts } from './tasks';
 import { applyApprovalExplanation, attentionLoadFailed, reconcileAnswered, NoticeLimiter, loadNotifySettings, noticeFor, noticeable, saveNotifySettings, doneNoticeFor, finishedNoticeable, TurnOrigins, type AttentionLoad, type DoneItem, type NotifySettings } from './inbox';
 import { mergeCreatedBot } from './team-guide';
 import { templates } from './templates.svelte';
@@ -78,6 +78,8 @@ export interface ViewHold {
   name: string;
   /** ¿Se puede guardar ahora? */
   canSave: boolean;
+  /** Mientras se resuelve un guardado no se puede descartar la ficha. */
+  inFlight?: boolean;
   blocks: (next: View) => boolean;
   /** Guarda y, si sale bien, va a `next`. */
   save: (next: View) => void;
@@ -278,6 +280,7 @@ class OmabotStore {
   }
   set view(next: View) {
     if (this.hold?.blocks(next)) {
+      if (this.hold.inFlight) return;
       this.pendingView = next;
       return;
     }
@@ -335,6 +338,10 @@ class OmabotStore {
   chatDispatches = $state<Dispatch[]>([]);
   /** Intentos leídos con `list_dispatches` de las tareas abiertas en Tareas (con su informe). */
   taskDispatches = $state<Record<string, Dispatch[]>>({});
+  /** Lecturas confirmadas durante la carga actual, sin confundirlas con la caché anterior. */
+  taskDispatchesFresh = $state<Record<string, boolean>>({});
+  /** Intentos vistos por evento desde la última conexión. */
+  liveDispatchesFresh = $state<Record<string, boolean>>({});
   /** Desde cuándo están en pausa las rutinas y las rondas («parar todo», #358). */
   schedulerPausedSince = $state<number | null>(null);
   /** Inhibidor de suspensión (#386, #412): si omaBOT mantiene despierto el equipo y por qué. */
@@ -521,6 +528,8 @@ class OmabotStore {
           }
         }
         this.#connectionRevision++;
+        this.taskDispatchesFresh = {};
+        this.liveDispatchesFresh = {};
         this.#taskSnapshots.invalidate();
         this.#dispatchReads.clear();
         this.#replySnapshots.clear();
@@ -761,11 +770,11 @@ class OmabotStore {
     for (const changes of this.#pendingSaves) changes.add(id);
   }
 
-  async saveAgent(id: string | null, spec: BotSpec) {
+  async saveAgent(id: string | null, spec: BotSpec, expected?: Bot, files?: Parameters<typeof api.updateBotComposite>[3]) {
     const changes = new Set<string>();
     this.#pendingSaves.add(changes);
     try {
-      const bot = id ? await api.updateBot(id, spec) : await api.createBot(spec);
+      const bot = id ? (expected && files ? await api.updateBotComposite(id, expected, spec, files) : expected ? await api.updateBotChecked(id, expected, spec) : await api.updateBot(id, spec)) : await api.createBot(spec);
       if (!changes.has(bot.id)) {
         const list = this.bots.map(b => {
           if (b.id === bot.id) return bot;
@@ -781,10 +790,12 @@ class OmabotStore {
   }
 
   /** Abre la conversación con un bot: la suya directa o, si es el principal, #general. */
-  async openBot(bot: Bot, { welcome, cancelled }: { welcome?: boolean; cancelled?: () => boolean } = {}) {
+  async openBot(bot: Bot, { welcome, cancelled, beforeNavigate }: { welcome?: boolean; cancelled?: () => boolean; beforeNavigate?: () => void } = {}) {
+    if (!beforeNavigate && this.hold?.inFlight && this.hold.blocks({ kind: 'chat' })) return false;
     const request = ++this.#chatRequest;
     const target = this.botById(bot.id);
     if (target?.is_front && !welcome) {
+      beforeNavigate?.();
       await this.open('general');
       return true;
     }
@@ -811,11 +822,13 @@ class OmabotStore {
     const known = this.channels.some(c => c.id === id);
     if (!known || welcome) this.#channelTouched.add(id);
     if (!known) this.channels.push(ch);
+    beforeNavigate?.();
     await this.open(ch.name);
     return true;
   }
 
   async open(channelName: string) {
+    if (this.hold?.inFlight && this.hold.blocks({ kind: 'chat' })) return;
     this.#chatRequest++;
     this.pagesChannel = null;
     this.view = { kind: 'chat' };
@@ -1114,13 +1127,14 @@ class OmabotStore {
     this.#touchBot(id);
     delete this.states[id];
     delete this.#livePlans[id];
-    if (channelId) {
+    const direct = this.channels.find(c => c.id === channelId && c.bot_id === id);
+    if (direct && channelId) {
       this.#channelTouched.add(channelId);
       if (!newOwner && this.channel?.id === channelId) this.current = 'general';
     }
     this.channels = this.channels.flatMap(c => {
-      if (c.id === channelId && newOwner) return [{ ...c, bot_id: newOwner }];
-      return c.id === channelId || c.bot_id === id ? [] : [c];
+      if (c.id === channelId && c.bot_id === id && newOwner) return [{ ...c, bot_id: newOwner }];
+      return c.bot_id === id ? [] : [c];
     });
     if (this.view.kind === 'agent' && this.view.botId === id) {
       this.hold = null; // Su ficha ya no se puede guardar.
@@ -1133,9 +1147,6 @@ class OmabotStore {
     const present = new Set(this.bots.map(b => b.id));
     // El canal directo puede llegar antes que su bot. Solo se descarta ante una baja conocida.
     const removed = (id: string) => this.#botTouched.has(id) && !present.has(id);
-    for (const bot of list) {
-      if (removed(bot.id) && bot.channel_id) this.#channelTouched.add(bot.channel_id);
-    }
     this.channels = reconcileList(channels, this.channels, this.#channelTouched)
       .filter(c => !c.bot_id || !removed(c.bot_id));
     for (const id of this.#stateTouched) states[id] = this.states[id];
@@ -1730,6 +1741,7 @@ class OmabotStore {
         return finished ?? (live && !before.includes(live) ? live : d);
       });
       this.taskDispatches[taskId] = read;
+      this.taskDispatchesFresh[taskId] = true;
       if (this.channel && this.#dispatchGaps.get(this.channel.id)?.taskId === taskId) {
         this.#recoverDispatch(this.channel.id);
       }
@@ -1754,7 +1766,9 @@ class OmabotStore {
   seenResults = $state<string[]>(loadSeenResults());
   markResultSeen(dispatchId: string) {
     if (this.seenResults.includes(dispatchId)) return;
-    this.seenResults = [...this.seenResults, dispatchId].slice(-200);
+    this.seenResults = rememberSeenResult(this.seenResults, dispatchId, this.tasks,
+      id => this.workDispatchOf(id), this.taskLoadState === 'ready'
+        && this.tasks.every(task => !openWithoutPr(task) || !!this.taskDispatchesFresh[task.id]));
     try {
       storage()?.setItem(SEEN_RESULTS_KEY, JSON.stringify(this.seenResults));
     } catch {
@@ -1769,6 +1783,7 @@ class OmabotStore {
 
   async loadTasks() {
     const request = ++this.#taskLoadRequest;
+    this.taskDispatchesFresh = {};
     const snapshot = this.#taskSnapshots.start();
     const revision = this.#connectionRevision;
     this.taskLoadState = 'loading';
@@ -2135,6 +2150,7 @@ class OmabotStore {
         if (d.state === 'running' && this.chatDispatches.some(c => c.id === d.id && c.state !== 'running')) break;
         const finished = d.state === 'running' && this.taskDispatches[d.task_id]?.find(c => c.id === d.id && c.state !== 'running');
         this.chatDispatches = rememberChatDispatch(this.chatDispatches, finished || d);
+        if (this.connected) this.liveDispatchesFresh[d.id] = true;
         break;
       }
       case 'timeline_entry': {

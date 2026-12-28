@@ -999,6 +999,51 @@
       ],
       "type": "object"
     },
+    "BotEdit": {
+      "additionalProperties": false,
+      "description": "Solo los campos que admite una corrección por frase. Un modelo vacío usa el del motor.",
+      "properties": {
+        "add": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "engine": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "instructions": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "remove": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "soul": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "BotLibrary": {
       "properties": {
         "files": {
@@ -6001,6 +6046,22 @@
       ],
       "type": "object"
     },
+    "IdentitySnapshot": {
+      "description": "Instantánea completa de un archivo de identidad, incluida su existencia.",
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "exists": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "content",
+        "exists"
+      ],
+      "type": "object"
+    },
     "InitialTeamBot": {
       "description": "Resultado original, conservado para repetir la petición.",
       "properties": {
@@ -10014,6 +10075,17 @@
         {
           "description": "Ficheros de identidad de un bot, en el orden de [`BOT_FILES`].",
           "properties": {
+            "bot": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/Bot"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Ficha leída bajo el mismo cerrojo, tras sincronizar la caché."
+            },
             "bot_id": {
               "format": "uuid",
               "type": "string"
@@ -10374,6 +10446,38 @@
           },
           "required": [
             "outcome",
+            "request_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "before": {
+              "$ref": "#/definitions/BotEdit"
+            },
+            "bot_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "edit": {
+              "$ref": "#/definitions/BotEdit"
+            },
+            "request_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "bot_edit_draft"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "before",
+            "bot_id",
+            "edit",
             "request_id",
             "type"
           ],
@@ -13264,6 +13368,244 @@
           "type": "object"
         },
         {
+          "description": "Actualiza solo si el bot aún coincide con la instantánea del cliente.",
+          "properties": {
+            "capabilities": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "effort": {
+              "description": "Esfuerzo de razonamiento (#370). Al crear, `None` lo deja en el del motor; al editar, `None` lo deja como está, `Some(\"\")` vuelve al del motor y `Some(nivel)` lo cambia.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "engine": {
+              "description": "`None` → `default`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "expected": {
+              "$ref": "#/definitions/Bot"
+            },
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "instructions": {
+              "description": "Contenido de `AGENTS.md`, con las mismas reglas que `soul`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "is_front": {
+              "default": false,
+              "description": "`true` lo convierte en el interlocutor principal (el anterior deja de serlo).",
+              "type": "boolean"
+            },
+            "keep_mascot": {
+              "description": "Solo en `update_bot` (#544): no tocar la mascota guardada, se mande lo que se mande en `mascot`. Sin él, `mascot` la sustituye y su ausencia la quita, como siempre.",
+              "type": "boolean"
+            },
+            "mascot": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/MascotLook"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "personal_config": {
+              "description": "Configuración personal de las CLI (#372, ver [`Bot::personal_config`]). Al crear, `None` es apagada; al editar, `None` la deja como está.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "skip_welcome": {
+              "description": "Omite el saludo y el formulario automáticos. Solo afecta a `create_bot`.",
+              "type": "boolean"
+            },
+            "soul": {
+              "description": "Contenido de `SOUL.md`. Al crear, `None` lo deja vacío; al editar, `None` lo deja como está y `Some` lo sustituye (`\"\"` lo vacía).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "template": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "enum": [
+                "update_bot_checked"
+              ],
+              "type": "string"
+            },
+            "workdir": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "expected",
+            "id",
+            "name",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Compara ficha y archivos antes de guardar el conjunto.",
+          "properties": {
+            "capabilities": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "effort": {
+              "description": "Esfuerzo de razonamiento (#370). Al crear, `None` lo deja en el del motor; al editar, `None` lo deja como está, `Some(\"\")` vuelve al del motor y `Some(nivel)` lo cambia.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "engine": {
+              "description": "`None` → `default`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "expected": {
+              "$ref": "#/definitions/Bot"
+            },
+            "expected_agents": {
+              "$ref": "#/definitions/IdentitySnapshot"
+            },
+            "expected_soul": {
+              "$ref": "#/definitions/IdentitySnapshot"
+            },
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "instructions": {
+              "description": "Contenido de `AGENTS.md`, con las mismas reglas que `soul`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "is_front": {
+              "default": false,
+              "description": "`true` lo convierte en el interlocutor principal (el anterior deja de serlo).",
+              "type": "boolean"
+            },
+            "keep_mascot": {
+              "description": "Solo en `update_bot` (#544): no tocar la mascota guardada, se mande lo que se mande en `mascot`. Sin él, `mascot` la sustituye y su ausencia la quita, como siempre.",
+              "type": "boolean"
+            },
+            "mascot": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/MascotLook"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "new_agents": {
+              "type": "string"
+            },
+            "new_soul": {
+              "type": "string"
+            },
+            "personal_config": {
+              "description": "Configuración personal de las CLI (#372, ver [`Bot::personal_config`]). Al crear, `None` es apagada; al editar, `None` la deja como está.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "skip_welcome": {
+              "description": "Omite el saludo y el formulario automáticos. Solo afecta a `create_bot`.",
+              "type": "boolean"
+            },
+            "soul": {
+              "description": "Contenido de `SOUL.md`. Al crear, `None` lo deja vacío; al editar, `None` lo deja como está y `Some` lo sustituye (`\"\"` lo vacía).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "template": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "enum": [
+                "update_bot_composite"
+              ],
+              "type": "string"
+            },
+            "workdir": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "expected",
+            "expected_agents",
+            "expected_soul",
+            "id",
+            "name",
+            "new_agents",
+            "new_soul",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Cierra el primer arranque sin cambiar la configuración de Coordi.",
           "properties": {
             "bot_id": {
@@ -14020,6 +14362,85 @@
           "required": [
             "phrase",
             "request_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "bot_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "expected_engine": {
+              "type": "string"
+            },
+            "phrase": {
+              "type": "string"
+            },
+            "request_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "draft_bot_edit"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "bot_id",
+            "expected_engine",
+            "phrase",
+            "request_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "bot_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "edit": {
+              "$ref": "#/definitions/BotEdit"
+            },
+            "request_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "propose_bot_edit"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "bot_id",
+            "edit",
+            "request_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "accept_bot_edit"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
             "type"
           ],
           "type": "object"

@@ -303,6 +303,10 @@ export const api = {
   }>({ type: 'confirm_minutes_import', proposal_id: proposalId }),
   updateBot: async (id: string, spec: BotSpec) =>
     (await request<{ bot: Bot }>({ type: 'update_bot', id, ...spec })).bot,
+  updateBotChecked: async (id: string, expected: Bot, spec: BotSpec) =>
+    (await request<{ bot: Bot }>({ type: 'update_bot_checked', id, expected, ...spec })).bot,
+  updateBotComposite: async (id: string, expected: Bot, spec: BotSpec, files: { expected_soul: { exists: boolean; content: string }; expected_agents: { exists: boolean; content: string }; new_soul: string; new_agents: string }) =>
+    (await request<{ bot: Bot }>({ type: 'update_bot_composite', id, expected, ...spec, ...files })).bot,
   dismissOnboarding: (botId: string) => request({ type: 'dismiss_onboarding', bot_id: botId }),
   /** Retira un bot. Si es el principal, `newFront` es quien pasa a serlo (obligatorio). */
   deleteBot: (id: string, newFront?: string) => request({ type: 'delete_bot', id, new_front: newFront }),
@@ -312,6 +316,8 @@ export const api = {
   /** SOUL.md, AGENTS.md y MEMORY.md del bot, leídos de disco. */
   getBotFiles: async (botId: string) =>
     (await request<{ files: IdentityFile[] }>({ type: 'get_bot_files', bot_id: botId })).files,
+  getBotEditSnapshot: (botId: string) =>
+    request<{ files: IdentityFile[]; bot?: Bot }>({ type: 'get_bot_files', bot_id: botId }),
   putBotFile: async (botId: string, name: string, content: string) =>
     (await request<{ file: IdentityFile }>({ type: 'put_bot_file', bot_id: botId, name, content })).file,
   /** USER.md: quién es la persona, común a todos los bots. */
@@ -397,8 +403,14 @@ export const api = {
     (await request<{ skills: SkillInfo[] }>({ type: 'set_bot_skills', bot_id: botId, skills })).skills,
 
   /** Propuestas de cambio de configuración entre bots (`bot_update`): pendientes o todas. */
-  listBotProposals: async (all = false) =>
-    (await request<{ proposals: BotProposal[] }>({ type: 'list_bot_proposals', all })).proposals,
+  listBotProposals: async (all = false, bot_id?: string) =>
+    (await request<{ proposals: BotProposal[] }>({ type: 'list_bot_proposals', all, bot_id })).proposals,
+  draftBotEdit: (bot_id: string, request_id: string, phrase: string, expected_engine: string) =>
+    request<import('./bot-edit').EditDraft>({ type: 'draft_bot_edit', bot_id, request_id, phrase, expected_engine }),
+  proposeBotEdit: (bot_id: string, request_id: string, edit: import('./bot-edit').BotEdit) =>
+    request<{ proposal: BotProposal }>({ type: 'propose_bot_edit', bot_id, request_id, edit }),
+  acceptBotEdit: (id: string) =>
+    request<{ proposal: BotProposal; bot: Bot }>({ type: 'accept_bot_edit', id }),
   /** Acepta una propuesta: se aplica y queda como versión. */
   acceptBotProposal: (id: string) =>
     request<{ proposal: BotProposal; bot: Bot }>({ type: 'accept_bot_proposal', id }),

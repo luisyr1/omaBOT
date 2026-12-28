@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { CLOSED_PAGE, COLUMNS, TASK_GUIDANCE, TASK_LABELS, ReadinessRequests, TaskSnapshots, ReadPool, closedTaskPage, latestWorkDispatch, openWithoutPr, taskBoardColumn, taskCiLabel, elapsed, taskBotLine, taskColumn, taskCounts, taskStatus, when } from '../src/lib/tasks.ts';
+import { CLOSED_PAGE, COLUMNS, TASK_GUIDANCE, TASK_LABELS, ReadinessRequests, TaskSnapshots, ReadPool, closedTaskPage, countFinishedToday, latestWorkDispatch, localDayBounds, nextTaskPage, openWithoutPr, rememberSeenResult, runningTaskForBot, taskBoardColumn, taskCiLabel, elapsed, taskBotLine, taskColumn, taskCounts, taskPage, taskStatus, when } from '../src/lib/tasks.ts';
 import type { Dispatch, MergeReadiness, Task } from '../src/lib/types.ts';
 
 const attempt = (id: string, attempt: number, state: Dispatch['state'], extra: Partial<Dispatch> = {}): Dispatch => ({
@@ -197,9 +197,97 @@ test('la hora de las tareas sale en 24 h con dos dígitos', () => {
   assert.equal(when(early.getTime()), '13:06');
 });
 
+test('el día local respeta los cambios de hora', () => {
+  const original = process.env.TZ;
+  try {
+    process.env.TZ = 'Europe/Madrid';
+    const spring = localDayBounds(new Date(2026, 2, 29, 12));
+    const autumn = localDayBounds(new Date(2026, 9, 25, 12));
+    assert.equal(spring.end - spring.start, 23 * 60 * 60 * 1000);
+    assert.equal(autumn.end - autumn.start, 25 * 60 * 60 * 1000);
+  } finally {
+    if (original === undefined) delete process.env.TZ;
+    else process.env.TZ = original;
+  }
+});
+
+test('el recuento excluye la medianoche siguiente para fusiones y entregas', async () => {
+  const start = 1000, end = 2000;
+  const tasks: Task[] = [
+    { ...task, id: 'm1', state: 'merged', updated_at_ms: end },
+    { ...task, id: 'm2', state: 'merged', updated_at_ms: end },
+    { ...task, id: 'd1', state: 'in_progress', pr_number: undefined },
+    { ...task, id: 'd2', state: 'in_progress', pr_number: undefined },
+  ];
+  const result = await countFinishedToday(tasks, start, end, {
+    current: () => true,
+    timeline: async (id) => ({ entries: [{ id: 1, ts_ms: id === 'm1' ? end - 1 : end, kind: 'task', title: '', state: 'merged', from: 'awaiting_merge' }] }),
+    work: async (id) => ({ state: 'done', ended_at_ms: id === 'd1' ? start : end }),
+  });
+  assert.deepEqual(result, { count: 2, incomplete: false });
+});
+
+test('una fusión anterior conocida no deja el dato incompleto aunque se edite hoy', async () => {
+  const merged: Task = { ...task, id: 'm', state: 'merged', updated_at_ms: 1500 };
+  let pages = 0;
+  const result = await countFinishedToday([merged], 1000, 2000, {
+    current: () => true,
+    timeline: async (_id, before) => {
+      pages++;
+      return before === undefined
+        ? { entries: [{ id: 2, ts_ms: 1500, kind: 'note', text: 'editada' }], next_before: 2 }
+        : { entries: [{ id: 1, ts_ms: 999, kind: 'task', title: '', state: 'merged', from: 'awaiting_merge' }] };
+    },
+    work: async () => undefined,
+  });
+  assert.equal(pages, 2);
+  assert.deepEqual(result, { count: 0, incomplete: false });
+  const missing = await countFinishedToday([merged], 1000, 2000, {
+    current: () => true, timeline: async () => ({ entries: [] }), work: async () => undefined,
+  });
+  assert.deepEqual(missing, { count: 0, incomplete: true });
+});
+
+test('tras un corte no se atribuye al bot el intento antiguo de un PR terminado', () => {
+  const pr: Task = { ...task, id: 'tarea', state: 'in_review' };
+  let work = attempt('intento', 1, 'running');
+  let fresh = true;
+  const find = (tasks: Task[]) => runningTaskForBot(tasks, 'bot-ficticio', () => work, () => fresh);
+  assert.equal(find([pr])?.id, pr.id);
+  fresh = false; // Se perdió la conexión y la caché aún conserva el intento anterior.
+  assert.equal(find([pr]), undefined);
+  assert.equal(find([{ ...pr, state: 'merged' }]), undefined);
+  work = { ...work, state: 'done' }; // Al reconectar llega el intento terminado.
+  fresh = true;
+  assert.equal(find([pr]), undefined);
+  work = { ...work, state: 'running' };
+  assert.equal(find([{ ...pr, state: 'merged' }]), undefined);
+});
+
+test('una lectura caducada no pide más páginas ni tareas después de sus respuestas', async () => {
+  const tasks: Task[] = Array.from({ length: 10 }, (_, i) => ({ ...task, id: String(i), state: 'merged', updated_at_ms: 1000 }));
+  let current = true;
+  let calls = 0;
+  const pending: (() => void)[] = [];
+  const result = countFinishedToday(tasks, 1000, 2000, {
+    current: () => current,
+    timeline: async () => {
+      calls++;
+      await new Promise<void>(resolve => pending.push(resolve));
+      return { entries: [], next_before: 5 };
+    },
+    work: async () => undefined,
+  });
+  assert.equal(calls, 4);
+  current = false;
+  pending.forEach(resolve => resolve());
+  assert.equal(await result, undefined);
+  assert.equal(calls, 4);
+});
+
 test('sin PR, la tarea entregada sale de «En curso»; con PR o sin terminar, sigue su estado', () => {
-  assert.equal(taskColumn({ state: 'in_progress' }, { state: 'done' }), 'delivered');
-  assert.equal(taskColumn({ state: 'assigned' }, { state: 'done' }), 'delivered');
+  assert.equal(taskColumn({ state: 'in_progress' }, { state: 'done' }), 'done');
+  assert.equal(taskColumn({ state: 'assigned' }, { state: 'done' }), 'done');
   assert.equal(taskColumn({ state: 'in_progress' }, { state: 'running' }), 'doing');
   assert.equal(taskColumn({ state: 'in_progress' }, { state: 'blocked' }), 'doing');
   assert.equal(taskColumn({ state: 'in_progress', pr_number: 3 }, { state: 'done' }), 'doing');
@@ -240,13 +328,23 @@ test('cada estado explica qué espera o cómo terminó la tarea', () => {
   assert.deepEqual(Object.keys(TASK_GUIDANCE).sort(), Object.keys(TASK_LABELS).sort());
 });
 
-test('mostrar más permite acceder a las fallidas anteriores a la primera página', () => {
+test('mostrar más pagina las terminadas y excluye las fallidas', () => {
   const tasks: Task[] = Array.from({ length: CLOSED_PAGE + 3 }, (_, i) =>
     ({ ...task, id: String(i), state: i < CLOSED_PAGE ? 'merged' : 'failed' }));
   const first = closedTaskPage(tasks, CLOSED_PAGE);
-  assert.equal(first.total, CLOSED_PAGE + 3);
+  assert.equal(first.total, CLOSED_PAGE);
   assert.equal(first.items.length, CLOSED_PAGE);
-  assert.deepEqual(closedTaskPage(tasks, CLOSED_PAGE * 2).items, tasks);
+  assert.deepEqual(closedTaskPage(tasks, CLOSED_PAGE * 2).items, tasks.slice(0, CLOSED_PAGE));
+});
+
+test('las fallidas también se paginan y la reanudable de la segunda página sigue accesible', () => {
+  const failures: Task[] = Array.from({ length: CLOSED_PAGE + 3 }, (_, i) =>
+    ({ ...task, id: String(i), state: 'failed', ...(i === CLOSED_PAGE + 1 ? { pr_number: 4, worktree_path: '/ficticio' } : {}) }));
+  assert.equal(taskPage(failures, CLOSED_PAGE).items.length, CLOSED_PAGE);
+  const more = taskPage(failures, CLOSED_PAGE * 2);
+  assert.equal(more.total, CLOSED_PAGE + 3);
+  assert.equal(more.items[CLOSED_PAGE + 1].pr_number, 4);
+  assert.equal(more.items[CLOSED_PAGE + 1].worktree_path, '/ficticio');
 });
 
 test('la tarea que se sigue aparece en terminadas aunque quede fuera de la página', () => {
@@ -257,6 +355,57 @@ test('la tarea que se sigue aparece en terminadas aunque quede fuera de la pági
   assert.equal(page.total, CLOSED_PAGE + 3);
   assert.equal(closedTaskPage(tasks, CLOSED_PAGE, '0').items.length, CLOSED_PAGE);
   assert.equal(closedTaskPage([{ ...task, id: 'viva', state: 'in_progress' }], CLOSED_PAGE, 'viva').items.length, 0);
+});
+
+test('una entrega sin revisar permanece accesible fuera de la primera página', () => {
+  const tasks: Task[] = Array.from({ length: CLOSED_PAGE + 3 }, (_, i) => ({
+    ...task, id: String(i), state: i === CLOSED_PAGE + 1 ? 'in_progress' : 'merged',
+    pr_number: i === CLOSED_PAGE + 1 ? undefined : 4,
+  }));
+  const unseenId = String(CLOSED_PAGE + 1);
+  const page = closedTaskPage(tasks, CLOSED_PAGE, null, id => id === unseenId ? { state: 'done' } : undefined, new Set([unseenId]));
+  assert.equal(page.total, CLOSED_PAGE + 3);
+  assert.equal(page.items.filter(item => item.id === unseenId).length, 1);
+  assert.equal(page.items.length, CLOSED_PAGE + 1);
+});
+
+test('leer 201 informes vigentes no devuelve el primero a pendientes', () => {
+  const tasks: Task[] = Array.from({ length: 201 }, (_, i) => ({
+    ...task, id: `t-${i}`, state: 'in_progress', pr_number: undefined,
+  }));
+  const workOf = (id: string) => ({ id: `intento-${id}`, state: 'done' as const });
+  let seen: string[] = [];
+  for (const item of tasks) seen = rememberSeenResult(seen, workOf(item.id).id, tasks, workOf, true);
+  assert.equal(seen.length, 201);
+  assert.equal(taskCounts(tasks, workOf, id => seen.includes(id)).results.length, 0);
+  const old = Array.from({ length: 201 }, (_, i) => `viejo-${i}`);
+  assert.equal(rememberSeenResult(old, 'nuevo', [], () => undefined, false).length, 202);
+  assert.equal(rememberSeenResult(old, 'nuevo', [], () => undefined, true).length, 201);
+});
+
+test('mostrar más salta páginas enteramente visibles por informes sin revisar', () => {
+  const tasks: Task[] = Array.from({ length: 41 }, (_, i) => ({
+    ...task, id: String(i), state: i >= 20 && i < 40 ? 'in_progress' : 'merged',
+    pr_number: i >= 20 && i < 40 ? undefined : 4,
+  }));
+  const unseen = new Set(tasks.slice(20, 40).map(item => item.id));
+  const pageAt = (limit: number) => closedTaskPage(tasks, limit, null, id => unseen.has(id) ? { state: 'done' } : undefined, unseen);
+  assert.equal(pageAt(20).items.length, 40);
+  const next = nextTaskPage(20, tasks, pageAt(20).items);
+  assert.equal(next.limit, 60);
+  assert.equal(next.firstAdded, '40');
+  assert.equal(pageAt(next.limit).items.length, 41);
+});
+
+test('mostrar más localiza la primera ausencia entre muchas páginas y respeta las ancladas', () => {
+  const tasks: Task[] = Array.from({ length: 1001 }, (_, i) => ({ ...task, id: String(i), state: 'merged' }));
+  const unseen = new Set(tasks.slice(20, 1000).map(item => item.id));
+  const page = closedTaskPage(tasks, 20, '1000', undefined, unseen);
+  assert.equal(page.items.length, 1001);
+  assert.deepEqual(nextTaskPage(20, tasks, page.items), { limit: 20, firstAdded: undefined });
+  const withoutPinned = closedTaskPage(tasks, 20, null, undefined, unseen);
+  assert.deepEqual(nextTaskPage(20, tasks, withoutPinned.items), { limit: 1020, firstAdded: '1000' });
+  assert.equal(new Set(withoutPinned.items.map(item => item.id)).size, 1000);
 });
 
 test('el detalle descarta la respuesta de A cuando llega después de B', () => {
@@ -274,10 +423,10 @@ test('el detalle descarta la respuesta de A cuando llega después de B', () => {
 
 test('todos los estados tienen una única columna y las terminadas van aparte', () => {
   const states = COLUMNS.flatMap((column) => column.states).sort();
-  assert.deepEqual(states, Object.keys(TASK_LABELS).sort());
+  assert.deepEqual(states, Object.keys(TASK_LABELS).filter((state) => state !== 'failed' && state !== 'cancelled').sort());
   assert.deepEqual(COLUMNS.filter((column) => column.closed).flatMap((column) => column.states),
-    ['merged', 'cancelled', 'failed']);
-  assert.notEqual(COLUMNS.find((column) => column.states.includes('changes_requested')),
+    ['merged']);
+  assert.equal(COLUMNS.find((column) => column.states.includes('changes_requested')),
     COLUMNS.find((column) => column.states.includes('in_progress')));
   assert.notEqual(COLUMNS.find((column) => column.states.includes('awaiting_merge')),
     COLUMNS.find((column) => column.states.includes('in_review')));
@@ -324,6 +473,6 @@ test('al reabrir, un encargo con informe guardado aparece una sola vez por ID y 
   assert.equal(tasks.filter((t) => t.id === 'tarea').length, 1, 'una sola tarjeta para el ID');
   const work = latestWorkDispatch('tarea', stored, [attempt('i-1', 1, 'running')]);
   assert.equal(work?.summary, 'Informe ficticio');
-  assert.equal(taskColumn(tasks[0], work), 'delivered');
+  assert.equal(taskColumn(tasks[0], work), 'done');
   assert.deepEqual(taskCounts(tasks, () => work, () => false), { open: 0, results: ['tarea'] });
 });

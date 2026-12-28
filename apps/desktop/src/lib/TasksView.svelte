@@ -23,7 +23,7 @@
   import { lookFor } from './look';
   import { STATE_COLORS } from './mascot';
   import { store } from './store.svelte';
-  import { CLOSED_PAGE, COLUMNS, closedTaskPage, taskActionFailureMessage, taskBoardColumn, taskColumn, taskLinks, taskStatus, when } from './tasks';
+  import { CLOSED_PAGE, COLUMNS, countFinishedToday, localDayBounds, nextTaskPage, runningTaskForBot, taskActionFailureMessage, taskBoardColumn, taskColumn, taskLinks, taskPage, taskPageWithUnseen, taskStatus, when } from './tasks';
   import { flipList, reveal } from './work-motion';
   import './work-views.css';
   import type { Bot, Task } from './types';
@@ -50,17 +50,27 @@
     });
   });
   let showClosed = $state(false);
+  let showOther = $state(false);
+  let otherLimit = $state(CLOSED_PAGE);
   let cancellation = $state.raw<{ title: string; error?: unknown } | null>(null);
   let linkError = $state<string | null>(null);
   let taskActionBusy = $state(false);
   let closedLimit = $state(CLOSED_PAGE);
-  const closed = $derived(closedTaskPage(store.tasks, closedLimit, taskId));
+  const unseenDelivered = $derived(new Set(store.taskCounts.results));
+  const closedTasks = $derived(store.tasks.filter(task => taskColumn(task, store.workDispatchOf(task.id)) === 'done'));
+  const closed = $derived(taskPageWithUnseen(closedTasks, closedLimit, taskId, unseenDelivered));
+  let knownUnseen = new Set<string>();
+  $effect(() => {
+    const unseen = unseenDelivered;
+    if ([...unseen].some(id => !knownUnseen.has(id))) showClosed = true;
+    knownUnseen = new Set(unseen);
+  });
 
   // La tarea que se sigue no desaparece al terminar: se abren «Terminadas» y se lleva a la vista.
   let followed = '';
   $effect(() => {
     const task = store.taskById(taskId);
-    const key = task && taskBoardColumn(task.state) === 'done' ? task.id : '';
+    const key = task && columnOf(task) === 'done' ? task.id : '';
     if (key && key !== followed) {
       showClosed = true;
       // Se lleva a la vista la propia tarjeta, aunque tenga otras terminadas por delante: mueve
@@ -71,6 +81,24 @@
     followed = key;
   });
   const unknown = $derived(store.tasks.filter((task) => taskBoardColumn(task.state) === 'other'));
+  const other = $derived(taskPage(unknown, otherLimit, taskId));
+  function showMore(section: 'done' | 'other', event: MouseEvent) {
+    const button = event.currentTarget as HTMLButtonElement;
+    const restoreFocus = document.activeElement === button;
+    const next = section === 'done'
+      ? nextTaskPage(closedLimit, closedTasks, closed.items)
+      : nextTaskPage(otherLimit, unknown, other.items);
+    if (section === 'done') closedLimit = next.limit;
+    else otherLimit = next.limit;
+    if (restoreFocus) void tick().then(() => {
+      if (document.activeElement !== button && document.activeElement !== document.body) return;
+      const target = next.firstAdded ? document.getElementById(`task-title-${next.firstAdded}`) : null;
+      (target ?? document.getElementById(`tasks-${section}-summary`))?.focus();
+    });
+  }
+  $effect(() => {
+    if (taskId && unknown.some(t => t.id === taskId)) showOther = true;
+  });
 
   async function cancelUnassignedTask(task: Task) {
     if (
@@ -94,7 +122,7 @@
 
   let resumable = $state<Record<string, boolean>>({});
   $effect(() => {
-    const candidates = (showClosed ? closed.items : [])
+    const candidates = (showOther ? other.items : [])
       .filter((t) => t.state === 'failed' && t.pr_number && t.worktree_path);
     resumable = {};
     if (!store.connected) return;
@@ -118,14 +146,67 @@
   }
   /** Columna de la tarjeta: las entregadas sin PR salen de «En curso» (solo presentación). */
   const columnOf = (t: Task) => taskColumn(t, store.workDispatchOf(t.id));
+  let todayStart = $state(localDayBounds().start);
+  let finishedToday = $state<number | null>(null);
+  let todayIncomplete = $state(true);
+  let todayGeneration = 0;
+  const todayKey = $derived(`${store.connected}:${store.taskLoadState}:${todayStart}:${store.tasks.map(t => {
+    const work = store.workDispatchOf(t.id);
+    return `${t.id}:${t.state}:${t.updated_at_ms}:${work?.id ?? ''}:${work?.state ?? ''}:${work?.ended_at_ms ?? ''}`;
+  }).join('|')}`);
+  $effect(() => {
+    void todayKey;
+    const generation = ++todayGeneration;
+    const start = todayStart;
+    const end = localDayBounds(new Date(start)).end;
+    const tasks = store.tasks.slice();
+    finishedToday = null;
+    todayIncomplete = true;
+    if (!store.connected || store.taskLoadState !== 'ready') return;
+    void countFinishedToday(tasks, start, end, {
+      current: () => generation === todayGeneration,
+      timeline: (id, before) => api.taskTimeline(id, 100, before),
+      work: async (id) => {
+        if (!store.taskDispatchesFresh[id] && !await store.loadTaskDispatches(id)) return undefined;
+        return store.workDispatchOf(id);
+      },
+    }).then(result => {
+      if (result && generation === todayGeneration) { finishedToday = result.count; todayIncomplete = result.incomplete; }
+    });
+    return () => { todayGeneration++; };
+  });
+  onMount(() => {
+    let timer: ReturnType<typeof setTimeout>;
+    const refreshDay = () => {
+      const day = localDayBounds();
+      todayStart = day.start;
+      clearTimeout(timer);
+      timer = setTimeout(refreshDay, day.end - Date.now() + 50);
+    };
+    const visible = () => { if (!document.hidden) refreshDay(); };
+    refreshDay();
+    document.addEventListener('visibilitychange', visible);
+    return () => { clearTimeout(timer); document.removeEventListener('visibilitychange', visible); todayGeneration++; };
+  });
+  const activeCount = $derived(store.tasks.filter(t => columnOf(t) === 'doing' && t.state !== 'stopped' && store.workDispatchOf(t.id)?.state !== 'blocked').length);
+  const approvalCount = $derived(store.tasks.filter(t => t.state === 'awaiting_merge').length);
+  const activeIncomplete = $derived(!store.connected || store.taskLoadState !== 'ready' || store.tasks.some(t =>
+    !t.pr_number && (t.state === 'assigned' || t.state === 'in_progress') && !store.taskDispatchesFresh[t.id]));
+  function runningTask(botId: string) {
+    return runningTaskForBot(store.tasks, botId, id => store.workDispatchOf(id),
+      (taskId, dispatchId) => !!store.taskDispatchesFresh[taskId] || !!store.liveDispatchesFresh[dispatchId]);
+  }
+  function shortTaskId(task: Task) {
+    const short = task.id.slice(-8);
+    return store.tasks.filter(t => t.id.endsWith(short)).length === 1 ? short : task.id;
+  }
   // La tarjeta que cambia de columna viaja hasta la nueva (FLIP); el foco lo recoloca el efecto de abajo.
   let board = $state<HTMLElement | null>(null);
   let page = $state<HTMLElement | null>(null);
   const flip = flipList(() => board, { item: 'article.card', key: (el) => el.dataset.task, stage: () => page });
   /** Lo vacío ocupa menos: el sitio es para las columnas con tarjetas. */
-  const widths = $derived(COLUMNS.filter((col) => !col.closed)
+  const widths = $derived(COLUMNS
     .map((col) => ({ id: col.id, count: store.tasks.filter((t) => columnOf(t) === col.id).length }))
-    .filter(({ id, count }) => id !== 'delivered' || count)
     .map(({ count }) => count ? 'minmax(150px, 1fr)' : 'minmax(104px, 0.45fr)').join(' '));
   const layout = $derived(`${store.tasks.map((t) => `${t.id}:${columnOf(t)}`).join()}|${showClosed}|${closedLimit}|${store.taskLoadState === 'ready'}`);
   $effect.pre(() => {
@@ -144,12 +225,12 @@
   ]);
   function progressOf(t: Task): { step: number; of: string[]; tone: 'go' | 'you' | 'fix' | 'bad' | 'done' } {
     const column = columnOf(t);
-    if (column === 'delivered') return { step: 3, of: [STEPS[0], STEPS[1], tr('tasks.step.delivered', {}, $language)], tone: 'done' };
+    if (column === 'done' && t.state !== 'merged' && t.state !== 'failed' && t.state !== 'cancelled') return { step: 3, of: [STEPS[0], STEPS[1], tr('tasks.step.delivered', {}, $language)], tone: 'done' };
     if (t.state === 'merged') return { step: 5, of: STEPS, tone: 'done' };
     if (t.state === 'failed' || t.state === 'cancelled') return { step: t.pr_number ? 3 : 2, of: STEPS, tone: 'bad' };
-    const step = { todo: 1, doing: 2, review: 3, changes: 3, merge: 4 }[column] ?? 1;
+    const step = { todo: 1, doing: t.state === 'in_review' || t.state === 'pr_open' || t.state === 'changes_requested' ? 3 : 2, merge: 4 }[column] ?? 1;
     const blocked = !t.pr_number && store.workDispatchOf(t.id)?.state === 'blocked';
-    return { step, of: STEPS, tone: column === 'merge' || t.state === 'stopped' || blocked ? 'you' : column === 'changes' ? 'fix' : 'go' };
+    return { step, of: STEPS, tone: column === 'merge' || t.state === 'stopped' || blocked ? 'you' : t.state === 'changes_requested' ? 'fix' : 'go' };
   }
   /** Explicación en la tarjeta solo cuando pide algo o es la elegida; si no, queda para el lector. */
   const explains = (t: Task) => taskId === t.id || unseenDelivered.has(t.id)
@@ -229,7 +310,8 @@
           // El mismo control que tenía el foco en la tarjeta (el título si ya no está).
           const title = document.getElementById(`task-title-${id}`);
           const controls = [...(title?.closest('article')?.querySelectorAll<HTMLElement>(CARD_CONTROLS) ?? [])];
-          (controls[focusedControl] ?? title)?.focus();
+          const fallback = movedFocusedTask.column === 'done' ? 'tasks-done-summary' : 'tasks-other-summary';
+          (controls[focusedControl] ?? title ?? document.getElementById(fallback))?.focus();
         }
       });
     }
@@ -237,8 +319,6 @@
   onDestroy(() => {
     if (announcementTimer !== null) clearTimeout(announcementTimer);
   });
-  // Entregadas con el informe sin abrir: es lo que dice la cabecera de su sección.
-  const unseenDelivered = $derived(new Set(store.taskCounts.results));
   // Si la tarea seguida cambia de columna (p. ej. al entregar), su tarjeta vuelve a la vista.
   let followedColumn = '';
   $effect(() => {
@@ -383,13 +463,23 @@
       </div>
     </header>
 
+    <p class="connection" role="status">{store.connected ? tr('tasks.connectionOnline', {}, $language) : tr('tasks.connectionOffline', {}, $language)}</p>
+
+    <section class="metrics" aria-label={tr('tasks.metrics', {}, $language)}>
+      <div><strong>{finishedToday ?? '—'}</strong> {tr('tasks.finishedToday', {}, $language)} <small>({Intl.DateTimeFormat().resolvedOptions().timeZone}){todayIncomplete ? ` · ${tr('tasks.incomplete', {}, $language)}` : ''}</small></div>
+      <div><strong>{store.taskLoadState === 'ready' ? activeCount : '—'}</strong> {tr('tasks.activeCount', {}, $language)}{#if activeIncomplete}<small>{tr('tasks.incomplete', {}, $language)}</small>{/if}</div>
+      <div><strong>{store.taskLoadState === 'ready' && store.connected ? approvalCount : '—'}</strong> {tr('tasks.approvalCount', {}, $language)}</div>
+    </section>
+
     <div class="team" role="group" aria-label={tr('tasks.byBot', {}, $language)}>
       {#each store.bots as b (b.id)}
-        {@const st = store.stateOf(b.id)}
+        {@const st = store.states[b.id]}
+        {@const running = store.connected ? runningTask(b.id) : null}
         <button class="chip" aria-pressed={botId === b.id} onclick={() => pickBot(b.id)} title={tr('tasks.botTitle', { name: nameOf(b) }, $language)}>
-          <Mascot {...lookFor(b)} state={store.connected ? st : 'sleeping'} size={30} pad={0} still />
+          <span aria-hidden="true"><Mascot {...lookFor(b)} state={store.connected && st ? st : 'idle'} size={30} pad={0} still /></span>
           <span>{nameOf(b)}</span>
-          <span class="st" style:color={STATE_COLORS[st]}>{tr(`tasks.bot.${st}`, {}, $language)}</span>
+          <span class="st" style:color={st && store.connected ? STATE_COLORS[st] : 'var(--muted)'}>{store.connected && st ? tr(`tasks.bot.${st}`, {}, $language) : tr('tasks.botUnknown', {}, $language)}</span>
+          {#if running}<span>{running.issue_number ? `#${running.issue_number}` : running.pr_number ? tr('tasks.prNumber', { number: running.pr_number }, $language) : `${tr('tasks.shortId', {}, $language)} ${shortTaskId(running)}`}</span>{/if}
         </button>
       {/each}
     </div>
@@ -418,6 +508,7 @@
               </span>
               <button type="button" class="title" id={`task-title-${t.id}`} aria-pressed={taskId === t.id}
                 onclick={() => store.openTasks({ taskId: t.id })}>{t.title}</button>
+              <span class="refs">{t.pr_number ? tr('tasks.typePr', {}, $language) : t.issue_number ? tr('tasks.typeIssue', {}, $language) : tr('tasks.typeNoPr', {}, $language)}{!t.issue_number && !t.pr_number ? ` · ${tr('tasks.shortId', {}, $language)} ${shortTaskId(t)}` : ''}</span>
               {@render steps(t)}
               {#if t.issue_number || t.pr_number || t.repo}
               <div class="refs">
@@ -441,7 +532,7 @@
               {/if}
               {#if t.note}
                 <!-- Nota de progreso (#363): la deja el bot sin despertar a nadie. -->
-                <span class="note" title={tr('tasks.note', { time: when(t.note.at_ms, $language) }, $language)}>{t.note.text}</span>
+                <span class="note" title={tr('tasks.note', { time: when(t.note.at_ms, $language) }, $language)}>{t.note.text} · {when(t.note.at_ms, $language)}</span>
               {/if}
               {#if t.state === 'awaiting_merge' && t.pr_number}
                 <button class="ready" onclick={(e) => openMerge(t.id, e)}>{tr('tasks.ready', {}, $language)}</button>
@@ -463,7 +554,7 @@
               <div class="foot">
                 {#if bot}
                   <button class="who" onclick={(e) => pickBot(bot.id, e)} title={tr('tasks.botTitle', { name: nameOf(bot) }, $language)}>
-                    <Mascot {...lookFor(bot)} state={t.state === 'in_progress' && !(work && work.state !== 'running') && store.connected ? store.stateOf(bot.id) : 'idle'} size={24} pad={0} still />
+                    <Mascot {...lookFor(bot)} state={work?.state === 'running' && work.bot_id === bot.id && store.connected ? store.stateOf(bot.id) : 'idle'} size={24} pad={0} still />
                     {nameOf(bot)}
                   </button>
                 {:else}
@@ -516,11 +607,11 @@
       {#each COLUMNS as col (col.id)}
         {#if col.closed}
           <details class="col closed" bind:open={showClosed}>
-            <summary>{tr(`tasks.column.${col.id}`, {}, $language)} <span class="count">{closed.total}</span></summary>
+            <summary id="tasks-done-summary">{tr(`tasks.column.${col.id}`, {}, $language)} <span class="count">{closed.total}</span>{#if unseenDelivered.size}{' · '}{tr('tasks.unseen', { count: unseenDelivered.size }, $language)}{/if}</summary>
             {#if showClosed}
               {@render cards(closed.items)}
               {#if closed.items.length < closed.total}
-                <button class="btn" type="button" onclick={() => (closedLimit += CLOSED_PAGE)}>
+                <button class="btn" type="button" onclick={(event) => showMore('done', event)}>
                   {tr('tasks.more', { count: closed.total - closed.items.length }, $language)}
                 </button>
               {/if}
@@ -528,21 +619,22 @@
           </details>
         {:else}
           {@const items = store.tasks.filter((task) => columnOf(task) === col.id)}
-          {#if col.id !== 'delivered' || items.length}
-            {@const unseen = col.id === 'delivered' ? items.filter((t) => unseenDelivered.has(t.id)).length : 0}
             <section class="col" aria-labelledby={`tasks-${col.id}`}>
-              <h2 id={`tasks-${col.id}`}>{tr(`tasks.column.${col.id}`, {}, $language)} <span class="count">{items.length}</span>{#if col.id === 'delivered'}{' · '}<span class="review" class:pending={unseen > 0}
-                  >{unseen ? tr('tasks.unseen', { count: unseen }, $language) : tr('tasks.seen', {}, $language)}</span>{/if}</h2>
+              <h2 id={`tasks-${col.id}`}>{tr(`tasks.column.${col.id}`, {}, $language)} <span class="count">{items.length}</span></h2>
               {@render cards(items)}
             </section>
-          {/if}
         {/if}
       {/each}
       {#if unknown.length}
-        <section class="col closed" aria-labelledby="tasks-unknown">
-          <h2 id="tasks-unknown">{tr('tasks.other', {}, $language)} <span class="count">{unknown.length}</span></h2>
-          {@render cards(unknown)}
-        </section>
+        <details class="col closed" bind:open={showOther}>
+          <summary id="tasks-other-summary">{tr('tasks.other', {}, $language)} <span class="count">{other.total}</span></summary>
+          {#if showOther}
+            {@render cards(other.items)}
+            {#if other.items.length < other.total}
+              <button class="btn" type="button" onclick={(event) => showMore('other', event)}>{tr('tasks.more', { count: other.total - other.items.length }, $language)}</button>
+            {/if}
+          {/if}
+        </details>
       {/if}
     </div>
     {/if}
@@ -785,6 +877,11 @@
     flex-wrap: wrap;
     gap: 6px;
   }
+  .connection { margin: 0; color: var(--muted); font-size: 12px; }
+  .metrics { display: flex; flex-wrap: wrap; gap: 8px; }
+  .metrics > div { flex: 1 1 150px; padding: 10px 12px; border-radius: var(--r-2); background: var(--surface); color: var(--text-strong); }
+  .metrics strong { font-size: 20px; }
+  .metrics small { display: block; color: var(--muted); }
   .chip {
     display: inline-flex;
     align-items: center;
@@ -810,6 +907,8 @@
   .chip .st {
     font-size: 12px;
   }
+  .chip { min-width: 0; }
+  .chip span { overflow-wrap: anywhere; }
   .board {
     display: grid;
     grid-template-columns: var(--columns);
@@ -839,8 +938,7 @@
     height: 132px;
   }
   .col.closed {
-    grid-column: 1 / -1;
-    max-height: 35vh;
+    max-height: 100%;
   }
   .closed article { margin-top: 8px; }
   h2, summary {
@@ -1031,6 +1129,9 @@
      desplaza `.board-wrap`. En escritorio, con el panel de actividad, el tablero conserva su scroll. */
   @media (max-width: 1050px) {
     .board, .board:has(#tasks-delivered) { flex: none; overflow: visible; }
+  }
+  @media (max-width: 600px) {
+    .board, .board:has(#tasks-delivered) { grid-template-columns: minmax(0, 1fr); }
   }
   .refs {
     display: flex;

@@ -235,6 +235,8 @@ test('la entrada a la app se recorre con teclado: guía, búsqueda de ajustes y 
     assert.doesNotMatch(await summary(), /Nada pendiente/, 'una lectura fallida no es «nada pendiente»');
 
     // Editor: dice si falta algo por guardar.
+    await general('lleno');
+    await until(async () => /Conectado/.test(await summary()));
     await execute(`window.__entry.show({ kind: 'agent', botId: 'bot-writer' })`);
     await until(() => execute(`return document.querySelector('.saved')?.textContent.trim() === 'Todo guardado'`));
     await execute(`document.querySelector('form.page input[maxlength="40"]').focus()`);

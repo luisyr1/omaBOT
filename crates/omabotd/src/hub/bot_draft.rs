@@ -32,6 +32,9 @@ use uuid::Uuid;
 use super::{Failure, Hub, MAX_NAME, bad, cancel_requested, lock};
 use crate::config::{ENGINE_DEFAULT, KNOWN_ENGINES};
 
+mod edit;
+pub(super) use edit::EditBase;
+
 /// Plazo de todo: preparar el motor y su única llamada.
 const WAIT: Duration = Duration::from_secs(75);
 /// Propuestas a la vez, contando las cancelaciones que llegaron antes que su petición.
@@ -312,6 +315,7 @@ type Refusal = (BotDraftFailure, Option<String>);
 impl Hub {
     pub(super) fn cancel_bot_draft(&self, request_id: Uuid) -> Reply {
         self.bot_drafts.cancel(request_id);
+        lock(&self.bot_edits).remove(&request_id);
         Reply::BotDraftCancelled { request_id }
     }
 

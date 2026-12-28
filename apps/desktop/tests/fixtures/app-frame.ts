@@ -142,7 +142,8 @@ async function reply(req: Record<string, unknown>) {
     exported.push(req);
     return { file: { source: 'workspace', path: 'borrador.docx' }, name: 'borrador.docx', size: 10, warnings: [] };
   }
-  if (req.type === 'update_bot') {
+  if (req.type === 'get_bot_files') return { bot: bots.find(b => b.id === req.bot_id), files: ['SOUL.md', 'AGENTS.md'].map(name => ({ name, content: '', exists: false, max_bytes: 16384, path: '' })) };
+  if (req.type === 'update_bot' || req.type === 'update_bot_checked' || req.type === 'update_bot_composite') {
     const bot = bots.find((b) => b.id === req.id)!;
     Object.assign(bot, { name: req.name });
     return { bot: structuredClone(bot) };
@@ -180,7 +181,7 @@ if (query.has('escritorio')) Object.assign(window, { isTauri: true });
 mockWindows('main');
 mockIPC((command, args) => {
   if (command === 'visibility') return true;
-  if (command === 'connection') return { state: 'connected', socket: 'simulado', capabilities: ['set_routine_enabled'] };
+  if (command === 'connection') return { state: 'connected', socket: 'simulado', capabilities: ['set_routine_enabled', 'bot_update_checked', 'bot_update_composite'] };
   if (command === 'status') {
     return { type: 'status', daemon_version: 'fixture', protocol_version: 1, uptime_ms: 1, bots: bots.length, channels: channels.length, default_engine: 'claude' };
   }

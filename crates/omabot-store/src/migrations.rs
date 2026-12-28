@@ -75,6 +75,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0062_readings.sql"),
     include_str!("../migrations/0063_connections.sql"),
     include_str!("../migrations/0064_message_ai.sql"),
+    include_str!("../migrations/0065_bot_proposal_origin.sql"),
 ];
 
 /// Versión que deja aplicada la migración que contiene `fragment` (tests de una migración
@@ -204,6 +205,48 @@ mod tests {
         crate::search::register(&conn, &Default::default()).unwrap();
         apply_until(&mut conn, previous).unwrap();
         conn
+    }
+
+    #[test]
+    fn phrase_origin_keeps_bot_proposals_and_requires_an_unambiguous_author() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = old_database(dir.path(), 64);
+        old.execute_batch(
+            "INSERT INTO bots (id, name, engine, mascot_seed, created_at_ms)
+             VALUES ('bot', 'Agenda', 'fake', 0, 1);
+             INSERT INTO channels (id, name, created_at_ms) VALUES ('canal', 'Prueba', 1);
+             INSERT INTO pending_engine_return (bot_id, channel_id, primary_engine)
+             VALUES ('bot', 'canal', 'fake');
+             INSERT INTO bot_proposals VALUES
+             ('previa','bot','bot','motivo','{}','{}','accepted',1,2,3,4);",
+        )
+        .unwrap();
+        drop(old);
+        let upgraded = crate::Store::open(dir.path()).unwrap();
+        assert_eq!(upgraded.schema_version().unwrap(), latest());
+        let conn = &upgraded.conn;
+        let kept: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM bot_proposals WHERE id='previa' AND proposed_by='bot'
+             AND origin='bot' AND applied_version=2 AND state='accepted' AND decided_at_ms=4)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(kept);
+        let primary: String = conn
+            .query_row(
+                "SELECT primary_engine FROM pending_engine_return WHERE bot_id='bot' AND channel_id='canal'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(primary, "fake");
+        let insert = "INSERT INTO bot_proposals
+            (id,bot_id,proposed_by,origin,reason,before,after,state,created_at_ms)
+            VALUES ('nueva','bot',?1,'phrase','motivo','{}','{}','pending',5)";
+        assert!(conn.execute(insert, ["bot"]).is_err());
+        conn.execute(insert, [None::<String>]).unwrap();
     }
 
     #[test]

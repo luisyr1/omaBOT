@@ -83,7 +83,7 @@ pub(super) fn auxiliary_end(end: TurnEnd, label: &str) -> TurnEnd {
     ))
 }
 
-fn same_account(primary: &str, auxiliary: &str) -> bool {
+pub(super) fn same_account(primary: &str, auxiliary: &str) -> bool {
     use omabot_engines::{ENGINE_CODEX, ENGINE_CODEX_APP, ENGINE_FAKE};
     primary != ENGINE_FAKE
         && (primary == auxiliary
@@ -200,6 +200,7 @@ impl Hub {
         bot_id: BotId,
         fallback: FallbackConfig,
     ) -> Result<Reply, Failure> {
+        let _guard = super::lock(&self.config_lock);
         let bot = self.active_bot(bot_id)?;
         let fallback = normalize(fallback)?;
         if fallback.quota_only

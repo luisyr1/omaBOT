@@ -1,7 +1,7 @@
 // Tareas: columnas del tablero, nombres y colores de los estados y enlaces a la forja.
 
 import { translate, type Language } from './i18n-core.ts';
-import type { Dispatch, MergeReadiness, Plugin, Task, TaskBot, TaskState } from './types';
+import type { Dispatch, MergeReadiness, Plugin, Task, TaskBot, TaskState, TimelinePage } from './types';
 
 /** Estado de una tarea en castellano (como `TaskState::label` del daemon). */
 export const TASK_LABELS: Record<TaskState, string> = {
@@ -50,18 +50,73 @@ export const TASK_COLORS: Record<TaskState, string> = {
 
 /** La parada sigue visible entre las tareas en curso, con su propio estado. */
 export const COLUMNS: { id: string; title: string; states: TaskState[]; closed?: boolean }[] = [
-  { id: 'todo', title: 'Pendiente', states: ['pending', 'assigned'] },
-  { id: 'doing', title: 'En curso', states: ['in_progress', 'stopped'] },
-  // Solo presentación: tareas sin PR con el informe entregado (ver `taskColumn`); el daemon las
-  // sigue teniendo «en curso».
-  { id: 'delivered', title: 'Entregadas', states: [] },
-  { id: 'review', title: 'En revisión', states: ['pr_open', 'in_review'] },
-  { id: 'changes', title: 'En corrección', states: ['changes_requested'] },
-  { id: 'merge', title: 'Espera tu aprobación', states: ['awaiting_merge'] },
-  { id: 'done', title: 'Terminadas', states: ['merged', 'cancelled', 'failed'], closed: true },
+  { id: 'todo', title: 'Por hacer', states: ['pending', 'assigned'] },
+  { id: 'doing', title: 'En marcha', states: ['in_progress', 'stopped', 'pr_open', 'in_review', 'changes_requested'] },
+  { id: 'merge', title: 'Lista para aprobar', states: ['awaiting_merge'] },
+  { id: 'done', title: 'Terminadas', states: ['merged'], closed: true },
 ];
 
 export const CLOSED_PAGE = 20;
+
+/** Límites del día civil local, también cuando el cambio horario altera su duración. */
+export function localDayBounds(now = new Date()) {
+  const start = new Date(now);
+  start.setHours(0, 0, 0, 0);
+  const end = new Date(start);
+  end.setDate(end.getDate() + 1);
+  return { start: start.getTime(), end: end.getTime() };
+}
+
+/** Cuenta solo cierres verificables; una lectura caducada deja de pedir páginas y tareas. */
+export async function countFinishedToday(
+  tasks: readonly Task[], start: number, end: number,
+  reads: {
+    current: () => boolean;
+    timeline: (id: string, before?: number) => Promise<TimelinePage>;
+    work: (id: string) => Promise<Pick<Dispatch, 'state' | 'ended_at_ms'> | undefined>;
+  },
+) {
+  const candidates = tasks.filter(t => (t.state === 'merged' && t.updated_at_ms >= start) || openWithoutPr(t));
+  let count = 0;
+  let incomplete = false;
+  let cursor = 0;
+  const inDay = (ms: number) => ms >= start && ms < end;
+  async function worker() {
+    while (reads.current() && cursor < candidates.length) {
+      const task = candidates[cursor++];
+      try {
+        if (task.state === 'merged') {
+          let before: number | undefined;
+          let transition: number | undefined;
+          do {
+            if (!reads.current()) return;
+            const page = await reads.timeline(task.id, before);
+            if (!reads.current()) return;
+            const entry = page.entries.find(e => e.kind === 'task' && e.state === 'merged' && e.from && e.from !== 'merged');
+            if (entry) { transition = entry.ts_ms; break; }
+            before = page.next_before;
+          } while (before !== undefined);
+          if (transition === undefined) incomplete = true;
+          else if (inDay(transition)) count++;
+        } else {
+          if (!reads.current()) return;
+          const work = await reads.work(task.id);
+          if (!reads.current()) return;
+          if (!work) incomplete = true;
+          else if (work.state === 'done') {
+            if (work.ended_at_ms === undefined) incomplete = true;
+            else if (inDay(work.ended_at_ms)) count++;
+          }
+        }
+      } catch {
+        if (!reads.current()) return;
+        incomplete = true;
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(4, candidates.length) }, () => worker()));
+  return reads.current() ? { count, incomplete } : undefined;
+}
 
 /** Conserva los mensajes que devuelve Tauri/WebSocket y usa una guía si no hay detalle. */
 export function taskActionFailureMessage(error: unknown, language: Language = 'es'): string {
@@ -93,6 +148,20 @@ export function latestWorkDispatch(taskId: string, ...lists: readonly (readonly 
   return [...byId.values()].reduce<Dispatch | undefined>((latest, d) =>
     !latest || d.attempt > latest.attempt || (d.attempt === latest.attempt && d.started_at_ms > latest.started_at_ms)
       ? d : latest, undefined);
+}
+
+/** Solo se atribuye trabajo actual con una lectura o evento de la conexión vigente. */
+export function runningTaskForBot(
+  tasks: readonly Task[], botId: string,
+  workOf: (taskId: string) => Dispatch | undefined,
+  isFresh: (taskId: string, dispatchId: string) => boolean,
+) {
+  const matches = tasks.filter(task => {
+    if (['merged', 'cancelled', 'failed'].includes(task.state)) return false;
+    const work = workOf(task.id);
+    return work?.bot_id === botId && work.state === 'running' && isFresh(task.id, work.id);
+  });
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 /** Estado del intento en el chat y en el resultado de la tarea. */
@@ -204,12 +273,31 @@ export function taskCounts(
   return { open, results };
 }
 
+/** Conserva todos los últimos informes vigentes; limita solo las marcas de resultados antiguos. */
+export function rememberSeenResult(
+  seen: readonly string[], dispatchId: string, tasks: readonly Task[],
+  workOf: (taskId: string) => Pick<Dispatch, 'id' | 'state'> | undefined,
+  tasksReady: boolean,
+) {
+  if (seen.includes(dispatchId)) return [...seen];
+  const all = [...seen, dispatchId];
+  if (!tasksReady) return all;
+  const current = new Set(tasks.flatMap(task => {
+    const work = openWithoutPr(task) ? workOf(task.id) : undefined;
+    return work?.state === 'done' ? [work.id] : [];
+  }));
+  current.add(dispatchId);
+  const older = all.filter(id => !current.has(id)).slice(-200);
+  const keep = new Set([...older, ...current]);
+  return all.filter(id => keep.has(id));
+}
+
 /**
  * Columna del tablero. Una tarea sin PR cuyo último intento terminó deja «En curso» y pasa a
- * «Entregadas», aunque el daemon no cambie su estado.
+ * «Terminada», aunque el daemon no cambie su estado.
  */
 export function taskColumn(task: Pick<Task, 'state' | 'pr_number'>, work?: Pick<Dispatch, 'state'>) {
-  return openWithoutPr(task) && work?.state === 'done' ? 'delivered' : taskBoardColumn(task.state);
+  return openWithoutPr(task) && work?.state === 'done' ? 'done' : taskBoardColumn(task.state);
 }
 
 export function taskStatus(
@@ -237,12 +325,34 @@ export function taskStatus(
 }
 
 /** Página de terminadas. La tarea que se sigue (`pinnedId`) se ve aunque quede fuera de la página. */
-export function closedTaskPage(tasks: Task[], limit: number, pinnedId?: string | null) {
-  const closed = tasks.filter((task) => taskBoardColumn(task.state) === 'done');
-  const items = closed.slice(0, limit);
-  const pinned = pinnedId ? closed.find((task) => task.id === pinnedId) : undefined;
+export function closedTaskPage(tasks: Task[], limit: number, pinnedId?: string | null, workOf?: (id: string) => Pick<Dispatch, 'state'> | undefined, unseen?: ReadonlySet<string>) {
+  const closed = tasks.filter((task) => taskColumn(task, workOf?.(task.id)) === 'done');
+  return taskPageWithUnseen(closed, limit, pinnedId, unseen);
+}
+
+export function taskPageWithUnseen(tasks: Task[], limit: number, pinnedId?: string | null, unseen?: ReadonlySet<string>) {
+  const page = taskPage(tasks, limit, pinnedId);
+  const ids = new Set(page.items.map(task => task.id));
+  for (const task of tasks) {
+    if (unseen?.has(task.id) && !ids.has(task.id)) { page.items.push(task); ids.add(task.id); }
+  }
+  return page;
+}
+
+export function taskPage(tasks: Task[], limit: number, pinnedId?: string | null) {
+  const items = tasks.slice(0, limit);
+  const pinned = pinnedId ? tasks.find((task) => task.id === pinnedId) : undefined;
   if (pinned && !items.includes(pinned)) items.unshift(pinned);
-  return { items, total: closed.length };
+  return { items, total: tasks.length };
+}
+
+/** Avanza hasta encontrar tarjetas aún no visibles, incluidas las páginas con ancladas. */
+export function nextTaskPage(limit: number, ordered: readonly Task[], visible: readonly Task[]) {
+  const ids = new Set(visible.map(task => task.id));
+  const index = ordered.findIndex(task => !ids.has(task.id));
+  if (index < 0) return { limit, firstAdded: undefined };
+  const pages = Math.max(1, Math.ceil((index + 1 - limit) / CLOSED_PAGE));
+  return { limit: limit + pages * CLOSED_PAGE, firstAdded: ordered[index].id };
 }
 
 /** Un evento recibido mientras se lee la lista no debe perderse al publicar la instantánea. */

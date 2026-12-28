@@ -251,6 +251,12 @@ impl Hub {
         let (id, model) = FallbackConfig::split_entry(entry);
         let label = fallback::label(id, model);
         #[cfg(test)]
+        if usage == UtilityUse::General
+            && let Some(engine) = super::lock(&self.bot_edit_engine).clone()
+        {
+            return Ok((engine, label));
+        }
+        #[cfg(test)]
         if usage == UtilityUse::Explanation
             && let Some(engine) = super::lock(&self.approval_description_engine).clone()
         {

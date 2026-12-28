@@ -5,6 +5,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::MascotLook;
 
+/// Solo los campos que admite una corrección por frase. Un modelo vacío usa el del motor.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BotEdit {
+    pub soul: Option<String>,
+    pub instructions: Option<String>,
+    pub engine: Option<String>,
+    pub model: Option<String>,
+    #[serde(default)]
+    pub add: Vec<String>,
+    #[serde(default)]
+    pub remove: Vec<String>,
+}
+
 /// Caracteres de lo que la persona pide, y de lo que pide cambiar después.
 pub const MAX_BOT_DRAFT_PHRASE_CHARS: usize = 600;
 /// Bytes de la personalidad y de las instrucciones que admite un borrador que se quiere ajustar.

@@ -3,6 +3,11 @@
      contesta con `reply` o `fail`. `?aux=ninguno|api|local|app`, `?viejo` (sin `bot_draft`), `?falla` (no guarda). -->
 <script lang="ts">
   import AgentEditor from '../../src/lib/AgentEditor.svelte';
+  import BotEditPhrase from '../../src/lib/BotEditPhrase.svelte';
+  import BotHistory from '../../src/lib/BotHistory.svelte';
+  import InboxView from '../../src/lib/InboxView.svelte';
+  import CloseQuestion from '../../src/lib/CloseQuestion.svelte';
+  import type { BotProposal } from '../../src/lib/types';
   import { api } from '../../src/lib/api';
   import { botDraft } from '../../src/lib/bot-draft-session.svelte';
   import { TOOL_CAPS } from './tool-caps';
@@ -34,7 +39,10 @@
     engines: [engine('claude', 'Claude Code', 'cli'), engine('openrouter', 'OpenRouter', 'api'), engine('ollama', 'Ollama', 'api', { default_base_url: 'http://127.0.0.1:11434/v1' })],
     default_engine: 'claude', checked_at_ms: 0,
   };
-  store.bots = [{ id: 'bot-tilo', name: 'Tilo', engine: 'default', is_front: true, mascot_seed: 1, created_at_ms: 0 } as Bot];
+  store.bots = [{ id: 'bot-tilo', name: 'Tilo', engine: 'default', is_front: true, mascot_seed: 1, created_at_ms: 0,
+    capabilities: params.has('retirada') ? ['vault'] : params.has('dos-clientes') ? ['local_notes'] : [],
+    ...(params.has('dos-clientes') ? { workdir: '/proyecto-a', mascot: { kind: 'gota', material: 'solido', color: '#f5a9c8', eyes: 'pastillas', gaze: 'frente' } } : {}) } as Bot];
+  let serverBot = $state.snapshot(store.bots[0]);
 
   let ahead = 0;
   const now = performance.now.bind(performance);
@@ -46,6 +54,103 @@
   const wanted = params.get('aux') ?? '';
   let entry = wanted in auxiliary ? auxiliary[wanted] : 'claude';
   let mounted = $state(true);
+  let target = $state('bot-tilo');
+  let inbox = $state(false);
+  let acceptanceWait: Promise<void> | undefined;
+  let saveWait: Promise<void> | undefined;
+  let releaseSave = () => {};
+  let releaseAcceptance = () => {};
+  let filesWait: Promise<void> | undefined;
+  let releaseFiles = () => {};
+  if (params.has('carga-lenta')) filesWait = new Promise((resolve) => (releaseFiles = resolve));
+  let injectExternal = () => {};
+  let resolveExternal: (state: 'accepted' | 'rejected') => void = () => {};
+  if (params.has('editar')) {
+    if (!old) store.connection.capabilities?.push('bot_edit', 'bot_update_checked', 'bot_update_composite');
+    let proposals: BotProposal[] = [];
+    const external: BotProposal = {
+      id: 'propuesta-externa', bot_id: target, proposed_by: '00000000-0000-0000-0000-000000000000',
+      reason: 'Otro cliente', state: 'pending', created_at_ms: 0, changes: [],
+    };
+    injectExternal = () => {
+      proposals = [external];
+      store.apply({ type: 'bot_proposal_changed', proposal: external });
+    };
+    resolveExternal = (state) => {
+      proposals = [];
+      if (state === 'accepted') {
+        store.apply({ type: 'bot_updated', bot: { ...store.bots[0], soul: 'Cambio externo', capabilities: params.has('retirada') ? [] : store.bots[0].capabilities } });
+      }
+      store.apply({ type: 'bot_proposal_changed', proposal: { ...external, state } });
+    };
+    api.listBotVersions = async () => [];
+    api.listBotProposals = async () => proposals;
+    store.loadAttention = async () => {
+      store.attention = proposals.map(p => ({
+        key: 'bot_proposal:' + p.id, kind: 'proposal', source: 'bot_edit', title: 'Tu cambio para Tilo',
+        bot_id: p.bot_id, ref_id: p.id, urgency: 'normal', created_at_ms: 1,
+      }));
+      store.attentionLoad = { kind: 'ready' };
+    };
+    api.draftBotEdit = async (bot_id, request_id, phrase) => {
+      calls.push({ type: 'edit', bot_id, request_id, phrase });
+      await hold;
+      if (broken) throw 'No hay IA disponible';
+      return {
+        request_id, bot_id,
+        before: { soul: 'Breve', instructions: 'Lee', engine: 'default', add: [], remove: [] },
+        edit: { soul: 'Muy breve', add: [params.has('tabs') && !params.has('retirada') ? 'vault' : 'web'], remove: ['memory'] },
+      };
+    };
+    api.proposeBotEdit = async (bot_id, request_id, edit) => {
+      calls.push({ type: 'pending', request_id, edit: $state.snapshot(edit) });
+      const proposal: BotProposal = {
+        id: request_id, bot_id, proposed_by: '00000000-0000-0000-0000-000000000000',
+        reason: 'Cambio por frase', state: 'pending', created_at_ms: 0,
+        changes: [{ field: 'soul', sensitive: false, diff: [{ op: 'remove', text: 'Breve' }, { op: 'add', text: edit.soul! }] }],
+      };
+      if (edit.add.includes('vault')) {
+        proposal.changes.push({ field: 'capabilities', sensitive: true, diff: [{ op: 'add', text: 'vault' }] });
+      }
+      proposals = [proposal];
+      return { proposal };
+    };
+    api.rejectBotProposal = async id => {
+      calls.push({ type: 'reject', id });
+      return proposals.pop()!;
+    };
+    api.acceptBotEdit = async id => {
+      calls.push({ type: 'accept', id });
+      await acceptanceWait;
+      return { proposal: proposals.pop()!, bot: params.has('dos-clientes') ? serverBot : store.bots[0] };
+    };
+    if (params.has('tabs')) {
+      store.view = { kind: 'agent', botId: target };
+      api.updateBotComposite = async (id, expected, spec) => {
+        calls.push({ type: 'update', id, expected: $state.snapshot(expected), spec: $state.snapshot(spec), capabilities: [...spec.capabilities] });
+        await saveWait;
+        const current = params.has('dos-clientes') ? serverBot : store.bots[0];
+        if (JSON.stringify($state.snapshot(current)) !== JSON.stringify($state.snapshot(expected))) throw 'La configuración del agente ha cambiado.';
+        const saved = { ...current, ...$state.snapshot(spec), id } as Bot;
+        if (params.has('dos-clientes')) serverBot = saved;
+        return saved;
+      };
+      store.openBot = async () => {
+        calls.push({ type: 'open-chat' });
+        store.view = { kind: 'chat' };
+        return true;
+      };
+      api.getBotEditSnapshot = async () => {
+        calls.push({ type: 'files' });
+        await filesWait;
+        if (params.has('cache-actualizada')) store.bots[0] = { ...store.bots[0], soul: 'Breve', instructions: 'Lee' };
+        return { bot: old ? undefined : $state.snapshot(params.has('dos-clientes') ? serverBot : store.bots[0]), files: [
+          { name: 'SOUL.md', content: 'Breve', exists: true, max_bytes: 16384, path: '' },
+          { name: 'AGENTS.md', content: 'Lee', exists: true, max_bytes: 32768, path: '' },
+        ] };
+      };
+    }
+  }
 
   api.getUtilityModels = async (): Promise<UtilityModels> => ({ environment: null, models: [{ usage: 'general', choice: { kind: 'inherit' }, effective: entry, warning: null }] });
   // Lo que hay en el daemon, que puede ir por delante de lo que ve la app.
@@ -103,12 +208,28 @@
 
   Object.assign(window, { __phrase: {
     calls,
+    switchBot: () => { target = 'otro'; },
+    leave: () => { store.view = { kind: 'chat' }; },
+    view: () => store.view.kind,
+    injectExternal: () => injectExternal(),
+    resolveExternal: (state: 'accepted' | 'rejected') => resolveExternal(state),
+    holdAcceptance: () => { acceptanceWait = new Promise((resolve) => (releaseAcceptance = resolve)); },
+    changeFromOtherClient: () => { serverBot = { ...serverBot, workdir: '/proyecto-b', name: 'Tilo actualizado', template: 'writer', is_front: false,
+      capabilities: [], mascot: { kind: 'hoja', material: 'felt', color: '#9ece6a', eyes: 'puntos', gaze: 'frente', accessory: 'glasses' } }; },
+    serverBot: () => $state.snapshot(serverBot),
+    holdSave: () => { saveWait = new Promise((resolve) => (releaseSave = resolve)); },
+    releaseSave: () => { releaseSave(); saveWait = undefined; },
+    revoke: () => { store.apply({ type: 'bot_updated', bot: { ...store.bots[0], capabilities: [] } }); },
+    releaseAcceptance: () => { releaseAcceptance(); acceptanceWait = undefined; },
+    holdFiles: () => { filesWait = new Promise((resolve) => (releaseFiles = resolve)); },
+    releaseFiles: () => { releaseFiles(); filesWait = undefined; },
+    inbox: () => { inbox = true; },
     reply: (outcome: BotDraftOutcome) => pending?.resolve(outcome),
     fail: (error: string) => pending?.reject(error),
     auxiliary: (value: string | null) => { entry = value; },
     mounted: (value: boolean) => { mounted = value; },
     // Como el puente: un corte vacía las capacidades.
-    connected: (value: boolean) => { store.connection = { ...store.connection, state: value ? 'connected' : 'disconnected', capabilities: value ? ['utility_models', 'bot_draft'] : [] }; },
+    connected: (value: boolean) => { store.connection = { ...store.connection, state: value ? 'connected' : 'disconnected', capabilities: value ? ['utility_models', 'bot_draft', ...(params.has('editar') && !old ? ['bot_edit', 'bot_update_checked', 'bot_update_composite'] : [])] : [] }; },
     phrase: () => botDraft.phrase,
     /** Pasa el medio segundo en el que se ignora un segundo golpe. */
     later: () => { ahead += 600; },
@@ -123,7 +244,22 @@
   } });
 </script>
 
-<div class="frame">{#if mounted}<AgentEditor botId={null} />{/if}</div>
+{#if params.has('editar')}
+  <h1>Editar agente</h1>
+  {#if params.has('tabs')}
+    <div class="frame"><AgentEditor botId={target} /></div>
+    <CloseQuestion />
+  {:else if inbox && !(store.view.kind === 'agent' && store.view.tab === 'history' && store.view.botId === 'bot-tilo')}
+    <InboxView />
+  {:else}
+    {#key target}
+      <BotEditPhrase botId={target} disabled={false} />
+      <BotHistory botId={target} dirty={false} onApplied={() => {}} />
+    {/key}
+  {/if}
+{:else}
+  <div class="frame">{#if mounted}<AgentEditor botId={null} />{/if}</div>
+{/if}
 
 <style>
   .frame { display: grid; height: 100vh; grid-template-rows: minmax(0, 1fr); }

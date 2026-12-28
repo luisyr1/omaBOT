@@ -27,6 +27,55 @@ const BOTS_DIR: &str = "bots";
 /// Carpeta de los canales (sus `CHANNEL.md`) dentro del directorio de datos.
 const CHANNELS_DIR: &str = "channels";
 
+/// Mantiene una copia íntegra hasta que SQLite confirme la propuesta. Cada
+/// sustitución y cada restauración es un rename en el mismo sistema de ficheros.
+pub(crate) struct PreparedText {
+    path: PathBuf,
+    replacement: tempfile::NamedTempFile,
+    backup: Option<tempfile::NamedTempFile>,
+    installed: bool,
+}
+
+impl PreparedText {
+    pub fn install(&mut self) -> std::io::Result<()> {
+        std::fs::rename(self.replacement.path(), &self.path)?;
+        self.installed = true;
+        Ok(())
+    }
+
+    pub fn commit(mut self) {
+        self.installed = false;
+    }
+
+    pub fn restore(&mut self) -> std::io::Result<()> {
+        if !self.installed {
+            return Ok(());
+        }
+        self.installed = false;
+        if let Some(backup) = self.backup.take() {
+            if let Err(e) = backup.persist(&self.path) {
+                let path = e.file.keep().map(|(_, path)| path);
+                return Err(std::io::Error::other(format!(
+                    "no se pudo restaurar {}: {}; copia de recuperación: {path:?}",
+                    self.path.display(),
+                    e.error
+                )));
+            }
+        } else {
+            std::fs::remove_file(&self.path)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PreparedText {
+    fn drop(&mut self) {
+        if let Err(e) = self.restore() {
+            tracing::error!("no se pudo restaurar la identidad: {e}");
+        }
+    }
+}
+
 /// Rutas de la identidad dentro del directorio de datos.
 #[derive(Debug, Clone)]
 pub(crate) struct Identity {
@@ -65,6 +114,62 @@ impl Identity {
     pub fn bot_file(&self, id: BotId, name: &str) -> std::io::Result<IdentityFile> {
         check_bot_file(name)?;
         read_file(&self.bot_path(id, name), name)
+    }
+
+    /// Una versión que puede restaurarse nunca debe guardar una vista recortada.
+    pub fn complete_bot_file(&self, id: BotId, name: &str) -> std::io::Result<IdentityFile> {
+        check_bot_file(name)?;
+        read_identity(&self.bot_path(id, name), name, true)
+    }
+
+    pub fn prepare_text(
+        &self,
+        id: BotId,
+        name: &str,
+        before: &str,
+        after: &str,
+    ) -> std::io::Result<PreparedText> {
+        check_size(name, after)?;
+        let original = self.complete_bot_file(id, name)?;
+        let path = self.bot_path(id, name);
+        if original.content.trim() != before || path.is_symlink() {
+            return Err(invalid(format!(
+                "Revisa {name} en disco antes de continuar."
+            )));
+        }
+        let dir = self.bot_dir(id);
+        private_dir(&dir)?;
+        let stage = |text: &str| -> std::io::Result<tempfile::NamedTempFile> {
+            let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+            file.write_all(text.as_bytes())?;
+            file.as_file().sync_all()?;
+            Ok(file)
+        };
+        Ok(PreparedText {
+            path,
+            replacement: stage(after)?,
+            backup: original
+                .exists
+                .then(|| stage(&original.content))
+                .transpose()?,
+            installed: false,
+        })
+    }
+
+    pub fn prepare_snapshot(
+        &self,
+        id: BotId,
+        name: &str,
+        expected: &omabot_proto::IdentitySnapshot,
+        after: &str,
+    ) -> std::io::Result<PreparedText> {
+        let current = self.complete_bot_file(id, name)?;
+        if current.exists != expected.exists || current.content != expected.content {
+            return Err(invalid(format!(
+                "Revisa {name} en disco antes de continuar."
+            )));
+        }
+        self.prepare_text(id, name, current.content.trim(), after)
     }
 
     /// Los ficheros del workspace de un bot, en el orden de [`BOT_FILES`].
@@ -297,6 +402,10 @@ fn check_size(name: &str, content: &str) -> std::io::Result<()> {
 /// Lee un fichero de identidad. Si alguien lo ha hecho crecer a mano por encima del límite,
 /// se lee solo hasta el límite (en un límite de carácter) y se avisa.
 fn read_file(path: &Path, name: &str) -> std::io::Result<IdentityFile> {
+    read_identity(path, name, false)
+}
+
+fn read_identity(path: &Path, name: &str, strict: bool) -> std::io::Result<IdentityFile> {
     let max = identity_file_limit(name).unwrap_or(0);
     let mut file = IdentityFile {
         name: name.to_owned(),
@@ -313,6 +422,11 @@ fn read_file(path: &Path, name: &str) -> std::io::Result<IdentityFile> {
     let mut bytes = Vec::new();
     f.take(max as u64 + 1).read_to_end(&mut bytes)?;
     let truncated = bytes.len() > max;
+    if strict && (truncated || std::str::from_utf8(&bytes).is_err()) {
+        return Err(invalid(format!(
+            "Revisa {name} en disco antes de continuar. Debe ser UTF-8 y ocupar como máximo {max} bytes."
+        )));
+    }
     bytes.truncate(max);
     let mut text = String::from_utf8_lossy(&bytes).into_owned();
     if truncated {
@@ -398,6 +512,80 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let id = Identity::new(dir.path().to_path_buf());
         (dir, id)
+    }
+
+    #[test]
+    fn failed_second_rename_restores_the_first_text() {
+        let (_dir, ident) = identity();
+        let bot = Uuid::now_v7();
+        ident
+            .write_bot_file(bot, BOT_FILE_SOUL, " Antes.\n")
+            .unwrap();
+        {
+            let mut first = ident
+                .prepare_text(bot, BOT_FILE_SOUL, "Antes.", "Otro")
+                .unwrap();
+            let mut second = ident
+                .prepare_text(bot, BOT_FILE_AGENTS, "", "Reglas")
+                .unwrap();
+            first.install().unwrap();
+            std::fs::remove_file(second.replacement.path()).unwrap();
+            assert!(second.install().is_err());
+        }
+        assert_eq!(
+            ident.bot_file(bot, BOT_FILE_SOUL).unwrap().content,
+            " Antes.\n"
+        );
+        assert!(!ident.bot_file(bot, BOT_FILE_AGENTS).unwrap().exists);
+    }
+
+    #[test]
+    fn failed_first_rename_keeps_both_originals() {
+        let (_dir, ident) = identity();
+        let bot = Uuid::now_v7();
+        ident.write_bot_file(bot, BOT_FILE_SOUL, "Alma").unwrap();
+        ident
+            .write_bot_file(bot, BOT_FILE_AGENTS, "Reglas")
+            .unwrap();
+        let mut first = ident
+            .prepare_text(bot, BOT_FILE_SOUL, "Alma", "Nuevo")
+            .unwrap();
+        std::fs::remove_file(first.replacement.path()).unwrap();
+        assert!(first.install().is_err());
+        drop(first);
+        assert_eq!(ident.bot_file(bot, BOT_FILE_SOUL).unwrap().content, "Alma");
+        assert_eq!(
+            ident.bot_file(bot, BOT_FILE_AGENTS).unwrap().content,
+            "Reglas"
+        );
+    }
+
+    #[test]
+    fn failed_restore_preserves_a_recovery_copy() {
+        let (_dir, ident) = identity();
+        let bot = Uuid::now_v7();
+        ident
+            .write_bot_file(bot, BOT_FILE_SOUL, "Alma original")
+            .unwrap();
+        let mut file = ident
+            .prepare_text(bot, BOT_FILE_SOUL, "Alma original", "Nueva")
+            .unwrap();
+        file.install().unwrap();
+        std::fs::remove_file(&file.path).unwrap();
+        std::fs::create_dir(&file.path).unwrap();
+        assert!(
+            file.restore()
+                .unwrap_err()
+                .to_string()
+                .contains("copia de recuperación")
+        );
+        let found = std::fs::read_dir(ident.bot_dir(bot))
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| {
+                std::fs::read_to_string(entry.path()).is_ok_and(|text| text == "Alma original")
+            });
+        assert!(found);
     }
 
     #[test]

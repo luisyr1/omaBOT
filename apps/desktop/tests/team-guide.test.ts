@@ -38,7 +38,7 @@ test('una propuesta personalizada parte del motor seleccionado y el desplegable 
   const editor = readFileSync(new URL('../src/lib/AgentEditor.svelte', import.meta.url), 'utf8');
   assert.match(teamSetup, /<AgentEditor[^>]*initialEngine=\{engine\}/);
   assert.match(editor, /let engine = \$state\(untrack\(\(\) => original\?\.engine \?\? initialEngine \?\? 'default'\)\)/);
-  assert.match(editor, /<select class="select" bind:value=\{engine\}>/);
+  assert.match(editor, /<select class="select" bind:value=\{engine\} disabled=\{saving\}>/);
   assert.match(editor, /return withSelectedEngine\(\{/);
 });
 

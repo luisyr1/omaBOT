@@ -449,7 +449,10 @@ async fn say_stream_and_state_transitions() {
             "set_routine_enabled",
             omabot_proto::version::CAP_ROUTINE_EXPECTED_VERSION,
             omabot_proto::version::CAP_CREATE_INITIAL_TEAM,
-            omabot_proto::version::CAP_BOT_DRAFT
+            omabot_proto::version::CAP_BOT_DRAFT,
+            omabot_proto::version::CAP_BOT_EDIT,
+            omabot_proto::version::CAP_BOT_UPDATE_CHECKED,
+            omabot_proto::version::CAP_BOT_UPDATE_COMPOSITE
         ]
     );
     assert!(matches!(

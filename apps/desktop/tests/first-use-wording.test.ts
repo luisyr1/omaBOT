@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { taskBoardColumn, taskStatus } from '../src/lib/tasks.ts';
 
 const onboarding = readFileSync(new URL('../src/lib/Onboarding.svelte', import.meta.url), 'utf8');
 const tasks = readFileSync(new URL('../src/lib/tasks.ts', import.meta.url), 'utf8');
@@ -18,18 +19,19 @@ test('la primera tarjeta de instalación aparece desplegada solo sin IA lista', 
   assert.match(onboarding, /<details class="engine-details" open=\{openSetup\}>/);
 });
 
-test('las columnas y los textos de detalle usan los mismos nombres', () => {
-  assert.match(tasks, /title: 'En corrección'/);
-  assert.match(tasks, /title: 'Espera tu aprobación'/);
+test('las columnas agrupadas conservan el estado concreto en el detalle', () => {
   const es = JSON.parse(readFileSync(new URL('../src/locales/es.json', import.meta.url), 'utf8'));
   for (const [state, column, label] of [
-    ['changes_requested', 'changes', 'en corrección'],
+    ['changes_requested', 'doing', 'en corrección'],
     ['awaiting_merge', 'merge', 'espera tu aprobación'],
   ]) {
     assert.ok(tasks.includes(`${state}: translate('tasks.state.${state}', 'es')`));
+    assert.equal(taskBoardColumn(state), column);
+    assert.equal(taskStatus(state).label, label);
     assert.equal(es[`tasks.state.${state}`], label);
-    assert.equal(es[`tasks.column.${column}`].toLowerCase(), label);
   }
+  assert.equal(es['tasks.column.doing'], 'En marcha');
+  assert.equal(es['tasks.column.merge'], 'Lista para aprobar');
   assert.doesNotMatch(tasks, /Hay que corregir|Cambios pedidos|Esperando que se integre|Esperando tu aprobación|cambios pedidos|esperando que se integre|esperando tu aprobación/);
 });
 

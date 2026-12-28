@@ -13,7 +13,7 @@ import { createServer } from './vite-server.ts';
 const STEPS = [
   { state: 'pending', column: 'tasks-todo', label: 'pendiente', who: null, ci: null },
   { state: 'in_progress', column: 'tasks-doing', label: 'en curso', who: 'Forja', ci: null },
-  { state: 'pr_open', column: 'tasks-review', label: 'PR abierto', who: 'Forja', ci: 'Comprobaciones · En verde' },
+  { state: 'pr_open', column: 'tasks-doing', label: 'PR abierto', who: 'Forja', ci: 'Comprobaciones · En verde' },
   { state: 'awaiting_merge', column: 'tasks-merge', label: 'espera tu aprobación', who: 'Forja', ci: 'Comprobaciones · En verde' },
   { state: 'merged', column: 'tasks-done', label: 'fusionada', who: 'Forja', ci: 'Comprobaciones · En verde' },
 ];
@@ -423,6 +423,42 @@ test('Tareas: el primer encargo avanza de columna con eventos y sigue a la vista
       await resize(1280, 800);
     }
 
+    // Una entrega sin seleccionar abre la sección y conserva el foco en su tarjeta.
+    await command('POST', '/url', { url: `http://127.0.0.1:${appPort}/e2e/first-hour-gallery.html?screen=tasks&state=en-vivo` });
+    await waitUntil(() => execute(`return window.__gallery?.listTasksCalls === 1 || null`));
+    for (const expected of ['pending', 'in_progress']) {
+      assert.equal(await executeAsync('const done = arguments[arguments.length - 1]; window.__gallery.next().then(done);'), expected);
+    }
+    await execute('window.__gallery.clearSelection()');
+    await waitUntil(() => execute(`return document.getElementById('task-title-tarea-viva') || null`));
+    await execute(`document.getElementById('task-title-tarea-viva').focus()`);
+    await executeAsync('const done = arguments[arguments.length - 1]; window.__gallery.deliver().then(done);');
+    await waitUntil(() => execute(`return document.activeElement?.id === 'task-title-tarea-viva' || null`));
+    assert.equal(await execute(`return document.getElementById('tasks-done-summary').parentElement.open`), true);
+
+    // La fallida reanudable queda en la segunda página y se comprueba al mostrarla.
+    await execute('window.__gallery.showFailedTasks()');
+    await waitUntil(() => execute(`return document.getElementById('tasks-other-summary') || null`));
+    await execute(`document.getElementById('tasks-other-summary').click()`);
+    assert.equal(await execute(`return window.__gallery.resumeChecks.includes('fallida-21')`), false);
+    await execute(`document.querySelector('#tasks-other-summary').parentElement.querySelector('button.btn').focus()`);
+    await command('POST', '/actions', { actions: [{ type: 'key', id: 'keyboard', actions: [
+      { type: 'keyDown', value: '\uE007' }, { type: 'keyUp', value: '\uE007' },
+    ] }] });
+    await waitUntil(() => execute(`return document.activeElement?.id === 'task-title-fallida-20' || null`));
+    await waitUntil(() => execute(`return window.__gallery.resumeChecks.includes('fallida-21') || null`));
+    await waitUntil(() => execute(`return [...document.querySelectorAll('[data-task="fallida-21"] button')].some(b => b.textContent.trim() === 'Retomar') || null`));
+
+    await execute('window.__gallery.showFinishedTasks()');
+    await waitUntil(() => execute(`return document.getElementById('tasks-done-summary') || null`));
+    await execute(`const section = document.getElementById('tasks-done-summary').parentElement; if (!section.open) section.querySelector('summary').click();`);
+    await waitUntil(() => execute(`return document.querySelector('#tasks-done-summary').parentElement.querySelector('button.btn') || null`));
+    await execute(`document.querySelector('#tasks-done-summary').parentElement.querySelector('button.btn').focus()`);
+    await command('POST', '/actions', { actions: [{ type: 'key', id: 'keyboard', actions: [
+      { type: 'keyDown', value: '\uE007' }, { type: 'keyUp', value: '\uE007' },
+    ] }] });
+    await waitUntil(() => execute(`return document.activeElement?.id === 'task-title-terminada-prueba-20' || null`));
+
     // Cada anchura recarga una galería limpia y fija el viewport antes del evento de entrega.
     // No se redimensiona ni se desplaza entre la entrega y la medición.
     for (const [width, height] of [[1280, 800], [500, 657], [480, 900]]) {
@@ -447,7 +483,7 @@ test('Tareas: el primer encargo avanza de columna con eventos y sigue a la vista
       assert.equal(state, 'done');
       const delivered = await waitUntil(async () => {
         const value = await card();
-        return value?.column === 'tasks-delivered' && value.label === 'informe visto' ? value : false;
+        return value?.column === 'tasks-done' && value.label === 'informe visto' ? value : false;
       }, undefined, card);
       assert.equal(delivered.ci, null, `${width} × ${height}: la entrega no tiene PR ni CI`);
       assert.equal(delivered.listTasksCalls, 1, `${width} × ${height}: la entrega no vuelve a pedir la lista`);

@@ -26,6 +26,7 @@
   });
   function leaveBot(act?: (hold: ViewHold) => void) {
     const { hold, pendingView: next } = store;
+    if (hold?.inFlight) return;
     store.pendingView = null;
     if (!hold || !next) return;
     if (act) { act(hold); return; }
@@ -120,7 +121,7 @@
         onclick={() => { const next = store.pendingView; if (next) leaveBot((hold) => hold.save(next)); }}>{t('bot.unsaved.save', {}, $language)}</button>
     {/if}
     <button class="btn" class:primary={!bot} type="button" onclick={() => (store.pendingView = null)}>{t('bot.unsaved.stay', {}, $language)}</button>
-    <button class="btn danger" type="button" onclick={() => leaveBot()}>{t(bot ? 'bot.unsaved.leave' : 'bot.uncreated.leave', {}, $language)}</button>
+    <button class="btn danger" type="button" disabled={store.hold?.inFlight} onclick={() => leaveBot()}>{t(bot ? 'bot.unsaved.leave' : 'bot.uncreated.leave', {}, $language)}</button>
   </div>
 </dialog>
 

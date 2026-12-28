@@ -4693,7 +4693,7 @@ propia: `attention` la arma en cada petición (`hub/attention.rs`) a partir de l
 | `signed_out` | Bot cuyo último error fue que su motor perdió la sesión (#371), con la orden para volver a entrar en `detail` | — | el bot |
 | `task_failed` | Tarea `failed` cambiada en los últimos 7 días | — | la tarea |
 | `pr_ready` | Tarea `awaiting_merge`. Con solicitud de merge abierta (#68/#82), su cabecera (`head_sha`, la que se aprueba con `approve_merge`) y el resumen del Coordinador en `detail`; si no, los datos de la tarea | `merge_request`, `awaiting_merge` | la tarea |
-| `proposal` | Propuesta pendiente para `USER.md`, de configuración de un bot o de rutina | `profile`, `bot_config`, `routine` | la propuesta |
+| `proposal` | Propuesta pendiente para `USER.md`, de configuración de un bot o de rutina | `profile`, `bot_config`, `bot_edit`, `routine` | la propuesta |
 | `suggestion` | Sugerencia pendiente de un bot (`suggestion_propose`, #219, o `skill_propose`, #190), sin las caducadas; se decide con `accept_suggestion` / `reject_suggestion` | `task`, `nudge`, `follow_up`, `skill` | la sugerencia |
 | `draft` | Borrador de algo que un bot publicaría con tu cuenta (#346), pendiente o fallido; se envía con `send_draft` o se descarta con `discard_draft` | `issue`, `review` | el borrador |
 | `blocked` | Bot en `blocked`, o bot parado en una tarea suya (#1643, abajo) | —, `review`, `task_stopped` | el bot |
@@ -6197,7 +6197,51 @@ app manda después su `create_bot` de siempre, con lo que haya marcado la person
 - **Fallos**: `no_engine`, `engine_changed`, `engine_unavailable`, `quota`, `timeout`, `malformed`,
   `cancelled` y `failed`. La frase y la respuesta no van al log.
 
-Cambiar con una frase un bot ya creado no está todavía: irá por las propuestas de configuración (#201).
+**Editar un agente existente.** En Agentes → Editar → Historial → Cambiar con una frase,
+revisa la IA auxiliar y el coste antes de pulsar «Proponer cambios». Se envían la frase
+redactada y dos catálogos comunes de motores y capacidades. La IA no recibe los ficheros,
+memoria, reglas, configuración ni permisos actuales. El turno aislado usa el mismo plazo
+y cancelación que el alta. El daemon combina los añadidos con los textos locales completos.
+La frase y la respuesta no se registran en el log ni como motivo.
+
+Corrige personalidad, instrucciones, motor o modelo y compara el antes y el después.
+Marca por separado cada permiso que quieras conceder o retirar. «Dejar pendiente de
+revisión» guarda una propuesta de configuración (#201). En la bandeja, «Revisar cambios»
+abre el historial del agente. Solo «Aceptar» y «Confirmar y aplicar» aplican la propuesta.
+Para cambiar una pendiente, confirma su rechazo y pide otra. Descartar el borrador no
+crea una propuesta. Sin IA puedes consultar plantillas y copiar texto en Alma o Instrucciones.
+El nombre, aspecto, complementos, habilidades concretas, reglas, esfuerzo, configuración
+personal y respaldos se editan a mano. Dar acceso a habilidades no activa ninguna.
+Este flujo no instala reglas iniciales de programación.
+
+El cliente comprueba la capacidad `bot_edit`. `draft_bot_edit` vincula la petición al agente
+y guarda en memoria la configuración real, incluidos los textos de disco, durante 30 minutos.
+La consulta se hace sin el cerrojo de configuración. `propose_bot_edit` y `accept_bot_edit`
+releen bajo el cerrojo, conservan cambios independientes y comparan juntos motor y modelo.
+Si el valor ya coincide, se respeta. Un cambio incompatible requiere un borrador nuevo.
+El origen `phrase` se guarda sin bot proponente. Para conservar el formato v1,
+`proposed_by` lleva el UUID nulo en el cable. Un cliente anterior no puede aceptar
+esa propuesta con `accept_bot_proposal`. El rechazo usa `reject_bot_proposal`.
+
+El guardado de la ficha usa `update_bot_composite` cuando el daemon anuncia
+`bot_update_composite`. Envía la ficha y la existencia y contenido de ambos archivos que
+vio el editor. El daemon los compara bajo el cerrojo de configuración y vuelve a comparar
+la ficha en la transacción SQLite. Prepara copias y sustituciones antes de escribir; si una
+escritura o la transacción falla, intenta restaurar los archivos. Si la restauración falla,
+avisa y conserva la copia recuperable cuando es posible. El editor conserva el borrador ante
+un error y no envía actualizaciones ciegas a daemons anteriores. Los métodos antiguos siguen
+disponibles para clientes existentes.
+
+Al abrir, `get_bot_files` incluye también la ficha tras sincronizar la caché, leída bajo el
+mismo cerrojo que los archivos. El editor espera esa respuesta antes de permitir cambios;
+si la ficha cambió en otros campos durante la carga, pide volver a abrirla. Los daemons
+anteriores que no devuelven esa ficha no reciben guardados desde este editor.
+
+El cerrojo coordina solo operaciones de este daemon. Una caída abrupta entre sustituciones o
+antes de confirmar SQLite puede dejar un estado parcial, y los procesos que escriben los
+archivos por fuera del daemon pueden competir incluso después de la comparación. Tras una
+caída o un aviso de restauración fallida, revisa la ficha y los archivos antes de guardar;
+no se garantiza atomicidad frente a esas situaciones.
 
 ### Contrato y suite de conformidad (#34)
 

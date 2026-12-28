@@ -28,8 +28,9 @@
 
   interface Props {
     look: EditedLook;
+    disabled?: boolean;
   }
-  let { look = $bindable() }: Props = $props();
+  let { look = $bindable(), disabled = false }: Props = $props();
 
   interface Group {
     title: string;
@@ -88,6 +89,7 @@
     <label class="option">
       <input
         type="radio"
+        {disabled}
         name="mascot-{g.key}"
         value={v}
         checked={(look[g.key] ?? 'none') === v}
@@ -104,7 +106,7 @@
   <div class="head">
     <h2>Mascota</h2>
     {#if comment}{#key comment}<span class="comment" aria-hidden="true">{comment}</span>{/key}{/if}
-    <button type="button" class="btn" onclick={surpriseMe}>Sorpréndeme</button>
+    <button type="button" class="btn" {disabled} onclick={surpriseMe}>Sorpréndeme</button>
     <span class="sr-only" role="status">{said}</span>
   </div>
 
@@ -129,6 +131,7 @@
         <label class="swatch" style:background={mascotThemeColor(c, $skinState.theme?.tokens)} title={c.name}>
           <input
             type="radio"
+            {disabled}
             name="mascot-color"
             value={c.id}
             aria-label={c.name}

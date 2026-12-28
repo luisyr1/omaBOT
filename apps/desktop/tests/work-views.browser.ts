@@ -136,21 +136,17 @@ test('Vistas de trabajo: movimiento, continuidad y equivalentes accesibles', { t
       await capture('uso-quien-pidio');
     });
 
-    await t.test('Tareas: la tarjeta viaja a su columna, avanza y conserva el foco', async () => {
+    await t.test('Tareas: la revisión avanza en la columna y conserva el foco', async () => {
       await open('view=tasks', 1500);
       await settled();
       const steps = (id: string) => run<number>(`return document.querySelector('[data-task="${id}"]').querySelectorAll('.steps .on').length`);
       assert.equal(await steps('t1'), 2);
-      const moving = await runAsync<boolean>(`
-        const done = arguments[arguments.length - 1];
+      await run(`
         document.getElementById('task-title-t1').focus();
-        window.__work.setTask('t1', { state: 'in_review', pr_number: 50 });
-        requestAnimationFrame(() => requestAnimationFrame(() =>
-          done(document.querySelector('[data-task="t1"]').getAnimations().length > 0)));`);
-      assert.equal(moving, true, 'la tarjeta viaja');
+        window.__work.setTask('t1', { state: 'in_review', pr_number: 50 });`);
       await settled();
       assert.equal(await run(`return document.querySelectorAll('[data-leaving]').length`), 0, 'al llegar solo queda la tarjeta real');
-      assert.equal(await run(`return document.querySelector('[data-task="t1"]').closest('.col').querySelector('h2').id`), 'tasks-review');
+      assert.equal(await run(`return document.querySelector('[data-task="t1"]').closest('.col').querySelector('h2').id`), 'tasks-doing');
       assert.equal(await steps('t1'), 3);
       assert.equal(await run('return document.activeElement.id'), 'task-title-t1');
     });

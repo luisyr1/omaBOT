@@ -980,7 +980,7 @@ async function reply(req: Record<string, unknown>) {
   requests.push(String(req.type));
   if (req.type === 'delete_bot') return removeBot(String(req.id));
   if (req.type === 'get_bot_files') {
-    return { files: ['SOUL.md', 'AGENTS.md'].map((name) => ({ name, content: '', exists: true, max_bytes: 16_384, path: `/inicio-ficticio/${name}` })) };
+    return { bot: bots.find((bot) => bot.id === req.bot_id), files: ['SOUL.md', 'AGENTS.md'].map((name) => ({ name, content: '', exists: true, max_bytes: 16_384, path: `/inicio-ficticio/${name}` })) };
   }
   if (req.type === 'update_bot' && req.id === coordi.id) {
     coordi.name = String(req.name);
@@ -1250,6 +1250,7 @@ Object.assign(window, {
 });
 
 localStorage.removeItem('omabot.seenResults');
+store.seenResults = [];
 if (restored) {
   // App reabierta: decide con el perfil que guardó (progreso de la guía) y lo que lee del daemon.
 } else if (start === 'alta') {

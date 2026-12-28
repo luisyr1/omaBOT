@@ -3186,6 +3186,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
           const afterLeft = await note('2-fuera-tras-cargar');
           await capture('2-fuera');
           expect(afterLeft.at === left.at && afterLeft.text === left.text, `2: fuera de la tarea, el informe movió el foco a ${afterLeft.at}`);
+          assert.equal(await execute(`return document.getElementById('tasks-done-summary').parentElement.open`), true, '2: el informe sin revisar abre Terminada');
           await tabTo('#task-title-tarea-resumen');
           await keys(enter); // Vuelve a la tarea: el informe ya está leído.
           await loaded();
@@ -3752,21 +3753,23 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
         assert.equal(panelResult.includes('trabaja en'), false, 'el encargo entregado no sigue «trabajando» en el panel');
         assert.equal(panelResult.includes('Redactor ha terminado'), false, 'el panel no repite el aviso del chat');
         await click('#right-panel button', 'Plegar panel derecho');
-        // En Tareas, sin abrirla: fuera de «En curso», en «Entregadas» y por revisar, sin CI.
+        // En Tareas, sin abrirla: en «Terminada» y por revisar, sin CI.
         const delivered = () => execute(`
           const article = document.getElementById('task-title-tarea-resumen')?.closest('article');
-          const section = article?.closest('section');
+          const section = article?.closest('.col');
           if (!article || !section) return null;
           const r = article.getBoundingClientRect();
-          return { column: section.querySelector('h2').id, heading: section.querySelector('h2').textContent.replace(/\\s+/g, ' ').trim(),
+          return { column: section.querySelector('summary')?.id.replace('-summary', '') ?? section.querySelector('h2')?.id, heading: section.querySelector('summary, h2').textContent.replace(/\\s+/g, ' ').trim(),
             label: article.querySelector('.state')?.textContent.trim(),
             ci: [...article.querySelectorAll('span')].some((s) => s.textContent.trim().startsWith('Comprobaciones ·')),
             visible: r.height > 0 && r.top >= 0 && r.bottom <= innerHeight + 1 && r.left >= 0 && r.right <= innerWidth + 1 };`);
         if (width < 720) await click('button.nav-toggle', 'Menú');
         await click('.rail-item', 'Tareas');
+        await waitUntil(() => execute(`return document.getElementById('tasks-done-summary') || null`), driver, text);
+        await execute(`if (!document.getElementById('tasks-done-summary').parentElement.open) document.getElementById('tasks-done-summary').click()`);
         const pending = await waitUntil(delivered, driver, text);
         await capture('tareas-por-revisar');
-        assert.deepEqual({ ...pending, visible: undefined }, { column: 'tasks-delivered', heading: 'Entregadas 1 · 1 por revisar',
+        assert.deepEqual({ ...pending, visible: undefined }, { column: 'tasks-done', heading: 'Terminada 1 · 1 por revisar',
           label: 'informe por revisar', ci: false, visible: undefined });
         if (width < 720) await click('button.nav-toggle', 'Menú');
         await click('.foot button', 'Conectado · 1 resultado por revisar');
@@ -3777,7 +3780,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
           const value = await delivered();
           return value?.label === 'informe visto' ? value : null;
         }, driver, delivered);
-        assert.equal(seenCard.heading, 'Entregadas 1 · Todo visto');
+        assert.equal(seenCard.heading, 'Terminada 1');
         assert.equal(seenCard.visible, true, 'la tarjeta seguida se ve sin desplazar');
         await waitUntil(async () => (await counters()).badge === 3 || null, driver, counters);
         // Visto el resultado, quedan las otras tres con su recuento.
@@ -3941,10 +3944,10 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
         const aside = document.querySelector('.tasks aside');
         if (!article || !aside) return null;
         const inView = (el) => { const r = el.getBoundingClientRect(); return r.height > 0 && r.top >= 0 && r.bottom <= innerHeight + 1 && r.left >= 0 && r.right <= innerWidth + 1; };
-        const section = article.closest('section');
+        const section = article.closest('.col');
         return {
-          column: section?.querySelector('h2')?.id ?? null,
-          heading: section?.querySelector('h2')?.textContent.replace(/\\s+/g, ' ').trim() ?? null,
+          column: section?.querySelector('summary')?.id.replace('-summary', '') ?? section?.querySelector('h2')?.id ?? null,
+          heading: section?.querySelector('summary, h2')?.textContent.replace(/\\s+/g, ' ').trim() ?? null,
           ci: [...article.querySelectorAll('span')].some((s) => s.textContent.trim().startsWith('Comprobaciones ·')),
           label: article.querySelector('.state')?.textContent.trim(),
           who: article.querySelector('.who')?.textContent.trim(),
@@ -3978,8 +3981,8 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
         ?.closest('article')?.querySelector('.note')?.textContent.includes('Resumen entregado') || null`), driver, card);
       await capture('tareas-resultado');
       const finished = await card();
-      // Entregada sin PR: sale de «En curso» a «Entregadas»; seguida y abierta, ya está vista.
-      expect(finished.column === 'tasks-delivered' && finished.heading === 'Entregadas 1 · Todo visto',
+      // Entregada sin PR: pasa a «Terminada»; seguida y abierta, ya está vista.
+      expect(finished.column === 'tasks-done' && finished.heading === 'Terminada 1',
         `la tarjeta está en «${finished.heading}» aunque Redactor ya entregó`);
       expect(finished.label === 'informe visto', `la tarjeta dice «${finished.label}» aunque Redactor ya entregó`);
       expect(!finished.ci, 'sin PR se muestra la CI');
@@ -4026,7 +4029,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
             selected: view.kind === 'tasks' && view.taskId === taskId,
             cardCount: document.querySelectorAll('#task-title-' + taskId).length,
             title: title?.textContent.trim() ?? null,
-            column: card?.closest('section')?.querySelector('h2')?.id ?? null,
+            column: card?.closest('.col')?.querySelector('summary')?.id.replace('-summary', '') ?? card?.closest('.col')?.querySelector('h2')?.id ?? null,
             state: card?.querySelector('.state')?.textContent.trim() ?? null,
             resultCount: results.length,
             matchingReports: results.join('\\n').split(report).length - 1,
@@ -4041,7 +4044,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
         await waitUntil(() => execute(`return document.querySelector('.tasks aside .result .rtext')?.innerText.includes(arguments[0]) || null;`, [otherReport]), driver, text);
         const reopenedOther = await selectedResult('tarea-web', otherReport, targetReport);
         assert.deepEqual(reopenedOther, {
-          selected: true, cardCount: 1, title: 'Revisar el texto de la portada', column: 'tasks-review',
+          selected: true, cardCount: 1, title: 'Revisar el texto de la portada', column: 'tasks-doing',
           state: 'en revisión', resultCount: 1, matchingReports: 1, crossedReport: false,
         }, 'al reabrir el encargo de portada se recupera solo su tarjeta, estado e informe');
         await capture('tareas-recuperadas-portada');
@@ -4053,7 +4056,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
         await waitUntil(() => execute(`return document.querySelector('.tasks aside .result .rtext')?.innerText.includes(arguments[0]) || null;`, [targetReport]), driver, text);
         const reopenedTarget = await selectedResult('tarea-resumen', targetReport, otherReport);
         assert.deepEqual(reopenedTarget, {
-          selected: true, cardCount: 1, title: 'Resumir la reunión de ayer', column: 'tasks-delivered',
+          selected: true, cardCount: 1, title: 'Resumir la reunión de ayer', column: 'tasks-done',
           state: 'informe visto', resultCount: 1, matchingReports: 1, crossedReport: false,
         }, 'al volver a abrir el primer encargo se recupera solo su tarjeta, estado e informe');
         await capture('tareas-recuperadas-primer-encargo');

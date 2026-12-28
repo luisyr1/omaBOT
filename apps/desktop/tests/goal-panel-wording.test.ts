@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { taskBoardColumn, taskStatus } from '../src/lib/tasks.ts';
 
 const panel = readFileSync(new URL('../src/lib/GoalPanel.svelte', import.meta.url), 'utf8');
 const tasks = readFileSync(new URL('../src/lib/tasks.ts', import.meta.url), 'utf8');
 
 test('la columna de integración usa español y no «Esperando merge»', () => {
-  assert.match(tasks, /Espera tu aprobación/);
+  const es = JSON.parse(readFileSync(new URL('../src/locales/es.json', import.meta.url), 'utf8'));
+  assert.equal(taskBoardColumn('awaiting_merge'), 'merge');
+  assert.equal(es['tasks.column.merge'], 'Lista para aprobar');
+  assert.equal(taskStatus('awaiting_merge').label, 'espera tu aprobación');
   assert.doesNotMatch(tasks, /Esperando merge/);
   assert.doesNotMatch(tasks, /Esperando que se integre/);
 });

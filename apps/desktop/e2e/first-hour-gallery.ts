@@ -154,9 +154,25 @@ const previousTasks: Task[] = Array.from({ length: previous }, (_, i) => ({
 if (previous) tasks.push(...previousTasks, { ...liveTask, updated_at_ms: now - 3_600_000 });
 let liveStep = -1;
 let listTasksCalls = 0;
+const resumeChecks: string[] = [];
 let current = liveTask;
 const gallery = {
   get listTasksCalls() { return listTasksCalls; },
+  get resumeChecks() { return resumeChecks; },
+  showFailedTasks() {
+    store.openTasks();
+    store.tasks = Array.from({ length: 22 }, (_, i) => ({
+      id: `fallida-${i}`, title: `Tarea fallida ${i}`, state: 'failed' as const,
+      created_at_ms: now, updated_at_ms: now, ...(i === 21 ? { pr_number: 50, worktree_path: '/ficticio' } : {}),
+    }));
+  },
+  showFinishedTasks() {
+    store.openTasks();
+    store.tasks = Array.from({ length: 22 }, (_, i) => ({
+      id: `terminada-prueba-${i}`, title: `Tarea terminada ${i}`, state: 'merged' as const,
+      created_at_ms: now, updated_at_ms: now,
+    }));
+  },
   get taskListWaiting() { return taskListWaiters.length; },
   get sendCount() { return sendCount; },
   setTaskListMode(mode: 'ready' | 'slow' | 'fail') { taskListMode = mode; },
@@ -214,6 +230,7 @@ function emptyReply() {
 async function reply(req: Record<string, unknown>) {
   if (state === 'loading') return new Promise(() => {});
   if (state === 'error') throw new Error('Error ficticio del puente Tauri');
+  if (req.type === 'check_task_resume' && typeof req.task_id === 'string') resumeChecks.push(req.task_id);
   const paired = pair?.reply(req);
   if (paired) return { ...emptyReply(), ...paired };
   if (req.type === 'list_engines') {
