@@ -137,7 +137,14 @@ const send = (payload: Record<string, unknown>) => emit('omabot:event', payload)
 /** Lo que la app ha pedido exportar. */
 const exported: Record<string, unknown>[] = [];
 
+let workInboxes = [['coordi', 63], ['redactor', 2]].map(([bot_id, count]) => ({
+  bot_id: String(bot_id), revision: 1, updated_at_ms: now,
+  items: Array.from({ length: Number(count) }, (_, i) => ({ id: `t${i}`, title: `Tarea ${i + 1} de ${bot_id}`, state: 'pending', priority: 'normal' })),
+}));
 async function reply(req: Record<string, unknown>) {
+  // `bandeja`: listas de trabajo que han publicado dos bots (#1777).
+  if (query.has('bandeja') && req.type === 'work_inbox_list') return { type: 'work_inbox_list', sources: workInboxes.map(({ items, ...source }) => ({ ...source, count: items.length })) };
+  if (query.has('bandeja') && req.type === 'work_inbox_get') return { type: 'work_inbox', inbox: workInboxes.find((inbox) => inbox.bot_id === req.bot_id) ?? null };
   if (String(req.type).startsWith('export_office_report')) {
     exported.push(req);
     return { file: { source: 'workspace', path: 'borrador.docx' }, name: 'borrador.docx', size: 10, warnings: [] };
@@ -205,6 +212,11 @@ Object.assign(window, {
     store,
     exported,
     destroyed: () => destroyed,
+    /** Borra un bot como lo haría otra ventana: su lista desaparece con él. */
+    deleteBot: (id: string) => {
+      workInboxes = workInboxes.filter((inbox) => inbox.bot_id !== id);
+      return send({ type: 'bot_deleted', bot_id: id });
+    },
     closeWindow: () => emit('tauri://close-requested'),
     /** Pasos terminados del plan de un bot. */
     plan: (bot: string, done: number) => send({ type: 'turn_plan', bot_id: bot, message_id: `turno-${bot}`, steps: plan(done) }),

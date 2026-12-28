@@ -37,6 +37,8 @@ export const CAP_SECRETS = 'secrets';
 export const CAP_VAULT = 'vault';
 /** Leer bloques de la bóveda local configurada (`notes_read`). */
 export const CAP_LOCAL_NOTES = 'local_notes';
+/** Publicar la lista completa de la bandeja de trabajo propia. */
+export const CAP_WORK_INBOX = 'work_inbox_v1';
 
 export interface VaultCommand {
   program: string;
@@ -1465,6 +1467,30 @@ export interface TimelinePage {
   next_before?: number;
 }
 
+/** Metadatos de una bandeja publicada; no incluye tareas. */
+export interface WorkInboxSource {
+  bot_id: string;
+  revision: number;
+  updated_at_ms: number;
+  count: number;
+}
+
+/** Una tarea publicada por un bot en su bandeja de trabajo. */
+export interface PublishedWorkInboxItem {
+  id: string;
+  title: string;
+  state: 'pending' | 'in_progress' | 'waiting' | 'resolved';
+  priority: 'low' | 'normal' | 'high';
+  group?: string | null;
+  detail?: string | null;
+  url?: string | null;
+  date?: string | null;
+}
+
+export interface PublishedWorkInbox extends Omit<WorkInboxSource, 'count'> {
+  items: PublishedWorkInboxItem[];
+}
+
 export type DaemonEvent =
   | { type: 'message_created'; message: Message }
   | { type: 'message_delta'; message_id: string; channel_id: string; bot_id: string; delta: string; attempt_id?: string; engine?: string; model?: string }
@@ -1488,6 +1514,7 @@ export type DaemonEvent =
   | { type: 'bot_deleted'; bot_id: string }
   | { type: 'channel_created'; channel: Channel }
   | { type: 'channel_updated'; channel: Channel }
+  | { type: 'work_inbox_updated'; bot_id: string; revision: number; count: number }
   | { type: 'task_created'; task: Task }
   | { type: 'task_updated'; task: Task }
   /** Un intento de una tarea se abre, se recuerda o se cierra. */

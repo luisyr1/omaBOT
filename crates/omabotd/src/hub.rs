@@ -91,6 +91,7 @@ mod usage;
 mod utility;
 mod webhooks;
 mod welcome;
+mod work_inbox;
 mod worktrees;
 mod xlsx_export;
 
@@ -403,6 +404,7 @@ pub(super) const TURN_NOTICE_REASON_CHARS: usize = 500;
 const VISIBLE_TOOLS: &[&str] = &[
     "channel_post",
     omabot_proto::CAP_PAGE_PUBLISH,
+    "work_inbox_publish",
     "attach_file",
     "ask_human",
     "secret_request",
@@ -2994,6 +2996,12 @@ impl Hub {
                     .ok_or_else(|| not_found("no existe esa página en el canal"))?;
                 Reply::ChannelPage { page }
             }
+            Request::WorkInboxList => Reply::WorkInboxList {
+                sources: self.dbx(|s| s.work_inbox_list())?,
+            },
+            Request::WorkInboxGet { bot_id } => Reply::WorkInbox {
+                inbox: self.dbx(|s| s.work_inbox_get(bot_id))?,
+            },
             Request::CreateChannel(spec) => self.create_channel(spec)?,
             Request::UpdateChannel {
                 channel,

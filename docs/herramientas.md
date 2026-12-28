@@ -190,6 +190,9 @@ complemento (`plugin:<id>`). Para las herramientas cuentan dos formas:
   **No se concede por defecto**, tampoco con `coordination`. `local_notes`
   (`CAP_LOCAL_NOTES`) habilita `notes_read`, que solo lee un bloque Markdown bajo la raíz
   configurada por el daemon en `OMABOT_NOTES_ROOT`; tampoco se concede por defecto.
+  `work_inbox_v1` permite `work_inbox_publish`, que sustituye la lista completa de la bandeja
+  de ese bot. **No se concede por defecto**. El bot decide su origen; la aplicación la
+  recibe con `work_inbox_get`.
 
 Un bot sin capacidades de herramienta no ve ninguna y su motor no recibe servidor MCP.
 El bot principal (`is_front`) se siembra con `coordination`. Las capacidades `plugin:<id>`
@@ -444,6 +447,21 @@ el título y el cuerpo completos para añadir una revisión de la misma página.
 del mismo bot puede usar ese ID fijo en sus instrucciones para actualizar el informe sin
 crear otro. Si la rutina limita sus herramientas, incluye `page_publish` en la lista.
 La herramienta no envía mensajes ni despierta a otros bots.
+
+### `work_inbox_publish` (#1777)
+
+Activa **Rellenar tu bandeja de trabajo** en la ficha del agente para conceder `work_inbox_v1`.
+La herramienta sustituye la lista completa del bot; cada tarea requiere un `id` estable, título
+y estado, y admite prioridad, grupo, detalle, enlace y fecha opcionales. Se aceptan hasta 250
+tareas y 256 KiB en JSON. Los enlaces deben ser URL `http` o `https`; el contenido se presenta
+como texto. Repetir la misma lista, incluso en otro orden, conserva revisión y fecha. Un bot no
+puede publicar en la bandeja de otro.
+
+La publicación pasa por las mismas reglas de salida, preguntas y plazos que `page_publish`.
+El evento `work_inbox_updated` solo lleva `bot_id`, `revision` y `count`; la línea de tiempo
+guarda únicamente recuento y revisión. Las lecturas van por el socket de clientes, no por el de
+herramientas, con la misma protección que los mensajes: no son una barrera frente a otro proceso
+de tu misma cuenta.
 
 #### Recorrido: actualizar un informe de campaña y comprobar la vista sin red
 
@@ -1237,3 +1255,24 @@ dar al principal la capacidad `omabot_ping` desde la app o con `update_bot`:
 OMABOT_SOCKET=/tmp/x/omabotd.sock OMABOT_DATA_DIR=/tmp/x/data OMABOT_ENGINE=claude ./target/debug/omabotd &
 OMABOT_SOCKET=/tmp/x/omabotd.sock ./target/debug/omabot say "Llama a omabot_ping con message='humo' y dime qué devuelve"
 ```
+
+### Bandeja de trabajo de Logseq
+
+En Linux, pulsa **Elegir carpeta** en la bandeja y selecciona el grafo; la app recuerda
+la elección en su perfil. Debe contener `pages` o `journals`. Si usas
+Logseq con base de datos, exporta a Markdown y vuelve a exportar para reflejar cambios.
+La bandeja lee directamente los archivos visibles `.md` de esas dos carpetas al abrir
+la vista y al pulsar **Actualizar**. No sigue enlaces en el grafo ni recorre subcarpetas.
+Reconoce bloques de lista con TODO, DOING, NOW, LATER, WAITING o DONE y muestra la página de
+origen. Dos bloques con el mismo texto en líneas distintas son tareas distintas.
+
+La lectura es local y no necesita un bot ni concede acceso a las notas a los bots.
+Agrupa por página o fecha, permite buscar y pone primero las prioridades `[#A]`, `[#B]` y
+`[#C]`. Una tarea está en espera si usa WAITING o la etiqueta `#esperando`, `#en-espera` o
+`#waiting`. Las resueltas se muestran durante 30 días naturales desde su `CLOSED:`; sin él
+vale la fecha de la nota diaria, y si no hay ninguna de las dos no se muestran. Si la última
+nota diaria tiene más de una semana, avisa de que la carpeta puede no estar sincronizada.
+Los pendientes solo se mantienen en memoria. Si falla la actualización se avisa y se
+conserva la última lectura de la vista. Los límites son 1 MiB por archivo, 64 MiB por
+lectura, 20 000 entradas de directorio y 10 000 tareas con hasta 8192 bytes de texto.
+Los borradores del antiguo buzón siguen en **Hilos y borradores locales**.

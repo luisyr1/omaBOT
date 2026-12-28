@@ -4354,6 +4354,37 @@
           "type": "object"
         },
         {
+          "description": "Una bandeja cambió; el contenido se solicita por `work_inbox_get`.",
+          "properties": {
+            "bot_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "count": {
+              "format": "uint",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "revision": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "work_inbox_updated"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "bot_id",
+            "count",
+            "revision",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "task": {
               "$ref": "#/definitions/Task"
@@ -5147,6 +5178,7 @@
                   "bot_deleted",
                   "channel_created",
                   "channel_updated",
+                  "work_inbox_updated",
                   "task_created",
                   "task_updated",
                   "dispatch_updated",
@@ -6062,6 +6094,35 @@
       ],
       "type": "object"
     },
+    "Inbox": {
+      "properties": {
+        "bot_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "items": {
+          "items": {
+            "$ref": "#/definitions/Item"
+          },
+          "type": "array"
+        },
+        "revision": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "updated_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "bot_id",
+        "items",
+        "revision",
+        "updated_at_ms"
+      ],
+      "type": "object"
+    },
     "InitialTeamBot": {
       "description": "Resultado original, conservado para repetir la petición.",
       "properties": {
@@ -6136,6 +6197,54 @@
           "type": "string"
         }
       ]
+    },
+    "Item": {
+      "additionalProperties": false,
+      "properties": {
+        "date": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "group": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "priority": {
+          "$ref": "#/definitions/Priority",
+          "default": "normal"
+        },
+        "state": {
+          "$ref": "#/definitions/State"
+        },
+        "title": {
+          "type": "string"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "state",
+        "title"
+      ],
+      "type": "object"
     },
     "KeepAwakeMode": {
       "description": "Qué impide `omabotd` mientras hay trabajo en marcha (`OMABOT_KEEP_AWAKE`).",
@@ -8084,6 +8193,14 @@
         }
       ]
     },
+    "Priority": {
+      "enum": [
+        "low",
+        "normal",
+        "high"
+      ],
+      "type": "string"
+    },
     "ProcessKind": {
       "description": "De dónde sale un proceso.",
       "oneOf": [
@@ -9576,6 +9693,53 @@
           },
           "required": [
             "page",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Fuentes de bandeja disponibles, sin títulos ni contenido de tareas.",
+          "properties": {
+            "sources": {
+              "items": {
+                "$ref": "#/definitions/Source"
+              },
+              "type": "array"
+            },
+            "type": {
+              "enum": [
+                "work_inbox_list"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "sources",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Contenido de una fuente de bandeja solicitado por un cliente.",
+          "properties": {
+            "inbox": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/Inbox"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "enum": [
+                "work_inbox"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
             "type"
           ],
           "type": "object"
@@ -14751,6 +14915,41 @@
           "required": [
             "channel",
             "page_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Bandejas de trabajo publicadas por los bots, sin sus tareas. Solo por el socket de clientes, con la misma protección que los mensajes.",
+          "properties": {
+            "type": {
+              "enum": [
+                "work_inbox_list"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Tareas de la bandeja que ha publicado un bot. Solo por el socket de clientes.",
+          "properties": {
+            "bot_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "work_inbox_get"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "bot_id",
             "type"
           ],
           "type": "object"
@@ -20699,6 +20898,34 @@
       ],
       "type": "string"
     },
+    "Source": {
+      "properties": {
+        "bot_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "count": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "revision": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "updated_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "bot_id",
+        "count",
+        "revision",
+        "updated_at_ms"
+      ],
+      "type": "object"
+    },
     "SourceRows": {
       "properties": {
         "rows": {
@@ -20718,6 +20945,15 @@
         "source"
       ],
       "type": "object"
+    },
+    "State": {
+      "enum": [
+        "pending",
+        "in_progress",
+        "waiting",
+        "resolved"
+      ],
+      "type": "string"
     },
     "StopSummary": {
       "description": "Lo que se ha parado (#358, [`crate::Reply::Stopped`]).",

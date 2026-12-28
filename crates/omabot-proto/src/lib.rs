@@ -80,6 +80,7 @@ pub mod trello;
 pub mod update;
 pub mod usage;
 pub mod vault;
+pub mod work_inbox;
 pub mod worktrees;
 pub mod zendesk;
 
@@ -363,8 +364,10 @@ pub const CAP_VAULT: &str = "vault";
 pub const CAP_LOCAL_NOTES: &str = "local_notes";
 /// Publicar páginas Markdown en los canales del bot (`page_publish`). No se concede por defecto.
 pub const CAP_PAGE_PUBLISH: &str = "page_publish";
+/// Capacidad para completar la bandeja de trabajo propia (`work_inbox_publish`). No se concede por defecto.
+pub const CAP_WORK_INBOX: &str = "work_inbox_v1";
 /// Capacidades de herramienta conocidas (las de complemento son `plugin:<id>`).
-pub const TOOL_CAPABILITIES: [&str; 16] = [
+pub const TOOL_CAPABILITIES: [&str; 17] = [
     CAP_COORDINATION,
     CAP_DEV,
     CAP_WORKER,
@@ -381,6 +384,7 @@ pub const TOOL_CAPABILITIES: [&str; 16] = [
     CAP_VAULT,
     CAP_LOCAL_NOTES,
     CAP_PAGE_PUBLISH,
+    CAP_WORK_INBOX,
 ];
 /// Prefijo de las capacidades que dan acceso a un complemento.
 pub const PLUGIN_CAPABILITY_PREFIX: &str = "plugin:";
@@ -2069,6 +2073,13 @@ pub enum Request {
         channel: String,
         page_id: Uuid,
     },
+    /// Bandejas de trabajo publicadas por los bots, sin sus tareas. Solo por el socket de clientes,
+    /// con la misma protección que los mensajes.
+    WorkInboxList,
+    /// Tareas de la bandeja que ha publicado un bot. Solo por el socket de clientes.
+    WorkInboxGet {
+        bot_id: BotId,
+    },
     /// Crea un canal del equipo. Responde [`Reply::Channel`] y emite `channel_created`.
     CreateChannel(ChannelSpec),
     /// Cambia un canal del equipo (`channel`: nombre o UUID). Los campos ausentes no se tocan;
@@ -3487,6 +3498,14 @@ pub enum Reply {
     ChannelPage {
         page: ChannelPage,
     },
+    /// Fuentes de bandeja disponibles, sin títulos ni contenido de tareas.
+    WorkInboxList {
+        sources: Vec<work_inbox::Source>,
+    },
+    /// Contenido de una fuente de bandeja solicitado por un cliente.
+    WorkInbox {
+        inbox: Option<work_inbox::Inbox>,
+    },
     Channel {
         channel: Channel,
     },
@@ -4237,6 +4256,12 @@ pub enum Event {
     ChannelUpdated {
         channel: Channel,
     },
+    /// Una bandeja cambió; el contenido se solicita por `work_inbox_get`.
+    WorkInboxUpdated {
+        bot_id: BotId,
+        revision: i64,
+        count: usize,
+    },
     TaskCreated {
         task: Task,
     },
@@ -4458,6 +4483,7 @@ impl Event {
             Event::BotDeleted { .. } => "bot_deleted",
             Event::ChannelCreated { .. } => "channel_created",
             Event::ChannelUpdated { .. } => "channel_updated",
+            Event::WorkInboxUpdated { .. } => "work_inbox_updated",
             Event::TaskCreated { .. } => "task_created",
             Event::TaskUpdated { .. } => "task_updated",
             Event::DispatchUpdated { .. } => "dispatch_updated",

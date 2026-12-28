@@ -270,6 +270,76 @@ test('Chat: los botones reales conservan trabajo y una captura pendiente vuelve 
       [ids[0], 'Coordi de prueba pregunta a Forja de prueba'],
       [ids[1], 'Lupa de prueba pregunta a Forja de prueba'],
     ]);
+
+    // El modo se consulta sin cambiar permisos; solo la pulsación explícita lo reactiva.
+    await execute(`return Promise.all([import('/src/lib/api.ts'), import('/src/lib/store.svelte.ts')]).then(async ([{api}, {store}]) => {
+      await window.__test.unmountChat();
+      store.current = 'general';
+      window.__modeCalls = [];
+      window.__modeStatus = {global:'ask', override_mode:'ask', effective:'ask', pause_reason:'tres denegaciones'};
+      api.permissionMode = async () => window.__modeStatus;
+      api.setPermissionMode = async (id, mode) => {
+        window.__modeCalls.push([id, mode]);
+        window.__modeStatus = {global:'ask', override_mode:'auto', effective:'auto'};
+        return window.__modeStatus;
+      };
+      window.__test.mountChat();
+    })`);
+    await waitUntil(() => execute('return !!document.querySelector(".permission-pause")'));
+    const bot = await execute(`return import('/src/lib/store.svelte.ts').then(({store}) => store.activeBot.id)`);
+    assert.match(await execute('return document.querySelector(".permission-pause").textContent'), /tres denegaciones/);
+    assert.deepEqual(await execute('return window.__modeCalls'), []);
+    await click('xpath', "//button[normalize-space()='Volver a activar']");
+    await waitUntil(() => execute('return !document.querySelector(".permission-pause")'));
+    assert.deepEqual(await execute('return window.__modeCalls'), [[bot, 'auto']]);
+    await execute(`return import('/src/lib/store.svelte.ts').then(({store}) => {
+      window.__modeStatus = {global:'ask', override_mode:'ask', effective:'ask', pause_reason:'otra pausa'};
+      store.apply({type:'timeline_entry', entry:{id:999, ts_ms:1, bot_id:'${bot}', kind:'error', message:'Permisos automáticos en pausa: otra pausa'}});
+    })`);
+    await waitUntil(() => execute('return document.querySelector(".permission-pause")?.textContent.includes("otra pausa") ?? false'));
+    await execute(`return import('/src/lib/api.ts').then(({api}) => {
+      api.setPermissionMode = async () => { throw new Error('fallo simulado'); };
+    })`);
+    await click('xpath', "//button[normalize-space()='Volver a activar']");
+    await waitUntil(() => execute('return document.querySelector(".permission-pause")?.textContent.includes("No se pudo volver a activar") ?? false'));
+    await execute(`return import('/src/lib/api.ts').then(({api}) => {
+      api.permissionMode = (id) => id === '${bot}'
+        ? new Promise(resolve => { window.__lateMode = resolve; })
+        : Promise.resolve({global:'ask', effective:'ask'});
+      window.dispatchEvent(new Event('focus'));
+      window.__test.setChannel('otro');
+    })`);
+    await execute("window.__lateMode({global:'ask', effective:'ask', pause_reason:'respuesta antigua'})");
+    assert.equal(await execute('return document.querySelector(".permission-pause")?.textContent.includes("respuesta antigua") ?? false'), false);
+
+    // Una propuesta o una sugerencia se ve y se decide en el chat; con muchas, se pliegan.
+    await execute(`return import('/src/lib/store.svelte.ts').then(({store}) => {
+      store.channels = [{id:'canal-general', name:'general', created_at_ms:1}];
+      store.current = 'general';
+      store.loadAttention = async () => {};
+      store.attentionLoad = {kind:'ready'};
+      store.answeredKeys = [];
+      store.questions = [];
+      window.__decision = (id) => ({key:'suggestion:'+id, kind:'suggestion', title:'Sugerencia '+id, detail:'Detalle '+id,
+        bot_id:'${bot}', ref_id:id, options:[], urgency:'normal', created_at_ms:1});
+      store.attention = [window.__decision('s1')];
+    })`);
+    for (const width of [480, 1280]) {
+      await command('POST', '/window/rect', { width, height: 900 });
+      await waitUntil(() => execute('return document.querySelector(".chat-decisions summary")?.textContent.includes("1 decisión") ?? false'));
+      assert.equal(await execute('return document.querySelector(".chat-decisions").open'), true, 'una sola decisión está a la vista');
+      assert.equal(await execute('return !!document.querySelector(".chat-decisions [data-attention-key] button")'), true, 'se decide desde el chat');
+      assert.equal(await execute('return document.documentElement.scrollWidth <= innerWidth'), true, 'sin desborde a ' + width);
+    }
+    await execute('document.querySelector("textarea#msg").focus()');
+    await execute(`return import('/src/lib/store.svelte.ts').then(({store}) => {
+      store.attention = ['s1','s2','s3'].map(window.__decision);
+    })`);
+    await waitUntil(() => execute('return document.querySelector(".chat-decisions summary")?.textContent.includes("3 decisiones") ?? false'));
+    assert.equal(await execute('return document.querySelector(".chat-decisions").open'), false, 'muchas decisiones no tapan la conversación');
+    assert.equal(await execute('return document.activeElement.id'), 'msg', 'las decisiones nuevas no roban el foco');
+    await execute(`return import('/src/lib/store.svelte.ts').then(({store}) => { store.attention = []; })`);
+    await waitUntil(() => execute('return !document.querySelector(".chat-decisions")'));
   } finally {
     if (session && driver?.exitCode === null) {
       try {

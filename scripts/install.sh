@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Compila, instala o retira la instalación local de omaBOT.
 set -euo pipefail
+# Ubuntu usa 002: las carpetas que se crean aquí serían escribibles por el grupo y el
+# daemon rechazaría el perfil por no ser privado. Solo restringe: respeta 027 o 077.
+umask go-w
 
 usage() {
   echo "Uso: $0 [--build] [--sin-servicio] [--yes] | $0 [--sin-servicio] DIRECTORIO | $0 --uninstall [--yes]" >&2
@@ -361,6 +364,18 @@ if ((complete)); then
     else
       fail_install "Ya hay una configuración de arranque de omaBOT que no se puede reconocer. No se cambiará."
     fi
+    # Antes de tocar nada: el daemon rechazaría después un perfil nuevo en una carpeta compartida.
+    # La misma carpeta que calcula la guarda: ignora barras finales y repetidas, sin seguir enlaces.
+    data_parent=$(python3 -B -c 'import os, sys; from pathlib import Path; sys.stdout.buffer.write(os.fsencode(Path(sys.argv[1]).parent) + b".")' "$data_dir")
+    data_parent=${data_parent%.}
+    if ((!without_service)) && [[ ! -e "$data_dir" && -d "$data_parent" ]]; then
+      [[ -O "$data_parent" ]] || fail_install "La carpeta $data_parent no es tuya. No se ha cambiado nada."
+      if [[ -n $(find -L "$data_parent" -maxdepth 0 -perm /022) ]]; then
+        printf 'Otras cuentas pueden escribir en %s y omaBOT necesita que sea privada. No se ha cambiado nada.\n' "$data_parent" >&2
+        printf 'Si no la compartes a propósito, ejecuta esto y repite la instalación:\n  chmod go-w -- %q\n' "$data_parent" >&2
+        exit 1
+      fi
+    fi
   fi
   if ((without_service)); then
     echo "Se preparará una copia separada de omaBOT, sin modificar los programas instalados, el lanzador ni el servicio."
@@ -374,7 +389,7 @@ build_dir=
 cleanup_build() {
   if [[ -n "$build_dir" ]]; then rm -rf -- "$build_dir"; fi
 }
-trap 'cleanup_build; cleanup_web' EXIT
+trap 'cleanup_build' EXIT
 
 # Solo reproducimos fragmentos conocidos. Una línea suelta puede ser el valor
 # de una credencial multilínea. El estado 42 indica una descarga reintentable.
@@ -459,14 +474,12 @@ build_release() {
         echo "La compilación web no produjo apps/desktop/dist-web/index.html." >&2
         return 1
       }
-      mkdir -p -- "$build_dir/web"
-      cp -a -- dist-web/. "$build_dir/web/"
-      web_available=1
+      : > "$build_dir/require-web"
     fi
   )
-  if [[ -d "$build_dir/web" ]]; then web_available=1; fi
   (
     cd -- "$repo_root"
+    if [[ -f "$build_dir/require-web" ]]; then export OMABOT_REQUIRE_WEB=1; fi
     CARGO_BUILD_BUILD_DIR="$build_dir/target" \
       RUSTUP_AUTO_INSTALL=0 run_build_step "No se pudo compilar omaBOT con Cargo." \
       cargo build --release --locked --target-dir "$build_dir/target" \
@@ -480,20 +493,13 @@ build_release() {
   trap - INT TERM
 }
 
-web_available=0
 web_data_home=${XDG_DATA_HOME:-"$HOME/.local/share"}
-web_target=
 if [[ "$web_data_home" == /* ]]; then
   web_target="$web_data_home/omabot-web"
-else
-  echo "Aviso: XDG_DATA_HOME no es una ruta absoluta; se omite la interfaz web local." >&2
-  web_available=0
+  if [[ -e "$web_target" || -L "$web_target" ]]; then
+    printf 'La carpeta anterior %s ya no se usa y se conserva.\n' "$web_target"
+  fi
 fi
-web_stage=
-cleanup_web() {
-  [[ -n "$web_stage" ]] && rm -rf -- "$web_stage"
-  return 0
-}
 
 if [[ "$uninstall" == 1 ]]; then
   [[ -z "$source_dir" && "$build" == 0 && "$without_service" == 0 ]] || usage
@@ -514,10 +520,6 @@ else
   else
     desktop_available=0
   fi
-  if ((!build)) || ((!web_available)); then
-    echo "Aviso: no hay una interfaz web compilada en esta copia; se omite su instalación." >&2
-    web_available=0
-  fi
   for name in "${names[@]}"; do
     [[ -f "$source_dir/$name" && -x "$source_dir/$name" ]] || {
       echo "Falta el binario obligatorio ejecutable: $name" >&2
@@ -537,16 +539,6 @@ if ((without_service)); then
       fail_install "No se pudo copiar $name a la carpeta temporal de omaBOT. Comprueba que ~/.local tiene espacio y permisos de escritura con: ls -ld \"\$HOME/.local\". Corrige el problema y repite la orden de instalación."
     fi
   done
-  if ((web_available)); then
-    if ! mkdir -p -- "$staged/web" 2>/dev/null; then
-      rm -rf -- "$staged"
-      fail_install 'No se pudo crear la carpeta de la interfaz web en la preparación temporal de omaBOT.'
-    fi
-    if ! cp -a -- "$build_dir/web/." "$staged/web/" 2>/dev/null; then
-      rm -rf -- "$staged"
-      fail_install 'No se pudo copiar la interfaz web a la carpeta temporal de omaBOT.'
-    fi
-  fi
   printf 'Programas preparados en %q. No se ha publicado ni arrancado nada.\n' "$staged"
   echo "Para actualizar, detén la instancia y verifica una copia de su base antes de cambiar la unidad. Consulta la guía del servicio."
   exit 0
@@ -910,7 +902,7 @@ cleanup_operation() {
   [[ "$(stat -c '%d:%i' -- "$operation_dir")" == "$operation_identity" ]] || return 0
   rm -rf -- "$operation_dir"
 }
-trap 'cleanup_build; cleanup_operation; cleanup_web' EXIT
+trap 'cleanup_build; cleanup_operation' EXIT
 
 if [[ -d "$bin_dir" && ! -L "$bin_dir" ]]; then
   exec 9<"$bin_dir"
@@ -933,11 +925,6 @@ if [[ "$uninstall" == 1 ]]; then
   service_query_ok=0
   service_query_status=0
   bin_dir_identity=$(dir_identity "$bin_dir") || { echo "No se pudo identificar la carpeta de binarios." >&2; exit 1; }
-  if [[ -d "$web_target" && ! -L "$web_target" ]]; then
-    remove_plan+=("Interfaz web local: $web_target")
-  elif [[ -e "$web_target" || -L "$web_target" ]]; then
-    keep_plan+=("Interfaz web local ajena o no normal: $web_target")
-  fi
   omabot_bin="$bin_dir/omabot"
   config_root=${XDG_CONFIG_HOME:-"$HOME/.config"}
   if [[ "$config_root" != /* ]]; then
@@ -1289,10 +1276,6 @@ PY
     fi
   fi
 
-  if [[ -n "$web_target" && -d "$web_target" && ! -L "$web_target" ]]; then
-    rm -rf -- "$web_target"
-  fi
-
   failed=0
   for item in "${keep_plan[@]}"; do
     [[ "$item" == "Binario modificado o ajeno:"* ]] && failed=1
@@ -1404,9 +1387,6 @@ if ((complete)); then
         fail_install "No se pudo comparar $name con la copia instalada. No se ha cambiado nada."
       if [[ "$installed_hash" != "$package_hash" ]]; then other_build=1; break; fi
     done
-    if ((web_available)) && { [[ ! -d "$web_target" ]] || ! diff -qr -- "$build_dir/web" "$web_target" >/dev/null; }; then
-      other_build=1
-    fi
   fi
   if ((installed_service)); then
     for name in omabot omabotd; do
@@ -1918,40 +1898,6 @@ if ((complete)); then
   if ((service && !installed_service)); then
     phase="activar el arranque automático del servicio verificado"
     systemd 15s enable omabotd.service
-  fi
-  if ((web_available)); then
-    [[ -d "$web_data_home" ]] || mkdir -p -- "$web_data_home"
-    [[ -d "$web_data_home" ]] ||
-      fail_install "No se puede usar la carpeta de datos para instalar la interfaz web: $web_data_home"
-    resolve_dir web_data_home "$web_data_home"
-    web_target="$web_data_home/omabot-web"
-    [[ ! -e "$web_target" && ! -L "$web_target" || ( -d "$web_target" && ! -L "$web_target" ) ]] ||
-      fail_install "La ruta de la interfaz web no es una carpeta normal; no se ha modificado: $web_target"
-    web_stage=$(mktemp -d "$web_data_home/.omabot-web.XXXXXXXX")
-    cp -a -- "$build_dir/web/." "$web_stage/"
-    if [[ -e "$web_target" ]]; then
-      if ! python3 -B - "$web_stage" "$web_target" <<'PY'
-import ctypes
-import os
-import sys
-
-libc = ctypes.CDLL(None, use_errno=True)
-renameat2 = libc.renameat2
-renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
-renameat2.restype = ctypes.c_int
-if renameat2(-100, os.fsencode(sys.argv[1]), -100, os.fsencode(sys.argv[2]), 2) != 0:
-    error = ctypes.get_errno()
-    raise OSError(error, os.strerror(error))
-PY
-      then
-        fail_install "No se pudo sustituir la interfaz web de forma atómica; la instalación anterior sigue disponible."
-      fi
-      rm -rf -- "$web_stage"
-      web_stage=
-    else
-      mv -T -- "$web_stage" "$web_target"
-      web_stage=
-    fi
   fi
   # A partir de aquí programas, unidad y lanzador ya son utilizables.
   forget_old_unit || true

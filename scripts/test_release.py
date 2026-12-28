@@ -151,6 +151,12 @@ class ReleaseTests(unittest.TestCase):
                 },
             )
 
+    def test_frontend_build_also_generates_the_embedded_web(self):
+        # Un actualizador antiguo solo ejecuta «npm run build».
+        scripts = json.loads((release.ROOT / "apps/desktop/package.json").read_text())["scripts"]
+        self.assertIn("npm run build:web", scripts["build"])
+        self.assertIn("--outDir dist-web", scripts["build:web"])
+
     def test_package_fails_when_a_file_is_missing(self):
         target = self.root / "fake-release"
         target.mkdir()
@@ -295,6 +301,23 @@ class ReleaseTests(unittest.TestCase):
                 else:
                     digest = hashlib.sha256((output / "CHANGELOG.md").read_bytes()).hexdigest()
                     (output / "SHA256SUMS").write_text(f"{digest}  CHANGELOG.md\n")
+                with self.assertRaises(release.ReleaseError):
+                    release.verify_package(output, "v1.2.3", self.root)
+
+    def test_verifier_rejects_control_and_file_directory_conflicts(self):
+        for suffix in ("extra\nname", "omabot/child"):
+            with self.subTest(suffix=suffix):
+                output = self._package("malformed-" + str(len(suffix)))
+                archive = output / "omabot-1.2.3-linux-x86_64.tar.gz"
+                with tarfile.open(archive, "r:gz") as tar:
+                    entries = [(member, tar.extractfile(member).read()) for member in tar.getmembers()]
+                with tarfile.open(archive, "w:gz") as tar:
+                    for member, data in entries:
+                        tar.addfile(member, io.BytesIO(data))
+                    info = tarfile.TarInfo("omabot-1.2.3-linux-x86_64/" + suffix)
+                    info.size = 1
+                    tar.addfile(info, io.BytesIO(b"x"))
+                self._write_sums(output)
                 with self.assertRaises(release.ReleaseError):
                     release.verify_package(output, "v1.2.3", self.root)
 

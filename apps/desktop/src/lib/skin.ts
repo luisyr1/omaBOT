@@ -4,6 +4,8 @@ export const SKINS = {
   noche: 'Noche',
   grafito: 'Grafito',
   calido: 'Cálido',
+  negro: 'Negro puro',
+  blanco: 'Blanco puro',
 } as const;
 
 export type Skin = keyof typeof SKINS | 'omarchy';
@@ -11,7 +13,7 @@ const KEY = 'omabot.skin';
 let theme: OmarchyTheme | null = null;
 let choice: Skin = 'noche';
 let applied: string[] = [];
-const subscribers = new Set<(value: { choice: Skin; available: boolean; theme: OmarchyTheme | null }) => void>();
+const subscribers = new Set<(value: ReturnType<typeof snapshot>) => void>();
 
 export function skinFrom(value: unknown): Skin {
   return value === 'omarchy' || (typeof value === 'string' && Object.hasOwn(SKINS, value))
@@ -42,8 +44,21 @@ export function updateOmarchyTheme(next: OmarchyTheme | null): void {
   render();
 }
 
+export function mascotThemeFor(skin: Skin, omarchy: OmarchyTheme | null) {
+  const pure = { bg: '#ffffff', 'bg-dark': '#ffffff', surface: '#f5f5f5', user: '#e5e5e5', text: '#171717' };
+  const black = { bg: '#000000', 'bg-dark': '#000000', surface: '#111111', user: '#333333', text: '#ffffff' };
+  return skin === 'blanco' ? { scheme: 'light' as const, tokens: pure }
+    : skin === 'negro' ? { scheme: 'dark' as const, tokens: black }
+      : skin === 'omarchy' ? omarchy : null;
+}
+
 function snapshot() {
-  return { choice, available: theme !== null, theme: choice === 'omarchy' ? theme : null };
+  return {
+    choice,
+    available: theme !== null,
+    theme: choice === 'omarchy' ? theme : null,
+    mascotTheme: mascotThemeFor(choice, theme),
+  };
 }
 
 export const skinState = {

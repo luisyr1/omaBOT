@@ -46,6 +46,17 @@ export interface WorkInbox {
 
 export const EMPTY_WORK_INBOX: WorkInbox = { messages: [], threads: [] };
 
+/** Proyecta los borradores antiguos sin enseñar mensajes de demostración. */
+export function visibleLocalThreads(inbox: WorkInbox): WorkThread[] {
+  const isDemo = (id: string) => /^demo-(?:[1-9]|10)$/.test(id);
+  return inbox.threads.filter(thread => thread.draft || thread.messageIds.some(id => !isDemo(id)))
+    .map(thread => {
+      const messageIds = thread.messageIds.filter(id => !isDemo(id));
+      if (messageIds.length) return { ...thread, messageIds, quoteMessageId: thread.quoteMessageId && !isDemo(thread.quoteMessageId) ? thread.quoteMessageId : undefined };
+      return { ...thread, subject: 'Borrador conservado', accountId: 'Borrador local', messageIds: [], reason: 'Borrador guardado anteriormente', nextAction: 'Revisa tu borrador', quoteMessageId: undefined, proposedDueAt: undefined, untrusted: false };
+    });
+}
+
 /** Distingue cuentas aunque reutilicen el mismo identificador de hilo o asunto. */
 export function workThreadKey(accountId: string, threadId: string): string {
   return JSON.stringify([accountId, threadId]);

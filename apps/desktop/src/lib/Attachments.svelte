@@ -226,6 +226,9 @@
     inset: 0;
     cursor: zoom-out;
   }
+  .zoom .btn:focus-visible {
+    outline-color: var(--overlay-text);
+  }
   .zoom img {
     max-width: 100%;
     min-height: 0;
@@ -239,7 +242,7 @@
   }
   .caption {
     overflow-wrap: anywhere;
-    color: var(--soft);
+    color: var(--overlay-text);
     font-size: 14px;
   }
 </style>

@@ -107,6 +107,7 @@ import type {
   UsageReport,
 } from './types';
 import type { AppLink, Prefill } from './quick';
+import type { PublishedInbox, PublishedSource } from './published-work';
 
 /** Petición genérica del protocolo (`Request` de omabot-proto). Devuelve la `Reply`. */
 function request<T = any>(req: Record<string, unknown>): Promise<T> {
@@ -146,6 +147,8 @@ export interface EngineCatalog {
 }
 
 export const api = {
+  listPublishedWork: async () => (await request<{ sources: PublishedSource[] }>({ type: 'work_inbox_list' })).sources,
+  getPublishedWork: async (botId: string) => (await request<{ inbox: PublishedInbox | null }>({ type: 'work_inbox_get', bot_id: botId })).inbox,
   listReceipts: (before?: number) =>
     request<{ receipts: ActionReceipt[]; head: ReceiptHead }>({ type: 'list_receipts', before }),
   verifyReceipts: async () =>

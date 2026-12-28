@@ -36,6 +36,7 @@ const MAX_WS_MESSAGE: usize = 70 * 1024 * 1024;
 const MAX_WS_REQUEST: usize = omabot_proto::DEFAULT_MAX_LINE;
 const MAX_ATTACHMENT_PREVIEW: u64 = 20 * 1024 * 1024;
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ws://127.0.0.1 ws://localhost; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
 
 #[derive(Serialize)]
 struct Accepted {
@@ -52,23 +53,28 @@ struct Accepted {
 #[derive(Clone)]
 struct Config {
     token: Arc<[u8]>,
-    root: Arc<PathBuf>,
+    root: Option<Arc<PathBuf>>,
     port: u16,
     socket: PathBuf,
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let (port, folder, open) = parse_args(args)?;
-    let root = folder.unwrap_or_else(default_folder);
-    let root = fs::canonicalize(&root).map_err(|_| {
+    let root = if folder.is_some() || EMBEDDED_WEB.is_empty() {
+        let root = folder.unwrap_or_else(default_folder);
+        let root = fs::canonicalize(&root).map_err(|_| {
         format!("No se encuentra la interfaz web en {}. Instálala con el instalador de omaBOT o indica --carpeta.", root.display())
     })?;
-    if !root.is_dir() || !root.join("index.html").is_file() {
-        return Err(
+        if !root.is_dir() || !root.join("index.html").is_file() {
+            return Err(
             "La carpeta de la interfaz web no contiene index.html; reinstálala o indica --carpeta."
                 .into(),
         );
-    }
+        }
+        Some(Arc::new(root))
+    } else {
+        None
+    };
     let mut token = [0_u8; 32];
     fs::File::open("/dev/urandom")
         .and_then(|mut file| file.read_exact(&mut token))
@@ -84,7 +90,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let actual_port = listener.local_addr().map_err(|_| "No se pudo consultar el puerto local.".to_owned())?.port();
         let cfg = Config {
             token: Arc::from(hex(&token).into_bytes()),
-            root: Arc::new(root),
+            root,
             port: actual_port,
             socket: omabot_proto::paths::socket_path(),
         };
@@ -246,12 +252,12 @@ async fn handle(
     let path = req.uri().path().to_owned();
     let head_only = req.method() == Method::HEAD;
     let _ = req.into_body();
-    let Some(file) = static_file(&cfg.root, &path) else {
+    let Some((file, bytes)) = static_content(
+        cfg.root.as_deref().map(PathBuf::as_path),
+        &path,
+        EMBEDDED_WEB,
+    ) else {
         return Ok(response(StatusCode::NOT_FOUND, "No encontrado"));
-    };
-    let bytes = match fs::read(&file) {
-        Ok(b) => b,
-        Err(_) => return Ok(response(StatusCode::NOT_FOUND, "No encontrado")),
     };
     let mut out = response(StatusCode::OK, "");
     *out.body_mut() = Full::new(Bytes::from(if head_only { Vec::new() } else { bytes }));
@@ -283,6 +289,13 @@ fn origin_allowed(origin: &str, port: u16) -> bool {
 }
 
 fn static_file(root: &Path, path: &str) -> Option<PathBuf> {
+    let relative = relative_path(path)?;
+    let candidate = Path::new(&relative);
+    let resolved = fs::canonicalize(root.join(candidate)).ok()?;
+    resolved.starts_with(root).then_some(resolved)
+}
+
+fn relative_path(path: &str) -> Option<String> {
     let decoded = percent_decode(path)?;
     let relative = decoded.strip_prefix('/')?;
     let relative = if relative.is_empty() {
@@ -297,8 +310,38 @@ fn static_file(root: &Path, path: &str) -> Option<PathBuf> {
     {
         return None;
     }
-    let resolved = fs::canonicalize(root.join(candidate)).ok()?;
-    resolved.starts_with(root).then_some(resolved)
+    Some(relative.to_owned())
+}
+
+fn static_content(
+    root: Option<&Path>,
+    path: &str,
+    assets: &[(&str, &[u8])],
+) -> Option<(PathBuf, Vec<u8>)> {
+    if let Some(root) = root {
+        let file = static_file(root, path)?;
+        let bytes = fs::read(&file).ok()?;
+        Some((file, bytes))
+    } else {
+        let relative = relative_path(path)?;
+        let bytes = assets.iter().find(|(name, _)| *name == relative)?.1;
+        Some((PathBuf::from(relative), bytes.to_vec()))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn embedded_assets_use_exact_safe_paths() {
+    let assets: &[(&str, &[u8])] = &[("index.html", b"inicio"), ("assets/app.js", b"app")];
+    assert_eq!(static_content(None, "/", assets).unwrap().1, b"inicio");
+    assert_eq!(
+        static_content(None, "/assets/app.js", assets).unwrap().1,
+        b"app"
+    );
+    for path in ["/../index.html", "/%2e%2e/index.html", "/desconocido"] {
+        assert!(static_content(None, path, assets).is_none());
+    }
+    assert!(static_content(None, "/", &[]).is_none());
 }
 
 fn percent_decode(path: &str) -> Option<String> {
@@ -1060,7 +1103,7 @@ mod tests {
         fs::write(root.path().join("index.html"), "<!doctype html>").unwrap();
         let cfg = Config {
             token: Arc::from([]),
-            root: Arc::new(root.path().to_path_buf()),
+            root: Some(Arc::new(root.path().to_path_buf())),
             port: 8123,
             socket: PathBuf::new(),
         };
@@ -1097,7 +1140,7 @@ mod tests {
         fs::write(root.path().join("index.html"), "ok").unwrap();
         let cfg = Config {
             token: Arc::from(hex(&[17_u8; 32]).into_bytes()),
-            root: Arc::new(root.path().to_path_buf()),
+            root: Some(Arc::new(root.path().to_path_buf())),
             port: 8123,
             socket: PathBuf::new(),
         };

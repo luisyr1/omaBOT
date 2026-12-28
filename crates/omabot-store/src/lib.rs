@@ -31,6 +31,7 @@ mod secrets;
 mod skills;
 mod tidy;
 mod usage;
+mod work_inbox;
 
 pub use ids::{follow, new_id};
 pub use migrations::latest as latest_schema_version;

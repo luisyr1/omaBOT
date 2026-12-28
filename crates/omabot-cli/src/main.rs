@@ -2587,7 +2587,9 @@ fn cmd_watch(args: &[String]) -> Res<()> {
                 format!("~ bot actualizado: {} ({})", bot.name, label(bot))
             }
             Event::BotDeleted { bot_id } => format!("- bot retirado: {}", name(bot_id)),
-            Event::ChannelCreated { .. } | Event::ChannelUpdated { .. } => continue,
+            Event::ChannelCreated { .. }
+            | Event::ChannelUpdated { .. }
+            | Event::WorkInboxUpdated { .. } => continue,
             Event::TaskCreated { task } => format!("+ tarea: {}", task_line(task, &names)),
             Event::TaskUpdated { task } => format!("~ tarea: {}", task_line(task, &names)),
             Event::DispatchUpdated { dispatch } => format!(

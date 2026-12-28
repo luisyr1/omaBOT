@@ -326,6 +326,8 @@
   "appearance.skin.noche": "Night",
   "appearance.skin.grafito": "Graphite",
   "appearance.skin.calido": "Warm",
+  "appearance.skin.negro": "Pure black",
+  "appearance.skin.blanco": "Pure white",
   "appearance.fontLicenses": "Font licenses:",
   "language.label": "Interface language",
   "language.system": "Automatic (system language)",

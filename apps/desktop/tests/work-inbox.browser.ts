@@ -56,21 +56,59 @@ test('bandeja de trabajo: teclado, borrador recuperable y diseño a 480 px', { t
     for (const width of [1280, 480]) {
       await command('POST', '/goog/cdp/execute', { cmd: 'Emulation.setDeviceMetricsOverride', params: { width, height: 900, deviceScaleFactor: 1, mobile: false } });
       await command('POST', '/url', { url: `http://127.0.0.1:${appPort}/tests/fixtures/work-inbox.html?width=${width}` });
-      await until(`return document.querySelectorAll('.thread').length >= 5`);
+      await until(`return document.querySelectorAll('.task').length === 1`);
+      assert.equal(await execute('return document.querySelectorAll(".thread").length'), 1);
+      await execute('document.querySelector("summary").click()');
+      assert.equal(await execute('return document.querySelector("#work-draft").value'), width === 1280 ? 'Texto anterior' : 'Borrador por teclado');
       await execute(`document.querySelector('.thread').focus()`);
       await key('\uE007');
-      assert.equal(await execute<string>('return document.activeElement.classList.contains("thread") ? document.activeElement.textContent.includes("Reunión") : false'), true,
+      assert.equal(await execute<string>('return document.activeElement.classList.contains("thread") ? document.activeElement.textContent.includes("Borrador conservado") : false'), true,
         'Enter abre el hilo enfocado');
       await execute(`document.querySelector('#work-draft').value='Borrador por teclado'; document.querySelector('#work-draft').dispatchEvent(new Event('input',{bubbles:true}))`);
       await until(`return JSON.parse(localStorage.getItem('omabot.work-inbox.v1')||'{}').threads?.some(t=>t.draft?.text==='Borrador por teclado')`);
-      assert.equal(await execute<string>('return document.querySelector(".quote-link").getAttribute("href")'), '#message-demo-8');
+      assert.equal(await execute<boolean>('return document.querySelector(".quote-link") === null && !document.body.textContent.includes("Reunión del viernes")'), true);
       assert.equal(await execute<boolean>('return document.documentElement.scrollWidth <= window.innerWidth'), true, 'sin desbordamiento horizontal');
+      await execute('document.querySelector("summary").click()');
       if (captures) {
         const png = await command('GET', '/screenshot');
         await mkdir(captures, { recursive: true });
         await writeFile(path.join(captures, `bandeja-trabajo-${width}.png`), Buffer.from(png, 'base64'));
       }
+      await execute('Array.from(document.querySelectorAll("header button")).find(b => b.textContent.trim() === "Actualizar").click()');
+      await until('return document.querySelector("[role=alert]") && document.querySelector(".task")');
+      await execute('Array.from(document.querySelectorAll("header button")).find(b => b.textContent.trim() === "Actualizar").click()');
+      await until('return document.body.textContent.includes("No hay tareas en Logseq") && !document.querySelector(".task")');
+      assert.equal(await execute('return document.querySelector("#work-draft").value'), 'Borrador por teclado');
     }
+    for (const width of [1280, 480]) {
+      await command('POST', '/goog/cdp/execute', { cmd: 'Emulation.setDeviceMetricsOverride', params: { width, height: 900, deviceScaleFactor: 1, mobile: false } });
+      await command('POST', '/url', { url: `http://127.0.0.1:${appPort}/tests/fixtures/work-inbox.html?muestra&width=${width}` });
+      await until(`return document.querySelectorAll('.task').length === 4`);
+      assert.deepEqual(await execute(`return [...document.querySelectorAll('[aria-label="Estado de las tareas"] button')].map((b) => b.textContent.trim())`),
+        ['Pendiente 4', 'En espera 1', 'Resuelto 0'], 'una tarea cerrada sin fecha no se da por reciente');
+      assert.deepEqual(await execute(`return [...document.querySelectorAll('.task-group')].map((h) => h.textContent)`), ['Tienda', 'Casa'], 'primero lo más prioritario');
+      const text = await execute<string>('return document.querySelector("main").innerText');
+      assert.match(text, /última nota diaria de esta carpeta es del 10 de enero de 2026/);
+      assert.match(text, /En curso · Prioridad media/);
+      assert.doesNotMatch(text, /\[#|\[\[|#esperando/, 'sin marcas internas de Logseq');
+      assert.equal(await execute<boolean>('return document.documentElement.scrollWidth <= window.innerWidth'), true);
+      if (captures) await writeFile(path.join(captures, `bandeja-logseq-${width}.png`), Buffer.from(await command('GET', '/screenshot'), 'base64'));
+    }
+    await command('POST', '/url', { url: `http://127.0.0.1:${appPort}/tests/fixtures/work-inbox.html` });
+    await until(`return document.querySelectorAll('.task').length === 1`);
+    await execute('Array.from(document.querySelectorAll("header button")).find(b => b.textContent.includes("carpeta")).click()');
+    await until('return window.selectionReady()');
+    await execute('void window.remountInbox()');
+    await until('return document.body.textContent.includes("Consultando Logseq")');
+    await execute('window.resolveSelection()');
+    await until('return document.body.textContent.includes("Tarea del grafo elegido")');
+    assert.equal(await execute<boolean>('return !document.body.textContent.includes("Revisar el calendario")'), true);
+    await execute('Array.from(document.querySelectorAll("header button")).find(b => b.textContent.includes("carpeta")).click()');
+    await until('return window.selectionReady()');
+    await execute('void window.remountInbox()');
+    await until('return document.body.textContent.includes("Consultando Logseq")');
+    await execute('window.rejectSelection()');
+    await until('return document.body.textContent.includes("Selección fallida") && document.body.textContent.includes("Tarea del grafo elegido")');
   } finally {
     if (session) await closeSession?.().catch(() => undefined);
     driver?.kill();

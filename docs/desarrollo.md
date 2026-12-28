@@ -204,6 +204,11 @@ rustup), las herramientas de línea de órdenes de Xcode, Node.js y un bash
 moderno: el de macOS es la 3.2 y los guiones usan sintaxis de bash 4.2 o
 posterior (`brew install bash`, y que vaya antes en el `PATH`).
 
+Para incrustar la interfaz web en la CLI, ejecuta `npm run build:web` en
+`apps/desktop` antes de compilar `omabot-cli`. Con `OMABOT_REQUIRE_WEB=1`,
+Cargo falla si falta `dist-web/index.html`; sin esa variable la CLI compila
+también sin interfaz incrustada y busca la carpeta web habitual.
+
 ```sh
 cargo build -p omabotd -p omabot-cli
 (cd apps/desktop && npm ci && npm run build)

@@ -440,6 +440,7 @@ const HOME_TOOLS: &[&str] = &[
     "memory_add",
     "memory_edit",
     "page_publish",
+    "work_inbox_publish",
     "routine_wait",
 ];
 /// Las demás que pasan por la tabla.
@@ -659,8 +660,16 @@ impl Hub {
         if self.allowed_in_turn(bot.id, &approval) {
             return Ok(());
         }
-        let what = act.label();
-        let shown = if target.is_empty() {
+        // La bandeja la lee la persona, no otros bots: dilo tal cual.
+        let inbox = tool == "work_inbox_publish";
+        let what = if inbox {
+            "cambiar la lista entera de tu bandeja de trabajo"
+        } else {
+            act.label()
+        };
+        let shown = if inbox {
+            "«Bandeja de trabajo»".to_owned()
+        } else if target.is_empty() {
             format!("«{tool}»")
         } else {
             format!("«{tool}» ({target})")
@@ -1498,7 +1507,13 @@ mod tests {
                 "{url}"
             );
         }
-        for tool in ["issue_create", "memory_add", "channel_post", "page_publish"] {
+        for tool in [
+            "issue_create",
+            "memory_add",
+            "channel_post",
+            "page_publish",
+            "work_inbox_publish",
+        ] {
             assert!(
                 hub.check_outflow(&bot, tool, &none, false).await.is_ok(),
                 "{tool}"
@@ -1551,6 +1566,11 @@ mod tests {
             ("memory_add", none.clone(), "contenido de un tercero"),
             // El permiso de una herramienta no vale para otra con los mismos argumentos.
             ("page_publish", none.clone(), "page_publish"),
+            (
+                "work_inbox_publish",
+                serde_json::json!({"items": [{"id": "1", "title": "dato privado", "state": "pending"}]}),
+                "cambiar la lista entera de tu bandeja de trabajo: «Bandeja de trabajo». ",
+            ),
             // Un dato en texto normal no pasa por titular: se enseña la dirección entera.
             ("web_fetch", fetch(data), "ana-lopez-tiene-cita"),
         ] {
@@ -1572,7 +1592,7 @@ mod tests {
         }
         assert_eq!(
             hub.db(|s| s.list_questions(false)).unwrap().len(),
-            cards + 3
+            cards + 4
         );
 
         // Sin nadie delante se niega al momento, también desde la herramienta. No es una

@@ -138,6 +138,14 @@ const samples = [
   })(),
 ];
 
+test('los fondos principales de las pieles puras son exactos', () => {
+  for (const [skin, expected] of [['negro', '#000000'], ['blanco', '#ffffff']]) {
+    const tokens = variables(`:root[data-skin='${skin}']`);
+    assert.equal(tokens.bg, expected);
+    assert.equal(tokens['bg-dark'], expected);
+  }
+});
+
 test('Omarchy ajusta los fondos, el tono apagado y los colores semánticos explícitos', () => {
   const theme = omarchyTheme(adjustedOmarchy);
   assert.ok(theme);
@@ -157,6 +165,13 @@ for (const { label, override } of samples) {
       ...variables(':root'),
       ...override,
     };
+    const veil = color(tokens, rule('Attachments', '.zoom[open]', 'background'));
+    const caption = color(tokens, rule('Attachments', '.caption', 'color'));
+    const focus = color(tokens, rule('Attachments', '.zoom .btn:focus-visible', 'outline-color'));
+    for (const base of ['bg', 'paper']) {
+      contrast(caption, over(veil, color(tokens, tokens[base])), 4.5, `Adjunto ampliado sobre ${base}`);
+      contrast(focus, over(veil, color(tokens, tokens[base])), 3, `Foco del adjunto ampliado sobre ${base}`);
+    }
     for (const bg of ['bg', 'bg-dark', 'surface', 'surface-2']) {
       for (const fg of ['text', 'text-strong', 'muted', 'soft', 'blue', 'cyan',
         'green', 'yellow', 'red', 'purple', 'orange', 'teal']) {
@@ -272,7 +287,7 @@ test('el documento restaura la piel con la entrada principal aún sin ejecutar',
   assert.ok(early.index! < html.indexOf('<link rel="stylesheet"'));
   assert.ok(early.index! < html.indexOf('<script type="module"'));
   const script = readFileSync(new URL(`../public${early[1]}`, import.meta.url), 'utf8');
-  const cases = [['grafito', 'grafito'], ['calido', 'calido'], ['noche', 'noche'],
+  const cases = [['grafito', 'grafito'], ['calido', 'calido'], ['negro', 'negro'], ['blanco', 'blanco'], ['noche', 'noche'],
     ['corrupta', 'noche'], [null, 'noche'], [new Error('almacenamiento bloqueado'), 'noche']] as const;
   for (const [value, expected] of cases) {
     const dataset: Record<string, string> = {};

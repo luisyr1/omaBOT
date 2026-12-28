@@ -248,14 +248,60 @@ test('la entrada a la app se recorre con teclado: guía, búsqueda de ajustes y 
     // Con la ficha a medias, salir se pregunta (#1668).
     await until(() => execute(`return !!document.querySelector('dialog.closing[open]')`));
     await execute(`[...document.querySelectorAll('dialog.closing[open] button')].find((el) => el.textContent.trim() === 'Salir sin guardar').click()`);
-    await until(() => execute(`return document.querySelectorAll('.mini').length === 3`));
+    await until(() => execute(`return document.querySelectorAll('.mini').length === 5`));
     const colors: string[] = await execute(`return [...document.querySelectorAll('.mini')].map((el) => getComputedStyle(el).backgroundColor)`);
-    assert.equal(new Set(colors).size, 3, `las miniaturas no se distinguen: ${colors}`);
+    assert.equal(new Set(colors).size, 5, `las miniaturas no se distinguen: ${colors}`);
+    const mascots = () => execute(`return [...document.querySelectorAll('.mini svg')].map((svg) => svg.outerHTML)`);
+    const previews = await mascots();
     await execute(`document.querySelector('.skin input:checked').focus()`);
     await key(RIGHT);
     await until(() => execute(`return document.documentElement.dataset.skin === 'grafito' && localStorage.getItem('omabot.skin') === 'grafito'`));
     await until(() => execute(`return getComputedStyle(document.body).backgroundColor === '${colors[1]}'`));
     assert.deepEqual(await execute(`return [...document.querySelectorAll('.mini')].map((el) => getComputedStyle(el).backgroundColor)`), colors, 'cambiar de piel no cambia las miniaturas');
+    assert.deepEqual(await mascots(), previews, 'las mascotas de las miniaturas conservan su propia paleta');
+    for (const width of [480, 1280]) {
+      await command('POST', '/window/rect', { width, height: 800 });
+      assert.equal(new Set(await execute(`return [...document.querySelectorAll('.mini')].map((el) => getComputedStyle(el).backgroundColor)`)).size, 5, `miniaturas a ${width} px`);
+      for (const [skin, expected] of [['negro', 'rgb(0, 0, 0)'], ['blanco', 'rgb(255, 255, 255)']]) {
+        const previous = skin === 'negro' ? 'calido' : 'negro';
+        await execute(`document.querySelector('.skin input[value="${previous}"]').focus()`);
+        await key(RIGHT);
+        await until(() => execute(`return document.documentElement.dataset.skin === '${skin}' && getComputedStyle(document.body).backgroundColor === '${expected}'`));
+        assert.equal(await execute(`return document.activeElement?.value`), skin);
+        assert.equal(await execute(`return localStorage.getItem('omabot.skin')`), skin);
+        assert.deepEqual(await mascots(), previews, 'la selección no altera las mascotas de las miniaturas');
+        assert.equal(await execute(`return document.documentElement.scrollWidth <= document.documentElement.clientWidth`), true);
+        assert.equal(await execute(`const grid = document.querySelector('.skins'); return grid.scrollWidth <= grid.clientWidth && [...grid.querySelectorAll('.mini')].every((el) => el.getBoundingClientRect().right <= innerWidth)`), true);
+        await open('state=equipo&restaurar');
+        await until(() => execute(`return window.__entry?.view().kind === 'chat' && !!document.querySelector('.chat-area main')`));
+        assert.equal(await execute(`return document.documentElement.dataset.skin`), skin);
+        if (width === 480) {
+          await until(() => execute(`return !!document.querySelector('.nav-toggle')`));
+          await execute(`document.querySelector('.nav-toggle').click()`);
+          await until(() => execute(`return document.querySelector('.nav-toggle').getAttribute('aria-expanded') === 'true'`));
+        }
+        assert.deepEqual(await execute(`return ['.rail', '.column', '.chat-area main'].map((selector) => getComputedStyle(document.querySelector(selector)).backgroundColor)`), [expected, expected, expected]);
+        if (width === 480) {
+          await execute(`document.querySelector('.nav-toggle').click()`);
+          await until(() => execute(`return document.querySelector('.nav-toggle').getAttribute('aria-expanded') === 'false'`));
+        }
+        await execute(`document.querySelector('#right-panel-toggle')?.click()`);
+        await until(() => execute(`return !!document.querySelector('#right-panel')`));
+        assert.equal(await execute(`return getComputedStyle(document.querySelector('#right-panel')).backgroundColor`), expected);
+        await execute(`window.__entry.show({ kind: 'appearance' })`);
+        await until(() => execute(`return document.querySelector('.skin input:checked')?.value === '${skin}'`));
+      }
+    }
+    // Omarchy disponible pero sin seleccionar usa una muestra oscura de reserva, incluso en Blanco.
+    await open('state=equipo&skin=blanco&omarchy&mascota-blanca');
+    await until(() => execute(`return !!window.__entry`));
+    await execute(`window.__entry.show({ kind: 'appearance' })`);
+    await until(() => execute(`return !!document.querySelector('[data-option="omarchy"] .mini svg .eyes path')`));
+    const unknownPreview = () => execute(`const mini = document.querySelector('[data-option="omarchy"] .mini'); return [getComputedStyle(mini.querySelector('.m-side')).backgroundColor, mini.querySelector('svg .eyes path').getAttribute('stroke')]`);
+    assert.deepEqual(await unknownPreview(), ['rgb(23, 24, 34)', '#e9e7f2']);
+    await execute(`document.querySelector('.skin input[value="negro"]').click()`);
+    await until(() => execute(`return document.documentElement.dataset.skin === 'negro'`));
+    assert.deepEqual(await unknownPreview(), ['rgb(23, 24, 34)', '#e9e7f2']);
   } finally {
     if (session && driver?.exitCode === null) {
       try { const port = driver.spawnargs.find((arg) => arg.startsWith('--port='))?.slice(7); if (port) await fetch(`http://127.0.0.1:${port}/session/${session}`, { method: 'DELETE' }); } catch { /* ChromeDriver se cierra a continuación. */ }

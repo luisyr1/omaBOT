@@ -408,7 +408,7 @@ fn open_directory_for_read(path: &Path) -> io::Result<OpenDirectoryRead> {
         names.push(CString::new(name.as_bytes()).map_err(invalid_path)?);
     }
     if names.is_empty() {
-        let directory = open_dir_path("/")?;
+        let directory = open_dir_path("/", libc::O_RDONLY)?;
         return Ok(OpenDirectoryRead::Open(OpenedDirectory {
             parent: directory.try_clone()?,
             name: CString::new(".").map_err(invalid_path)?,
@@ -416,10 +416,11 @@ fn open_directory_for_read(path: &Path) -> io::Result<OpenDirectoryRead> {
             ancestors: Vec::new(),
         }));
     }
-    let mut parent = open_dir_path("/")?;
+    // Como en `open_parent`: por el camino basta con poder pasar.
+    let mut parent = open_dir_path("/", libc::O_PATH)?;
     let mut ancestors = Vec::new();
     for name in &names[..names.len() - 1] {
-        match openat_dir(parent.as_raw_fd(), name) {
+        match openat_dir_with(parent.as_raw_fd(), name, libc::O_PATH) {
             Ok(directory) => {
                 ancestors.push((parent.try_clone()?, name.clone(), directory.try_clone()?));
                 parent = directory;
@@ -444,6 +445,8 @@ fn open_directory_for_read(path: &Path) -> io::Result<OpenDirectoryRead> {
             Err(error) => return Err(error),
         }
     }
+    // La que contiene la carpeta sí se lee: quien mueve los datos sincroniza este descriptor.
+    let parent = openat_dir(parent.as_raw_fd(), c".")?;
     let name = names.pop().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "falta el nombre de la carpeta")
     })?;
@@ -730,6 +733,10 @@ fn marker_metadata_is_valid(is_file: bool, len: u64, owner: u32, mode: u32, uid:
     is_file && len <= 256 && owner == uid && mode & 0o7777 == 0o600
 }
 
+/// Abre la carpeta que contiene `path` sin seguir enlaces en ningún tramo.
+///
+/// Por el camino solo hace falta poder pasar, no leer: `/` o `/home` pueden no ser legibles
+/// para la cuenta, por ejemplo en un servidor compartido.
 #[cfg(target_os = "linux")]
 fn open_parent(path: &Path) -> io::Result<(std::fs::File, std::ffi::CString)> {
     use std::{
@@ -741,20 +748,21 @@ fn open_parent(path: &Path) -> io::Result<(std::fs::File, std::ffi::CString)> {
     let mut current = match parts.peek() {
         Some(Component::RootDir) => {
             parts.next();
-            open_dir_path("/")?
+            open_dir_path("/", libc::O_PATH)?
         }
-        _ => open_dir_path(".")?,
+        _ => open_dir_path(".", libc::O_PATH)?,
     };
     while let Some(component) = parts.next() {
         match component {
             Component::CurDir => continue,
             Component::Normal(name) if parts.peek().is_some() => {
                 let name = CString::new(name.as_bytes()).map_err(invalid_path)?;
-                current = openat_dir(current.as_raw_fd(), &name)?;
+                current = openat_dir_with(current.as_raw_fd(), &name, libc::O_PATH)?;
             }
             Component::Normal(name) => {
                 return Ok((
-                    current,
+                    // La que contiene la carpeta sí hay que poder leerla.
+                    openat_dir(current.as_raw_fd(), c".")?,
                     CString::new(name.as_bytes()).map_err(invalid_path)?,
                 ));
             }
@@ -774,13 +782,13 @@ fn open_parent(path: &Path) -> io::Result<(std::fs::File, std::ffi::CString)> {
 }
 
 #[cfg(target_os = "linux")]
-fn open_dir_path(path: &str) -> io::Result<std::fs::File> {
+fn open_dir_path(path: &str, access: libc::c_int) -> io::Result<std::fs::File> {
     use std::ffi::CString;
     let path = CString::new(path).map_err(invalid_path)?;
     let fd = unsafe {
         libc::open(
             path.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            access | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
         )
     };
     if fd < 0 {
@@ -792,11 +800,20 @@ fn open_dir_path(path: &str) -> io::Result<std::fs::File> {
 
 #[cfg(target_os = "linux")]
 fn openat_dir(parent: std::os::fd::RawFd, name: &std::ffi::CStr) -> io::Result<std::fs::File> {
+    openat_dir_with(parent, name, libc::O_RDONLY)
+}
+
+#[cfg(target_os = "linux")]
+fn openat_dir_with(
+    parent: std::os::fd::RawFd,
+    name: &std::ffi::CStr,
+    access: libc::c_int,
+) -> io::Result<std::fs::File> {
     let fd = unsafe {
         libc::openat(
             parent,
             name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            access | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
         )
     };
     if fd < 0 {
@@ -1008,6 +1025,39 @@ use std::os::fd::FromRawFd;
 mod tests {
     use super::*;
     use std::fs;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unreadable_ancestors_do_not_prevent_owning_a_profile() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root lee de todas formas.
+        }
+        let root = tempfile::tempdir().unwrap();
+        let passage = root.path().join("paso");
+        let home = passage.join("persona");
+        fs::create_dir_all(&home).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&passage, root.path().join("enlace")).unwrap();
+        // Se puede pasar, pero no listar: así están `/home` en muchos servidores y `/` en el
+        // entorno protegido del servicio en Ubuntu 24.04.
+        fs::set_permissions(&passage, fs::Permissions::from_mode(0o111)).unwrap();
+        let profile = home.join("omabot");
+        let created = create_for_new_directory(&profile);
+        let marked = read(&profile);
+        let private = (parent_is_private(&profile), directory_is_private(&profile));
+        let through_link = parent_is_private(&root.path().join("enlace/persona/omabot"));
+        let synced = match open_directory_for_read(&profile).unwrap() {
+            OpenDirectoryRead::Open(opened) => opened.parent.sync_all(),
+            _ => panic!("la carpeta existe"),
+        };
+        fs::set_permissions(&passage, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(created.unwrap());
+        assert!(matches!(marked.unwrap(), ReadResult::Valid(_)));
+        assert!(private.0.unwrap() && private.1.unwrap());
+        assert!(through_link.is_err(), "sigue sin pasar por enlaces");
+        synced.expect("mover los datos sincroniza la carpeta que los contiene");
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

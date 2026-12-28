@@ -43,6 +43,7 @@ pub(crate) mod tasks;
 mod tokens;
 mod vault;
 mod web;
+mod work_inbox;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -110,6 +111,7 @@ impl ToolHost {
         registry.register(files::tool());
         registry.register(channels::tool());
         registry.register(pages::tool());
+        registry.register(work_inbox::tool());
         registry.register(profile::tool());
         for tool in [
             bots::tools(),
@@ -559,15 +561,13 @@ impl ToolHost {
                     // Un formulario puede contener datos privados. No se guarda el texto
                     // escrito ni el contenido del perfil en la línea de tiempo de llamadas.
                     let browser = browser::NAMES.contains(&name.as_str());
+                    let safe_args = timeline_args(&name, &call_args, browser);
+                    let safe_result = timeline_result(&name, text, *is_error, browser);
                     hub.record_omabot_tool(
                         bot_id,
                         &name,
-                        if browser { &Value::Null } else { &call_args },
-                        if browser && !*is_error {
-                            "Acción de navegador completada."
-                        } else {
-                            text
-                        },
+                        &safe_args,
+                        &safe_result,
                         *is_error,
                         started.elapsed(),
                     );
@@ -724,6 +724,62 @@ impl ToolSessions {
 /// protocolo más adelante.
 pub fn is_tool_request(req: &Request) -> bool {
     matches!(req, Request::ToolList { .. } | Request::ToolCall { .. })
+}
+
+fn timeline_args(name: &str, args: &Value, browser: bool) -> Value {
+    if name == "work_inbox_publish" {
+        serde_json::json!({"count": args["items"].as_array().map_or(0, Vec::len)})
+    } else if browser {
+        Value::Null
+    } else {
+        args.clone()
+    }
+}
+
+fn timeline_result(name: &str, text: &str, is_error: bool, browser: bool) -> String {
+    if name == "work_inbox_publish" && is_error {
+        "No se pudo actualizar la bandeja.".to_owned()
+    } else if browser && !is_error {
+        "Acción de navegador completada.".to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod private_protocol_tests {
+    use super::*;
+
+    #[test]
+    fn work_inbox_timeline_keeps_only_count_and_revision() {
+        let args = serde_json::json!({"items": [{"id": "x", "title": "dato privado"}]});
+        let safe = timeline_args("work_inbox_publish", &args, false);
+        assert_eq!(safe, serde_json::json!({"count": 1}));
+        let result = timeline_result(
+            "work_inbox_publish",
+            "Bandeja actualizada: 1 tareas, revisión 2.",
+            false,
+            false,
+        );
+        assert_eq!(result, "Bandeja actualizada: 1 tareas, revisión 2.");
+        assert!(
+            !serde_json::json!({"safe": safe, "result": result})
+                .to_string()
+                .contains("dato privado")
+        );
+        assert_eq!(
+            timeline_result("work_inbox_publish", "error con datos", true, false),
+            "No se pudo actualizar la bandeja."
+        );
+    }
+
+    #[test]
+    fn work_inbox_requests_are_client_socket_only() {
+        assert!(!is_tool_request(&Request::WorkInboxList));
+        assert!(!is_tool_request(&Request::WorkInboxGet {
+            bot_id: BotId::nil()
+        }));
+    }
 }
 
 /// Atiende la petición aparte: una herramienta puede tardar (p. ej. esperar el turno de

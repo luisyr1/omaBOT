@@ -147,7 +147,7 @@
     {#if tab === 'bot'}
       {#if bot && scope}
         {#key scope.key}
-          <div class="hero" style:--bot={mascotThemeColor(nearestColor(lookFor(bot).color), $skinState.theme?.tokens)}>
+          <div class="hero" style:--bot={mascotThemeColor(nearestColor(lookFor(bot).color), $skinState.mascotTheme?.tokens)}>
             <PetButton {bot} state={store.connected ? store.stateOf(bot.id) : 'sleeping'} size={148} pad={12} />
             <h2>{nameOf(bot)}</h2>
             <p>{role} · {store.connected ? store.nowFor(bot.id) : 'Sin conexión'}</p>

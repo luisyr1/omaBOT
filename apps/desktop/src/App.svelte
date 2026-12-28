@@ -352,8 +352,8 @@
       <p role="alert">No se pudo cargar «Te necesita».</p>
     {/await}
   {:else if store.view.kind === 'work-inbox'}
-    {#await import('./lib/WorkInboxView.svelte') then { default: WorkInboxView }}
-      <WorkInboxView />
+    {#await import('./lib/PublishedWorkSources.svelte') then { default: PublishedWorkSources }}
+      <PublishedWorkSources />
     {:catch}
       <p role="alert">No se pudo cargar la bandeja de trabajo.</p>
     {/await}

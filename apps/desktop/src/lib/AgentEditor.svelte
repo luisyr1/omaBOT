@@ -50,6 +50,7 @@
     BOT_FILE_SOUL,
     CAP_ATTACH_FILE,
     CAP_PAGE_PUBLISH,
+    CAP_WORK_INBOX,
     CAP_BACKGROUND,
     CAP_CHANNEL_POST,
     CAP_WEB,
@@ -608,7 +609,7 @@
   /** Las capacidades con casilla en «Qué puede hacer». */
   const LISTED = [
     CAP_COORDINATION, CAP_DEV, CAP_WORKER, CAP_REVIEW, CAP_CHANNEL_POST, CAP_ATTACH_FILE, CAP_PAGE_PUBLISH, CAP_MEMORY, CAP_SKILLS,
-    CAP_SECRETS, CAP_VAULT, CAP_LOCAL_NOTES, CAP_BACKGROUND, CAP_WEB, CAP_BROWSER,
+    CAP_SECRETS, CAP_VAULT, CAP_LOCAL_NOTES, CAP_BACKGROUND, CAP_WEB, CAP_BROWSER, CAP_WORK_INBOX,
   ];
 
   function spec(): BotSpec {
@@ -1392,6 +1393,12 @@
               () => toggleCap(CAP_PAGE_PUBLISH),
               'Publicar páginas',
               'Publica páginas Markdown en sus canales y actualiza las que ha creado. Se conservan las versiones anteriores.',
+            )}
+            {@render toggle(
+              capabilities.includes(CAP_WORK_INBOX),
+              () => toggleCap(CAP_WORK_INBOX),
+              'Rellenar tu bandeja de trabajo',
+              'Sustituye la lista completa de tareas de su bandeja por la que obtiene de su origen.',
             )}
             {@render toggle(
               capabilities.includes(CAP_MEMORY),
