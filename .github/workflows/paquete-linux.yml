@@ -258,6 +258,11 @@ jobs:
             timeout 10 omabot status
           }
           privada() { test -z "$(find "$1" -maxdepth 0 -perm /022)" || { ls -ld "$1"; exit 1; }; }
+          foto() {
+            local rutas=("$HOME/.local")
+            [ ! -e "$HOME/.config" ] || rutas+=("$HOME/.config")
+            find "${rutas[@]}" -printf '%p %m %T@\n' | sort
+          }
           sin_programas() {
             for programa in omabot omabotd omabot-desktop; do test ! -e "$HOME/.local/bin/$programa"; done
             test ! -e "$HOME/.config/systemd/user/omabotd.service"
@@ -270,10 +275,11 @@ jobs:
               install -d -m 775 "$HOME/.local/share"
               for vuelta in vacio programas; do
                 [ "$vuelta" = vacio ] || (cd "$HOME/nuevo" && ./install.sh "$HOME/nuevo")
-                antes=$(find "$HOME/.local" "$HOME/.config" -printf '%p %m %T@\n' 2>/dev/null | sort)
+                antes=$(foto)
                 if instala nuevo > /tmp/rechazo-"$USER".txt 2>&1; then echo "Debió rechazarla"; exit 1; fi
                 grep -q 'chmod go-w' /tmp/rechazo-"$USER".txt || { cat /tmp/rechazo-"$USER".txt; exit 1; }
-                test "$antes" = "$(find "$HOME/.local" "$HOME/.config" -printf '%p %m %T@\n' 2>/dev/null | sort)"
+                despues=$(foto)
+                test "$antes" = "$despues"
               done
               # La orden que propone el instalador, sobre la misma carpeta.
               chmod go-w -- "$HOME/.local/share"
@@ -312,7 +318,12 @@ jobs:
           cat > /tmp/ensayo.sh <<'ENSAYO'
           set -euo pipefail
           uid=$(id -u "$1")
-          sudo -i -u "$1" env "XDG_RUNTIME_DIR=/run/user/$uid" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" bash /tmp/servicio.sh "$2" "$3"
+          sudo -i -u "$1" env "XDG_RUNTIME_DIR=/run/user/$uid" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" bash /tmp/servicio.sh "$2" "$3" || {
+            echo "== Registro del servicio de $1"
+            sudo journalctl "_UID=$uid" --no-pager -n 60 -o cat
+            sudo -i -u "$1" env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user status omabotd.service --no-pager || true
+            exit 1
+          }
           ENSAYO
           chmod 0644 /tmp/servicio.sh /tmp/ensayo.sh
 

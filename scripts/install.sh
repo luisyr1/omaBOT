@@ -365,8 +365,10 @@ if ((complete)); then
       fail_install "Ya hay una configuración de arranque de omaBOT que no se puede reconocer. No se cambiará."
     fi
     # Antes de tocar nada: el daemon rechazaría después un perfil nuevo en una carpeta compartida.
-    data_parent=${data_dir%/*}
-    if ((!without_service)) && [[ ! -e "$data_dir" && -d "${data_parent:-/}" ]]; then
+    # La misma carpeta que calcula la guarda: ignora barras finales y repetidas, sin seguir enlaces.
+    data_parent=$(python3 -B -c 'import os, sys; from pathlib import Path; sys.stdout.buffer.write(os.fsencode(Path(sys.argv[1]).parent) + b".")' "$data_dir")
+    data_parent=${data_parent%.}
+    if ((!without_service)) && [[ ! -e "$data_dir" && -d "$data_parent" ]]; then
       [[ -O "$data_parent" ]] || fail_install "La carpeta $data_parent no es tuya. No se ha cambiado nada."
       if [[ -n $(find -L "$data_parent" -maxdepth 0 -perm /022) ]]; then
         printf 'Otras cuentas pueden escribir en %s y omaBOT necesita que sea privada. No se ha cambiado nada.\n' "$data_parent" >&2
