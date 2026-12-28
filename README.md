@@ -12,13 +12,15 @@ omaBOT es un proyecto independiente: no es un producto oficial de Omarchy ni est
 >
 > **Fallo conocido (28 de diciembre de 2026):** el autor de `field-offset` ha retirado la versión 0.3.6, que usa la ventana en Linux, sin explicar el motivo. La parte que sabemos afectada sirve para plantillas de ventana que omaBOT no usa. Pasaremos a la 0.3.8 a partir del 3 de enero, al cumplir los mismos siete días de espera.
 
-Funciona en Linux x86_64 con escritorio y systemd. Necesitas al menos una IA, por ejemplo Claude Code o Codex con la sesión iniciada. Se compila en tu equipo.
+Funciona en Linux x86_64 con escritorio y systemd. Necesitas al menos una IA, por ejemplo Claude Code o Codex con la sesión iniciada. Puedes instalar el paquete ya hecho o compilarlo en tu equipo.
 
-**Con un agente**, pégale esto:
+**Sin compilar:** descarga la [versión 0.1.0-alpha.1](https://github.com/luisyr1/omaBOT/releases/tag/v0.1.0-alpha.1) y sigue los pasos que trae. El servicio se ha probado en Ubuntu 24.04; el paquete, sin el servicio, en Arch, Debian 12 y Fedora.
+
+**Compilando, con un agente**, pégale esto:
 
 > Clona https://github.com/luisyr1/omaBOT e instala omaBOT en mi equipo siguiendo docs/instalar-con-agente.md. Pídeme permiso antes de instalar paquetes del sistema.
 
-**A mano:**
+**Compilando, a mano:**
 
 ```sh
 git clone https://github.com/luisyr1/omaBOT.git
