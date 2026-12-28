@@ -65,7 +65,8 @@ jobs:
             }
           }
           JSON
-          npm run tauri -- build --ci --features custom-protocol --config "$RUNNER_TEMP/macos.json" -- --locked
+          # La API de JavaScript va una versión menor por delante de la de Rust, igual que en Linux.
+          npm run tauri -- build --ci --ignore-version-mismatches --features custom-protocol --config "$RUNNER_TEMP/macos.json" -- --locked
 
       - name: Comprobar el contenido del .dmg
         timeout-minutes: 15

@@ -151,6 +151,12 @@ class ReleaseTests(unittest.TestCase):
                 },
             )
 
+    def test_frontend_build_also_generates_the_embedded_web(self):
+        # Un actualizador antiguo solo ejecuta «npm run build».
+        scripts = json.loads((release.ROOT / "apps/desktop/package.json").read_text())["scripts"]
+        self.assertIn("npm run build:web", scripts["build"])
+        self.assertIn("--outDir dist-web", scripts["build:web"])
+
     def test_package_fails_when_a_file_is_missing(self):
         target = self.root / "fake-release"
         target.mkdir()

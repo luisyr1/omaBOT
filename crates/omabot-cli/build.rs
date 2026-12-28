@@ -23,6 +23,17 @@ fn collect(root: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> std::io::Result
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let kind = entry.file_type()?;
+        // El manifiesto de Vite solo sirve al compilar.
+        if dir == root && kind.is_dir() && entry.file_name() == ".vite" {
+            continue;
+        }
+        // Ningún otro nombre oculto, como .git, debe acabar en el programa.
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            return Err(std::io::Error::other(format!(
+                "entrada oculta: {}",
+                entry.path().display()
+            )));
+        }
         if kind.is_dir() {
             collect(root, &entry.path(), files)?;
         } else if kind.is_file() {

@@ -50,6 +50,7 @@ jobs:
             sudo apt-get update
             read -r -a partes <<< "$orden"
             [[ "${partes[*]:0:3}" =~ ^sudo\ apt(-get)?\ install$ ]]
+            for paquete in "${partes[@]:3}"; do [[ $paquete =~ ^[a-z0-9][a-z0-9.+-]*$ ]] || exit 1; done
             sudo apt-get install -y -- "${partes[@]:3}"
           fi
           scripts/entorno-linux.sh --build --sin-servicio
@@ -124,6 +125,10 @@ jobs:
               "dnf install"*) instalar=(dnf install -y --) ; paquetes=("${partes[@]:2}") ;;
               *) echo "Orden inesperada"; exit 1 ;;
             esac
+            # Solo nombres de paquete: ni rutas ni direcciones.
+            for paquete in "${paquetes[@]}"; do
+              [[ $paquete =~ ^[a-z0-9][a-z0-9._+-]*$ && $paquete != *.rpm && $paquete != *.deb ]] || { echo "Paquete inesperado"; exit 1; }
+            done
             "${instalar[@]}" "${paquetes[@]}" > /tmp/deps.log 2>&1 || { tail -20 /tmp/deps.log; exit 1; }
           fi
           su - amigo -c "bash \"$PWD/scripts/entorno-linux.sh\" --sin-servicio"
