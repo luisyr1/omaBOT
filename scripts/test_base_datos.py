@@ -435,6 +435,34 @@ class PruebasBaseDatos(unittest.TestCase):
         with mock.patch.object(base, "PROC_ROOT", proc), self.assertRaisesRegex(base.ErrorCopia, "omabotd de tu usuario"):
             base.comprobar_procesos(self.data)
 
+    def test_el_omabotd_de_otra_cuenta_no_estorba(self):
+        proc = self.root / "proc-cuentas"
+        daemon = proc / "4321"
+        (daemon / "fd").mkdir(parents=True)
+        (daemon / "comm").write_text("omabotd\n")
+        (daemon / "cmdline").write_bytes(b"/opt/omabotd\0")
+        yo, otra = os.geteuid(), os.geteuid() + 1
+
+        def comprobar(uids):
+            (daemon / "status").write_text(f"Name:\tomabotd\nUid:\t{uids}\n")
+            with mock.patch.object(base, "PROC_ROOT", proc):
+                base.comprobar_procesos(self.data)
+
+        comprobar(f"{otra}\t{otra}\t{otra}\t{otra}")
+        for nombre, uids in {
+            "mío": f"{yo}\t{yo}\t{yo}\t{yo}",
+            "en parte mío": f"{otra}\t{yo}\t{otra}\t{otra}",
+            "de root": "0\t0\t0\t0",
+            "sin dato": "",
+            "ilegible": "x",
+        }.items():
+            with self.subTest(nombre), self.assertRaisesRegex(base.ErrorCopia, "omabotd de tu usuario"):
+                comprobar(uids)
+        # Aunque sea de otra cuenta, nunca con algo de esta carpeta abierto.
+        (daemon / "fd" / "7").symlink_to(self.data / "omabot.sqlite")
+        with self.assertRaisesRegex(base.ErrorCopia, "ficheros de la carpeta de datos"):
+            comprobar(f"{otra}\t{otra}\t{otra}\t{otra}")
+
     def test_sqlite_abierto_bloquea_consolidacion(self):
         self.conn.close()
         db = self.data / "omabot.sqlite"

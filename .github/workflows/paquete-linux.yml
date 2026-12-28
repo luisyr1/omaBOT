@@ -226,6 +226,8 @@ jobs:
           sudo sed -i -E '/^XDG_/d; /^[A-Z_]+=.*(\/home\/runner|\/run\/user\/)/{/^PATH=/!d}' /etc/environment
           for usuario in limpio estricto compartido actualiza; do
             sudo useradd -m -s /bin/bash "$usuario"
+            # El corredor hereda en /home permisos por defecto que un Ubuntu normal no tiene.
+            sudo setfacl -R -b -k "/home/$usuario"
             for carpeta in nuevo anterior; do
               [ -n "$(ls "$carpeta")" ] || continue
               sudo install -d -o "$usuario" "/home/$usuario/$carpeta"

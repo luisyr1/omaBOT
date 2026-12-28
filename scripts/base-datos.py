@@ -184,6 +184,22 @@ def comprobar_descriptores(proc: Path, raiz_datos: str, inodos: set[tuple[int, i
     return inaccesible
 
 
+def es_de_otra_cuenta(proc: Path) -> bool:
+    """El proceso es de otra persona del equipo: su omaBOT no usa estos datos.
+
+    Se mira `Uid:` y no el dueño de /proc/PID, que es root en los procesos protegidos. Root
+    puede abrir cualquier carpeta, y sin poder leerlo no se sabe: en ambos casos, que no.
+    """
+    try:
+        for linea in (proc / "status").read_text(encoding="utf-8", errors="replace").splitlines():
+            if linea.startswith("Uid:"):
+                uids = {int(uid) for uid in linea.split()[1:]}
+                return bool(uids) and not uids & {0, os.geteuid()}
+    except (OSError, ValueError):
+        pass
+    return False
+
+
 def usa_otros_datos(proc: Path, raiz_datos: str) -> bool:
     """El entorno del daemon lleva a otra carpeta de datos, ni dentro ni alrededor de esta.
 
@@ -236,6 +252,9 @@ def comprobar_procesos(datos: Path, *, admitir_ausente=False):
                 continue
             if estado == "omabotd":
                 # Otra instancia con sus propios datos no estorba, pero tiene que quedar probado.
+                if es_de_otra_cuenta(proc):
+                    comprobar_descriptores(proc, raiz_datos, inodos)
+                    continue
                 if usa_otros_datos(proc, raiz_datos) and not comprobar_descriptores(proc, raiz_datos, inodos):
                     continue
                 raise ErrorCopia("Hay un omabotd de tu usuario en marcha; deténlo y vuelve a intentarlo.")
