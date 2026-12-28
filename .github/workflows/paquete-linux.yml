@@ -320,8 +320,17 @@ jobs:
           uid=$(id -u "$1")
           sudo -i -u "$1" env "XDG_RUNTIME_DIR=/run/user/$uid" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" bash /tmp/servicio.sh "$2" "$3" || {
             echo "== Registro del servicio de $1"
-            sudo journalctl "_UID=$uid" --no-pager -n 60 -o cat
-            sudo -i -u "$1" env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user status omabotd.service --no-pager || true
+            sudo journalctl "_UID=$uid" _SYSTEMD_USER_UNIT=omabotd.service --no-pager -n 30 -o cat
+            command -v strace > /dev/null || sudo apt-get install -y strace > /dev/null
+            echo "== Qué se le deniega al arrancar"
+            sudo -i -u "$1" env "XDG_RUNTIME_DIR=/run/user/$uid" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" bash -c '
+              systemctl --user stop omabotd.service
+              systemctl --user show omabotd.service -p Environment -p ExecStart
+              systemctl --user show-environment | cut -d= -f1 | tr "\n" " "
+              rastro=$(mktemp)
+              systemd-run --user --quiet --pipe --wait -p RuntimeMaxSec=15 $(systemctl --user show omabotd.service -p Environment --value | tr " " "\n" | sed "s/^/--setenv=/") strace -f -o "$rastro" "$HOME/.local/bin/omabotd" || true
+              grep -E "EACCES|EPERM" "$rastro" | cut -c1-220 | head -30
+            ' || true
             exit 1
           }
           ENSAYO
