@@ -128,7 +128,7 @@
     <legend class="label">Color</legend>
     <div class="swatches">
       {#each MASCOT_COLORS as c (c.id)}
-        <label class="swatch" style:background={mascotThemeColor(c, $skinState.theme?.tokens)} title={c.name}>
+        <label class="swatch" style:background={mascotThemeColor(c, $skinState.mascotTheme?.tokens)} title={c.name}>
           <input
             type="radio"
             {disabled}

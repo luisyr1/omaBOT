@@ -49,6 +49,7 @@
   --shadow-deep: #00000080;
   --overlay: #0a0b1299;
   --overlay-deep: #0a0b12e0;
+  --overlay-text: #ffffff;
   --bg-overlay: color-mix(in srgb, var(--bg) 82%, transparent);
   --neutral-wash: color-mix(in srgb, var(--muted) 8%, transparent);
   --neutral-tint: color-mix(in srgb, var(--muted) 20%, transparent);
@@ -132,7 +133,53 @@
   --heading: 'Space Grotesk Variable', var(--sans);
 }
 
-:root[data-omarchy-scheme='light'] {
+:root[data-skin='negro'] {
+  --bg: #000000;
+  --bg-dark: #000000;
+  --surface: #111111;
+  --line: #555555;
+  --control-line: #888888;
+  --text: #e4e4e4;
+  --text-strong: #ffffff;
+  --muted: #b7b7b7;
+  --soft: #c6c6c6;
+  --blue: #eeeeee;
+  --cyan: #eeeeee;
+  --user: #333333;
+  --on-user: #ffffff;
+  --on-accent: #111111;
+  --selection: #383838;
+}
+
+:root[data-skin='blanco'] {
+  --bg: #ffffff;
+  --bg-dark: #ffffff;
+  --surface: #f5f5f5;
+  --line: #777777;
+  --control-line: #666666;
+  --text: #222222;
+  --text-strong: #111111;
+  --muted: #555555;
+  --soft: #444444;
+  --blue: #333333;
+  --cyan: #333333;
+  --green: #245c1c;
+  --yellow: #735000;
+  --red: #a32035;
+  --purple: #693e90;
+  --orange: #884000;
+  --teal: #006458;
+  --user: #e5e5e5;
+  --on-user: #111111;
+  --on-accent: #ffffff;
+  --selection: #dddddd;
+  --error-bg: #fff0f1;
+  --error-line: #a32035;
+  --error-text: #86182a;
+}
+
+:root[data-omarchy-scheme='light'],
+:root[data-skin='blanco'] {
   color-scheme: light;
   /* Sobre fondo claro la misma sombra pesa el triple y el filo de luz se vería gris. */
   --shadow-light: #00000014;

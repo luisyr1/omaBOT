@@ -36,7 +36,7 @@ const templates = [
 }));
 let bots: Record<string, unknown>[] = [
   { id: 'bot-coordi', name: 'Coordi', template: 'coordinator', is_front: true, engine: state === 'retomada' ? 'claude' : 'default', mascot_seed: 21,
-    created_at_ms: now - 86_400_000, channel_id: 'canal-coordi', capabilities: ['coordination'], mascot: look('gota', '#7aa2f7') },
+    created_at_ms: now - 86_400_000, channel_id: 'canal-coordi', capabilities: ['coordination'], mascot: look('gota', query.has('mascota-blanca') ? '#e9e7f2' : '#7aa2f7') },
 ];
 if (state === 'equipo') bots.push(...templates.slice(1).map((t, i) => ({
   id: `bot-${t.id}`, name: t.name, template: t.id, is_front: false, engine: 'default', mascot_seed: 30 + i,
@@ -180,7 +180,7 @@ async function reply(req: Record<string, unknown>): Promise<unknown> {
 }
 
 let onboarding: string | undefined = state === 'guia' ? 'bot-coordi' : undefined;
-localStorage.clear();
+if (!query.has('restaurar')) localStorage.clear();
 // Los textos que se comprueban son los españoles, sea cual sea el idioma del equipo.
 setLanguagePreference('es');
 if (state === 'retomada') localStorage.setItem('omabot.onboarding.bot-coordi', JSON.stringify(
@@ -188,11 +188,13 @@ if (state === 'retomada') localStorage.setItem('omabot.onboarding.bot-coordi', J
     : query.get('guia') === 'forja' ? { engine: 'opencode', access: 'opencode', unsaved: { engine: 'claude', model: '' }, progress: 'forge', forgeFromConfig: true }
     : query.get('guia') === 'ajustes' ? { engine: 'opencode', access: 'opencode', progress: 'team' }
       : { engine: 'claude', access: 'claude', progress: 'team' }));
-localStorage.setItem('omabot.skin', query.get('skin') ?? 'noche');
+if (!query.has('restaurar')) localStorage.setItem('omabot.skin', query.get('skin') ?? 'noche');
 initSkin();
+if (query.has('omarchy')) Object.assign(window, { isTauri: true });
 mockWindows('main');
 mockIPC((command, args) => {
   switch (command) {
+    case 'omarchy_theme': return query.has('omarchy') ? { colors: { background: '#eeeeee', foreground: '#111111', accent: '#005599' } } : null;
     case 'visibility': return true;
     case 'connection': return { state: 'connected', socket: 'simulado', daemon_version: '0.0.0-prueba', capabilities: ['utility_models', 'bot_update_checked', 'bot_update_composite'] };
     case 'status': return {

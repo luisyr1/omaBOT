@@ -6,5 +6,5 @@
   } catch {
     // El almacenamiento puede estar bloqueado.
   }
-  document.documentElement.dataset.skin = skin === 'grafito' || skin === 'calido' ? skin : 'noche';
+  document.documentElement.dataset.skin = ['grafito', 'calido', 'negro', 'blanco'].includes(skin) ? skin : 'noche';
 })();

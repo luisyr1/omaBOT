@@ -220,9 +220,9 @@ jobs:
           set -euo pipefail
           sudo useradd -m -s /bin/bash amigo
           sudo loginctl enable-linger amigo
-          # La imagen de GitHub fija para todos la carpeta de sesión de su propio usuario.
-          grep -n XDG_RUNTIME_DIR /etc/environment || true
-          sudo sed -i '/^XDG_RUNTIME_DIR=/d' /etc/environment
+          # La imagen de GitHub fija para todos las carpetas de su propio usuario.
+          grep -nE '^XDG_|/home/runner|/run/user/' /etc/environment || true
+          sudo sed -i -E '/^XDG_/d; /^[A-Z_]+=.*(\/home\/runner|\/run\/user\/)/{/^PATH=/!d}' /etc/environment
           uid=$(id -u amigo)
           sudo systemctl stop "user@$uid.service"
           sudo systemctl start "user@$uid.service"
@@ -245,7 +245,8 @@ jobs:
           set -euo pipefail
           id
           ls -ld "$XDG_RUNTIME_DIR"
-          systemctl --user show-environment | grep XDG_RUNTIME_DIR
+          systemctl --user show-environment | grep -E '^(XDG|HOME)'
+          env | grep -E '^(XDG|HOME)'
           export PATH=$HOME/.local/bin:$PATH
           paso() { printf '\n== %s\n' "$1"; }
           activo() {

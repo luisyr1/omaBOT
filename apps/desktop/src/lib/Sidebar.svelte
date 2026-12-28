@@ -164,7 +164,7 @@
       }}
       title="Hablar con {listName(b)}{shortcutOf(b)} · {status}{b?.is_front ? ' · escribe en #general' : ''}"
     >
-      <span class="ring" data-state={ring.state} class:measured={ring.state === 'active' && !!ring.progress} style:--bot-ring={mascotThemeColor(nearestColor(look.color), $skinState.theme?.tokens)} aria-hidden="true">
+      <span class="ring" data-state={ring.state} class:measured={ring.state === 'active' && !!ring.progress} style:--bot-ring={mascotThemeColor(nearestColor(look.color), $skinState.mascotTheme?.tokens)} aria-hidden="true">
         <Mascot {...look} state={store.connected ? st : 'sleeping'} size={b?.is_front ? 46 : 38} pad={0} still />
         {#if ring.state === 'active' && ring.progress}
           {@const { done, total } = ring.progress}
