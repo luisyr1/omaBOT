@@ -186,3 +186,93 @@ jobs:
           su - amigo -c 'bash /tmp/amigo.sh'
           SH
           docker run --rm -e BASE -v "$PWD/dist:/dist:ro" -v "$PWD/prueba.sh:/prueba.sh:ro" "$IMAGEN" bash /prueba.sh
+
+  servicio:
+    name: Servicio real en Ubuntu
+    needs: compilar
+    # Máquina virtual desechable con systemd: instala, actualiza y desinstala como un usuario nuevo.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Descargar el paquete
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: omabot-linux-x86_64
+          path: nuevo
+
+      - name: Descargar el paquete anterior
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # El último correcto antes de este; si no hay, se prueba sin actualización.
+          anterior=$(gh run list -R "$GITHUB_REPOSITORY" --workflow "$GITHUB_WORKFLOW" --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          mkdir -p anterior
+          if [ -n "$anterior" ]; then
+            gh run download "$anterior" -R "$GITHUB_REPOSITORY" -n omabot-linux-x86_64 -D anterior || echo "Paquete anterior caducado"
+          fi
+          ls anterior
+
+      - name: Instalar, actualizar y desinstalar
+        run: |
+          set -euo pipefail
+          sudo useradd -m -s /bin/bash amigo
+          sudo loginctl enable-linger amigo
+          for carpeta in nuevo anterior; do
+            [ -n "$(ls "$carpeta")" ] || continue
+            sudo install -d -o amigo "/home/amigo/$carpeta"
+            sudo tar -xzf "$carpeta"/omabot-*-linux-x86_64.tar.gz -C "/home/amigo/$carpeta" --strip-components 1 --no-same-owner
+            sudo chown -R amigo "/home/amigo/$carpeta"
+          done
+          orden=$(nuevo=/home/amigo/nuevo; sudo -u amigo bash "$nuevo/scripts/entorno-linux.sh" --sin-servicio 2>&1 | grep -oE 'sudo apt install .*' | head -1 || true)
+          if [ -n "$orden" ]; then
+            read -r -a partes <<< "$orden"
+            for paquete in "${partes[@]:3}"; do [[ $paquete =~ ^[a-z0-9][a-z0-9.+-]*$ ]] || exit 1; done
+            sudo apt-get update -q
+            sudo apt-get install -y -- "${partes[@]:3}"
+          fi
+          cat > /tmp/servicio.sh <<'AMIGO'
+          set -euo pipefail
+          export XDG_RUNTIME_DIR=/run/user/$(id -u)
+          export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
+          export PATH=$HOME/.local/bin:$PATH
+          paso() { printf '\n== %s\n' "$1"; }
+          activo() {
+            systemctl --user is-active omabotd.service
+            systemctl --user is-enabled omabotd.service
+            timeout 10 omabot status
+          }
+          if [ -d "$HOME/anterior" ]; then
+            paso "Instalar la versión anterior"
+            (cd "$HOME/anterior" && ./install.sh --yes)
+            activo
+            antes=$(omabot --version)
+          fi
+          paso "Instalar esta versión"
+          (cd "$HOME/nuevo" && ./install.sh --yes)
+          activo
+          omabot --version
+          [ -z "${antes:-}" ] || [ "$antes" != "$(omabot --version)" ] || echo "Aviso: las dos versiones son iguales"
+          paso "Repetir la instalación"
+          (cd "$HOME/nuevo" && ./install.sh --yes) | tee /tmp/repetida.txt
+          grep -q 'ya está al día' /tmp/repetida.txt
+          datos=$HOME/.local/share/omabot
+          test -f "$datos/omabot.sqlite"
+          echo testigo > "$datos/testigo.txt"
+          paso "Desinstalar"
+          (cd "$HOME/nuevo" && ./install.sh --uninstall --yes) || {
+            # El desinstalador puede pedir que se detenga antes el servicio.
+            systemctl --user stop omabotd.service
+            (cd "$HOME/nuevo" && ./install.sh --uninstall --yes)
+          }
+          for programa in omabot omabotd omabot-desktop; do test ! -e "$HOME/.local/bin/$programa"; done
+          test ! -e "$HOME/.config/systemd/user/omabotd.service"
+          ! systemctl --user is-active --quiet omabotd.service || exit 1
+          test -f "$datos/omabot.sqlite"
+          grep -qx testigo "$datos/testigo.txt"
+          paso "Los datos siguen y no queda ningún programa"
+          AMIGO
+          chmod 0644 /tmp/servicio.sh
+          sudo -u amigo -H bash -c 'cd && bash /tmp/servicio.sh'
