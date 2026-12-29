@@ -366,7 +366,7 @@ impl Hub {
         }
         let (args, _) = self.summarize(detail, MAX_ARGS);
         if is_omabot_tool(tool, detail) {
-            return args;
+            return engine_tool_activity_detail(tool, detail, &args);
         }
         let (turn, task) = self.turn_of(bot_id);
         let entry = self.record(
@@ -819,6 +819,16 @@ impl Hub {
     }
 }
 
+fn engine_tool_activity_detail(tool: &str, detail: &str, summarized: &str) -> String {
+    let inbox_publish = tool.contains("work_inbox_publish")
+        || (tool == "mcp_tool_call" && detail.contains("work_inbox_publish"));
+    if inbox_publish {
+        "Publica tareas en la bandeja de trabajo.".to_owned()
+    } else {
+        summarized.to_owned()
+    }
+}
+
 /// Autor legible de una entrada de mensaje (para `bot_transcript`).
 pub fn author_label(author: &Author, mut name_of: impl FnMut(BotId) -> String) -> String {
     match author {
@@ -1151,6 +1161,15 @@ mod tests {
         assert!(is_omabot_tool("mcp_tool_call", "omabot:bot_send"));
         assert!(!is_omabot_tool("Bash", "omabot status"));
         assert!(!is_omabot_tool("mcp_tool_call", "github:issues"));
+    }
+
+    #[test]
+    fn work_inbox_engine_activity_hides_item_arguments() {
+        let detail = r#"omabot:work_inbox_publish {"items":[{"title":"dato privado"}]}"#;
+        assert_eq!(
+            engine_tool_activity_detail("mcp_tool_call", detail, detail),
+            "Publica tareas en la bandeja de trabajo."
+        );
     }
 
     #[test]

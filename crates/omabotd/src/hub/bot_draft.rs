@@ -19,9 +19,9 @@ use omabot_proto::{
     BotDraft, BotDraftFailure, BotDraftOutcome, BotDraftPermission, CAP_ATTACH_FILE,
     CAP_BACKGROUND, CAP_BROWSER, CAP_CHANNEL_POST, CAP_COORDINATION, CAP_DEV, CAP_LOCAL_NOTES,
     CAP_MEMORY, CAP_PAGE_PUBLISH, CAP_REVIEW, CAP_SECRETS, CAP_SKILLS, CAP_VAULT, CAP_WEB,
-    CAP_WORKER, EngineStatus, ErrorCode, MASCOT_ACCESSORIES, MASCOT_EYES, MASCOT_GAZES,
-    MASCOT_KINDS, MASCOT_MATERIALS, MAX_BOT_DRAFT_PHRASE_CHARS, MAX_BOT_DRAFT_TEXT_BYTES,
-    MENTION_EVERYONE, MascotLook, Reply, UtilityUse, plugin_capability,
+    CAP_WORK_INBOX, CAP_WORKER, EngineStatus, ErrorCode, MASCOT_ACCESSORIES, MASCOT_EYES,
+    MASCOT_GAZES, MASCOT_KINDS, MASCOT_MATERIALS, MAX_BOT_DRAFT_PHRASE_CHARS,
+    MAX_BOT_DRAFT_TEXT_BYTES, MENTION_EVERYONE, MascotLook, Reply, UtilityUse, plugin_capability,
 };
 use regex::Regex;
 use serde::Deserialize;
@@ -77,7 +77,7 @@ const SYSTEM: &str = "Diseñas un asistente («bot») a partir de lo que pide un
 
 /// Permisos que se pueden proponer, con lo que se le cuenta al modelo. `omabot_ping` es de
 /// diagnóstico y no se ofrece.
-const PERMISSIONS: [(&str, &str); 14] = [
+const PERMISSIONS: [(&str, &str); 15] = [
     (CAP_WEB, "buscar y leer páginas públicas de internet"),
     (
         CAP_BROWSER,
@@ -92,6 +92,7 @@ const PERMISSIONS: [(&str, &str); 14] = [
         CAP_PAGE_PUBLISH,
         "publicar páginas dentro de los canales de la aplicación",
     ),
+    (CAP_WORK_INBOX, "Rellenar tu bandeja de trabajo"),
     (
         CAP_CHANNEL_POST,
         "escribir por su cuenta en un canal de la aplicación",

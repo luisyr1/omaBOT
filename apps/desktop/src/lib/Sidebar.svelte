@@ -213,7 +213,7 @@
     {@const item = rail[entry]}
     {#if entry === 'settings'}
       <button class="rail-item" aria-current={store.view.kind === 'work-inbox' ? 'page' : undefined}
-        aria-label="Bandeja de trabajo (buzón de ejemplo)" title="Bandeja de trabajo (buzón de ejemplo)"
+        aria-label="Bandeja de trabajo (Logseq)" title="Bandeja de trabajo (Logseq)"
         onclick={() => { store.view = { kind: 'work-inbox' }; onNavigate(); }}>
         <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16v12H4z M4.5 6.5l7.5 6 7.5-6" /></svg>
       </button>

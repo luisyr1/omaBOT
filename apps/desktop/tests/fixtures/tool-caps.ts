@@ -16,4 +16,5 @@ export const TOOL_CAPS = [
   'vault',
   'local_notes',
   'page_publish',
+  'work_inbox_v1',
 ];

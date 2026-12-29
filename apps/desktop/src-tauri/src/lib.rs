@@ -7,9 +7,14 @@ mod applink;
 mod bridge;
 mod close;
 mod files;
+#[cfg(target_os = "linux")]
+#[path = "agents/folder.rs"]
+mod folder;
 mod google;
 mod hypr;
 mod library;
+#[cfg(target_os = "linux")]
+mod logseq;
 mod manager;
 mod notify;
 mod omarchy;
@@ -425,6 +430,10 @@ pub fn run(launched: Instant) -> Result<(), String> {
             manager::password_manager,
             #[cfg(target_os = "linux")]
             agents::agents_detect,
+            #[cfg(target_os = "linux")]
+            logseq::logseq_tasks,
+            #[cfg(target_os = "linux")]
+            logseq::logseq_choose_folder,
             #[cfg(target_os = "linux")]
             agents::agents_read,
             #[cfg(target_os = "linux")]

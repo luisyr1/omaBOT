@@ -204,8 +204,8 @@ def es_de_otra_cuenta(proc: Path) -> bool:
 def datos_aislados(datos: Path) -> bool:
     """Ninguna otra cuenta, salvo root, puede tener abierto lo que hay en `datos`.
 
-    La carpeta es privada (con ACL, la máscara también es la del grupo) y sus ficheros son de
-    esta cuenta y no tienen otro nombre fuera de ella. Sin carpeta no hay nada que abrir.
+    La carpeta es privada (con ACL, la máscara también es la del grupo) y todo lo que contiene
+    es de esta cuenta y no tiene otro nombre fuera de ella. Sin carpeta no hay nada que abrir.
     """
     try:
         info = datos.lstat()
@@ -215,15 +215,22 @@ def datos_aislados(datos: Path) -> bool:
         return False
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
         return False
+    def fallo(error):
+        raise error
+
+    vistos: dict[tuple[int, int], list[int]] = {}
     try:
-        with os.scandir(datos) as entradas:
-            for entrada in entradas:
-                info = entrada.stat(follow_symlinks=False)
-                if info.st_uid != os.geteuid() or (stat.S_ISREG(info.st_mode) and info.st_nlink != 1):
+        for raiz, carpetas, ficheros in os.walk(datos, followlinks=False, onerror=fallo):
+            for nombre in (*carpetas, *ficheros):
+                info = os.lstat(os.path.join(raiz, nombre))
+                if info.st_uid != os.geteuid():
                     return False
+                if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+                    vistos.setdefault((info.st_dev, info.st_ino), [info.st_nlink, 0])[1] += 1
     except OSError:
         return False
-    return True
+    # Los enlaces entre ficheros de aquí dentro (los hace git) no sacan nada fuera.
+    return all(nombres == dentro for nombres, dentro in vistos.values())
 
 
 def usa_otros_datos(proc: Path, raiz_datos: str) -> bool:

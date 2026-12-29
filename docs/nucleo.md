@@ -1703,6 +1703,12 @@ completos en cada revisión. La edición solo inserta una fila y conserva las an
 el ID del autor se conserva si se retira el bot. Dos páginas pueden tener el mismo título.
 Un canal archivado conserva sus páginas para consultas por el socket y la CLI.
 
+La bandeja de trabajo publicada por los bots guarda una lista completa por `bot_id`, con
+revisión que solo avanza si cambia el contenido. `work_inbox_updated` avisa únicamente
+`bot_id`, revisión y cantidad; la app pide después las tareas con `work_inbox_list` y
+`work_inbox_get` por el socket de clientes. El de herramientas, el de los bots, las rechaza. Como
+con los mensajes, no es una barrera frente a otro proceso de la misma cuenta.
+
 El protocolo añade dos consultas sin cambiar la versión ni añadir eventos que puedan
 afectar a clientes antiguos. En ambas, `channel` es un nombre (con o sin `#`) o un UUID.
 

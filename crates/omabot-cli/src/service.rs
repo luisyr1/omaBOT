@@ -1288,7 +1288,52 @@ fn install(
 }
 
 fn enable(env: &Env, now: bool, systemctl: Systemctl) -> Res<String> {
+    enable_checked(env, now, systemctl, &mut expand_syscall_groups)
+}
+
+type FilterExpand<'a> = &'a mut dyn FnMut(&[&str]) -> Res<std::collections::BTreeSet<String>>;
+type EmptyProperty<'a> = &'a mut dyn FnMut(&str, &str) -> Res<bool>;
+
+fn enable_checked(env: &Env, now: bool, systemctl: Systemctl, expand: FilterExpand) -> Res<String> {
+    enable_with_properties(env, now, systemctl, expand, &mut empty_systemd_property)
+}
+
+fn enable_with_properties(
+    env: &Env,
+    now: bool,
+    systemctl: Systemctl,
+    expand: FilterExpand,
+    empty_property: EmptyProperty,
+) -> Res<String> {
     let omabot = &env.omabot;
+    if env.bin_dir.as_deref() == Some(Path::new("/usr/bin")) {
+        if !matches!(installed(env)?.1, Installed::Missing) {
+            return Err(format!(
+                "Hay una unidad local en {} que prevalece sobre la del paquete. No se ha cambiado. Revísala: si la instaló omaBOT, retírala con {omabot} service uninstall; si es tuya, guárdala y retírala a mano antes de activar la del paquete.",
+                env.unit().display()
+            ));
+        }
+        systemctl(&["daemon-reload"])?;
+        let shown = systemctl(&[
+            "show",
+            UNIT,
+            "--property=FragmentPath,NeedDaemonReload,ExecStart,ExecStartEx,ExecCondition,ExecStartPre,ExecStartPost,ExecStop,ExecStopPost,ExecReload,Environment,PassEnvironment,NoNewPrivileges,PrivateTmp,ProtectSystem,ReadWritePaths,RestrictAddressFamilies,RestrictRealtime,SystemCallFilter,SystemCallErrorNumber,RootDirectory,RootImage,BindPaths,BindReadOnlyPaths,TemporaryFileSystem,EnvironmentFiles,UnsetEnvironment",
+            "--all",
+        ])?;
+        let shown = complete_empty_properties(&shown, empty_property)?;
+        let manager = systemctl(&["show-environment"])?;
+        verify_package_unit(&shown, &manager, expand)?;
+        if now {
+            systemctl(&["enable", "--now", UNIT])?;
+            return Ok(format!(
+                "omabotd activado y arrancado. Míralo con {omabot} service status"
+            ));
+        }
+        systemctl(&["enable", UNIT])?;
+        return Ok(format!(
+            "omabotd arrancará al iniciar sesión. Para arrancarlo ya: {omabot} service enable --ahora"
+        ));
+    }
     if matches!(installed(env)?.1, Installed::Missing) {
         return Err(format!(
             "la unidad no está instalada: empieza por {omabot} service install"
@@ -1305,6 +1350,229 @@ fn enable(env: &Env, now: bool, systemctl: Systemctl) -> Res<String> {
     Ok(format!(
         "omabotd arrancará al iniciar sesión. Para arrancarlo ya: {omabot} service enable --ahora"
     ))
+}
+
+const EMPTY_PROPERTIES: &[(&str, &str)] = &[
+    ("RootDirectory", "s"),
+    ("RootImage", "s"),
+    ("BindPaths", "a(ssbt)"),
+    ("BindReadOnlyPaths", "a(ssbt)"),
+    ("TemporaryFileSystem", "a(ss)"),
+    ("EnvironmentFiles", "a(sb)"),
+    ("UnsetEnvironment", "as"),
+    ("PassEnvironment", "as"),
+    ("ExecCondition", "a(sasbttttuii)"),
+    ("ExecStartPre", "a(sasbttttuii)"),
+    ("ExecStartPost", "a(sasbttttuii)"),
+    ("ExecStop", "a(sasbttttuii)"),
+    ("ExecStopPost", "a(sasbttttuii)"),
+    ("ExecReload", "a(sasbttttuii)"),
+];
+
+fn complete_empty_properties(shown: &str, check: EmptyProperty) -> Res<String> {
+    let mut result = shown.to_owned();
+    if !result.is_empty() && !result.ends_with('\n') {
+        result.push('\n');
+    }
+    for (name, signature) in EMPTY_PROPERTIES {
+        let present = shown
+            .lines()
+            .any(|line| line.split_once('=').is_some_and(|(key, _)| key == *name));
+        if !present {
+            if !check(name, signature)? {
+                return Err("No se puede confirmar una propiedad vacía de systemd; no se ha activado el servicio.".into());
+            }
+            result.push_str(name);
+            result.push_str("=\n");
+        }
+    }
+    Ok(result)
+}
+
+fn empty_systemd_property(name: &str, signature: &str) -> Res<bool> {
+    let output = Command::new("/usr/bin/busctl")
+        .args([
+            "--user",
+            "get-property",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1/unit/omabotd_2eservice",
+            "org.freedesktop.systemd1.Service",
+            name,
+        ])
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(
+            |_| "No se pudo consultar la propiedad de systemd; no se ha activado el servicio.",
+        )?;
+    if !output.status.success() {
+        return Err(
+            "No se pudo consultar la propiedad de systemd; no se ha activado el servicio.".into(),
+        );
+    }
+    let expected = if signature == "s" {
+        "s \"\"".to_owned()
+    } else {
+        format!("{signature} 0")
+    };
+    Ok(std::str::from_utf8(&output.stdout).is_ok_and(|value| value.trim() == expected))
+}
+
+/// No activar si systemd no demuestra que carga la unidad y las restricciones esperadas.
+fn verify_package_unit(shown: &str, manager: &str, expand: FilterExpand) -> Res<()> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let fail = || {
+        "No se pueden verificar las protecciones efectivas de la unidad del paquete; no se ha activado. Revisa systemctl --user cat omabotd.service y sus ajustes.".to_owned()
+    };
+    let parse = |text: &str| -> Res<BTreeMap<String, String>> {
+        let mut fields = BTreeMap::new();
+        for line in text.lines() {
+            let (key, value) = line.split_once('=').ok_or_else(fail)?;
+            if fields.insert(key.to_owned(), value.to_owned()).is_some() {
+                return Err(fail());
+            }
+        }
+        Ok(fields)
+    };
+    let fields = parse(shown)?;
+    let manager = parse(manager)?;
+    let get = |key: &str| fields.get(key).map(String::as_str).ok_or_else(fail);
+    for (key, expected) in [
+        ("FragmentPath", "/usr/lib/systemd/user/omabotd.service"),
+        ("NeedDaemonReload", "no"),
+        ("NoNewPrivileges", "yes"),
+        ("PrivateTmp", "yes"),
+        ("ProtectSystem", "strict"),
+        ("RestrictRealtime", "yes"),
+        ("SystemCallErrorNumber", "1"),
+    ] {
+        if get(key)? != expected {
+            return Err(fail());
+        }
+    }
+    for key in [
+        "RootDirectory",
+        "RootImage",
+        "BindPaths",
+        "BindReadOnlyPaths",
+        "TemporaryFileSystem",
+        "EnvironmentFiles",
+        "UnsetEnvironment",
+        "ExecStartPre",
+        "ExecCondition",
+        "ExecStartPost",
+        "ExecStop",
+        "ExecStopPost",
+        "ExecReload",
+        "PassEnvironment",
+    ] {
+        if !get(key)?.is_empty() {
+            return Err(fail());
+        }
+    }
+    let exec = get("ExecStart")?;
+    if !exec.starts_with("{ path=/usr/bin/omabotd ; argv[]=/usr/bin/omabotd ; ")
+        || exec.matches("argv[]=").count() != 1
+    {
+        return Err(fail());
+    }
+    let exec_ex = get("ExecStartEx")?;
+    if !exec_ex.starts_with("{ path=/usr/bin/omabotd ; argv[]=/usr/bin/omabotd ; flags= ; ")
+        || exec_ex.matches("argv[]=").count() != 1
+        || exec_ex.matches("flags=").count() != 1
+    {
+        return Err(fail());
+    }
+    let set =
+        |value: &str| -> BTreeSet<String> { value.split_whitespace().map(str::to_owned).collect() };
+    if set(get("RestrictAddressFamilies")?) != set("AF_UNIX AF_INET AF_INET6 AF_NETLINK") {
+        return Err(fail());
+    }
+    let home = manager.get("HOME").ok_or_else(fail)?;
+    let runtime = manager.get("XDG_RUNTIME_DIR").ok_or_else(fail)?;
+    if !Path::new(home).is_absolute()
+        || !Path::new(runtime).is_absolute()
+        || set(get("ReadWritePaths")?) != BTreeSet::from([home.clone(), runtime.clone()])
+    {
+        return Err(fail());
+    }
+    if manager
+        .keys()
+        .any(|key| key.starts_with("OMABOT_") || key.starts_with("LD_"))
+    {
+        return Err(fail());
+    }
+    let expected_path = format!("PATH={home}/.local/bin:{home}/.cargo/bin:/usr/local/bin:/usr/bin");
+    if set(get("Environment")?) != BTreeSet::from(["RUST_LOG=info".to_owned(), expected_path]) {
+        return Err(fail());
+    }
+    let groups = ["@clock", "@module", "@raw-io", "@reboot", "@swap"];
+    let expected = expand(&groups).map_err(|_| fail())?;
+    let raw = get("SystemCallFilter")?.trim();
+    let filter = raw.strip_prefix('~').ok_or_else(fail)?;
+    let mut actual = BTreeSet::new();
+    let mut actual_groups = Vec::new();
+    for word in filter.split_whitespace() {
+        if word.starts_with('@') {
+            actual_groups.push(word);
+        } else if !word.is_empty()
+            && word
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+        {
+            actual.insert(word.to_owned());
+        } else {
+            return Err(fail());
+        }
+    }
+    if !actual_groups.is_empty() {
+        actual.extend(expand(&actual_groups).map_err(|_| fail())?);
+    }
+    if expected.is_empty() || !actual.is_superset(&expected) {
+        return Err(fail());
+    }
+    Ok(())
+}
+
+fn expand_syscall_groups(groups: &[&str]) -> Res<std::collections::BTreeSet<String>> {
+    let output = Command::new("/usr/bin/systemd-analyze")
+        .arg("syscall-filter")
+        .args(groups)
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(|_| "no se pudieron verificar los grupos de llamadas".to_owned())?;
+    if !output.status.success() {
+        return Err("no se pudieron verificar los grupos de llamadas".into());
+    }
+    let text = std::str::from_utf8(&output.stdout).map_err(|_| "salida de systemd no válida")?;
+    parse_syscall_groups(text, groups)
+}
+
+fn parse_syscall_groups(text: &str, groups: &[&str]) -> Res<std::collections::BTreeSet<String>> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut calls = std::collections::BTreeSet::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('@') && !line.starts_with(' ') {
+            if !groups.contains(&trimmed) || !seen.insert(trimmed) {
+                return Err("grupos de systemd no reconocidos".into());
+            }
+        } else if line.starts_with(' ')
+            && trimmed
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+        {
+            calls.insert(trimmed.to_owned());
+        } else {
+            return Err("llamadas de systemd no reconocidas".into());
+        }
+    }
+    if seen.len() != groups.len() || calls.is_empty() {
+        return Err("grupos de systemd incompletos".into());
+    }
+    Ok(calls)
 }
 
 /// Propiedades `CLAVE=VALOR` de `systemctl show`.
@@ -1507,8 +1775,17 @@ fn status(env: &Env, systemctl: Systemctl) -> Res<String> {
     let unit = env.unit();
     let omabot = &env.omabot;
     let current = installed(env);
+    let properties = Properties::query(systemctl);
+    let package_loaded = env.bin_dir.as_deref() == Some(Path::new("/usr/bin"))
+        && properties.as_ref().is_ok_and(|p| {
+            p.get("LoadState") == "loaded"
+                && p.get("FragmentPath") == "/usr/lib/systemd/user/omabotd.service"
+        });
     let file = match &current {
         // scripts/install.sh compara esta línea entera: aquí la orden no lleva la ruta.
+        Ok((_, Installed::Missing)) if package_loaded => {
+            "/usr/lib/systemd/user/omabotd.service (del paquete)".to_owned()
+        }
         Ok((_, Installed::Missing)) => "no instalada (omabot service install)".to_owned(),
         Ok((_, Installed::Untouched(..))) => format!("{} (la de omaBOT)", unit.display()),
         Ok((_, Installed::Modified(_))) => format!("{} (con cambios tuyos)", unit.display()),
@@ -1516,7 +1793,7 @@ fn status(env: &Env, systemctl: Systemctl) -> Res<String> {
         Err(e) => format!("no la gestiona omaBOT: {e}"),
     };
     let mut out = format!("Unidad:   {file}");
-    let p = match Properties::query(systemctl) {
+    let p = match properties {
         Ok(p) => p,
         Err(e) => return Ok(format!("{out}\nSystemd:  no disponible ({e})")),
     };
@@ -2293,6 +2570,258 @@ mod tests {
         assert!(f.run("enable").is_err());
     }
 
+    const PACKAGE_SHOW: &str = "FragmentPath=/usr/lib/systemd/user/omabotd.service\n\
+NeedDaemonReload=no\nExecStart={ path=/usr/bin/omabotd ; argv[]=/usr/bin/omabotd ; ignore_errors=no ; }\n\
+ExecStartEx={ path=/usr/bin/omabotd ; argv[]=/usr/bin/omabotd ; flags= ; }\n\
+NoNewPrivileges=yes\nPrivateTmp=yes\nProtectSystem=strict\nReadWritePaths=/casa /run/user/1000\n\
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK\nRestrictRealtime=yes\n\
+SystemCallFilter=~@clock @module @raw-io @reboot @swap\nSystemCallErrorNumber=1\n\
+RootDirectory=\nRootImage=\nBindPaths=\nBindReadOnlyPaths=\nTemporaryFileSystem=\n\
+EnvironmentFiles=\nUnsetEnvironment=\nExecCondition=\nExecStartPre=\nExecStartPost=\nExecStop=\n\
+ExecStopPost=\nExecReload=\nPassEnvironment=\n\
+Environment=RUST_LOG=info PATH=/casa/.local/bin:/casa/.cargo/bin:/usr/local/bin:/usr/bin\n";
+
+    fn fake_expand(groups: &[&str]) -> Res<std::collections::BTreeSet<String>> {
+        groups
+            .iter()
+            .map(|group| match *group {
+                "@clock" => Ok("clock_settime".to_owned()),
+                "@module" => Ok("init_module".to_owned()),
+                "@raw-io" => Ok("iopl".to_owned()),
+                "@reboot" => Ok("reboot".to_owned()),
+                "@swap" => Ok("swapon".to_owned()),
+                _ => Err("grupo desconocido".to_owned()),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn package_unit_requires_every_effective_protection() {
+        let shown = PACKAGE_SHOW;
+        let manager = "HOME=/casa\nXDG_RUNTIME_DIR=/run/user/1000\n";
+        assert!(verify_package_unit(shown, manager, &mut fake_expand).is_ok());
+        let expanded = shown.replace(
+            "~@clock @module @raw-io @reboot @swap",
+            "~swapon reboot iopl init_module clock_settime",
+        );
+        assert!(verify_package_unit(&expanded, manager, &mut fake_expand).is_ok());
+        assert!(
+            verify_package_unit(&expanded.replace(" iopl", ""), manager, &mut fake_expand).is_err()
+        );
+        for (old, new) in [
+            ("ProtectSystem=strict", "ProtectSystem=no"),
+            ("NoNewPrivileges=yes", "NoNewPrivileges=no"),
+            ("ReadWritePaths=/casa /run/user/1000", "ReadWritePaths=/"),
+            ("AF_NETLINK", "AF_PACKET"),
+            ("~@clock @module @raw-io @reboot @swap", "~@clock"),
+            ("BindPaths=", "BindPaths=/:/"),
+            ("ExecStartPre=", "ExecStartPre=/bin/true"),
+            ("flags= ;", "flags=fully-privileged ;"),
+            ("flags= ;", "flags=privileged ;"),
+            (
+                "Environment=RUST_LOG=info",
+                "Environment=OMABOT_DATA_DIR=/tmp/otro RUST_LOG=info",
+            ),
+            (
+                "SystemCallErrorNumber=1",
+                "SystemCallErrorNumber=desconocido",
+            ),
+        ] {
+            assert!(
+                verify_package_unit(&shown.replace(old, new), manager, &mut fake_expand).is_err()
+            );
+        }
+        assert!(verify_package_unit(shown, "HOME=/casa\n", &mut fake_expand).is_err());
+        assert!(
+            verify_package_unit(
+                &shown.replace(
+                    "ExecStartEx={ path=/usr/bin/omabotd ; argv[]=/usr/bin/omabotd ; flags= ; }\n",
+                    ""
+                ),
+                manager,
+                &mut fake_expand
+            )
+            .is_err()
+        );
+        assert!(
+            verify_package_unit(
+                &format!("{shown}PrivateTmp=no\n"),
+                manager,
+                &mut fake_expand
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn package_start_ex_uses_the_flags_in_a_real_systemd_262_shape() {
+        // Captura saneada del integrador; se adapta solo el ejecutable de sleep a omabotd.
+        let line = "ExecStartEx={ path=/usr/bin/sleep ; argv[]=sleep 30 ; flags= ; start_time=[<omitido>] ; stop_time=[<omitido>] ; pid=<omitido> ; code=(null) ; status=0/0 }";
+        let adapted = line
+            .replace("/usr/bin/sleep", "/usr/bin/omabotd")
+            .replace("argv[]=sleep 30", "argv[]=/usr/bin/omabotd");
+        let shown = PACKAGE_SHOW.replace(
+            "ExecStartEx={ path=/usr/bin/omabotd ; argv[]=/usr/bin/omabotd ; flags= ; }",
+            &adapted,
+        );
+        let manager = "HOME=/casa\nXDG_RUNTIME_DIR=/run/user/1000\n";
+        assert!(verify_package_unit(&shown, manager, &mut fake_expand).is_ok());
+        assert!(
+            verify_package_unit(
+                &shown.replace("flags= ;", "flags=privileged ;"),
+                manager,
+                &mut fake_expand
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn package_filter_accepts_real_systemd_262_output_and_rejects_weakened_output() {
+        // Muestra de servicios temporales systemd 262 x86_64; no es una instalación real del paquete.
+        let calls = "adjtimex clock_adjtime clock_adjtime64 clock_settime clock_settime64 delete_module finit_module init_module ioperm iopl kexec_file_load kexec_load pciconfig_iobase pciconfig_read pciconfig_write reboot s390_pci_mmio_read s390_pci_mmio_write settimeofday swapoff swapon";
+        let groups = "@clock\n    # Change the system time\n    adjtimex\n    clock_adjtime\n    clock_adjtime64\n    clock_settime\n    clock_settime64\n    settimeofday\n\n@module\n    # Loading and unloading of kernel modules\n    delete_module\n    finit_module\n    init_module\n\n@raw-io\n    # Raw I/O port access\n    ioperm\n    iopl\n    pciconfig_iobase\n    pciconfig_read\n    pciconfig_write\n    s390_pci_mmio_read\n    s390_pci_mmio_write\n\n@reboot\n    # Reboot and reboot preparation/kexec\n    kexec_file_load\n    kexec_load\n    reboot\n\n@swap\n    # Enable/disable swap devices\n    swapoff\n    swapon\n";
+        let expected_groups = ["@clock", "@module", "@raw-io", "@reboot", "@swap"];
+        assert_eq!(
+            parse_syscall_groups(groups, &expected_groups).unwrap(),
+            calls
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<std::collections::BTreeSet<_>>()
+        );
+        assert!(
+            parse_syscall_groups(
+                groups.replace("@swap", "@unknown").as_str(),
+                &expected_groups
+            )
+            .is_err()
+        );
+        let shown = PACKAGE_SHOW
+            .replace(
+                "~@clock @module @raw-io @reboot @swap",
+                &format!("~{calls}"),
+            )
+            .replace(
+                "AF_UNIX AF_INET AF_INET6 AF_NETLINK",
+                "AF_INET AF_INET6 AF_NETLINK AF_UNIX",
+            );
+        let mut expected = |_: &[&str]| Ok(calls.split_whitespace().map(str::to_owned).collect());
+        let manager = "HOME=/casa\nXDG_RUNTIME_DIR=/run/user/1000\n";
+        assert!(verify_package_unit(&shown, manager, &mut expected).is_ok());
+        assert!(
+            verify_package_unit(
+                &shown.replace(" swapoff swapon", ""),
+                manager,
+                &mut expected
+            )
+            .is_err()
+        );
+        assert!(
+            verify_package_unit(
+                &shown.replace("AF_NETLINK AF_UNIX", "AF_NETLINK AF_PACKET AF_UNIX"),
+                manager,
+                &mut expected
+            )
+            .is_err()
+        );
+        assert!(
+            verify_package_unit(
+                &shown.replace(" swapon", " swapon extra_syscall"),
+                manager,
+                &mut expected
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn package_enable_checks_systemd_before_activating() {
+        let mut f = Fixture::new();
+        f.env.bin_dir = Some(PathBuf::from("/usr/bin"));
+        for (shown, should_enable) in [
+            (PACKAGE_SHOW.to_owned(), true),
+            (
+                PACKAGE_SHOW.replace("NoNewPrivileges=yes", "NoNewPrivileges=no"),
+                false,
+            ),
+            (
+                PACKAGE_SHOW.replace("ExecStartPre=", "ExecStartPre=/bin/true"),
+                false,
+            ),
+            (
+                PACKAGE_SHOW.replace("flags= ;", "flags=fully-privileged ;"),
+                false,
+            ),
+            (
+                PACKAGE_SHOW.replace(
+                    "Environment=RUST_LOG=info",
+                    "Environment=OMABOT_DATA_DIR=/tmp/otro RUST_LOG=info",
+                ),
+                false,
+            ),
+        ] {
+            let mut calls = Vec::new();
+            let result = enable_checked(
+                &f.env,
+                true,
+                &mut |args| {
+                    calls.push(args[0].to_owned());
+                    Ok(match args[0] {
+                        "show" => shown.clone(),
+                        "show-environment" => "HOME=/casa\nXDG_RUNTIME_DIR=/run/user/1000\n".into(),
+                        _ => String::new(),
+                    })
+                },
+                &mut fake_expand,
+            );
+            assert_eq!(result.is_ok(), should_enable);
+            assert_eq!(calls.contains(&"enable".to_owned()), should_enable);
+        }
+    }
+
+    #[test]
+    fn package_enable_only_accepts_omitted_lists_after_typed_empty_confirmation() {
+        let mut f = Fixture::new();
+        f.env.bin_dir = Some(PathBuf::from("/usr/bin"));
+        let shown = PACKAGE_SHOW.replace("ExecStartPre=\n", "");
+        for confirmed in [true, false] {
+            let mut calls = Vec::new();
+            let mut checked = Vec::new();
+            let result = enable_with_properties(
+                &f.env,
+                true,
+                &mut |args| {
+                    calls.push(args[0].to_owned());
+                    Ok(match args[0] {
+                        "show" => shown.clone(),
+                        "show-environment" => "HOME=/casa\nXDG_RUNTIME_DIR=/run/user/1000\n".into(),
+                        _ => String::new(),
+                    })
+                },
+                &mut fake_expand,
+                &mut |name, signature| {
+                    checked.push((name.to_owned(), signature.to_owned()));
+                    Ok(confirmed)
+                },
+            );
+            assert_eq!(checked, [("ExecStartPre".into(), "a(sasbttttuii)".into())]);
+            assert_eq!(result.is_ok(), confirmed);
+            assert_eq!(calls.contains(&"enable".to_owned()), confirmed);
+        }
+    }
+
+    #[test]
+    fn package_enable_does_not_change_a_local_unit() {
+        let mut f = Fixture::new();
+        f.run("install").unwrap();
+        let before = f.unit_text();
+        f.env.bin_dir = Some(PathBuf::from("/usr/bin"));
+        let error = f.run("enable --ahora").unwrap_err();
+        assert!(error.contains(&f.env.unit().display().to_string()));
+        assert_eq!(f.unit_text(), before);
+        assert!(f.calls.is_empty());
+    }
+
     #[test]
     fn status_only_reads_and_survives_without_systemd() {
         let mut f = Fixture::new();
@@ -2317,6 +2846,19 @@ mod tests {
         assert!(f.calls.iter().all(|c| c.starts_with("show")));
         f.fail = Some("show");
         assert!(f.run("status").unwrap().contains("no disponible"));
+    }
+
+    #[test]
+    fn status_identifies_a_loaded_package_unit_without_a_local_unit() {
+        let mut f = Fixture::new();
+        f.env.bin_dir = Some(PathBuf::from("/usr/bin"));
+        f.loaded = Some((
+            "loaded",
+            PathBuf::from("/usr/lib/systemd/user/omabotd.service"),
+        ));
+        let out = f.run("status").unwrap();
+        assert!(out.contains("/usr/lib/systemd/user/omabotd.service (del paquete)"));
+        assert!(!out.contains("no instalada (omabot service install)"));
     }
 
     #[test]

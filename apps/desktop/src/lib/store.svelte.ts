@@ -91,7 +91,7 @@ export type View =
   | { kind: 'team-onboarding' }
   | { kind: 'routines'; botId?: string; routineId?: string }
   /** Abre el editor del agente en una pestaña concreta. */
-  | { kind: 'agent'; botId: string | null; tab?: 'history' | 'memory' | 'files' }
+  | { kind: 'agent'; botId: string | null; tab?: 'history' | 'memory' | 'files' | 'permissions' }
   | { kind: 'channel'; channelId: string | null }
   | { kind: 'settings' | SettingsPage }
   /** Tablero de tareas; `taskId` o `botId`: cuya actividad se ve en el panel. */
@@ -99,7 +99,7 @@ export type View =
   | { kind: 'minutes' }
   /** Bandeja «Te necesita»; `key`: el elemento seleccionado. */
   | { kind: 'inbox'; key?: string | null }
-  /** Buzón ficticio local de la bandeja de trabajo (#909). */
+  /** Pendientes de Logseq y borradores locales. */
   | { kind: 'work-inbox' }
   /** Una skill de la biblioteca (#412), desde la búsqueda. */
   | { kind: 'skill'; name: string };
@@ -448,10 +448,27 @@ class OmabotStore {
   /** Preguntas pendientes que se muestran en el canal abierto. */
   channelQuestions = $derived(
     oneHandoffPerBot(this.questions.filter((q) => {
+      if (q.audience === 'coordinator') return false; // La responde el principal, no la persona.
       const where = q.channel_id ?? this.botById(q.bot_id)?.channel_id;
       return !!this.channel && where === this.channel.id;
     })),
   );
+  /** Lo que espera una decisión y no es una pregunta (esas ya tienen su tarjeta en el chat): propuestas,
+   * sugerencias y PR listos del bot de este chat. Los borradores siguen en la bandeja: allí se editan, y
+   * cambiar de chat a medias perdería lo escrito. */
+  channelDecisions = $derived.by(() => {
+    const channel = this.channel;
+    if (!channel) return [];
+    return this.attention.filter((item) => {
+      if (!item.bot_id || this.answeredKeys.includes(item.key)
+        || !['pr_ready', 'proposal', 'suggestion'].includes(item.kind)) return false;
+      if (item.kind === 'pr_ready' && (!item.task_id || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(item.head_sha ?? ''))) return false;
+      const own = channel.bot_id === item.bot_id
+        || (!channel.bot_id && channel.name === 'general' && item.bot_id === this.front?.id
+          && (!channel.members?.length || channel.members.includes(item.bot_id)));
+      return own && (item.channel_id ?? channel.id) === channel.id;
+    });
+  });
   /** Botón con el que se resolvió cada cesión del navegador, aquí o en otra ventana. */
   handoffAnswers = new Map<string, string>();
   #handoffTimers = new Map<string, ReturnType<typeof setTimeout>>();

@@ -25,6 +25,8 @@ Everything below is described in the repository's documentation and can be check
 
 ## Requirements
 
+Prebuilt package (alpha): download [0.1.0-alpha.1](https://github.com/luisyr1/omaBOT/releases/tag/v0.1.0-alpha.1) and follow its steps. The service has been tested on Ubuntu 24.04; the package, without the service, on Arch, Debian 12 and Fedora. The rest of this section builds from source.
+
 - Linux on x86_64. Omarchy, Debian, Ubuntu and Fedora are recognized; see [docs/requisitos-linux.md](docs/requisitos-linux.md).
 - A graphical user session with systemd, for the service and the app.
 - WebKitGTK 4.1, GTK 3, libsoup 3 and D-Bus for the window.

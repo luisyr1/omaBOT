@@ -4,14 +4,7 @@ name: Paquete de Linux (prueba)
 # A mano. Compila el paquete, lo prueba en varias distribuciones y lo guarda. No publica
 # nada ni necesita secretos.
 on:
-  push:
-    branches: [prueba-paquetes]
   workflow_dispatch:
-    inputs:
-      anterior:
-        description: Número de la ejecución cuyo paquete se usa como versión anterior (por defecto, la última correcta)
-        required: false
-        type: string
 
 permissions:
   contents: read
@@ -211,15 +204,10 @@ jobs:
       - name: Descargar el paquete anterior
         env:
           GH_TOKEN: ${{ github.token }}
-          ELEGIDA: ${{ inputs.anterior }}
         run: |
-          # La elegida a mano o el último paquete correcto de esta misma rama. Un fallo al descargarlo es un fallo.
+          # El último paquete correcto de esta misma rama. Un fallo al descargarlo es un fallo.
           mkdir -p anterior
           ids=$(gh run list -R "$GITHUB_REPOSITORY" --workflow "$GITHUB_WORKFLOW" --branch "$GITHUB_REF_NAME" --status success --limit 20 --json databaseId --jq '.[].databaseId')
-          if [ -n "$ELEGIDA" ]; then
-            [[ $ELEGIDA =~ ^[0-9]+$ ]]
-            ids=$ELEGIDA
-          fi
           for id in $ids; do
             [ "$id" != "$GITHUB_RUN_ID" ] || continue
             caducado=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/artifacts" --jq '.artifacts[] | select(.name == "omabot-linux-x86_64") | .expired')

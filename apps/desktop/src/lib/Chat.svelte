@@ -23,6 +23,7 @@
   import Mascot from './Mascot.svelte';
   import { handoffGoesOn, isHandoff } from './browser-handoff';
   import QuestionCard from './QuestionCard.svelte';
+  import InboxView from './InboxView.svelte';
   import BriefCard from './BriefCard.svelte';
   import { lookFor, nameOf } from './look';
   import { filePathLinks } from './library-view';
@@ -44,6 +45,7 @@
     isGroupMode,
     type Bot,
     type Question,
+    type PermissionModeStatus,
     type QueuedMessage,
     type SendMode,
   } from './types';
@@ -72,6 +74,71 @@
   /** Chat de grupo: un canal del equipo con un modo en el que responden varios. */
   const groupMode = $derived(!isDm && isGroupMode(store.channel?.reply_mode));
   const isCoordView = $derived(isDm || (store.current === 'general' && !groupMode));
+  type ChatPermissionMode = PermissionModeStatus & { pause_reason?: string };
+  let permissionMode = $state<ChatPermissionMode | null>(null);
+  let permissionError = $state('');
+  let permissionBusy = $state(false);
+  let activatePermissionMode: () => void = () => {};
+
+  // El contrato de pausa es opcional: un daemon anterior sigue ofreciendo el modo normal.
+  $effect(() => {
+    const id = isCoordView && store.connected ? coord?.id : undefined;
+    let alive = true;
+    let revision = 0;
+    let busy = false;
+    let refreshPending = false;
+    permissionMode = null;
+    permissionError = '';
+    permissionBusy = false;
+    async function refresh() {
+      if (!id || !alive) return;
+      if (busy) { refreshPending = true; return; }
+      const current = ++revision;
+      try {
+        const status: ChatPermissionMode = await api.permissionMode(id);
+        if (alive && current === revision) { permissionMode = status; permissionError = ''; }
+      } catch {
+        if (alive && current === revision) {
+          permissionMode = null;
+          permissionError = 'No se pudo consultar el modo de permisos.';
+        }
+      }
+    }
+    activatePermissionMode = () => {
+      if (!id || !alive || busy || !permissionMode?.pause_reason) return;
+      busy = true;
+      permissionBusy = true;
+      permissionError = '';
+      ++revision;
+      void (async () => {
+        let succeeded = false;
+        try {
+          await api.setPermissionMode(id, 'auto');
+          succeeded = true;
+        } catch {
+          if (alive) permissionError = 'No se pudo volver a activar el modo automático.';
+        } finally {
+          busy = false;
+          if (alive) {
+            permissionBusy = false;
+            // Una nueva lectura confirma el estado y atiende cualquier aviso durante el envío.
+            if (succeeded || refreshPending) {
+              refreshPending = false;
+              void refresh();
+            }
+          }
+        }
+      })();
+    };
+    const off = store.onTimeline((entry) => {
+      if (entry.bot_id === id && entry.kind === 'error'
+        && entry.message.startsWith('Permisos automáticos en pausa:')) void refresh();
+    });
+    const onFocus = () => void refresh();
+    window.addEventListener('focus', onFocus);
+    void refresh();
+    return () => { alive = false; ++revision; off(); window.removeEventListener('focus', onFocus); };
+  });
   /** Bots del canal (en un directo, ninguno: las menciones no cambian nada). */
   const members = $derived(isDm ? [] : store.membersOf(store.channel));
   const hasTeammate = $derived(
@@ -119,6 +186,7 @@
   }
   const dispatches = $derived(chatDispatches(store.chatDispatches, store.channel?.bot_id, store.front?.id, store.current === 'general'));
   const rows = $derived(chatRows(store.thread, dispatches));
+  const chatAttentionKeys = $derived(store.channelDecisions.map((item) => item.key));
   const rhythm = $derived(rowRhythm(rows));
   let packTrialCard = $state<HTMLElement>();
   $effect(() => {
@@ -691,6 +759,7 @@
   // Ruta completa: recién instalado, la terminal puede no tener aún ~/.local/bin en PATH.
   const INSTALL_SERVICE = '"$HOME/.local/bin/omabot" service install';
   const START_SERVICE = '"$HOME/.local/bin/omabot" service enable --ahora';
+  const START_PACKAGE_SERVICE = '/usr/bin/omabot service enable --ahora';
 
   async function copyStartCommand(command: string) {
     try {
@@ -712,6 +781,8 @@
     // La cesión del navegador sigue en la misma tarjeta con otra pregunta.
     const follows = store.channelQuestions.some((q) => isHandoff(q) && q.bot_id === card?.dataset.handoff);
     if (card?.dataset.question && !ids.includes(card.dataset.question) && !follows) input?.focus();
+    const decision = document.activeElement?.closest<HTMLElement>('.chat-decisions [data-attention-key]');
+    if (decision?.dataset.attentionKey && !chatAttentionKeys.includes(decision.dataset.attentionKey)) input?.focus();
   });
 
   /** Preguntas resueltas con este chat abierto: su tarjeta se pliega a una línea en su sitio. */
@@ -1286,6 +1357,18 @@
       {/if}
       {/if}
       {#if isCoordView && coord}
+        <details class="header-menu">
+          <summary class="hicon" aria-label="Modo de permisos de {nameOf(coord)}">
+            {@render icon('M12 3 4 6v5c0 5 3 8 8 10 5-2 8-5 8-10V6z')}
+            {@render tip('Permisos', 'Consulta el modo de este bot.')}
+          </summary>
+          <div class="header-panel">
+            {#if permissionMode}<p>Modo: {permissionMode.effective === 'auto' ? 'Automático' : 'Preguntar'}.</p>
+            {:else}<p>Modo no disponible.</p>{/if}
+            {#if permissionError}<p role="alert">{permissionError}</p>{/if}
+            <button type="button" class="btn" onclick={() => (store.view = { kind: 'agent', botId: coord.id, tab: 'permissions' })}>Configurar permisos</button>
+          </div>
+        </details>
         {#key store.channel?.id}
           <details class="header-menu">
             <summary class="hicon" aria-label="Nueva conversación con {nameOf(coord)}">
@@ -1331,6 +1414,16 @@
       {/if}
     </div>
   </header>
+
+  {#if isCoordView && coord && permissionMode?.pause_reason}
+    <div class="permission-pause" role="status">
+      <span>Permisos automáticos en pausa para {nameOf(coord)}: {permissionMode.pause_reason}</span>
+      <button type="button" class="btn" disabled={!store.connected || permissionBusy} onclick={() => activatePermissionMode()}>
+        {permissionBusy ? 'Activando…' : 'Volver a activar'}
+      </button>
+      {#if permissionError}<span role="alert">{permissionError}</span>{/if}
+    </div>
+  {/if}
 
   {#if showingPages && store.channel}
     {#key store.channel.id}
@@ -1621,12 +1714,17 @@
               <p class="offline-title" role="status">omaBOT no puede responder todavía.</p>
               <p>Inicia el servicio de omaBOT y vuelve a comprobar. Cuando arranque, la conexión se recuperará sola.</p>
               <div class="offline-command">
-                <p>Si aún no instalaste el servicio, copia esta orden y pégala en una terminal:</p>
+                <p>Si instalaste un paquete Debian o RPM, inicia su servicio con esta orden:</p>
+                <code>{START_PACKAGE_SERVICE}</code>
+                <button type="button" class="qlink" aria-label="Copiar orden para iniciar el servicio del paquete" onclick={() => void copyStartCommand(START_PACKAGE_SERVICE)}>Copiar orden</button>
+              </div>
+              <div class="offline-command">
+                <p>Si usaste el instalador local y aún no instalaste el servicio, copia esta orden:</p>
                 <code>{INSTALL_SERVICE}</code>
                 <button type="button" class="qlink" aria-label="Copiar orden para instalar el servicio" onclick={() => void copyStartCommand(INSTALL_SERVICE)}>Copiar orden</button>
               </div>
               <div class="offline-command">
-                <p>Después, para iniciarlo ahora:</p>
+                <p>Después, inicia el servicio de la instalación local:</p>
                 <code>{START_SERVICE}</code>
                 <button type="button" class="qlink" aria-label="Copiar orden para iniciar omaBOT ahora" onclick={() => void copyStartCommand(START_SERVICE)}>Copiar orden</button>
               </div>
@@ -1682,6 +1780,15 @@
         </article>
       {/if}
       {#each settled.filter((q) => !rows.some((row) => row.key === q.after)) as q (q.id)}<div class="row event"><ChatSettled item={q} /></div>{/each}
+      {#if chatAttentionKeys.length}
+        <div class="row ask">
+          <!-- Pocas, a la vista: decidir no debe costar un clic más. Muchas, plegadas para no tapar el chat. -->
+          <details class="chat-decisions" open={chatAttentionKeys.length <= 2}>
+            <summary>{chatAttentionKeys.length} {chatAttentionKeys.length === 1 ? 'decisión pendiente' : 'decisiones pendientes'}</summary>
+            <InboxView compact scopedKeys={chatAttentionKeys} />
+          </details>
+        </div>
+      {/if}
       {#each store.channelQuestions as q (isHandoff(q) ? `handoff:${q.bot_id}` : q.id)}
         <div class="row ask" use:arrive={{ at: q.created_at_ms }} use:guardDecisions>
           <QuestionCard question={q} onanswer={answered} />
@@ -1965,6 +2072,16 @@
 </main>
 
 <style>
+  .chat-decisions { width: 100%; }
+  .chat-decisions > summary { cursor: pointer; padding: 0.6rem; }
+  .permission-pause {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.6rem 1rem;
+    overflow-wrap: anywhere;
+  }
   main {
     --chat-width: 660px;
     --chat-gutter: clamp(12px, 3%, 28px);

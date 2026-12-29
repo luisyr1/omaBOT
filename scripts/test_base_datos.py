@@ -477,6 +477,18 @@ class PruebasBaseDatos(unittest.TestCase):
         with self.assertRaisesRegex(base.ErrorCopia, "omabotd de tu usuario"):
             comprobar(ajeno)
         enlace.unlink()
+        copias = self.data / "backups" / "diarias"
+        copias.mkdir(parents=True)
+        (copias / "una.sqlite").write_bytes(b"x")
+        os.link(copias / "una.sqlite", copias / "dentro.sqlite")
+        comprobar(ajeno)
+        os.link(copias / "una.sqlite", enlace)
+        with (
+            mock.patch.object(base.os, "scandir", side_effect=self.sin_descriptores(daemon)),
+            self.assertRaisesRegex(base.ErrorCopia, "omabotd de tu usuario"),
+        ):
+            comprobar(ajeno)
+        enlace.unlink()
         # Con descriptores que no se dejan leer, basta con que los datos sean privados.
         with mock.patch.object(base.os, "scandir", side_effect=self.sin_descriptores(daemon)):
             comprobar(ajeno)

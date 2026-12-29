@@ -4,7 +4,7 @@ El workspace mantiene una única versión SemVer en `[workspace.package].version
 de `Cargo.toml`, `apps/desktop/src-tauri/tauri.conf.json` y
 `apps/desktop/package.json`. `scripts/release.py check` exige que coincidan y
 que la etiqueta introducida tenga la forma exacta `v<versión>`. El número
-actual (`0.0.1`) no se cambia aquí: la persona decide cuándo actualizarlo.
+actual (`0.1.0-alpha.1`) solo se sube cuando la persona ha decidido publicar.
 
 ## Antes del primer ensayo
 
@@ -20,9 +20,8 @@ actual (`0.0.1`) no se cambia aquí: la persona decide cuándo actualizarlo.
 - **Imagen de compilación:** en el repositorio abre **Configuración → Actions →
   Variables** y revisa `OMABOT_CI_OCI_IMAGE`. Debe estar fijada por digest y ser
   la imagen descrita en la guía de CI. Esa imagen
-  comprueba Rust `1.100.1`, Node.js 20 y `git-cliff 2.10.1`; el paso inicial
-  busca `git-cliff` y falla con un mensaje claro si no está. El workflow no lo
-  instala ni cambia la imagen.
+  comprueba Rust `1.100.1` y Node.js 20. El workflow no instala paquetes ni
+  cambia la imagen; el CHANGELOG solo necesita git y Python.
 
 Guarda la versión de Gitea, la del runner y el digest de la imagen junto con el
 resultado del ensayo. La imagen OCI compartida se prepara según la guía de CI;
@@ -33,7 +32,7 @@ no cambies la variable a una imagen sin digest.
 En Gitea abre **Acciones → Preparar release → Ejecutar workflow**. Introduce,
 por ejemplo, `v1.2.3`, después de haber puesto `1.2.3` en los tres ficheros de
 versión de una rama que quieras comprobar. El flujo manual comprueba la etiqueta
-y las versiones, genera el CHANGELOG desde los commits con `git-cliff`, compila
+y las versiones, genera el CHANGELOG desde los commits con `scripts/changelog.py`, compila
 el frontend y los binarios release, empaqueta y verifica los ficheros. Al final
 sube el artefacto `release-package` para descargarlo.
 
@@ -51,13 +50,13 @@ esa prueba se omite sin instalar paquetes ni cambiar la imagen de CI.
 python3 -B -m unittest discover -s scripts -p 'test_release.py'
 ```
 
-Para preparar un paquete local se necesita `git-cliff` y los binarios release.
+Para preparar un paquete local se necesitan el historial completo de git y los binarios release.
 Tras generar el CHANGELOG y compilar, pasa la etiqueta por el entorno:
 
 ```sh
-git-cliff --config cliff.toml --output CHANGELOG.md
+python3 -I scripts/changelog.py --output CHANGELOG.md
 (cd apps/desktop && npm ci --no-audit --no-fund && npm run build)
-cargo build --locked --release --workspace --features omabot-desktop/custom-protocol
+OMABOT_REQUIRE_WEB=1 cargo build --locked --release --workspace --features omabot-desktop/custom-protocol
 OMABOT_RELEASE_TAG=v1.2.3 python3 -I scripts/release.py package --target target/release --output dist
 OMABOT_RELEASE_TAG=v1.2.3 python3 -I scripts/release.py verify-package dist
 ```
@@ -70,6 +69,9 @@ permisos dentro del tarball y
 que la carpeta contenga solo el tarball esperado, `CHANGELOG.md` y
 `SHA256SUMS`, que las sumas cuadren y que el CHANGELOG externo coincida byte a
 byte con el del tarball. No incluye rutas de la máquina que lo creó.
+
+`npm run build` debe ejecutarse antes de compilar: genera también la web, que viaja
+dentro del programa `omabot`.
 
 ## Comprobar el artefacto descargado
 

@@ -109,7 +109,7 @@ EOF
 export SIM_EMPTY_PROC="$tmp/proc" PYTHONPATH="$tmp/python"
 mkdir "$SIM_EMPTY_PROC"
 cd -- "$repo"
-cp -a Cargo.toml LICENSE packaging "$tmp/staging/"
+cp -a Cargo.toml LICENSE NOTICE packaging "$tmp/staging/"
 mkdir -p "$tmp/staging/scripts"
 cp -a scripts/{install.sh,base-datos.py,entorno-linux.sh} "$tmp/staging/scripts/"
 mkdir -p "$tmp/staging/apps/desktop/src-tauri"
@@ -1507,6 +1507,32 @@ db.close()
 print(identity, previous_schema, latest_schema)
 PY
 )
+# Si no se puede crear la copia automática, el daemon real no debe migrar la base.
+failure_data="$tmp/real-data-sin-copia"
+mkdir -m 700 -- "$failure_data"
+cp -- "$real_data/omabot.sqlite" "$failure_data/omabot.sqlite"
+printf 'ocupado\n' > "$failure_data/backups"
+if timeout --kill-after=2s 30s env \
+  OMABOT_DATA_DIR="$failure_data" OMABOT_SOCKET="$tmp/sin-copia.sock" \
+  OMABOT_ENGINE=fake OMABOT_LOG_SINK=stderr OMABOT_SECRETS=memory RUST_LOG=info \
+  XDG_CONFIG_HOME="$tmp/real-config" XDG_RUNTIME_DIR="$tmp/real-run" \
+  XDG_STATE_HOME="$tmp/real-state" "$real_daemon" >"$tmp/sin-copia.log" 2>&1; then
+  echo 'El daemon arrancó pese al fallo de la copia previa' >&2
+  exit 1
+else
+  result=$?
+  [[ $result != 124 && $result != 137 ]] || { cat "$tmp/sin-copia.log"; exit 1; }
+fi
+grep -qi 'copia previa' "$tmp/sin-copia.log"
+python3 - "$failure_data/omabot.sqlite" "$previous_schema" <<'PY'
+import sqlite3
+import sys
+from pathlib import Path
+
+with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
+    assert db.execute('PRAGMA user_version').fetchone() == (int(sys.argv[2]),)
+    assert db.execute("SELECT text FROM messages WHERE id='00000000-0000-4000-8000-000000000002'").fetchone() == ('conservar',)
+PY
 coproc REAL_GUARD {
   python3 -B "$repo/packaging/systemd/restore-install-backup.py" \
     proteger "$real_data" "$real_socket" "$real_daemon" "$real_identity" "" \
@@ -1547,12 +1573,15 @@ grep -Fq 'base de datos lista' "$tmp/daemon-real.log" || {
   exit 1
 }
 python3 - "$real_data/omabot.sqlite" "$migration_backup/omabot.sqlite" \
+  "$real_data/backups/pre-migracion-$previous_schema.db" \
   "$latest_schema" "$previous_schema" <<'PY'
 import sqlite3
 import sys
+from pathlib import Path
 
-for path, schema in zip(sys.argv[1:3], map(int, sys.argv[3:]), strict=True):
-    with sqlite3.connect(path) as db:
+latest, previous = map(int, sys.argv[4:])
+for path, schema in zip(sys.argv[1:4], (latest, previous, previous), strict=True):
+    with sqlite3.connect(Path(path).as_uri() + "?mode=ro", uri=True) as db:
         assert db.execute("PRAGMA user_version").fetchone() == (schema,)
         assert db.execute("SELECT text FROM messages WHERE id='00000000-0000-4000-8000-000000000002'").fetchone() == ("conservar",)
 PY
