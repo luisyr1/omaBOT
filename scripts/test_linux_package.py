@@ -141,6 +141,44 @@ class PackageTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check.deb_control(control_tar(control))
 
+    def test_skip_dependency_recalculation_still_validates_declarations(self):
+        for kind in ('deb', 'rpm'):
+            with self.subTest(kind=kind), \
+                 patch.object(sys, 'argv', ['check', '--sin-recalcular-dependencias', f'package.{kind}']), \
+                 patch.object(check, 'run', return_value=b''), \
+                 patch.object(check, 'check_entries'), \
+                 patch.object(check, 'extracted_binaries'), \
+                 patch.object(check.build_linux_packages, 'deb_dependencies') as deb_calc, \
+                 patch.object(check, 'calculated_rpm_requirements') as rpm_calc, \
+                 patch.object(check, 'deb_control', return_value='libc6,') if kind == 'deb' else \
+                 patch.object(check, 'cpio_entries', return_value=[]), \
+                 patch.object(check.tarfile, 'open') if kind == 'deb' else \
+                 patch.object(check, 'rpm_metadata', return_value=[]):
+                with self.assertRaises(ValueError):
+                    check.main()
+                deb_calc.assert_not_called()
+                rpm_calc.assert_not_called()
+
+    def test_skip_dependency_recalculation_accepts_valid_declarations(self):
+        for kind in ('deb', 'rpm'):
+            with self.subTest(kind=kind), \
+                 patch.object(sys, 'argv', ['check', '--sin-recalcular-dependencias', f'package.{kind}']), \
+                 patch.object(check, 'run', return_value=b'libc.so.6()(64bit)\n'), \
+                 patch.object(check, 'check_entries'), \
+                 patch.object(check, 'check_scripts'), \
+                 patch.object(check, 'check_rpm_capabilities'), \
+                 patch.object(check, 'extracted_binaries') as binaries, \
+                 patch.object(check.build_linux_packages, 'deb_dependencies') as deb_calc, \
+                 patch.object(check, 'calculated_rpm_requirements') as rpm_calc, \
+                 patch.object(check, 'deb_control', return_value='libc6 (>= 2.36)') if kind == 'deb' else \
+                 patch.object(check, 'cpio_entries', return_value=[]), \
+                 patch.object(check.tarfile, 'open') if kind == 'deb' else \
+                 patch.object(check, 'rpm_metadata', return_value=[]):
+                check.main()
+                binaries.assert_called_once()
+                deb_calc.assert_not_called()
+                rpm_calc.assert_not_called()
+
     def test_inspection_rejects_session_and_home_scripts(self):
         check.check_scripts('')
         for script in ('#!/bin/sh\nupdate-desktop-database /usr/share/applications',
@@ -318,6 +356,9 @@ class PackageTests(unittest.TestCase):
                     os.umask(previous)
                 self.assertEqual(result.stat().st_mode & 0o777, 0o644)
                 subprocess.run([sys.executable, '-B', str(ROOT / 'scripts/check_linux_package.py'), str(result)], check=True)
+                subprocess.run([sys.executable, '-B', str(ROOT / 'scripts/check_linux_package.py'),
+                                '--sin-recalcular-dependencias',
+                                str(result)], check=True)
 
     @unittest.skipUnless(all(shutil.which(t) for t in ('dpkg-deb', 'dpkg-shlibdeps')), 'faltan herramientas Debian')
     def test_real_deb_modes_with_two_umasks(self):

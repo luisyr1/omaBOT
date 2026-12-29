@@ -113,7 +113,8 @@ def main():
     if os.geteuid() != 0 or not (deb or rpm):
         parser.error('Se necesitan root y dos paquetes del mismo formato')
     for package in (old, new):
-        run('python3', '-B', str(Path(__file__).with_name('check_linux_package.py')), package)
+        run('python3', '-B', str(Path(__file__).with_name('check_linux_package.py')),
+            '--sin-recalcular-dependencias', package)
     if deb:
         name = output('dpkg-deb', '-f', old, 'Package')
         new_name = output('dpkg-deb', '-f', new, 'Package')
@@ -131,7 +132,7 @@ def main():
             parser.error('Solo se admite el paquete omabot')
         version = lambda path: output('rpm', '-qp', '--qf', '%{EPOCHNUM}:%{VERSION}-%{RELEASE}', path)
         require_absent('rpm', name)
-        install = lambda path: run('rpm', '-U', path)
+        install = lambda path: run('dnf', 'install', '-y', path)
         remove = lambda: run('rpm', '-e', name)
         purge = lambda: None  # RPM no tiene una operación de purga separada.
     if name != 'omabot' or new_name != name or not newer('deb' if deb else 'rpm', version(old), version(new)):

@@ -206,7 +206,9 @@ def deb_control(data):
 
 def dependency_set(text):
     parts = [re.sub(r'\s+', ' ', item).strip() for item in text.split(',')]
-    if not parts or any(not part for part in parts) or len(parts) != len(set(parts)):
+    package = r'[a-z0-9][a-z0-9+.-]*(?::[a-z0-9-]+)?(?:\s*\((?:<<|<=|=|>=|>>)\s*[A-Za-z0-9.+:~\-]+\))?'
+    if (not parts or any(not re.fullmatch(rf'{package}(?:\s*\|\s*{package})*', part) for part in parts)
+            or len(parts) != len(set(parts))):
         raise ValueError('Lista de dependencias vacía, repetida o incompleta')
     return set(parts)
 
@@ -232,6 +234,8 @@ def extracted_binaries(entries, root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--sin-recalcular-dependencias', action='store_true',
+                        help='valida las dependencias declaradas sin recalcularlas en el destino')
     parser.add_argument('package')
     args = parser.parse_args()
     if args.package.endswith('.deb'):
@@ -245,13 +249,15 @@ def main():
             check_entries(entries)
         control = run('dpkg-deb', '--ctrl-tarfile', args.package)
         declared = deb_control(control)
-        if not shutil.which('dpkg-shlibdeps'):
+        dependency_set(declared)
+        if not args.sin_recalcular_dependencias and not shutil.which('dpkg-shlibdeps'):
             raise ValueError('Falta dpkg-shlibdeps para verificar las dependencias')
         with tempfile.TemporaryDirectory(prefix='omabot-inspeccion-') as tmp:
             root = Path(tmp)
             payload = extracted_binaries(entries, root)
-            calculated = build_linux_packages.deb_dependencies(root, payload)
-        check_deb_dependencies(declared, calculated)
+            if not args.sin_recalcular_dependencias:
+                calculated = build_linux_packages.deb_dependencies(root, payload)
+                check_deb_dependencies(declared, calculated)
         scripts = ''
     elif args.package.endswith('.rpm'):
         entries = cpio_entries(run('rpm2cpio', args.package))
@@ -267,7 +273,12 @@ def main():
         scripts += run('rpm', '-qp', '--triggers', args.package).decode()
         scripts += run('rpm', '-qp', '--filetriggers', args.package).decode()
         requirements = run('rpm', '-qp', '--requires', args.package).decode()
-        compare_rpm_requires(requirements, calculated_rpm_requirements(entries))
+        check_rpm_requires(requirements)
+        if args.sin_recalcular_dependencias:
+            with tempfile.TemporaryDirectory(prefix='omabot-inspeccion-rpm-') as tmp:
+                extracted_binaries(entries, Path(tmp))
+        else:
+            compare_rpm_requires(requirements, calculated_rpm_requirements(entries))
     else:
         parser.error('Se espera un .deb o .rpm')
     check_scripts(scripts)

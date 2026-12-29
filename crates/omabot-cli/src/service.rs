@@ -2754,6 +2754,34 @@ Environment=RUST_LOG=info PATH=/casa/.local/bin:/casa/.cargo/bin:/usr/local/bin:
             ),
             (
                 PACKAGE_SHOW.replace(
+                    "ExecStart={ path=/usr/bin/omabotd ;",
+                    "ExecStart={ path=/tmp/otro ;",
+                ),
+                false,
+            ),
+            (
+                PACKAGE_SHOW.replace(
+                    "ExecStart={ path=/usr/bin/omabotd ; argv[]=/usr/bin/omabotd ;",
+                    "ExecStart={ path=/usr/bin/omabotd ; argv[]=/usr/bin/omabotd --otro ;",
+                ),
+                false,
+            ),
+            (
+                PACKAGE_SHOW.replace(
+                    "ExecStartEx={ path=/usr/bin/omabotd ;",
+                    "ExecStartEx={ path=/tmp/otro ;",
+                ),
+                false,
+            ),
+            (
+                PACKAGE_SHOW.replace(
+                    "ExecStartEx={ path=/usr/bin/omabotd ; argv[]=/usr/bin/omabotd ;",
+                    "ExecStartEx={ path=/usr/bin/omabotd ; argv[]=/usr/bin/omabotd --otro ;",
+                ),
+                false,
+            ),
+            (
+                PACKAGE_SHOW.replace(
                     "Environment=RUST_LOG=info",
                     "Environment=OMABOT_DATA_DIR=/tmp/otro RUST_LOG=info",
                 ),
@@ -2767,7 +2795,23 @@ Environment=RUST_LOG=info PATH=/casa/.local/bin:/casa/.cargo/bin:/usr/local/bin:
                 &mut |args| {
                     calls.push(args[0].to_owned());
                     Ok(match args[0] {
-                        "show" => shown.clone(),
+                        "show" => {
+                            let requested = args
+                                .iter()
+                                .find_map(|arg| arg.strip_prefix("--property="))
+                                .expect("se solicitan propiedades a systemd");
+                            let properties: Vec<&str> = requested.split(',').collect();
+                            assert!(properties.contains(&"ExecStart"));
+                            assert!(properties.contains(&"ExecStartEx"));
+                            shown
+                                .lines()
+                                .filter(|line| {
+                                    line.split_once('=')
+                                        .is_some_and(|(key, _)| properties.contains(&key))
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        }
                         "show-environment" => "HOME=/casa\nXDG_RUNTIME_DIR=/run/user/1000\n".into(),
                         _ => String::new(),
                     })
