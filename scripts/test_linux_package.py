@@ -1,3 +1,4 @@
+import contextlib
 import io
 import os
 import shutil
@@ -8,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, call, patch
 
 import build_linux_packages as build
 import check_linux_package as check
@@ -289,6 +290,54 @@ class PackageTests(unittest.TestCase):
                         with self.assertRaises(RuntimeError):
                             install.main()
                         self.assertTrue(all(call.args[0] == 'python3' for call in command.call_args_list))
+
+    def test_rpm_installations_use_dnf_with_absolute_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old, new = (Path(tmp) / name for name in ('old.rpm', 'new.rpm'))
+            old.touch()
+            new.touch()
+            daemon = MagicMock()
+            daemon.poll.return_value = None
+            database = MagicMock()
+            database.__enter__.return_value.execute.return_value.fetchone.return_value = (1,)
+            result = SimpleNamespace(stdout='PaquetePrueba', stderr='La CLI es distinta')
+            with patch.object(sys, 'argv', ['test', '--maquina-desechable', str(old), str(new)]), \
+                 patch.object(install.os, 'geteuid', return_value=0), \
+                 patch.object(install, 'output', return_value='omabot'), \
+                 patch.object(install, 'require_absent'), patch.object(install, 'newer', return_value=True), \
+                 patch.object(install, 'run', return_value=result) as command, \
+                 patch.object(install, 'start_daemon', return_value=daemon), \
+                 patch.object(install, 'stop_daemon'), patch.object(install, 'check_embedded_web'), \
+                 patch.object(install.sqlite3, 'connect', return_value=database), \
+                 contextlib.redirect_stdout(io.StringIO()) as output:
+                install.main()
+            self.assertIn('Instalación, actualización y retirada comprobadas', output.getvalue())
+            dnf = [item for item in command.call_args_list if item.args[0] == 'dnf']
+            self.assertEqual(dnf, [call('dnf', 'install', '-y', str(old.resolve())),
+                                   call('dnf', 'install', '-y', str(new.resolve())),
+                                   call('dnf', 'install', '-y', str(new.resolve()))])
+
+    def test_rpm_installation_stops_on_dnf_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old, new = (Path(tmp) / name for name in ('old.rpm', 'new.rpm'))
+            old.touch()
+            new.touch()
+
+            def reject_dnf(*args, **kwargs):
+                if args[0] == 'dnf':
+                    raise subprocess.CalledProcessError(1, args)
+
+            with patch.object(sys, 'argv', ['test', '--maquina-desechable', str(old), str(new)]), \
+                 patch.object(install.os, 'geteuid', return_value=0), \
+                 patch.object(install, 'output', return_value='omabot'), \
+                 patch.object(install, 'require_absent'), patch.object(install, 'newer', return_value=True), \
+                 patch.object(install, 'run', side_effect=reject_dnf) as command, \
+                 patch.object(install, 'start_daemon') as start:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    install.main()
+                self.assertEqual([item for item in command.call_args_list if item.args[0] == 'dnf'],
+                                 [call('dnf', 'install', '-y', str(old.resolve()))])
+                start.assert_not_called()
 
     def test_existing_destination_symlink_never_changes_its_target(self):
         with tempfile.TemporaryDirectory() as tmp:

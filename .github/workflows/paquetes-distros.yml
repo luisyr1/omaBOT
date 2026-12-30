@@ -192,6 +192,7 @@ jobs:
       - name: Activar el servicio y rechazar protecciones debilitadas
         run: |
           set -euo pipefail
+          (cd paquetes && sha256sum --check SHA256SUMS)
           # La imagen de GitHub fija para todos las carpetas de su propio usuario.
           sudo sed -i -E '/^XDG_/d; /^[A-Z_]+=.*(\/home\/runner|\/run\/user\/)/{/^PATH=/!d}' /etc/environment
           sudo apt-get update -q
@@ -211,6 +212,8 @@ jobs:
             systemctl --user daemon-reload
             if omabot service enable --ahora > /tmp/rechazo-"$USER".txt 2>&1; then echo "Debió rechazar: $cambio"; exit 1; fi
             echo "-- $cambio"; tail -3 /tmp/rechazo-"$USER".txt
+            # Otro error, como no poder hablar con systemd, no cuenta como rechazo.
+            grep -qF 'No se pueden verificar las protecciones efectivas' /tmp/rechazo-"$USER".txt || { echo "Rechazo por otro motivo: $cambio"; exit 1; }
             if systemctl --user is-active --quiet $unidad || systemctl --user is-enabled --quiet $unidad; then echo "Quedó activo con: $cambio"; exit 1; fi
           done <<'CAMBIOS'
           NoNewPrivileges=no

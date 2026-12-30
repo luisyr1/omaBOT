@@ -219,15 +219,32 @@ def datos_aislados(datos: Path) -> bool:
         raise error
 
     vistos: dict[tuple[int, int], list[int]] = {}
+    directorios: set[tuple[int, int]] = set()
     try:
+        # Un montaje puede exponer ficheros o carpetas por otra ruta sin añadir
+        # enlaces físicos. No se puede acreditar el aislamiento de su origen.
+        raiz_datos = os.path.realpath(datos)
+        for linea in Path("/proc/self/mountinfo").read_bytes().splitlines():
+            campos = linea.split()
+            if len(campos) < 10 or b"-" not in campos:
+                return False
+            punto = os.fsdecode(re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m[1], 8)]), campos[4]))
+            if punto == raiz_datos or punto.startswith(raiz_datos + os.sep):
+                return False
         for raiz, carpetas, ficheros in os.walk(datos, followlinks=False, onerror=fallo):
+            directorio = os.stat(raiz, follow_symlinks=False)
+            identidad = (directorio.st_dev, directorio.st_ino)
+            if identidad in directorios:
+                carpetas[:] = []
+                continue
+            directorios.add(identidad)
             for nombre in (*carpetas, *ficheros):
                 info = os.lstat(os.path.join(raiz, nombre))
                 if info.st_uid != os.geteuid():
                     return False
                 if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
                     vistos.setdefault((info.st_dev, info.st_ino), [info.st_nlink, 0])[1] += 1
-    except OSError:
+    except (OSError, ValueError):
         return False
     # Los enlaces entre ficheros de aquí dentro (los hace git) no sacan nada fuera.
     return all(nombres == dentro for nombres, dentro in vistos.values())

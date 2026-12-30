@@ -45,6 +45,35 @@ class PruebasBaseDatos(unittest.TestCase):
     def copy(self, name="copia segura"):
         return base.guardar(self.data, self.root / name)
 
+    def test_aislamiento_no_cuenta_dos_veces_un_directorio_montado(self):
+        self.data.chmod(0o700)
+        fichero = self.data / "prueba"
+        fichero.write_bytes(b"datos")
+        exterior = self.root / "exterior"
+        os.link(fichero, exterior)
+        original = os.walk
+
+        def duplicado(*args, **kwargs):
+            for raiz, carpetas, ficheros in original(*args, **kwargs):
+                yield raiz, carpetas, ficheros
+                yield raiz, list(carpetas), list(ficheros)
+
+        with mock.patch.object(base.os, "walk", side_effect=duplicado):
+            self.assertFalse(base.datos_aislados(self.data))
+            exterior.unlink()
+            os.link(fichero, self.data / "interno")
+            self.assertTrue(base.datos_aislados(self.data))
+
+    def test_aislamiento_rechaza_bind_de_fichero(self):
+        self.data.chmod(0o700)
+        fichero = self.data / "montado"
+        fichero.write_bytes(b"datos")
+        fila = f"1 0 0:1 / {fichero} rw - ext4 /dev/falso rw\n".encode()
+        # mountinfo escapa los espacios de la ruta.
+        fila = fila.replace(os.fsencode(fichero), os.fsencode(fichero).replace(b" ", b"\\040"))
+        with mock.patch.object(Path, "read_bytes", return_value=fila):
+            self.assertFalse(base.datos_aislados(self.data))
+
     def test_guardar_wal_y_recuperar_sin_mezclar_auxiliares(self):
         copia = self.copy()
         manifest = json.loads((copia / base.MANIFEST).read_text())
@@ -453,6 +482,17 @@ class PruebasBaseDatos(unittest.TestCase):
         root = "0\t0\t0\t0"
         self.data.chmod(0o700)
         comprobar(ajeno)
+        montado = self.data / "montaje externo"
+        montado.mkdir(mode=0o755)
+        punto = os.fsencode(montado).replace(b" ", b"\\040")
+        fila = b"1 0 0:1 /compartida " + punto + b" rw - ext4 /dev/falso rw\n"
+        original_read = Path.read_bytes
+        with (
+            mock.patch.object(Path, "read_bytes", autospec=True, side_effect=lambda path: fila if path == Path("/proc/self/mountinfo") else original_read(path)),
+            mock.patch.object(base.os, "scandir", side_effect=self.sin_descriptores(daemon)),
+            self.assertRaisesRegex(base.ErrorCopia, "omabotd de tu usuario"),
+        ):
+            comprobar(ajeno)
         for caso, uids, nombre in [
             ("mío", f"{yo}\t{yo}\t{yo}\t{yo}", "omabotd"),
             ("en parte mío", f"{otra}\t{yo}\t{otra}\t{otra}", "omabotd"),

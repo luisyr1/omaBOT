@@ -701,6 +701,8 @@ fn open_absolute_dir_nofollow(path: &Path) -> Res<Option<OwnedFd>> {
 fn open_absolute_dir_nofollow_components(
     names: &[&std::ffi::OsStr],
 ) -> Result<Option<OwnedFd>, Errno> {
+    // RDONLY también funciona fuera de Linux; NOFOLLOW impide seguir enlaces en cada paso.
+    // El descriptor final se reutiliza para acceder a la unidad o a la configuración.
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut dir = openat(CWD, "/", flags, Mode::empty())?;
     for name in names {
