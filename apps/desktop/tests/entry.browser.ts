@@ -200,6 +200,15 @@ test('la entrada a la app se recorre con teclado: guía, búsqueda de ajustes y 
     // Ajustes: la búsqueda explica el resultado, Intro lo abre y «volver» devuelve el foco a su fila.
     await open(`view=${encodeURIComponent('{"kind":"settings"}')}`);
     await until(() => execute(`return document.activeElement?.type === 'search'`));
+    for (const alias of ['forja', 'forjas']) {
+      await type(alias);
+      await until(() => execute(`return [...document.querySelectorAll('button.row')].some((row) => row.innerText.includes('Complementos'))`));
+      const visible = await execute(`return [...document.querySelectorAll('button.row')].find((row) => row.innerText.includes('Complementos')).innerText`);
+      assert.match(visible, /GitHub.*Gitea.*Forgejo/);
+      assert.doesNotMatch(visible, /forjas?/i);
+      await key(ESCAPE);
+      await until(() => execute(`return document.activeElement.value === ''`));
+    }
     await type('emparejamiento');
     await until(() => execute(`return document.querySelector('.count')?.textContent === '1 ajuste coincide'`));
     assert.match(await execute(`return document.querySelector('button.row').innerText`), /Pasarelas/);

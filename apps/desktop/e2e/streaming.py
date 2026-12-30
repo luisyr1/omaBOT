@@ -782,7 +782,7 @@ def resume_guide(driver, session, child, existing_forge=False, capture=None):
         const error = token?.form.querySelector('[role="alert"]');
         const exit = [...document.querySelectorAll('button')]
             .find(b => b.textContent.trim() === 'Continuar al chat');
-        return error?.textContent.includes('No se pudo guardar la forja')
+        return error?.textContent.includes('No se pudo guardar la conexión')
             && !error.textContent.includes('ficticio-no-guardar') && token.value === ''
             && !token.form.querySelector('button[type="submit"]').disabled && exit && !exit.disabled;
     """), child)

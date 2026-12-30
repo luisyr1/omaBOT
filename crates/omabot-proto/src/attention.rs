@@ -15,7 +15,7 @@ use crate::{BotId, ChannelId, MessageId, TaskId, Urgency};
 
 /// Largo máximo del `title` de un elemento (caracteres; el daemon recorta con «…»).
 pub const MAX_ATTENTION_TITLE_CHARS: usize = 160;
-/// Largo máximo del `detail` de un elemento.
+/// Largo máximo del `detail` de un elemento (una pregunta admite más: se decide con ella).
 pub const MAX_ATTENTION_DETAIL_CHARS: usize = 1200;
 
 /// Tipo de elemento de la bandeja. En el cable, `snake_case`. Un tipo que este cliente no

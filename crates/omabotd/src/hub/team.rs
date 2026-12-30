@@ -58,7 +58,8 @@ impl Hub {
                 spec.engine = entry.engine;
             }
             spec.capabilities = entry.capabilities;
-            let mut spec = self.validate_spec(spec)?;
+            let mut spec = self
+                .validate_spec_keeping(spec, existing.map_or(&[], |b| b.capabilities.as_slice()))?;
             // El orden de los permisos no es declarativo. Conservamos el orden previo si
             // la lista representa el mismo conjunto.
             let defaults = BotSpec::new("").capabilities;

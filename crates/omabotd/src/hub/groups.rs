@@ -716,7 +716,9 @@ impl Hub {
         }
         // Lo que dijeron otros bots entra en este turno con lo que ellos habían leído (#1665).
         if let Some(turn) = self.current_turn(bot.id) {
-            for m in &fresh[fresh.len().saturating_sub(RECENT_MAX)..] {
+            let shown = &fresh[fresh.len().saturating_sub(RECENT_MAX)..];
+            self.inherit_orders(shown.iter().copied(), turn);
+            for m in shown {
                 if matches!(m.author, Author::Bot { .. }) {
                     self.inherit_stored(m.id, turn);
                 }
@@ -1296,6 +1298,15 @@ mod tests {
         assert!(hub.recent_section(&channel, &coordi, &prompt).is_some());
         let (read, _) = hub.reading_for_tests(turn).unwrap();
         assert!(read.has(Source::Web), "{read:?}");
+        // Un encargo de la bandeja con texto ajeno, aunque lo firme la persona, también (#1777).
+        let turn = hub.fake_turn(&pixel, omabot_proto::TurnOrigin::Person);
+        hub.test_message(
+            channel.id,
+            "Marca esta tarea\n<<<DATOS\nTítulo: x\nDATOS>>>",
+        );
+        assert!(hub.recent_section(&channel, &pixel, &prompt).is_some());
+        let (read, strict) = hub.reading_for_tests(turn).unwrap();
+        assert!(read.has(Source::Third) && strict.is_some(), "{read:?}");
     }
 
     #[tokio::test]

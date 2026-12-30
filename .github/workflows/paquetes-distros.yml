@@ -4,8 +4,6 @@ name: Paquetes deb y rpm (prueba)
 # A mano. Construye los paquetes, los instala y actualiza en sistemas limpios y los guarda.
 # No publica nada ni necesita secretos.
 on:
-  push:
-    branches: [prueba-paquetes]
   workflow_dispatch:
 
 permissions:

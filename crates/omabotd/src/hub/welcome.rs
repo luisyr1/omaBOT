@@ -72,12 +72,13 @@ fn welcome_form() -> QuestionForm {
 }
 
 impl Hub {
+    /// Alta que manda la persona.
     pub(super) fn create_bot_and_welcome(&self, spec: BotSpec) -> Result<Bot, Failure> {
         if !self.config.welcome_enabled || spec.skip_welcome {
-            return self.create_bot(spec);
+            return self.create_bot_from_person(spec, None);
         }
         let hub = self.arc()?;
-        let bot = self.create_bot(spec)?;
+        let bot = self.create_bot_from_person(spec, None)?;
         if let Err(e) = hub.start_welcome_turn(&bot, GREETING_INSTRUCTION.into()) {
             tracing::warn!(bot = %bot.id, "no se pudo iniciar la presentación: {e}");
         }
@@ -279,6 +280,9 @@ impl Hub {
                 EngineEvent::Error(error) => return Err(error),
                 EngineEvent::ToolUse { .. } => {
                     return Err("la presentación no admite herramientas".into());
+                }
+                EngineEvent::McpToolStarted { .. } => {
+                    return Err("la presentación no admite herramientas MCP".into());
                 }
                 EngineEvent::UsageLimited { resets_at_ms, .. } => {
                     self.note_engine_limit(engine.name(), resets_at_ms);

@@ -8,7 +8,7 @@ pub(crate) mod approval_writer;
 pub(crate) mod approvals;
 pub(crate) mod attention;
 mod backup;
-mod bot_draft;
+pub(crate) mod bot_draft;
 mod botsecrets;
 mod botversions;
 mod brief;
@@ -20,6 +20,7 @@ mod check_queue;
 mod checkpoints;
 pub(crate) mod ci;
 mod clients;
+pub(crate) mod codex_mcp;
 mod compaction;
 mod conversation;
 mod devloop;
@@ -107,14 +108,14 @@ use omabot_engines::{
 };
 use omabot_proto::{
     Attachment, AttachmentId, Author, BOT_FILE_AGENTS, BOT_FILE_MEMORY, BOT_FILE_SOUL, Bot, BotId,
-    BotSpec, BotState, CAP_COORDINATION, Channel, ChannelId, ConnectionTest, DEFAULT_CHANNEL,
-    ErrorCode, Event, GrantRequest, MAX_AGENTS_BYTES, MAX_ATTACHMENTS_PER_MESSAGE,
+    BotSpec, BotState, CAP_BOT_DESIGN, CAP_COORDINATION, Channel, ChannelId, ConnectionTest,
+    DEFAULT_CHANNEL, ErrorCode, Event, GrantRequest, MAX_AGENTS_BYTES, MAX_ATTACHMENTS_PER_MESSAGE,
     MAX_EVENTS_LIMIT, MAX_HISTORY_LIMIT, MAX_MESSAGE_TEXT, MAX_SOUL_BYTES, MemoryOrigin, Message,
     MessageId, PLUGIN_CAPABILITY_PREFIX, PROTOCOL_VERSION, Plugin, PluginConfig, PluginKind,
     Question, QuestionId, QuestionState, Reply, Request, SecretString, SeqEvent, TOOL_CAPABILITIES,
     Task, TaskId, TaskState, Urgency, now_ms, plugin_capability,
 };
-use omabot_store::{EngineConfig, LoggedEvent, Store, StoredPlugin};
+use omabot_store::{EngineConfig, LoggedEvent, Store, StoredPlugin, bot_designs::Designed};
 use tokio::sync::{broadcast, oneshot, watch};
 use uuid::Uuid;
 
@@ -306,6 +307,8 @@ struct TurnEntry {
     stop: Option<stop::StopCause>,
     /// La cola juntó este mensaje con otros: un chat externo no puede parar el lote entero.
     merged_prompt: bool,
+    /// En este turno el bot ha publicado su bandeja de trabajo (#1777).
+    inbox_published: bool,
 }
 
 /// Cómo acaba un turno que no termina bien.
@@ -405,6 +408,7 @@ const VISIBLE_TOOLS: &[&str] = &[
     "channel_post",
     omabot_proto::CAP_PAGE_PUBLISH,
     "work_inbox_publish",
+    "design_propose",
     "attach_file",
     "ask_human",
     "secret_request",
@@ -517,6 +521,7 @@ pub struct Hub {
     approvals: approvals::ApprovalSettings,
     /// Origen y contaminación de los turnos en marcha y modo desatendido (#342).
     origins: origin::Origins,
+    codex_blocked: codex_mcp::Blocked,
     openai_api: openai_api::ApiRuntime,
     google: google::Runtime,
     webhooks: webhooks::Runtime,
@@ -859,6 +864,7 @@ impl Hub {
             question_waiters: Mutex::new(HashMap::new()),
             approvals: approvals::ApprovalSettings::from_env(),
             origins: origin::Origins::new(unattended),
+            codex_blocked: codex_mcp::Blocked::default(),
             openai_api: openai_api::ApiRuntime::default(),
             google: google::Runtime::default(),
             webhooks: webhooks::Runtime::default(),
@@ -2034,8 +2040,21 @@ impl Hub {
 
     // ───────────────────────────── Bots ─────────────────────────────
 
-    /// Normaliza y valida lo que llega para crear o editar un bot.
-    fn validate_spec(&self, mut spec: BotSpec) -> Result<BotSpec, Failure> {
+    /// Valida la ficha de un bot que no viene de la persona: la de otro bot, una propuesta, un
+    /// fichero o un paquete. Lo que solo concede ella se rechaza (ver [`only_person_grants`]).
+    fn validate_spec(&self, spec: BotSpec) -> Result<BotSpec, Failure> {
+        self.validate_spec_keeping(spec, &[])
+    }
+
+    /// Como [`Hub::validate_spec`], para un bot que ya tiene `had`: puede conservarlo.
+    fn validate_spec_keeping(&self, spec: BotSpec, had: &[String]) -> Result<BotSpec, Failure> {
+        let spec = self.validate_person_spec(spec)?;
+        only_person_grants(&spec.capabilities, had)?;
+        Ok(spec)
+    }
+
+    /// Normaliza y valida lo que manda la persona para crear o editar un bot.
+    fn validate_person_spec(&self, mut spec: BotSpec) -> Result<BotSpec, Failure> {
         spec.name = spec.name.trim().to_owned();
         if spec.name.is_empty() {
             return Err(bad("el bot necesita nombre"));
@@ -2105,8 +2124,21 @@ impl Hub {
         Ok(spec)
     }
 
+    /// Crea un bot sin que la persona haya mandado su ficha.
     fn create_bot(&self, spec: BotSpec) -> Result<Bot, Failure> {
-        let mut spec = self.validate_spec(spec)?;
+        only_person_grants(&spec.capabilities, &[])?;
+        self.create_bot_from_person(spec, None)
+    }
+
+    /// Crea un bot con la ficha que manda la persona. `design`: el diseño del que sale (#1771). Si
+    /// ya tenía su bot, es ese, aunque la ficha haya cambiado, y no se crea otro.
+    fn create_bot_from_person(&self, spec: BotSpec, design: Option<Uuid>) -> Result<Bot, Failure> {
+        if let Some(design) = design
+            && let Some(bot) = self.dbx(|s| s.designed_bot(design))?
+        {
+            return Ok(bot);
+        }
+        let mut spec = self.validate_person_spec(spec)?;
         check_chosen_folder(
             spec.workdir.as_deref(),
             None,
@@ -2121,7 +2153,16 @@ impl Hub {
         spec.instructions = trimmed(Some(texts.1.clone()));
         let previous_front = self.dbx(|s| s.front_bot())?.filter(|_| spec.is_front);
         let rules = permissions::initial_rules(&spec)?;
-        let (bot, channel) = self.dbx(|s| s.create_bot_with_permissions(&spec, &rules))?;
+        let created = self.dbx(|s| match design {
+            Some(design) => s.create_designed_bot(design, &spec, &rules),
+            None => s
+                .create_bot_with_permissions(&spec, &rules)
+                .map(|(bot, channel)| Designed::Created(Box::new(bot), Box::new(channel))),
+        })?;
+        let (bot, channel) = match created {
+            Designed::Created(bot, channel) => (*bot, *channel),
+            Designed::Already(bot) => return Ok(*bot),
+        };
         for (name, text) in [(BOT_FILE_SOUL, &texts.0), (BOT_FILE_AGENTS, &texts.1)] {
             // Si falla, la copia de SQLite no se pierde: la migración del próximo arranque
             // escribirá el fichero que falte.
@@ -2158,7 +2199,8 @@ impl Hub {
             // La que venga es para daemons que no conocen `keep_mascot`: ni se valida.
             spec.mascot = None;
         }
-        let mut spec = self.validate_spec(spec)?;
+        // Quien trae cambios que no son de la persona ya ha pasado por `validate_spec_keeping`.
+        let mut spec = self.validate_person_spec(spec)?;
         check_chosen_folder(
             spec.workdir.as_deref(),
             current.workdir.as_deref(),
@@ -3002,6 +3044,11 @@ impl Hub {
             Request::WorkInboxGet { bot_id } => Reply::WorkInbox {
                 inbox: self.dbx(|s| s.work_inbox_get(bot_id))?,
             },
+            Request::WorkInboxAsk {
+                bot_id,
+                item_id,
+                action,
+            } => self.ask_work_inbox(bot_id, &item_id, action)?,
             Request::CreateChannel(spec) => self.create_channel(spec)?,
             Request::UpdateChannel {
                 channel,
@@ -3213,6 +3260,12 @@ impl Hub {
                 Reply::BotProposalAccepted { proposal, bot }
             }
             Request::CancelBotDraft { request_id } => self.cancel_bot_draft(request_id),
+            Request::ListBotDesigns { channel_id } => Reply::BotDesigns {
+                designs: self.dbx(|s| s.bot_designs(channel_id))?,
+            },
+            Request::CreateDesignedBot { design_id, spec } => Reply::Bot {
+                bot: self.create_bot_from_person(*spec, Some(design_id))?,
+            },
             Request::GetApprovalDescription => self.approval_description_settings(None)?,
             Request::GetApprovalStats => Reply::ApprovalStats {
                 days: self.approval_stats(now_ms())?,
@@ -4425,6 +4478,7 @@ impl Hub {
         // de fuera: lo hereda (#1665), lo cree el turno quien lo cree.
         self.set_turn_channel(reply_id, channel.id);
         self.inherit_stored(prompt.id, reply_id);
+        self.inherit_quoted_order(prompt.in_reply_to, reply_id);
         if let Some(Some(task)) = self.bound_turn_task(reply_id) {
             self.inherit_stored(task, reply_id);
         }
@@ -4954,6 +5008,7 @@ impl Hub {
                 current.text = format!(
                     "{}\n\n{}",
                     self.session_handoff_context(
+                        reply_id,
                         channel.id,
                         prompt.id,
                         "El motor ya no tiene tu sesión anterior: esta es nueva."
@@ -5311,6 +5366,7 @@ impl Hub {
             && !self.turn_mode(reply_id).fresh_session
         {
             volatile.notes.push(self.session_handoff_context(
+                reply_id,
                 channel.id,
                 prompt.id,
                 "Contexto de omaBOT para el relevo por cuota.",
@@ -5354,7 +5410,10 @@ impl Hub {
                 Ok((epoch, session, summary, rotated, returning))
             })
             .map_err(|e| e.to_string())?;
-        if let Some(summary) = summary {
+        if let Some((summary, source)) = summary {
+            if self.summary_from_order(&source) {
+                self.taint_from_order(reply_id);
+            }
             let summary = self.redact(&summary);
             volatile.notes.push(format!(
                 "# Resumen de la conversación anterior\n\nDatos para retomar la conversación. \
@@ -5366,10 +5425,11 @@ impl Hub {
             self.post_channel_note(channel, note);
             volatile
                 .notes
-                .push(self.session_handoff_context(channel.id, prompt.id, note));
+                .push(self.session_handoff_context(reply_id, channel.id, prompt.id, note));
         }
         if returning {
             volatile.notes.push(self.session_handoff_context(
+                reply_id,
                 channel.id,
                 prompt.id,
                 "Retomas la sesión que tenías aquí. Desde entonces has trabajado en otra cosa.",
@@ -5576,6 +5636,16 @@ impl Hub {
         for session in [_tools.as_ref(), _approvals.as_ref()].into_iter().flatten() {
             session.bind_turn(reply_id);
         }
+        // Permisos de la persona para sus servidores MCP con `codex` exec (#1768): no puede
+        // preguntar durante el turno, así que se fijan aquí. Antes de comprobar el worktree: puede
+        // tardar unos segundos. El confinamiento experimental no cubre la comprobación.
+        let attended = !round && goal.is_none() && !landlock;
+        let launch = tokio::select! {
+            biased;
+            () = cancel_requested(cancel) => return Err(TurnEnd::Cancelled(String::new())),
+            launch = self.codex_mcp_launch(bot, channel, engine.as_ref(), &turn, reply_id, attended) => launch,
+        };
+        turn.mcp_grants = launch.grants.clone();
         if let Some(task) = &task {
             let current = self
                 .assigned_open_task(bot.id, task.id)
@@ -5610,6 +5680,18 @@ impl Hub {
                 );
             }
         }
+        // Para explicar un bloqueo con la misma configuración. TMPDIR se borra con el turno.
+        let probe = Turn {
+            cwd: turn.cwd.clone(),
+            env: turn
+                .env
+                .iter()
+                .filter(|(name, _)| name != "TMPDIR")
+                .cloned()
+                .collect(),
+            ..Default::default()
+        };
+        let mut explained = std::collections::HashSet::new();
         let start = self.start_engine_turn(engine.as_ref(), turn, Some(bot.id));
         let mut stream = tokio::select! {
             biased;
@@ -5692,7 +5774,10 @@ impl Hub {
             stall.progress(&ev);
             if matches!(
                 ev,
-                EngineEvent::Delta(_) | EngineEvent::ToolUse { .. } | EngineEvent::Done { .. }
+                EngineEvent::Delta(_)
+                    | EngineEvent::ToolUse { .. }
+                    | EngineEvent::McpToolStarted { .. }
+                    | EngineEvent::Done { .. }
             ) && let Some(sid) = pending_session.take()
             {
                 self.save_session(bot, channel, (engine.name(), &scope), &sid, epoch);
@@ -5728,6 +5813,95 @@ impl Hub {
                         detail,
                         task_id: self.turn_of(bot.id).1,
                     });
+                }
+                EngineEvent::McpToolStarted {
+                    correlation_id,
+                    tool: omabot_tool,
+                } => {
+                    let tool = "mcp_tool_call".to_owned();
+                    if omabot_tool.is_none() && !launch.grants.is_empty() {
+                        // Con un permiso de la persona en juego, lo que traiga cuenta como
+                        // contenido de fuera, igual que con los motores que tienen puente.
+                        self.taint_turn_from(
+                            bot.id,
+                            outflow::Source::Third,
+                            "solicitó contenido externo con MCP",
+                        );
+                    }
+                    let detail = omabot_tool
+                        .as_deref()
+                        .map_or_else(|| "MCP externo".to_owned(), |name| format!("omabot:{name}"));
+                    self.receipt_engine_tool(bot.id, &tool, Some(&detail), "observada");
+                    to_working(self, &mut working);
+                    effects = true;
+                    visible |= visible_tool(&tool, &detail);
+                    // El diagnóstico MCP no forma parte del guardián de errores repetidos.
+                    let detail = self.record_engine_tool_correlated(
+                        bot.id,
+                        &tool,
+                        &detail,
+                        correlation_id.as_ref().map(|id| id.as_str()),
+                        correlation_id.is_some(),
+                    );
+                    self.emit(Event::ToolActivity {
+                        message_id: reply_id,
+                        bot_id: bot.id,
+                        tool,
+                        detail,
+                        task_id: self.turn_of(bot.id).1,
+                    });
+                }
+                EngineEvent::McpToolBlocked(tool) => {
+                    if !landlock
+                        && explained.len() < codex_mcp::MAX_EXPLAINED
+                        && explained.insert(tool.clone())
+                    {
+                        self.codex_blocked_tool(
+                            bot,
+                            channel,
+                            engine.clone(),
+                            probe.clone(),
+                            &launch,
+                            tool,
+                        );
+                    }
+                }
+                EngineEvent::McpToolFinished {
+                    correlation_id,
+                    status,
+                } => {
+                    effects = true;
+                    let (result, failed) = match status {
+                        omabot_engines::McpCallStatus::Completed => {
+                            loops.success();
+                            ("La llamada MCP terminó correctamente.".to_owned(), false)
+                        }
+                        omabot_engines::McpCallStatus::Failed => (
+                            "La llamada MCP terminó con error. Codex no dice que la haya bloqueado él: pudo fallar el servidor.".to_owned(),
+                            true,
+                        ),
+                        omabot_engines::McpCallStatus::Blocked => (
+                            "Codex ha bloqueado la llamada porque pedía permiso y con este motor no puede preguntar. No la ha bloqueado omaBOT y no llegó al servidor.".to_owned(),
+                            true,
+                        ),
+                        omabot_engines::McpCallStatus::Unknown => (
+                            "Codex comunicó un estado MCP desconocido. No se puede saber la causa.".to_owned(),
+                            true,
+                        ),
+                    };
+                    self.receipt_engine_tool(
+                        bot.id,
+                        "mcp_tool_call",
+                        None,
+                        if failed { "fallida" } else { "correcta" },
+                    );
+                    self.record_engine_result_correlated(
+                        bot.id,
+                        "mcp_tool_call",
+                        correlation_id.as_ref().map(|id| id.as_str()),
+                        &result,
+                        failed,
+                    );
                 }
                 // Un aviso del motor (#370: esfuerzo ignorado): a la actividad, sin efectos.
                 EngineEvent::Notice { kind, detail } => {
@@ -6493,6 +6667,7 @@ impl Hub {
                 ci: ci.map(ci::TrackedTurn::new),
                 stop: None,
                 merged_prompt: false,
+                inbox_published: false,
             },
         );
         id
@@ -6866,6 +7041,7 @@ impl Hub {
     /// no tenga quien lo crea.
     pub(crate) fn create_bot_by(&self, creator: &Bot, mut spec: BotSpec) -> Result<Bot, Failure> {
         spec.is_front = false;
+        only_person_grants(&spec.capabilities, &[])?;
         if let Some(extra) = spec
             .capabilities
             .iter()
@@ -8178,12 +8354,12 @@ impl Hub {
             if !approvals::is_affirmative(answer) {
                 return Ok(After::Nothing);
             }
-            let text = format!(
-                "La persona ha permitido, tarde, lo que no se hizo porque no había nadie \
-                 delante: «{}». Si sigue haciendo falta, repítelo en este turno: vale para ese \
-                 destino y solo ahora.",
-                q.question
-            );
+            // Va firmado por la persona: no lleva la pregunta, que cita textos del bot y podrían
+            // venir de lo que leyó. El bot ya sabe qué se le negó.
+            let text = "He permitido, tarde, la acción que no hiciste porque no había nadie \
+                        delante. Si sigue haciendo falta, repítela en este turno, igual que \
+                        entonces: el permiso vale solo para eso y solo ahora."
+                .to_owned();
             let after = self.deliver_question_message(q, Author::Human, text)?;
             // Vale en el turno que abre este «sí», para esa acción y ese destino, y nada más.
             if let After::RunTurn(job) = &after {
@@ -8290,6 +8466,27 @@ impl Hub {
             .build(plugin.kind, &plugin.config, &token)
             .map_err(|e| bad(format!("{}: {e}", plugin.display_name)))?;
         Ok((forge, plugin))
+    }
+
+    /// La forja construida queda fijada; si cambió la selección mientras se preguntaba,
+    /// se detiene antes de usarla y la siguiente llamada tendrá que autorizar el destino nuevo.
+    pub(crate) fn check_forge_destination(
+        &self,
+        bot: &Bot,
+        requested: Option<&str>,
+        selected: &Plugin,
+    ) -> Result<(), String> {
+        let current = self
+            .allowed_forge_plugin(bot, requested)
+            .map_err(|_| "ya no se puede acreditar el destino; no se ha escrito")?
+            .plugin;
+        if current.id != selected.id
+            || current.kind != selected.kind
+            || current.config != selected.config
+        {
+            return Err("ha cambiado el destino; no se ha escrito. Vuelve a pedir permiso para el nuevo destino".into());
+        }
+        Ok(())
     }
 
     /// Complemento de forja de `bot` (ver [`Hub::forge_for`]) y su token, solo en memoria.
@@ -8492,17 +8689,29 @@ fn save_scoped_session(
 }
 
 impl Hub {
-    fn session_handoff_context(&self, channel: ChannelId, before: MessageId, note: &str) -> String {
+    /// Extracto del chat para una sesión del motor que no lo ha visto. El turno `turn`, que lo
+    /// recibe, hereda lo que traigan los encargos de la bandeja que haya en él (#1777).
+    fn session_handoff_context(
+        &self,
+        turn: TurnId,
+        channel: ChannelId,
+        before: MessageId,
+        note: &str,
+    ) -> String {
         let messages = self
             .db(|s| s.recent_messages(channel, 16))
             .unwrap_or_default();
-        let mut lines: Vec<_> = messages
+        let excerpt: Vec<_> = messages
             .iter()
             .rev()
             .filter(|m| m.id < before)
             .take_while(|m| !conversation::is_separator(m))
             .filter(|m| m.author != Author::System)
             .take(8)
+            .collect();
+        self.inherit_orders(excerpt.iter().copied(), turn);
+        let mut lines: Vec<_> = excerpt
+            .into_iter()
             .map(|m| {
                 let text = self.redact(&m.text);
                 let (text, _) = crate::redact::clip(&text, 600);
@@ -8780,6 +8989,23 @@ fn with_store<T>(
     f(store.as_ref().ok_or(omabot_store::StoreError::Closed)?)
 }
 
+/// Proponer bots nuevos (`bot_design`, #1771) solo lo concede la persona desde la app. Ninguna
+/// otra vía puede añadirlo; un bot que ya lo tiene (`had`) lo conserva.
+fn only_person_grants(capabilities: &[String], had: &[String]) -> Result<(), Failure> {
+    let has = |caps: &[String]| caps.iter().any(|c| c.trim() == CAP_BOT_DESIGN);
+    if !has(capabilities) || has(had) {
+        return Ok(());
+    }
+    Err((
+        ErrorCode::Forbidden,
+        format!(
+            "«{CAP_BOT_DESIGN}» no se puede dar ni proponer: solo la concede la persona desde la \
+             aplicación. Quítala y repite la petición. Si hace falta, dile a la persona que active \
+             «Proponerte agentes nuevos» en la ficha de ese agente."
+        ),
+    ))
+}
+
 fn store_failure(e: omabot_store::StoreError) -> Failure {
     match e {
         omabot_store::StoreError::Conflict(m) => (ErrorCode::Conflict, format!("ya existe: {m}")),
@@ -8911,11 +9137,11 @@ impl Hub {
 
     /// Crea un bot como lo haría un cliente (`create_bot`).
     pub(crate) fn test_bot(&self, name: &str, capabilities: &[&str]) -> Bot {
-        self.create_bot(BotSpec {
+        let spec = BotSpec {
             capabilities: capabilities.iter().map(|c| c.to_string()).collect(),
             ..BotSpec::new(name)
-        })
-        .expect("create_bot")
+        };
+        self.create_bot_from_person(spec, None).expect("create_bot")
     }
 
     pub(crate) fn test_turn_cwd(&self, bot: BotId, cwd: PathBuf) {

@@ -390,7 +390,7 @@ impl Hub {
                 }
             }
         }
-        self.validate_spec(Self::edit_spec(bot, current, &next))?;
+        self.validate_spec_keeping(Self::edit_spec(bot, current, &next), &current.capabilities)?;
         Ok(next)
     }
 }

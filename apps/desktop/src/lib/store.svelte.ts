@@ -91,7 +91,8 @@ export type View =
   | { kind: 'team-onboarding' }
   | { kind: 'routines'; botId?: string; routineId?: string }
   /** Abre el editor del agente en una pestaña concreta. */
-  | { kind: 'agent'; botId: string | null; tab?: 'history' | 'memory' | 'files' | 'permissions' }
+  /** `design`: agente nuevo desde la propuesta abierta en `designDraft` (#1771). */
+  | { kind: 'agent'; botId: string | null; tab?: 'history' | 'memory' | 'files' | 'permissions'; design?: string }
   | { kind: 'channel'; channelId: string | null }
   | { kind: 'settings' | SettingsPage }
   /** Tablero de tareas; `taskId` o `botId`: cuya actividad se ve en el panel. */
@@ -787,11 +788,11 @@ class OmabotStore {
     for (const changes of this.#pendingSaves) changes.add(id);
   }
 
-  async saveAgent(id: string | null, spec: BotSpec, expected?: Bot, files?: Parameters<typeof api.updateBotComposite>[3]) {
+  async saveAgent(id: string | null, spec: BotSpec, expected?: Bot, files?: Parameters<typeof api.updateBotComposite>[3], create = api.createBot) {
     const changes = new Set<string>();
     this.#pendingSaves.add(changes);
     try {
-      const bot = id ? (expected && files ? await api.updateBotComposite(id, expected, spec, files) : expected ? await api.updateBotChecked(id, expected, spec) : await api.updateBot(id, spec)) : await api.createBot(spec);
+      const bot = id ? (expected && files ? await api.updateBotComposite(id, expected, spec, files) : expected ? await api.updateBotChecked(id, expected, spec) : await api.updateBot(id, spec)) : await create(spec);
       if (!changes.has(bot.id)) {
         const list = this.bots.map(b => {
           if (b.id === bot.id) return bot;

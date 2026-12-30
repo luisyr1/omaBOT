@@ -52,6 +52,56 @@ pub struct Item {
     pub date: Option<String>,
 }
 
+/// Lo que la persona puede pedir al bot sobre una de sus tareas.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    /// Darla por hecha en su origen.
+    Done,
+    /// Dejarla en espera en su origen.
+    Waiting,
+}
+
+impl Action {
+    /// Estado que debe traer la tarea cuando el bot vuelva a publicar.
+    pub fn wanted(self) -> State {
+        match self {
+            Self::Done => State::Resolved,
+            Self::Waiting => State::Waiting,
+        }
+    }
+}
+
+/// Por qué el bot terminó sin actualizar la tarea que se le pidió.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Failure {
+    /// Terminó sin volver a publicar la lista.
+    Unfinished,
+    /// Publicó la lista, pero la tarea sigue sin el estado pedido.
+    Unchanged,
+    /// No pudo responder.
+    Failed,
+    /// Lo pararon antes de terminar.
+    Stopped,
+    /// omaBOT se cerró mientras lo atendía.
+    Interrupted,
+}
+
+/// Petición de la persona sobre una tarea. Vive hasta que el bot publica después de atenderla.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ItemRequest {
+    pub item_id: String,
+    pub action: Action,
+    pub requested_at_ms: i64,
+    /// Ausente: sigue pedido.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Failure>,
+}
+
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Source {
@@ -68,6 +118,9 @@ pub struct Inbox {
     pub revision: i64,
     pub updated_at_ms: i64,
     pub items: Vec<Item>,
+    /// Lo pedido al bot sobre estas tareas (capacidad `work_inbox_ask` del protocolo).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requests: Vec<ItemRequest>,
 }
 
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -78,4 +131,10 @@ pub enum Request {
     List,
     #[serde(rename = "work_inbox_get")]
     Get { bot_id: Uuid },
+    #[serde(rename = "work_inbox_ask")]
+    Ask {
+        bot_id: Uuid,
+        item_id: String,
+        action: Action,
+    },
 }

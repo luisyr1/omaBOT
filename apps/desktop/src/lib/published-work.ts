@@ -1,10 +1,13 @@
 /** Datos de work_inbox.rs para el cliente de la bandeja. */
-import type { PublishedWorkInbox, PublishedWorkInboxItem, WorkInboxSource } from './types';
+import { insertQuote, quoteBlock } from './chat.ts';
+import type { PublishedWorkInbox, PublishedWorkInboxItem, PublishedWorkRequest, WorkInboxSource } from './types';
 
 export type PublishedItem = PublishedWorkInboxItem;
 export type PublishedInbox = PublishedWorkInbox;
 export type PublishedSource = WorkInboxSource;
 export type PublishedState = PublishedItem['state'];
+export type PublishedRequest = PublishedWorkRequest;
+export type PublishedAction = PublishedRequest['action'];
 type PublishedPriority = PublishedItem['priority'];
 
 /** Un omabotd anterior no conoce la petición: no hay listas de bots, y no es un fallo. */
@@ -108,4 +111,53 @@ export function publishedDate(value: string): string {
   const [year, month, day] = value.split('-').map(Number);
   const real = date.getFullYear() === year && date.getMonth() === month - 1 && date.getDate() === day;
   return !real ? value : date.toLocaleDateString('es', { day: 'numeric', month: 'long', year: 'numeric' });
+}
+
+/** Capacidad con la que omabotd anuncia que admite pedir cambios en una tarea. */
+export const WORK_INBOX_ASK = 'work_inbox_ask';
+
+/** Lo que se puede pedir: todo menos dejarla en el estado que ya tiene. */
+export function availableActions(state: PublishedState): PublishedAction[] {
+  const actions: PublishedAction[] = [];
+  if (state !== 'resolved') actions.push('done');
+  if (state !== 'waiting') actions.push('waiting');
+  return actions;
+}
+
+/** Peticiones que dejaron de estar en marcha entre dos lecturas, para contarlo a quien no lo ve. */
+export function settledRequests(before: readonly PublishedRequest[], after: readonly PublishedRequest[]): { item_id: string; failure: PublishedRequest['failure'] }[] {
+  return before.filter((request) => !request.failure).flatMap(({ item_id }) => {
+    const now = after.find((request) => request.item_id === item_id);
+    return now && !now.failure ? [] : [{ item_id, failure: now?.failure }];
+  });
+}
+
+/** Lo que no se ve o cambia cómo se lee lo demás: controles, bidi, ancho cero, rellenos y selectores de variación. */
+const UNSEEN = /[\p{C}\p{Default_Ignorable_Code_Point}\u2800]/gu;
+const MAX_QUOTED_TITLE = 200;
+
+/** Texto del bot en una línea y sin nada oculto: lo que la persona ve es lo que envía. */
+export function visibleLine(text: string): string {
+  return text.replace(/[\s\p{Cc}]+/gu, ' ').replace(UNSEEN, '').replace(/\s+/g, ' ').trim();
+}
+
+/** El borrador con la tarea citada al final. Lo escrito se conserva y la cita no se repite. */
+export function quoteItem(draft: string, item: Pick<PublishedItem, 'id' | 'title'>, heading: string): string {
+  const title = [...visibleLine(item.title)];
+  const shown = title.length > MAX_QUOTED_TITLE ? `${title.slice(0, MAX_QUOTED_TITLE - 1).join('').trimEnd()}…` : title.join('');
+  const id = visibleLine(item.id);
+  const passage = `${heading}: ${shown}${id ? `\n${id}` : ''}`;
+  return draft.includes(quoteBlock(passage)) ? draft : insertQuote(draft, passage);
+}
+
+/** Las tres formas de un identificador de máquina (`machine_id` en hub/work_inbox.rs). */
+const MACHINE_ID = /^(?:[\da-fA-F]{8}(?:-[\da-fA-F]{4}){3}-[\da-fA-F]{12}|#?\d+|(?=(?:.*\d){3})(?:[\da-f]{8,}|[\dA-F]{8,}))$/;
+
+/**
+ * Identificador de la tarea de la que habla un encargo sin título (`clean_text` en
+ * hub/work_inbox.rs), o `null` si el mensaje no es uno. Solo sirve para enseñar el título.
+ */
+export function orderedItem(text: string): string | null {
+  const id = /^(?:Marca como hecha|Pon en espera), en su origen, la tarea de tu bandeja con identificador «([^»\s]{1,64})»\. /.exec(text)?.[1];
+  return id && MACHINE_ID.test(id) ? id : null;
 }

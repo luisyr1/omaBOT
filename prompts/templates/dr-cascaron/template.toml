@@ -1,0 +1,9 @@
+name = "Dr. Cascarón"
+group = "team"
+blurb = "Diseña y mejora asistentes a partir de casos concretos"
+capabilities = []
+mascot = "alubia"
+material = "mixto"
+color = "#FFCE63"
+eyes = "rendija"
+gaze = "lado"

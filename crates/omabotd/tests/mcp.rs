@@ -1055,6 +1055,75 @@ fn uuid_after(text: &str, marker: &str) -> uuid::Uuid {
         .unwrap_or_else(|e| panic!("uuid tras «{marker}»: {e}: {text}"))
 }
 
+/// #1771: motor falso → MCP → SQLite. La propuesta queda en el chat, sobrevive a un reinicio y,
+/// aunque la persona repita la petición, sale un solo bot, con los permisos que ella marcó.
+#[tokio::test]
+async fn a_designed_bot_waits_in_the_chat_and_is_created_once() {
+    let d = Running::start();
+    let mut c = Client::connect(&d.cfg).await;
+    c.request(Request::Subscribe { after_seq: None }).await;
+    let author = c.create_bot("Autor", &[omabot_proto::CAP_BOT_DESIGN]).await;
+    let other = c
+        .create_bot("Vecino", &[omabot_proto::CAP_COORDINATION])
+        .await;
+    let channel_id = author.channel_id.unwrap();
+    let call = format!(
+        "/tool design_propose {}",
+        json!({
+            "name": "Recetario",
+            "look": {"shape": "hoja", "color": "verde"},
+            "personality": "Eres práctico.",
+            "instructions": "- Propones menús.",
+            "permissions": [{"capability": "memory", "reason": "Para recordar gustos."}],
+            "tests": [
+                {"ask": "Un menú", "expect": "Siete cenas."},
+                {"ask": "Con lo que hay", "expect": "Pregunta qué hay."},
+                {"ask": "Compra tú", "expect": "Dice que no compra."},
+            ],
+        })
+    );
+    let text = c.say_in(&channel_id.to_string(), &call).await;
+    assert!(text.contains("Herramientas: [design_propose]"), "{text}");
+    assert!(text.contains("Ficha de «Recetario» lista"), "{text}");
+    let denied = c
+        .say_in(&other.channel_id.unwrap().to_string(), &call)
+        .await;
+    assert!(denied.contains("Permiso denegado"), "{denied}");
+
+    let d = d.restart().await;
+    let mut c = Client::connect(&d.cfg).await;
+    let Reply::BotDesigns { designs } = c.request(Request::ListBotDesigns { channel_id }).await
+    else {
+        panic!("sin propuestas")
+    };
+    let [design] = designs.as_slice() else {
+        panic!("{designs:?}")
+    };
+    assert!(design.message_id.is_some() && design.created_bot_id.is_none());
+    let create = || Request::CreateDesignedBot {
+        design_id: design.id,
+        spec: Box::new(BotSpec {
+            soul: Some(design.draft.soul.clone()),
+            ..BotSpec::new(design.draft.name.clone())
+        }),
+    };
+    let mut second = Client::connect(&d.cfg).await;
+    let (one, two) = tokio::join!(c.request(create()), second.request(create()));
+    let (Reply::Bot { bot: one }, Reply::Bot { bot: two }) = (one, two) else {
+        panic!("no se ha creado")
+    };
+    assert_eq!(one.id, two.id);
+    assert!(one.capabilities.is_empty(), "proponer no concede");
+    let Reply::Bots { bots } = c.request(Request::ListBots).await else {
+        panic!("sin bots")
+    };
+    assert_eq!(bots.iter().filter(|b| b.name == "Recetario").count(), 1);
+    // Los bots tienen su propio socket, y ahí no se crea nada.
+    let mut tools = Client::connect_tools(&d.cfg).await;
+    assert!(matches!(tools.request(create()).await, Reply::Error { .. }));
+    d.stop().await;
+}
+
 /// #213: motor falso → MCP → SQLite; el socket solo expone la última revisión.
 #[tokio::test]
 async fn bot_publishes_and_revises_a_channel_page() {
@@ -3791,7 +3860,8 @@ async fn automatic_permission_uses_the_bridge_receipts_and_an_exact_ask_rule() {
         Reply::PermissionMode {
             global: PermissionMode::Auto,
             override_mode: None,
-            effective: PermissionMode::Auto
+            effective: PermissionMode::Auto,
+            ..
         }
     ));
     let dir = tempfile::tempdir().unwrap();
@@ -3897,7 +3967,7 @@ async fn automatic_permission_uses_the_bridge_receipts_and_an_exact_ask_rule() {
     ] {
         assert!(matches!(
             c.request(Request::SetPermissionMode { bot_id: None, mode }).await,
-            Reply::PermissionMode { global, override_mode: None, effective }
+            Reply::PermissionMode { global, override_mode: None, effective, .. }
                 if global == expected && effective == expected
         ));
     }

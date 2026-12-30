@@ -356,6 +356,25 @@ fn task_commit_push() -> Tool {
         |ctx: ToolCtx, args: Value| async move {
             let a: CommitArgs = parse_args(args)?;
             let (task, path, branch) = active_task(&ctx.hub, &ctx.bot)?;
+            // El destino de Git manda, no el complemento del bot: es el que ve la persona.
+            let dir = path.clone();
+            let destination = blocking(move || devgit::PushDestination::of(&dir)).await?;
+            ctx.hub
+                .check_outflow_at(
+                    &ctx.bot,
+                    "task_commit_push",
+                    // La identidad la pone omaBOT, nunca el bot: sus argumentos no la admiten.
+                    &json!({"message": a.message, "destination_id": destination.identity()}),
+                    ctx.round,
+                    None,
+                    Some(&destination.shown()),
+                )
+                .await?;
+            if active_task(&ctx.hub, &ctx.bot)?.0.id != task.id {
+                return Err(
+                    "ha cambiado la tarea mientras se pedía permiso; no se ha enviado nada".into(),
+                );
+            }
             let ci_push = if ctx.hub.checks_in_ci_for(&task) && task.pr_number.is_some() {
                 ctx.hub.prepare_ci_push(&task).await?
             } else {
@@ -369,7 +388,7 @@ fn task_commit_push() -> Tool {
             let issue = task.issue_number;
             let ci_since = omabot_proto::now_ms();
             let push = blocking(move || {
-                devgit::commit_and_push(
+                devgit::commit_and_push_to(
                     &path,
                     &branch,
                     &CommitInfo {
@@ -379,6 +398,7 @@ fn task_commit_push() -> Tool {
                         engine: &engine,
                     },
                     credential.as_ref(),
+                    &destination,
                 )
             });
             let pushed = ctx
@@ -914,7 +934,7 @@ fn pr_create() -> Tool {
             "additionalProperties": false
         }),
         |ctx: ToolCtx, args: Value| async move {
-            let a: PrArgs = parse_args(args)?;
+            let a: PrArgs = parse_args(args.clone())?;
             let title = a.title.trim().to_owned();
             if title.is_empty() {
                 return Err("el PR necesita título".into());
@@ -942,7 +962,10 @@ fn pr_create() -> Tool {
             // Borrador mientras falte el visto bueno de los controles del daemon: pasa a listo
             // cuando estén en verde (al final del turno o con task_check). Sin guion de
             // controles, o con los automáticos apagados, nadie lo marcaría: se abre listo.
-            let checked = fingerprint.is_some_and(|fp| ctx.hub.checks_green(task.id, &fp));
+            let before = (recorded.clone(), head_sha.clone(), fingerprint.clone());
+            let checked = fingerprint
+                .clone()
+                .is_some_and(|fp| ctx.hub.checks_green(task.id, &fp));
             let base = recorded
                 .or_else(|| {
                     a.base
@@ -961,6 +984,49 @@ fn pr_create() -> Tool {
                 .ok_or("la tarea no tiene repositorio y el complemento no tiene uno por defecto")?
                 .parse()
                 .map_err(|_| "repositorio de la tarea inválido".to_owned())?;
+            ctx.hub
+                .check_outflow_at(
+                    &ctx.bot,
+                    "pr_create",
+                    &args,
+                    ctx.round,
+                    Some(&plugin),
+                    Some(&repo.to_string()),
+                )
+                .await?;
+            let (current_task, current_path, current_branch) = active_task(&ctx.hub, &ctx.bot)?;
+            // Esperando el permiso puede haber avanzado la rama: los controles serían de otra versión.
+            let (wt, br) = (current_path.clone(), current_branch.clone());
+            let now = blocking(move || {
+                let base = devgit::check_task_branch(&wt, &br)?;
+                let head = devgit::pushed_head(&wt, &br)?;
+                Ok((base, head, devgit::content_fingerprint(&wt).ok()))
+            })
+            .await?;
+            if current_path != path
+                || current_branch != branch
+                || fingerprint.is_none()
+                || now != before
+            {
+                return Err("la rama ha cambiado mientras se pedía permiso; no se ha escrito. Vuelve a llamar a pr_create".into());
+            }
+            let (_, current_plugin, _) =
+                ctx.hub.forge_for_pr(&ctx.bot, None).await.map_err(fail)?;
+            let current_repo: RepoRef = current_task
+                .repo
+                .as_deref()
+                .or(current_plugin.config.default_repo.as_deref())
+                .ok_or("ya no se conoce el repositorio de la tarea")?
+                .parse()
+                .map_err(|_| "repositorio de la tarea inválido")?;
+            if current_task.id != task.id
+                || current_repo != repo
+                || current_plugin.id != plugin.id
+                || current_plugin.kind != plugin.kind
+                || current_plugin.config != plugin.config
+            {
+                return Err("ha cambiado el destino del PR; no se ha escrito. Vuelve a pedir permiso para el nuevo destino".into());
+            }
             let title = publication_text(&ctx.hub, &title)?;
             let body = publication_text(
                 &ctx.hub,
@@ -1223,7 +1289,7 @@ fn pr_update() -> Tool {
             "additionalProperties": false
         }),
         |ctx: ToolCtx, args: Value| async move {
-            let a: UpdateArgs = parse_args(args)?;
+            let a: UpdateArgs = parse_args(args.clone())?;
             let title = a.title.as_deref().map(str::trim);
             if title == Some("") {
                 return Err("el título no puede estar vacío".into());
@@ -1243,6 +1309,30 @@ fn pr_update() -> Tool {
             blocking(move || devgit::check_task_branch(&path, &expected)).await?;
             let (forge, plugin, _) = ctx.hub.forge_for_pr(&ctx.bot, None).await.map_err(fail)?;
             let (repo, number) = task_pr_repo(&task, plugin.config.default_repo.as_deref())?;
+            ctx.hub
+                .check_outflow_at(
+                    &ctx.bot,
+                    "pr_update",
+                    &args,
+                    ctx.round,
+                    Some(&plugin),
+                    Some(&repo.to_string()),
+                )
+                .await?;
+            let (current_task, _, _) = active_task(&ctx.hub, &ctx.bot)?;
+            let (_, current_plugin, _) =
+                ctx.hub.forge_for_pr(&ctx.bot, None).await.map_err(fail)?;
+            let (current_repo, current_number) =
+                task_pr_repo(&current_task, current_plugin.config.default_repo.as_deref())?;
+            if current_task.id != task.id
+                || current_repo != repo
+                || current_number != number
+                || current_plugin.id != plugin.id
+                || current_plugin.kind != plugin.kind
+                || current_plugin.config != plugin.config
+            {
+                return Err("ha cambiado el destino del PR; no se ha escrito. Vuelve a pedir permiso para el nuevo destino".into());
+            }
             let title = title.map(|v| publication_text(&ctx.hub, v)).transpose()?;
             let pr = forge_result(
                 &ctx.hub,

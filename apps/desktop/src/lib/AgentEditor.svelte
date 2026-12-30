@@ -27,7 +27,9 @@
   import BotFromPhrase from './BotFromPhrase.svelte';
   import BotHistory from './BotHistory.svelte';
   import BotEditPhrase from './BotEditPhrase.svelte';
-  import { botDraft } from './bot-draft-session.svelte';
+  import { botDraft, designDraft } from './bot-draft-session.svelte';
+  import { asAsked, BOT_DESIGNS, designNote } from './bot-design';
+  import DesignerInvite from './DesignerInvite.svelte';
   import PermissionsTab from './PermissionsTab.svelte';
   import ApprovalStats from './ApprovalStats.svelte';
   import { isDeveloper } from './permissionrules';
@@ -51,6 +53,7 @@
     CAP_ATTACH_FILE,
     CAP_PAGE_PUBLISH,
     CAP_WORK_INBOX,
+    CAP_BOT_DESIGN,
     CAP_BACKGROUND,
     CAP_CHANNEL_POST,
     CAP_WEB,
@@ -83,11 +86,13 @@
 
   interface Props {
     botId: string | null;
+    /** Agente nuevo desde una propuesta del chat (#1771), ya abierta en `designDraft`. */
+    designId?: string;
     initialTemplate?: BotTemplate;
     initialEngine?: string;
     onReturn?: () => void;
   }
-  let { botId, initialTemplate, initialEngine, onReturn }: Props = $props();
+  let { botId, designId, initialTemplate, initialEngine, onReturn }: Props = $props();
 
   const PREVIEW_STATES: [BotState, string][] = [
     ['idle', 'Reposo'],
@@ -98,6 +103,9 @@
     ['celebrating', '¡Bien!'],
     ['sleeping', 'Durmiendo'],
   ];
+  /** De dónde sale la propuesta: de una frase o del chat con otro agente. */
+  const session = untrack(() => (designId && designDraft.design?.id === designId ? designDraft : botDraft));
+  const designer = $derived(store.botById(session.design?.bot_id));
   /** Aspecto de «En blanco». */
   const BLANK: EditedLook = { kind: 'gota', material: 'mixto', eyes: 'pastillas', gaze: 'frente', color: '#f5a9c8' };
 
@@ -117,10 +125,12 @@
   /** El formulario se ha rellenado con la propuesta de una frase; sus skills se activan al crear. */
   let drafted = $state<{ skills: string[] }>();
   /** Un omabotd anterior no sabe proponer: solo se ofrecen las plantillas. */
-  let canDraft = $state(false);
+  let canDraft = $state(untrack(() => !!session.design));
+  /** Un omabotd anterior no guarda propuestas de otros agentes. */
+  const canDesignBots = $derived(store.connection.capabilities?.includes(BOT_DESIGNS) ?? false);
   $effect.pre(() => {
     // Un corte vacía las capacidades: lo que se está escribiendo no desaparece por eso.
-    if (store.connected) canDraft = store.connection.capabilities?.includes('bot_draft') ?? false;
+    if (store.connected) canDraft = !!session.design || (store.connection.capabilities?.includes('bot_draft') ?? false);
   });
   let name = $state(original ? nameOf(original) : '');
   let isFront = $state(initialFront);
@@ -517,13 +527,13 @@
 
   /** Rellena el formulario con la propuesta. Solo lleva los permisos que ha marcado la persona. */
   function applyDraft() {
-    const draft = botDraft.current();
-    if (!draft || !botDraft.proposal) return false;
+    const draft = session.current();
+    if (!draft || !session.proposal) return false;
     template = undefined;
     drafted = { skills: draft.skills };
     ({ name, soul, instructions, engine } = draft);
-    mascot = { ...botDraft.proposal.look };
-    capabilities = botDraft.allowed(store.plugins);
+    mascot = { ...session.proposal.look };
+    capabilities = session.allowed(store.plugins);
     leaving = '';
     model = effort = workdir = '';
     isFront = skipWelcome = personalConfig = false;
@@ -538,7 +548,7 @@
 
   /** Lo puesto en el formulario que no cabe en la propuesta. */
   function beyondDraft(): string[] {
-    const asked = botDraft.proposal?.draft.permissions.map((p) => p.capability) ?? [];
+    const asked = session.proposal?.draft.permissions.map((p) => p.capability) ?? [];
     return [
       model.trim() && 'el modelo', effort && 'el esfuerzo', workdir.trim() && 'la carpeta', isFront && 'que sea el principal',
       personalConfig && 'tu configuración personal', skipWelcome && 'que no se presente',
@@ -549,17 +559,17 @@
   /** Vuelve a las plantillas, con el foco en la que estaba elegida: su botón ya no existe. */
   async function backToPick() {
     error = null;
-    if (drafted && botDraft.proposal) {
+    if (drafted && session.proposal) {
       const lost = beyondDraft().join(', ');
       if (lost && lost !== leaving) {
         leaving = lost;
         return showSaveError(`La propuesta no guarda ${lost}. Si vuelves, se pierde: pulsa otra vez para volver, o crea el agente desde aquí.`);
       }
       // Lo retocado en el formulario vuelve a la propuesta.
-      Object.assign(botDraft.proposal.draft, { name, soul, instructions, engine });
-      botDraft.proposal.look = { ...mascot };
-      const asked = botDraft.proposal.draft.permissions.map((p) => p.capability);
-      botDraft.granted = capabilities.filter((cap) => asked.includes(cap));
+      Object.assign(session.proposal.draft, { name, soul, instructions, engine });
+      session.proposal.look = { ...mascot };
+      const asked = session.proposal.draft.permissions.map((p) => p.capability);
+      session.granted = capabilities.filter((cap) => asked.includes(cap));
       step = 'pick';
       await tick();
       picker?.querySelector<HTMLElement>('#bot-draft-name')?.focus();
@@ -609,7 +619,7 @@
   /** Las capacidades con casilla en «Qué puede hacer». */
   const LISTED = [
     CAP_COORDINATION, CAP_DEV, CAP_WORKER, CAP_REVIEW, CAP_CHANNEL_POST, CAP_ATTACH_FILE, CAP_PAGE_PUBLISH, CAP_MEMORY, CAP_SKILLS,
-    CAP_SECRETS, CAP_VAULT, CAP_LOCAL_NOTES, CAP_BACKGROUND, CAP_WEB, CAP_BROWSER, CAP_WORK_INBOX,
+    CAP_SECRETS, CAP_VAULT, CAP_LOCAL_NOTES, CAP_BACKGROUND, CAP_WEB, CAP_BROWSER, CAP_WORK_INBOX, CAP_BOT_DESIGN,
   ];
 
   function spec(): BotSpec {
@@ -656,8 +666,15 @@
   /** Da de alta el agente una sola vez. Sin valor: ya existía con otros datos y se ha avisado. */
   async function create(): Promise<Bot | undefined> {
     const wanted = spec();
+    const { design } = session;
+    if (drafted && design) {
+      // omabotd apunta qué agente salió de cada propuesta: repetirlo tras un corte devuelve ese mismo.
+      const bot = await store.saveAgent(null, wanted, undefined, undefined, (spec) => api.createDesignedBot(design.id, spec));
+      if (!asAsked(bot, wanted)) store.saveNotice = `«${nameOf(bot)}» ya se había creado con esta propuesta, sin tus últimos cambios. Puedes hacerlos en su ficha.`;
+      return bot;
+    }
     // La de una propuesta sobrevive a salir y volver, como ella.
-    const sent = drafted ? botDraft : own;
+    const sent = drafted ? session : own;
     if (sent.unconfirmed) {
       // La lista compartida puede ser anterior al corte: decide una lectura nueva. Si falla, no se crea.
       const retry = retryCreation(sent.unconfirmed, await api.listBots(), wanted);
@@ -687,7 +704,7 @@
     } catch (err) {
       store.saveNotice = `${nameOf(bot)} ya está creado, pero no se pudieron activar sus habilidades: ${err}. Actívalas en «Skills», al editarlo.`;
     } finally {
-      botDraft.reset();
+      session.reset();
     }
   }
 
@@ -745,8 +762,8 @@
       } else {
         const skills = drafted && capabilities.includes(CAP_SKILLS) ? [...drafted.skills] : [];
         if (drafted) {
-          if (botDraft.creating) return;
-          fromDraft = botDraft.creating = true;
+          if (session.creating) return;
+          fromDraft = session.creating = true;
         }
         const bot = await create();
         if (!bot) return;
@@ -767,7 +784,7 @@
       );
     } finally {
       saving = false;
-      if (fromDraft) botDraft.creating = false;
+      if (fromDraft) session.creating = false;
     }
   }
 
@@ -901,14 +918,15 @@
       </header>
 
       {#if canDraft}
-        <BotFromPhrase blank={BLANK} {error} saving={saving || botDraft.creating}
+        <BotFromPhrase {session} blank={BLANK} {error} saving={saving || session.creating}
           onCreate={() => { if (applyDraft()) void save(new Event('submit')); }}
           onDetails={() => { if (applyDraft()) step = 'form'; }}
           onTemplate={applyTemplate} />
       {/if}
 
-      {#if !canDraft || !botDraft.proposal}
-      {#if canDraft}<h2 class="or">O parte de una plantilla</h2>{/if}
+      {#if !canDraft || !session.proposal}
+      {#if canDesignBots && !onReturn}<DesignerInvite phrase={session.phrase} />{/if}
+      {#if canDraft || canDesignBots}<h2 class="or">O parte de una plantilla</h2>{/if}
       <div class="tgroup">
         <div class="tgrid">
           <button type="button" class="tcard blank" onclick={() => applyTemplate(null)}>
@@ -970,7 +988,7 @@
           {:else if original}
             Cambia su aspecto, su motor, su forma de ser o lo que puede hacer. Su historial se conserva.
           {:else}
-            {drafted ? 'De tu frase' : templateLabel ? `Plantilla «${templateLabel}»` : 'En blanco'}: todo lo de abajo es editable.
+            {drafted ? (session.design ? `Propuesta de ${designer ? nameOf(designer) : 'otro agente'}` : 'De tu frase') : templateLabel ? `Plantilla «${templateLabel}»` : 'En blanco'}: todo lo de abajo es editable.
             <button type="button" class="link" onclick={backToPick}>{drafted ? 'Volver a la propuesta' : 'Elegir otra plantilla'}</button>
           {/if}
         </p>
@@ -1045,7 +1063,7 @@
             <BotHistory botId={original.id} dirty={unsaved || blocked} onApplied={applied} onApplying={(value) => applyingHistory = value} />
           {/key}
         {:else if tab === 'permissions' && original}
-          <PermissionsTab botId={original.id} botName={name.trim() || nameOf(original)} developer={isDeveloper(original)} />
+          <PermissionsTab botId={original.id} botName={name.trim() || nameOf(original)} developer={isDeveloper(original)} engine={engineEntry?.id ?? engine} />
           <ApprovalStats front={store.front?.name} />
         {:else if tab === 'secrets' && original}
           <SecretsTab
@@ -1400,6 +1418,14 @@
               'Rellenar tu bandeja de trabajo',
               'Sustituye la lista completa de tareas de su bandeja por la que obtiene de su origen.',
             )}
+            {#if canDesignBots || original?.capabilities?.includes(CAP_BOT_DESIGN)}
+              {@render toggle(
+                capabilities.includes(CAP_BOT_DESIGN),
+                () => toggleCap(CAP_BOT_DESIGN),
+                'Proponerte agentes nuevos',
+                designNote({ capabilities }),
+              )}
+            {/if}
             {@render toggle(
               capabilities.includes(CAP_MEMORY),
               () => toggleCap(CAP_MEMORY),

@@ -3,7 +3,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::MascotLook;
+use uuid::Uuid;
+
+use crate::{BotId, ChannelId, MascotLook, MessageId};
 
 /// Solo los campos que admite una corrección por frase. Un modelo vacío usa el del motor.
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -50,6 +52,45 @@ pub struct BotDraft {
     pub skills: Vec<String>,
     #[serde(default)]
     pub permissions: Vec<BotDraftPermission>,
+}
+
+/// Pruebas de ejemplo que lleva cada diseño.
+pub const BOT_DESIGN_TESTS: usize = 3;
+
+/// Una prueba de ejemplo: qué pedirle al bot nuevo y qué debería hacer.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotDesignTest {
+    pub ask: String,
+    pub expect: String,
+}
+
+/// Un bot que otro ha diseñado conversando con la persona (`design_propose`, #1771). Como
+/// [`BotDraft`], es solo un borrador: se guarda en el chat y nada se crea ni se concede hasta que
+/// la persona manda `create_designed_bot`.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotDesign {
+    pub id: Uuid,
+    /// Quién lo propone.
+    pub bot_id: BotId,
+    pub channel_id: ChannelId,
+    /// Respuesta en la que lo propuso.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<MessageId>,
+    pub draft: BotDraft,
+    pub tests: Vec<BotDesignTest>,
+    /// Permisos propuestos que no existen y se han quitado.
+    #[serde(default)]
+    pub discarded: u32,
+    /// Contenido de fuera que se había leído en esa conversación: `project`, `web`, `service` o
+    /// `private`. Vacío: nada. Un valor desconocido también es contenido de fuera.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outside: Vec<String>,
+    pub created_at_ms: i64,
+    /// El bot que la persona creó con él.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_bot_id: Option<BotId>,
 }
 
 /// Por qué no hay propuesta.

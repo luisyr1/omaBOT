@@ -66,7 +66,7 @@ impl ReviewTarget {
     }
 
     /// Mientras se leía la forja, la tarea pudo cambiar de PR o un PR externo adquirir tarea.
-    pub(super) fn check_binding(&self, hub: &Hub, bot: &Bot) -> Result<(), String> {
+    pub(crate) fn check_binding(&self, hub: &Hub, bot: &Bot) -> Result<(), String> {
         let current = hub.resolve_review(
             bot,
             self.task.as_ref().map(|t| t.id),

@@ -372,8 +372,21 @@ pub(super) fn permission_answer<'a>(q: &Question, answer: &'a str) -> Result<&'a
         && !is_affirmative(answer)
         && !is_permission_denial(answer)
     {
+        // Quien escribe «permitir siempre» no ha dicho que no: explica por qué no vale aquí.
+        if answer.to_lowercase().contains("siempre") {
+            return Err(bad(if q.grantable {
+                "todavía no se ha permitido nada. Con «Para esta sesión», en la tarjeta de la \
+                 aplicación, no se vuelve a preguntar hasta que omaBOT se reinicie o lo quites"
+            } else if !approval.action.starts_with(super::outflow::ACTION_PREFIX) {
+                "aquí no se puede permitir siempre: hay que preguntarlo cada vez. No se ha \
+                 permitido nada: elige una opción de la tarjeta"
+            } else {
+                "aquí no se puede permitir siempre, porque lo que ha leído cambia cada vez. No se \
+                 ha permitido nada: elige una opción de la tarjeta"
+            }));
+        }
         return Err(bad(
-            "no se ha concedido el permiso: elige una opción de la tarjeta o responde «Sí» o «No»",
+            "no se ha permitido nada: elige una opción de la tarjeta o responde «Sí» o «No»",
         ));
     }
     Ok(answer)

@@ -452,7 +452,9 @@ async fn say_stream_and_state_transitions() {
             omabot_proto::version::CAP_BOT_DRAFT,
             omabot_proto::version::CAP_BOT_EDIT,
             omabot_proto::version::CAP_BOT_UPDATE_CHECKED,
-            omabot_proto::version::CAP_BOT_UPDATE_COMPOSITE
+            omabot_proto::version::CAP_BOT_UPDATE_COMPOSITE,
+            omabot_proto::version::CAP_WORK_INBOX_ASK,
+            omabot_proto::version::CAP_BOT_DESIGNS
         ]
     );
     assert!(matches!(

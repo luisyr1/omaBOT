@@ -83,6 +83,7 @@ struct Pending {
     tool: String,
     args: String,
     started: Instant,
+    correlation_id: Option<String>,
 }
 
 /// Turno en curso de un bot.
@@ -354,6 +355,19 @@ impl Hub {
     /// `ToolUse` del motor. Devuelve el resumen de argumentos ya redactado (para el evento
     /// `tool_activity`).
     pub(crate) fn record_engine_tool(&self, bot_id: BotId, tool: &str, detail: &str) -> String {
+        self.record_engine_tool_correlated(bot_id, tool, detail, None, true)
+    }
+
+    /// Registra el inicio MCP. Solo conserva una correlación en memoria; nunca va al evento
+    /// de línea de tiempo ni a la actividad visible.
+    pub(crate) fn record_engine_tool_correlated(
+        &self,
+        bot_id: BotId,
+        tool: &str,
+        detail: &str,
+        correlation_id: Option<&str>,
+        track_result: bool,
+    ) -> String {
         // Una web o una búsqueda traen texto de fuera: el turno queda contaminado (#342).
         // Las de omaBOT se apuntan al llamarlas, después de decidir si salen (#1653): aquí
         // se contaminarían a sí mismas antes de esa decisión.
@@ -382,7 +396,8 @@ impl Hub {
                 duration_ms: None,
             },
         );
-        if let Some(entry) = entry
+        if track_result
+            && let Some(entry) = entry
             && let Some(trace) = lock(&self.timeline.traces).get_mut(&bot_id)
         {
             trace.pending.push(Pending {
@@ -390,9 +405,84 @@ impl Hub {
                 tool: tool.to_owned(),
                 args: args.clone(),
                 started: Instant::now(),
+                correlation_id: correlation_id.map(str::to_owned),
             });
         }
         args
+    }
+
+    /// Completa solo la llamada MCP con esta identidad; nunca toma la primera herramienta
+    /// pendiente del mismo nombre. Sin identidad, registra un resultado independiente.
+    pub(crate) fn record_engine_result_correlated(
+        &self,
+        bot_id: BotId,
+        tool: &str,
+        correlation_id: Option<&str>,
+        output: &str,
+        is_error: bool,
+    ) {
+        let Some(correlation_id) = correlation_id else {
+            self.record_unmatched_engine_result(bot_id, tool, output, is_error);
+            return;
+        };
+        let pending = {
+            let mut traces = lock(&self.timeline.traces);
+            traces.get_mut(&bot_id).and_then(|trace| {
+                trace
+                    .pending
+                    .iter()
+                    .position(|p| p.correlation_id.as_deref() == Some(correlation_id))
+                    .map(|index| trace.pending.remove(index))
+            })
+        };
+        if let Some(pending) = pending {
+            self.settle_engine_result(pending, output, is_error);
+        } else if is_error {
+            // Una llamada propia puede fallar antes de que su servidor registre la actividad.
+            // Conserva el diagnóstico independiente sin cerrar otra llamada pendiente.
+            self.record_unmatched_engine_result(bot_id, tool, output, true);
+        }
+    }
+
+    fn record_unmatched_engine_result(
+        &self,
+        bot_id: BotId,
+        tool: &str,
+        output: &str,
+        is_error: bool,
+    ) {
+        let (result, _) = self.summarize(output, MAX_RESULT);
+        let (turn, task) = self.turn_of(bot_id);
+        self.record(
+            Some(bot_id),
+            task,
+            turn,
+            TimelineItem::Tool {
+                tool: tool.to_owned(),
+                source: ToolSource::Engine,
+                args: String::new(),
+                result: Some(result),
+                is_error,
+                duration_ms: None,
+            },
+        );
+    }
+
+    fn settle_engine_result(&self, pending: Pending, output: &str, is_error: bool) {
+        let (result, _) = self.summarize(output, MAX_RESULT);
+        let item = TimelineItem::Tool {
+            tool: pending.tool,
+            source: ToolSource::Engine,
+            args: pending.args,
+            result: Some(result),
+            is_error,
+            duration_ms: Some(pending.started.elapsed().as_millis() as u64),
+        };
+        match self.db(|s| s.update_timeline(pending.id, &item)) {
+            Ok(Some(entry)) => self.emit(Event::TimelineEntry { entry }),
+            Ok(None) => {}
+            Err(e) => tracing::error!("no se pudo completar la línea de tiempo: {e}"),
+        }
     }
 
     /// Espera al reinicio del límite de uso del motor (#39) que empieza ahora y dura `wait`:
@@ -467,25 +557,16 @@ impl Hub {
             let Some(trace) = traces.get_mut(&bot_id) else {
                 return;
             };
-            let Some(i) = trace.pending.iter().position(|p| p.tool == tool) else {
+            let Some(i) = trace
+                .pending
+                .iter()
+                .position(|p| p.correlation_id.is_none() && p.tool == tool)
+            else {
                 return;
             };
             trace.pending.remove(i)
         };
-        let (result, _) = self.summarize(output, MAX_RESULT);
-        let item = TimelineItem::Tool {
-            tool: pending.tool,
-            source: ToolSource::Engine,
-            args: pending.args,
-            result: Some(result),
-            is_error,
-            duration_ms: Some(pending.started.elapsed().as_millis() as u64),
-        };
-        match self.db(|s| s.update_timeline(pending.id, &item)) {
-            Ok(Some(entry)) => self.emit(Event::TimelineEntry { entry }),
-            Ok(None) => {}
-            Err(e) => tracing::error!("no se pudo completar la línea de tiempo: {e}"),
-        }
+        self.settle_engine_result(pending, output, is_error);
     }
 
     /// Llamada a una herramienta de omaBOT (por MCP), con su resultado.
@@ -824,6 +905,10 @@ fn engine_tool_activity_detail(tool: &str, detail: &str, summarized: &str) -> St
         || (tool == "mcp_tool_call" && detail.contains("work_inbox_publish"));
     if inbox_publish {
         "Publica tareas en la bandeja de trabajo.".to_owned()
+    } else if tool.contains("design_propose")
+        || (tool == "mcp_tool_call" && detail.contains("design_propose"))
+    {
+        "Prepara la propuesta de un agente.".to_owned()
     } else {
         summarized.to_owned()
     }
@@ -842,6 +927,7 @@ pub fn author_label(author: &Author, mut name_of: impl FnMut(BotId) -> String) -
 mod tests {
     use super::*;
     use crate::hub::After;
+    use crate::hub::outflow::{Act, Verdict};
     use crate::tools::ok_result;
     use omabot_proto::{CAP_COORDINATION, Request};
     use serde_json::json;
@@ -1120,6 +1206,145 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn concurrent_mcp_results_close_only_their_correlated_activity() {
+        for order in [["b", "a"], ["a", "b"]] {
+            let hub = Hub::for_tests();
+            let bot = hub.test_bot("Pixel", &[]);
+            hub.set_current_turn_for_tests(bot.id, uuid::Uuid::now_v7());
+            for id in ["a", "b"] {
+                hub.record_engine_tool_correlated(
+                    bot.id,
+                    "mcp_tool_call",
+                    &format!("inicio-{id}"),
+                    Some(id),
+                    true,
+                );
+            }
+            let mut remaining = vec!["a", "b"];
+            for id in order {
+                hub.record_engine_result_correlated(
+                    bot.id,
+                    "mcp_tool_call",
+                    Some(id),
+                    &format!("resultado-{id}"),
+                    false,
+                );
+                let traces = lock(&hub.timeline.traces);
+                let pending = traces[&bot.id]
+                    .pending
+                    .iter()
+                    .map(|p| p.correlation_id.clone().unwrap())
+                    .collect::<Vec<_>>();
+                remaining.retain(|pending_id| *pending_id != id);
+                assert_eq!(pending, remaining);
+            }
+            let (entries, _) = timeline(
+                &hub,
+                Request::BotTimeline {
+                    bot_id: bot.id,
+                    limit: None,
+                    before: None,
+                },
+            )
+            .await;
+            let mut settled = 0;
+            for entry in entries {
+                let TimelineItem::Tool { args, result, .. } = entry.item else {
+                    continue;
+                };
+                if let Some(id) = args.strip_prefix("inicio-") {
+                    let expected = format!("resultado-{id}");
+                    assert_eq!(result.as_deref(), Some(expected.as_str()));
+                    settled += 1;
+                }
+            }
+            assert_eq!(settled, 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn unmatched_mcp_failure_is_recorded_without_closing_another_call() {
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Pixel", &[]);
+        hub.set_current_turn_for_tests(bot.id, uuid::Uuid::now_v7());
+        hub.record_engine_tool_correlated(
+            bot.id,
+            "mcp_tool_call",
+            "inicio-externo",
+            Some("external-call"),
+            true,
+        );
+
+        hub.record_engine_result_correlated(
+            bot.id,
+            "mcp_tool_call",
+            Some("own-call-without-start"),
+            "fallo MCP neutral",
+            true,
+        );
+
+        {
+            let traces = lock(&hub.timeline.traces);
+            assert_eq!(traces[&bot.id].pending.len(), 1);
+            assert_eq!(
+                traces[&bot.id].pending[0].correlation_id.as_deref(),
+                Some("external-call")
+            );
+        }
+        let (entries, _) = timeline(
+            &hub,
+            Request::BotTimeline {
+                bot_id: bot.id,
+                limit: None,
+                before: None,
+            },
+        )
+        .await;
+        assert!(entries.iter().any(|entry| matches!(
+            &entry.item,
+            TimelineItem::Tool { tool, args, result: Some(result), is_error: true, .. }
+                if tool == "mcp_tool_call" && args.is_empty() && result == "fallo MCP neutral"
+        )));
+        assert!(entries.iter().any(|entry| matches!(
+            &entry.item,
+            TimelineItem::Tool { tool, args, result: None, .. }
+                if tool == "mcp_tool_call" && args == "inicio-externo"
+        )));
+    }
+
+    #[test]
+    fn external_mcp_start_taints_outflow_but_omabot_mcp_does_not() {
+        use omabot_proto::TurnOrigin;
+
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Pixel", &[]);
+        hub.fake_turn(&bot, TurnOrigin::Person);
+        hub.record_engine_tool_correlated(
+            bot.id,
+            "mcp_tool_call",
+            "MCP externo",
+            Some("external-call"),
+            true,
+        );
+        let after_external = hub.turn_info(bot.id);
+        assert!(after_external.tainted.is_some());
+        assert_eq!(
+            after_external.verdict(&Act::Outside { same: false }),
+            Verdict::Ask
+        );
+
+        hub.fake_turn(&bot, TurnOrigin::Person);
+        hub.record_engine_tool_correlated(
+            bot.id,
+            "mcp_tool_call",
+            "omabot:task_report",
+            Some("omabot-call"),
+            true,
+        );
+        assert!(hub.turn_info(bot.id).tainted.is_none());
     }
 
     #[test]

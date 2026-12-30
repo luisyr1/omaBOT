@@ -27,6 +27,7 @@ mod cli;
 pub mod clock;
 mod codex;
 mod codex_app;
+mod codex_mcp;
 mod environment;
 mod executable;
 pub use environment::{rejected_tool_dirs, tool_path};
@@ -44,6 +45,7 @@ mod process;
 mod terminal;
 pub mod writable_roots;
 
+use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -64,6 +66,7 @@ pub use catalog::{
 pub use claude::{ClaudeCodeConfig, ClaudeCodeEngine, ClaudeStreamParser};
 pub use codex::{CodexApprovalPolicy, CodexConfig, CodexEngine, CodexSandbox, CodexStreamParser};
 pub use codex_app::{CodexAppConfig, CodexAppEngine, approval_asks as codex_approval_asks};
+pub use codex_mcp::{McpCheck, McpOffer, McpRefusal, McpToolRef};
 pub use fake::FakeEngine;
 pub use grok::{GrokConfig, GrokEngine, GrokStreamParser};
 pub use install::{InstallAction, InstallHint, InstallMethod};
@@ -128,6 +131,9 @@ pub struct Turn {
     /// Servidor con la herramienta de permisos, solo para el adaptador del motor (#189). Lleva
     /// su propia credencial: nunca se le pasa al agente ([`Engine::private_approvals`]).
     pub approval_server: Option<McpServer>,
+    /// Herramientas MCP de la persona que el turno puede usar sin preguntar (#1768), ya
+    /// comprobadas con [`Engine::check_mcp_tools`]. Solo las usa `codex` (exec).
+    pub mcp_grants: Vec<McpToolRef>,
     /// Ficheros adjuntos al mensaje, ya en disco (ver [`TurnAttachment`]).
     pub attachments: Vec<TurnAttachment>,
     /// Turno de solo lectura (ronda, #219): el motor solo puede leer (ficheros y herramientas
@@ -205,6 +211,7 @@ impl std::fmt::Debug for Turn {
             .field("cwd", &self.cwd)
             .field("mcp_servers", &self.mcp_servers)
             .field("approval_server", &self.approval_server)
+            .field("mcp_grants", &self.mcp_grants)
             .field("attachments", &self.attachments)
             .field("read_only", &self.read_only)
             .field("write_access", &self.write_access)
@@ -243,6 +250,21 @@ pub enum EngineEvent {
     Delta(String),
     /// El motor usa una herramienta. `detail` es un resumen corto para mostrar.
     ToolUse { tool: String, detail: String },
+    /// Inicio de llamada MCP con identidad de correlación no visible para la persona. `tool`
+    /// solo existe si el servidor coincide con uno configurado por omaBOT y el nombre coincide
+    /// con una herramienta autorizada para ese turno.
+    McpToolStarted {
+        correlation_id: Option<McpCorrelationId>,
+        tool: Option<String>,
+    },
+    /// Fin MCP estructurado. El daemon no interpreta texto libre del servidor como diagnóstico.
+    McpToolFinished {
+        correlation_id: Option<McpCorrelationId>,
+        status: McpCallStatus,
+    },
+    /// Qué herramienta de un servidor de la persona acaba de bloquear el motor (#1768), si sus
+    /// nombres son seguros. Llega justo antes de su [`EngineEvent::McpToolFinished`].
+    McpToolBlocked(McpToolRef),
     /// El motor ha escrito o actualizado su plan del turno (#363): la lista entera de pasos,
     /// como el `TodoWrite` de Claude Code. Llega además del [`EngineEvent::ToolUse`].
     Plan(Vec<PlanItem>),
@@ -281,6 +303,51 @@ pub enum EngineEvent {
     },
     /// Fin con error.
     Error(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpCallStatus {
+    Completed,
+    Failed,
+    /// El propio motor la ha rechazado porque pedía permiso y no puede preguntar. No llegó al
+    /// servidor.
+    Blocked,
+    Unknown,
+}
+
+/// Identidad interna para emparejar el inicio y cierre MCP. `Debug` nunca muestra el valor
+/// que llegó del proceso Codex.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct McpCorrelationId(String);
+
+impl McpCorrelationId {
+    /// Construye una identidad a partir del `item.id` de Codex.
+    pub fn from_engine_id(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    /// Valor interno para correlacionar el evento en el daemon.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for McpCorrelationId {
+    fn from(id: &str) -> Self {
+        Self::from_engine_id(id)
+    }
+}
+
+impl From<String> for McpCorrelationId {
+    fn from(id: String) -> Self {
+        Self::from_engine_id(id)
+    }
+}
+
+impl fmt::Debug for McpCorrelationId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("McpCorrelationId([redactado])")
+    }
 }
 
 /// Paso del plan de un turno (#363). `status`: `pending`, `in_progress` o `completed`, tal
@@ -553,6 +620,19 @@ pub trait Engine: Send + Sync {
         None
     }
 
+    /// ¿Se pueden permitir de antemano estas herramientas MCP de la persona
+    /// (`mcp__servidor__herramienta`) en un turno como este (#1768)? `None` si el motor no fija
+    /// así los permisos: o los pregunta por el puente o no los admite. Con `fresh` no vale una
+    /// respuesta guardada.
+    fn check_mcp_tools<'a>(
+        &'a self,
+        _turn: &'a Turn,
+        _wanted: &'a [String],
+        _fresh: bool,
+    ) -> Option<BoxFuture<'a, Result<McpCheck, String>>> {
+        None
+    }
+
     /// Arranca un turno y devuelve su flujo de eventos.
     fn start(&self, turn: Turn) -> BoxFuture<'_, Result<EngineStream, EngineError>>;
 
@@ -586,6 +666,26 @@ pub trait Engine: Send + Sync {
 #[cfg(test)]
 mod turn_tests {
     use super::*;
+
+    #[test]
+    fn mcp_event_debug_redacts_correlation_ids() {
+        let sentinel = concat!("MCP-ID-", "PRIVATE-", "SENTINEL");
+        let started = EngineEvent::McpToolStarted {
+            correlation_id: Some(McpCorrelationId::from_engine_id(sentinel)),
+            tool: Some("read_file".into()),
+        };
+        let finished = EngineEvent::McpToolFinished {
+            correlation_id: Some(McpCorrelationId::from_engine_id(sentinel)),
+            status: McpCallStatus::Failed,
+        };
+
+        for event in [started, finished] {
+            for shown in [format!("{event:?}"), format!("{event:#?}")] {
+                assert!(!shown.contains(sentinel), "{shown}");
+                assert!(shown.contains("[redactado]"), "{shown}");
+            }
+        }
+    }
 
     #[test]
     fn turn_debug_shows_env_names_but_never_values() {

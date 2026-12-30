@@ -98,3 +98,62 @@ export function isDeveloper(bot: Pick<Bot, 'capabilities' | 'template'>): boolea
 export const developerRulesRequest = (botId: string) => ({
   type: 'apply_developer_permission_rules' as const, bot_id: botId,
 });
+
+/** Servidor de una regla `mcp__servidor__herramienta` que no es de omaBOT, o null. */
+const mcpServerOf = (tool: string) => {
+  const [prefix, server] = tool.toLowerCase().split('__');
+  return prefix === 'mcp' && server && server !== 'omabot' ? server : null;
+};
+
+/** Herramienta exacta de un servidor MCP (sin asteriscos ni alcance) que nombra la regla, o null. */
+function exactMcpTool(text: string): string | null {
+  const rule = parsePermissionRule(text);
+  if (typeof rule === 'string' || !mcpServerOf(rule.tool) || rule.scope || rule.tool.includes('*')) return null;
+  return /^mcp__.+?__.+$/.test(rule.tool) ? rule.tool : null;
+}
+
+/** Lo que se lee antes de permitir una herramienta que no aclara qué hace (#1768). */
+export const undeclaredWarning =
+  'Permitirla también si el servidor no aclara si solo consulta: podría cambiar datos, y el bot la usará sin preguntarte cada vez.';
+
+/** Nota que deja constancia de esa aceptación. La misma que `PermissionRule::undeclared_note`. */
+export const undeclaredNote = (tool: string) =>
+  `Aceptada con aviso: ${tool} no aclara si solo consulta y podría cambiar datos.`;
+
+/** ¿Está aceptada así esta regla? Null si no se le puede ofrecer. La nota lleva el nombre: si se
+ * cambia la herramienta, deja de valer. */
+export function undeclaredAccepted(engine: string, effect: string, text: string, note?: string): boolean | null {
+  const tool = engine === 'codex' && effect === 'allow' ? exactMcpTool(text) : null;
+  return tool ? note === undeclaredNote(tool) : null;
+}
+
+/** La nota de la regla tras marcar o desmarcar la casilla. */
+export function noteAfterChoice(text: string, accepted: boolean): string | undefined {
+  const tool = exactMcpTool(text);
+  return accepted && tool ? undeclaredNote(tool) : undefined;
+}
+
+/** Qué hace de verdad, con el motor `codex`, un permiso sobre una herramienta de un servidor MCP
+ * (#1768): Codex no puede preguntar mientras trabaja. Null si la regla no es de ese tipo. */
+export function codexMcpHint(engine: string, effect: string, text: string): string | null {
+  if (engine !== 'codex') return null;
+  const rule = parsePermissionRule(text);
+  if (typeof rule === 'string' || !mcpServerOf(rule.tool)) return null;
+  if (effect !== 'allow') {
+    return 'Con Codex esta regla no se aplica a las herramientas que declaran que solo consultan: Codex las usa sin preguntar. Las demás quedan bloqueadas, porque no puede preguntarte mientras trabaja.';
+  }
+  return exactMcpTool(text)
+    ? 'Vale desde tu próximo mensaje, y solo cuando se lo pides tú. Si el servidor declara que la herramienta puede cambiar cosas, usa el motor «Codex (app-server)».'
+    : 'Con Codex no tiene efecto: escribe el nombre exacto de la herramienta (mcp__servidor__herramienta), sin asteriscos ni paréntesis.';
+}
+
+/** ¿Se permiten herramientas de más de un servidor MCP? Lo leído en uno puede acabar en otro. */
+export function severalMcpServers(rules: { effect: string; text: string }[]): boolean {
+  const servers = new Set<string>();
+  for (const r of rules) {
+    const rule = r.effect === 'allow' ? parsePermissionRule(r.text) : '';
+    const server = typeof rule === 'string' ? null : mcpServerOf(rule.tool);
+    if (server) servers.add(server);
+  }
+  return servers.size > 1;
+}

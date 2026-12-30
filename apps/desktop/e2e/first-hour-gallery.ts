@@ -13,6 +13,7 @@ import App from '../src/App.svelte';
 import { store } from '../src/lib/store.svelte';
 import type { Task } from '../src/lib/types';
 import { twoReports } from './two-reports';
+import { version as appVersion } from '../package.json';
 
 const query = new URLSearchParams(location.search);
 const screen = query.get('screen') ?? 'tasks';
@@ -264,7 +265,7 @@ mockIPC((command, args) => {
   if (command === 'visibility') return true;
   if (command === 'connection') return { state: 'connected', socket: 'simulado' };
   if (command === 'status') return {
-    type: 'status', daemon_version: 'fixture', protocol_version: 1,
+    type: 'status', daemon_version: appVersion, protocol_version: 1,
     uptime_ms: 60_000, bots: 1, channels: 1, default_engine: 'fake',
     ...(welcomeStep ? { onboarding_bot_id: botId } : {}),
   };

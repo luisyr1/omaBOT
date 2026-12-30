@@ -35,7 +35,10 @@ impl Store {
         let Some((first, _)) = batch.first() else {
             return Ok(());
         };
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         let known: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM gateway_outbox
              WHERE gateway = ?1 AND chat_id = ?2 AND delivery_key = ?3)",

@@ -310,7 +310,7 @@ impl Hub {
             body: body.to_owned(),
             comments,
         };
-        let published = self.publish_review(bot, req).await?;
+        let published = self.publish_review(bot, req, None).await?;
         Ok(if published.review.url.is_empty() {
             published.pr.url
         } else {

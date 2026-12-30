@@ -13,7 +13,7 @@ struct Args {
 pub fn tool() -> Tool {
     Tool::new(
         "work_inbox_publish",
-        "Sustituye tu bandeja de trabajo completa por esta lista. Usa ids estables; una lista idéntica no crea una revisión nueva. El contenido se muestra como texto y los enlaces deben ser http(s).",
+        "Sustituye tu bandeja de trabajo completa por esta lista. Como `id`, usa el identificador propio de la tarea en su origen, tal cual: con él se te pedirá después que la cambies allí. Tiene que ser estable; una lista idéntica no crea una revisión nueva. El contenido se muestra como texto y los enlaces deben ser http(s).",
         json!({
             "type": "object",
             "properties": {
@@ -28,7 +28,7 @@ pub fn tool() -> Tool {
                                 "type": "string",
                                 "minLength": 1,
                                 "maxLength": omabot_proto::work_inbox::MAX_ID_BYTES,
-                                "description": "Identificador estable de la tarea en su origen."
+                                "description": "Identificador propio y estable de la tarea en su origen, sin inventarlo ni traducirlo: su UUID, su número (`42`, `#42`) o su código hexadecimal (`a1b2c3d4`). Si el origen da varios, prefiere el UUID o el número antes que una clave como `PROJ-123`: con otro formato, lo que se te pida sobre ella llegará con más límites."
                             },
                             "title": {
                                 "type": "string",

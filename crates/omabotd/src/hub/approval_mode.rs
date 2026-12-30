@@ -19,6 +19,10 @@ fn key(bot: BotId) -> String {
     format!("approval_mode:bot:{bot}")
 }
 
+fn pause_key(bot: BotId) -> String {
+    format!("approval_mode:pause:{bot}")
+}
+
 type Setting = (Option<PermissionMode>, Option<Uuid>);
 
 fn setting(s: &Store, key: &str) -> omabot_store::Result<Setting> {
@@ -35,6 +39,16 @@ fn disable(s: &Store, bot: BotId) -> omabot_store::Result<()> {
     // Invalida primero la auto-revisión explícita que pudiera estar encendida.
     s.put_setting(&super::approval_review::key(bot), "")?;
     put_mode(s, &key(bot), Some(PermissionMode::Ask))
+}
+
+fn save_pause(s: &Store, bot: BotId, reason: &str) -> omabot_store::Result<()> {
+    let (_, epoch) = setting(s, &key(bot))?;
+    s.put_setting(&pause_key(bot), &serde_json::to_string(&(epoch, reason))?)
+}
+
+fn current_pause(value: &str, epoch: Option<Uuid>) -> Option<String> {
+    let (saved_epoch, reason): (Option<Uuid>, String) = serde_json::from_str(value).ok()?;
+    (epoch.is_some() && saved_epoch == epoch && !reason.is_empty()).then_some(reason)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -66,31 +80,52 @@ impl Hub {
         if let Some(bot) = bot {
             self.active_bot(bot)?;
         }
+        let mut applied = false;
         let reply = self.dbx(|s| {
             if let Some(mode) = change {
                 let key = bot.map_or_else(|| GLOBAL.to_owned(), key);
-                put_mode(s, &key, mode)?;
+                if let Some(bot) = bot {
+                    let value = serde_json::to_string(&(mode, Uuid::now_v7()))?;
+                    s.put_settings(&[(&key, &value), (&pause_key(bot), "")])?;
+                } else {
+                    put_mode(s, &key, mode)?;
+                }
+                applied = true;
             }
             let global = setting(s, GLOBAL)?.0.unwrap_or_default();
-            let override_mode = bot
+            let (override_mode, own_epoch) = bot
                 .map(|b| setting(s, &key(b)))
                 .transpose()?
-                .and_then(|s| s.0);
+                .unwrap_or_default();
+            let pause_reason = bot
+                .filter(|_| override_mode.unwrap_or(global) == PermissionMode::Ask)
+                .map(|b| s.get_setting(&pause_key(b)))
+                .transpose()?
+                .flatten()
+                .and_then(|reason| current_pause(&reason, own_epoch));
             Ok(Reply::PermissionMode {
                 global,
                 override_mode,
                 effective: override_mode.unwrap_or(global),
+                pause_id: pause_reason.as_ref().and(own_epoch),
+                pause_reason,
             })
-        })?;
-        if change.is_some() {
+        });
+        if applied {
             self.approval_review.settings_changed();
         }
-        Ok(reply)
+        reply
     }
 
     pub(super) fn disable_remote_automatic(&self, bot: BotId) -> Result<(), Failure> {
         self.active_bot(bot)?;
-        self.dbx(|s| disable(s, bot))?;
+        self.dbx(|s| {
+            disable(s, bot)?;
+            if let Err(e) = s.put_setting(&pause_key(bot), "") {
+                tracing::warn!(%bot, "no se pudo borrar el motivo de la pausa: {e}");
+            }
+            Ok(())
+        })?;
         self.approval_review.settings_changed();
         Ok(())
     }
@@ -108,6 +143,9 @@ impl Hub {
                 return Ok(false);
             }
             disable(s, bot)?;
+            if let Err(e) = save_pause(s, bot, reason) {
+                tracing::warn!(%bot, "no se pudo guardar el motivo de la pausa: {e}");
+            }
             Ok(true)
         });
         self.notice_automatic_pause(bot, paused, reason);
@@ -146,6 +184,9 @@ impl Hub {
             if count >= DENIAL_LIMIT {
                 // Impide que entre otro permiso entre la tercera negativa y la pausa.
                 disable(s, bot)?;
+                if let Err(e) = save_pause(s, bot, "tres denegaciones seguidas de la persona") {
+                    tracing::warn!(%bot, "no se pudo guardar el motivo de la pausa: {e}");
+                }
                 Ok(true)
             } else {
                 s.put_setting(&key, &serde_json::to_string(&(id, count))?)?;
@@ -422,6 +463,146 @@ impl Hub {
 mod tests {
     use super::*;
     use omabot_proto::{UsageRange, brief::AutomaticApprovals};
+
+    #[test]
+    fn pause_reason_belongs_only_to_its_mode_epoch() {
+        let epoch = Uuid::now_v7();
+        let saved = serde_json::to_string(&(Some(epoch), "tres denegaciones")).unwrap();
+        assert_eq!(
+            current_pause(&saved, Some(epoch)).as_deref(),
+            Some("tres denegaciones")
+        );
+        assert_eq!(current_pause(&saved, Some(Uuid::now_v7())), None);
+        assert_eq!(current_pause(&saved, None), None);
+        assert_eq!(current_pause("motivo antiguo sin época", Some(epoch)), None);
+    }
+
+    #[test]
+    fn pause_survives_restart_but_remote_disable_invalidates_a_stale_reason() {
+        let dir = Hub::test_tempdir("pause-restart");
+        let hub = Hub::for_tests_in(dir.path().to_owned(), Store::open(dir.path()).unwrap());
+        let bot = hub.test_front();
+        hub.permission_mode_settings(Some(bot.id), Some(Some(PermissionMode::Auto)))
+            .unwrap();
+        let first_epoch = hub.db(|s| epoch(s, bot.id)).unwrap().unwrap();
+        hub.pause_automatic(
+            bot.id,
+            AutoMode {
+                turn: Uuid::now_v7(),
+                epoch: first_epoch,
+            },
+            "motivo de prueba",
+        );
+        drop(hub);
+
+        let hub = Hub::for_tests_in(dir.path().to_owned(), Store::open(dir.path()).unwrap());
+        assert!(
+            matches!(hub.permission_mode_settings(Some(bot.id), None).unwrap(),
+            Reply::PermissionMode { effective: PermissionMode::Ask, pause_reason: Some(reason), pause_id: Some(id), .. }
+            if reason == "motivo de prueba" && Some(id) == hub.db(|s| setting(s, &key(bot.id))).unwrap().1)
+        );
+        let previous_id = hub.db(|s| setting(s, &key(bot.id))).unwrap().1;
+        hub.permission_mode_settings(Some(bot.id), Some(Some(PermissionMode::Auto)))
+            .unwrap();
+        let epoch = hub.db(|s| epoch(s, bot.id)).unwrap().unwrap();
+        hub.pause_automatic(
+            bot.id,
+            AutoMode {
+                turn: Uuid::now_v7(),
+                epoch,
+            },
+            "motivo de prueba",
+        );
+        assert!(matches!(
+            hub.permission_mode_settings(Some(bot.id), None).unwrap(),
+            Reply::PermissionMode { pause_reason: Some(reason), pause_id: Some(id), .. }
+                if reason == "motivo de prueba" && Some(id) != previous_id
+        ));
+        let conn = rusqlite::Connection::open(dir.path().join(omabot_store::DB_FILE)).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_pause_clear BEFORE UPDATE ON daemon_settings \
+            WHEN NEW.key LIKE 'approval_mode:pause:%' AND NEW.value = '' \
+            BEGIN SELECT RAISE(FAIL, 'error de prueba'); END;",
+        )
+        .unwrap();
+        hub.disable_remote_automatic(bot.id).unwrap();
+        drop(conn);
+        drop(hub);
+
+        let hub = Hub::for_tests_in(dir.path().to_owned(), Store::open(dir.path()).unwrap());
+        assert!(matches!(
+            hub.permission_mode_settings(Some(bot.id), None).unwrap(),
+            Reply::PermissionMode {
+                effective: PermissionMode::Ask,
+                pause_reason: None,
+                pause_id: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn setting_change_notifies_after_commit_even_if_following_read_fails() {
+        let dir = Hub::test_tempdir("mode-notification");
+        let hub = Hub::for_tests_in(dir.path().to_owned(), Store::open(dir.path()).unwrap());
+        let bot = hub.test_front();
+        hub.permission_mode_settings(Some(bot.id), Some(Some(PermissionMode::Ask)))
+            .unwrap();
+        hub.db(|s| s.put_setting(GLOBAL, "[null,null]")).unwrap();
+        let conn = rusqlite::Connection::open(dir.path().join(omabot_store::DB_FILE)).unwrap();
+        let mut changes = hub.approval_review.subscribe_changes();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_pause_clear BEFORE UPDATE ON daemon_settings \
+            WHEN NEW.key LIKE 'approval_mode:pause:%' \
+            BEGIN SELECT RAISE(FAIL, 'error de prueba'); END;",
+        )
+        .unwrap();
+        assert!(
+            hub.permission_mode_settings(Some(bot.id), Some(Some(PermissionMode::Auto)))
+                .is_err()
+        );
+        assert!(!changes.has_changed().unwrap());
+        assert!(matches!(
+            hub.permission_mode_settings(Some(bot.id), None).unwrap(),
+            Reply::PermissionMode {
+                effective: PermissionMode::Ask,
+                ..
+            }
+        ));
+        conn.execute_batch("DROP TRIGGER reject_pause_clear; \
+            CREATE TRIGGER break_read AFTER UPDATE ON daemon_settings \
+            WHEN NEW.key LIKE 'approval_mode:bot:%' \
+            BEGIN UPDATE daemon_settings SET value = 'json inválido' WHERE key = 'approval_mode:global'; END;").unwrap();
+        assert!(
+            hub.permission_mode_settings(Some(bot.id), Some(Some(PermissionMode::Auto)))
+                .is_err()
+        );
+        assert!(changes.has_changed().unwrap());
+        changes.borrow_and_update();
+        assert!(!changes.has_changed().unwrap());
+        assert_eq!(
+            hub.db(|s| setting(s, &key(bot.id))).unwrap().0,
+            Some(PermissionMode::Auto)
+        );
+    }
+
+    #[test]
+    fn older_clients_can_read_a_mode_with_a_pause_reason() {
+        #[derive(serde::Deserialize)]
+        struct PreviousReply {
+            effective: PermissionMode,
+        }
+        let value = serde_json::to_value(Reply::PermissionMode {
+            global: PermissionMode::Auto,
+            override_mode: Some(PermissionMode::Ask),
+            effective: PermissionMode::Ask,
+            pause_reason: Some("tres denegaciones".into()),
+            pause_id: Some(Uuid::now_v7()),
+        })
+        .unwrap();
+        let old: PreviousReply = serde_json::from_value(value).unwrap();
+        assert_eq!(old.effective, PermissionMode::Ask);
+    }
 
     #[test]
     fn approval_stats_keep_the_opening_day_and_group_by_audience() {

@@ -348,12 +348,12 @@ test('las fichas heredadas muestran el motor predeterminado del daemon', () => {
   assert.equal(effectiveBotEngine('codex', 'ollama'), 'codex');
 });
 
-test('el primer recorrido recomienda asistentes generales y deja programación como alternativa', () => {
-  const templates = ['developer', 'researcher', 'assistant', 'writer', 'reviewer'].map((id) => ({
+test('el primer recorrido recomienda asistentes generales y ofrece alternativas', () => {
+  const templates = ['developer', 'dr-cascaron', 'researcher', 'assistant', 'writer', 'reviewer'].map((id) => ({
     ...template, id, name: id,
   }));
   assert.deepEqual(firstTeamTemplates(templates).map(({ id }) => id), ['assistant', 'writer', 'researcher']);
-  assert.deepEqual(optionalTeamTemplates(templates).map(({ id }) => id), ['developer']);
+  assert.deepEqual(optionalTeamTemplates(templates).map(({ id }) => id), ['developer', 'dr-cascaron']);
 });
 
 test('el alta bloquea la navegación hasta que la petición termina', () => {

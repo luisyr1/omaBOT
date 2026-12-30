@@ -100,7 +100,7 @@ export function untilText(ms: number, now: number): string {
 /** Por qué hubo un turno que la persona no pidió. */
 const AUTOMATIC: Partial<Record<TurnOrigin, string>> = {
   system: 'avisos de omaBOT',
-  event: 'novedades de la forja',
+  event: 'novedades del servicio de proyectos',
   bot: 'encargos de otros agentes',
   routine: 'rutinas',
   round: 'rondas',

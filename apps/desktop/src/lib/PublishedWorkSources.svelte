@@ -3,12 +3,13 @@
   Sin listas de bots se ve solo la de la carpeta, sin pestañas.
 -->
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { api, onDaemonEvent } from './api';
   import { store } from './store.svelte';
   import PublishedWorkView from './PublishedWorkView.svelte';
   import WorkInboxView from './WorkInboxView.svelte';
-  import { PublishedWorkLoader, type PublishedInbox, type PublishedSource } from './published-work';
+  import { language, t } from './i18n';
+  import { PublishedWorkLoader, quoteItem, WORK_INBOX_ASK, type PublishedAction, type PublishedInbox, type PublishedItem, type PublishedSource } from './published-work';
 
   let sources = $state<PublishedSource[]>([]);
   let inboxes = $state<Record<string, PublishedInbox>>({});
@@ -27,10 +28,11 @@
   onMount(() => {
     let disposed = false;
     let stop: (() => void) | undefined;
-    void onDaemonEvent((event) => { 
+    void onDaemonEvent((event) => {
       if (event.type === 'work_inbox_updated') loader.updated(event.bot_id, event.revision);
       else if (event.type === 'bot_deleted') {
         sources = sources.filter((source) => source.bot_id !== event.bot_id);
+        delete inboxes[event.bot_id];
         loader.removed(event.bot_id);
       }
     }).then((unlisten) => {
@@ -38,27 +40,61 @@
     }).catch(() => { if (!disposed) failed = true; });
     return () => { disposed = true; stop?.(); loader.dispose(); };
   });
-  function botName(id: string): string { return store.botById(id)?.name ?? 'un bot'; }
+  function botName(id: string): string { return store.botById(id)?.name ?? t('workInbox.someBot', {}, $language); }
+
+  // Un corte de conexión no quita los botones: se quedan sin poder pulsarse hasta que vuelva.
+  let canAsk = $state(false);
+  $effect(() => { if (store.connected) canAsk = !!store.connection.capabilities?.includes(WORK_INBOX_ASK); });
+
+  async function ask(botId: string, item: PublishedItem, action: PublishedAction) {
+    try {
+      const inbox = await api.askPublishedWork(botId, item.id, action);
+      if (inbox && inbox.revision >= (inboxes[botId]?.revision ?? 0)) inboxes[botId] = inbox;
+    } finally {
+      // La respuesta puede llegar después de un cambio posterior: manda lo que haya ahora.
+      void loader.refresh();
+    }
+  }
+
+  /** Abre el chat del bot con la tarea citada en el cuadro de escribir. No envía nada. */
+  async function talk(botId: string, item: PublishedItem) {
+    const bot = store.botById(botId);
+    const chat = bot?.is_front ? store.channels.find((channel) => channel.name === 'general')?.id : bot?.channel_id;
+    if (!bot || !chat) return;
+    // Antes de abrirlo: el cuadro de escribir recoge el borrador al aparecer.
+    const draft = store.draftOf(chat);
+    store.setDraft(chat, quoteItem(draft?.text ?? '', item, t('workInbox.quote', {}, $language)), draft?.replyTo);
+    if (!await store.openBot(bot)) {
+      store.setDraft(chat, draft?.text ?? '', draft?.replyTo);
+      return;
+    }
+    await tick();
+    const box = document.querySelector<HTMLTextAreaElement>('#msg');
+    box?.focus();
+    box?.setSelectionRange(box.value.length, box.value.length);
+  }
 </script>
 
 <!-- Una sola caja con su desplazamiento: el marco de la app reserva una fila por pantalla. -->
 <div class="page">
 {#if sources.length}
-  <nav class="origins" aria-label="Origen de las tareas">
+  <nav class="origins" aria-label={t('workInbox.origin', {}, $language)}>
     {#each sources as source (source.bot_id)}
-      <button type="button" aria-pressed={selected === source.bot_id} onclick={() => (chosen = source.bot_id)}>De {botName(source.bot_id)}</button>
+      <button type="button" aria-pressed={selected === source.bot_id} onclick={() => (chosen = source.bot_id)}>{t('workInbox.from', { bot: botName(source.bot_id) }, $language)}</button>
     {/each}
-    <button type="button" aria-pressed={selected === 'folder'} onclick={() => (chosen = 'folder')}>De una carpeta</button>
+    <button type="button" aria-pressed={selected === 'folder'} onclick={() => (chosen = 'folder')}>{t('workInbox.folder', {}, $language)}</button>
   </nav>
 {/if}
 {#if failed && store.connected}
-  <p class="stale" role="status">{sources.length ? 'No se ha podido actualizar. Ves la última lista recibida.' : 'No se han podido leer las listas de tus bots.'}
-    <button type="button" onclick={() => void loader.refresh()}>Reintentar</button></p>
+  <p class="stale" role="status">{sources.length ? t('workInbox.stale', {}, $language) : t('workInbox.unread', {}, $language)}
+    <button type="button" onclick={() => void loader.refresh()}>{t('workInbox.retry', {}, $language)}</button></p>
 {/if}
 {#if selected === 'folder'}
   <WorkInboxView />
 {:else}
-  {#key selected}<PublishedWorkView inbox={inboxes[selected]} botName={botName(selected)} />{/key}
+  {#key selected}<PublishedWorkView inbox={inboxes[selected]} botName={botName(selected)} connected={store.connected}
+    onAsk={canAsk ? (item, action) => ask(selected, item, action) : undefined}
+    onTalk={canAsk ? (item) => void talk(selected, item) : undefined} />{/key}
 {/if}
 </div>
 

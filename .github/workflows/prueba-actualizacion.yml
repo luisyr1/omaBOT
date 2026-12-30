@@ -1,0 +1,162 @@
+name: Actualizar desde la versión publicada (prueba)
+
+on:
+  push:
+    branches: [prueba-paquetes]
+
+permissions:
+  contents: read
+
+jobs:
+  servicio:
+    name: Servicio real en Ubuntu
+    # Máquina virtual desechable con systemd: instala, actualiza y desinstala como un usuario nuevo.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Obtener el código
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Descargar el paquete nuevo y el publicado
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 52832586075 -R "$GITHUB_REPOSITORY" -n omabot-linux-x86_64 -D nuevo
+          gh release download v0.1.0-alpha.1 -R "$GITHUB_REPOSITORY" -D anterior
+          for c in nuevo anterior; do (cd "$c" && ls && sha256sum --check SHA256SUMS); done
+          touch anterior.validado
+
+      - name: Preparar los usuarios y las bibliotecas
+        run: |
+          set -euo pipefail
+          # La imagen de GitHub fija para todos las carpetas de su propio usuario.
+          sudo sed -i -E '/^XDG_/d; /^[A-Z_]+=.*(\/home\/runner|\/run\/user\/)/{/^PATH=/!d}' /etc/environment
+          for usuario in limpio estricto compartido actualiza; do
+            sudo useradd -m -s /bin/bash "$usuario"
+            # El corredor hereda en /home permisos por defecto que un Ubuntu normal no tiene.
+            sudo setfacl -R -b -k "/home/$usuario"
+            for carpeta in nuevo anterior; do
+              [ "$carpeta" != anterior ] || [ -f anterior.validado ] || continue
+              [ -n "$(ls "$carpeta")" ] || continue
+              sudo install -d -o "$usuario" "/home/$usuario/$carpeta"
+              sudo tar -xzf "$carpeta"/omabot-*-linux-x86_64.tar.gz -C "/home/$usuario/$carpeta" --strip-components 1 --no-same-owner
+              sudo chown -R "$usuario" "/home/$usuario/$carpeta"
+            done
+            sudo loginctl enable-linger "$usuario"
+            uid=$(id -u "$usuario")
+            sudo systemctl restart "user@$uid.service"
+            for _ in {1..30}; do sudo test -S "/run/user/$uid/bus" && break; sleep 1; done
+            sudo test -S "/run/user/$uid/bus"
+          done
+          orden=$(sudo -u limpio bash /home/limpio/nuevo/scripts/entorno-linux.sh --sin-servicio 2>&1 | grep -oE 'sudo apt install .*' | head -1 || true)
+          if [ -n "$orden" ]; then
+            read -r -a partes <<< "$orden"
+            for paquete in "${partes[@]:3}"; do [[ $paquete =~ ^[a-z0-9][a-z0-9.+-]*$ ]] || exit 1; done
+            sudo apt-get update -q
+            sudo apt-get install -y -- "${partes[@]:3}" > /tmp/deps.log 2>&1 || { tail -20 /tmp/deps.log; exit 1; }
+          fi
+          cat > /tmp/servicio.sh <<'USUARIO'
+          set -euo pipefail
+          umask "$2"
+          export PATH=$HOME/.local/bin:$PATH
+          datos=$HOME/.local/share/omabot
+          paso() { printf '\n== %s: %s\n' "$USER" "$1"; }
+          instala() { (cd "$HOME/$1" && ./install.sh --yes); }
+          activo() {
+            systemctl --user is-active omabotd.service
+            systemctl --user is-enabled omabotd.service
+            timeout 10 omabot status
+          }
+          privada() { test -z "$(find "$1" -maxdepth 0 -perm /022)" || { ls -ld "$1"; exit 1; }; }
+          foto() {
+            local rutas=("$HOME/.local")
+            [ ! -e "$HOME/.config" ] || rutas+=("$HOME/.config")
+            find "${rutas[@]}" -printf '%p %m %T@\n' | sort
+          }
+          sin_programas() {
+            for programa in omabot omabotd omabot-desktop; do test ! -e "$HOME/.local/bin/$programa"; done
+            test ! -e "$HOME/.config/systemd/user/omabotd.service"
+          }
+          case $1 in
+            limpia) test ! -e "$HOME/.local" ;; # De verdad, desde cero.
+            compartida)
+              paso "Una carpeta compartida se rechaza sin tocar nada, también con los programas ya copiados"
+              install -d -m 700 "$HOME/.local"
+              install -d -m 775 "$HOME/.local/share"
+              for vuelta in vacio programas; do
+                [ "$vuelta" = vacio ] || (cd "$HOME/nuevo" && ./install.sh "$HOME/nuevo")
+                antes=$(foto)
+                if instala nuevo > /tmp/rechazo-"$USER".txt 2>&1; then echo "Debió rechazarla"; exit 1; fi
+                grep -q 'chmod go-w' /tmp/rechazo-"$USER".txt || { cat /tmp/rechazo-"$USER".txt; exit 1; }
+                despues=$(foto)
+                test "$antes" = "$despues"
+              done
+              # La orden que propone el instalador, sobre la misma carpeta.
+              chmod go-w -- "$HOME/.local/share"
+              ;;
+            actualiza)
+              paso "Instalar la versión anterior"
+              # La anterior aún no crea privada esta carpeta.
+              install -d -m 700 "$HOME/.local" "$HOME/.local/share"
+              instala anterior
+              activo
+              ;;
+          esac
+          paso "Instalar esta versión con umask $2"
+          instala nuevo
+          activo
+          omabot --version
+          for carpeta in "$HOME/.local" "$HOME/.local/bin" "$HOME/.local/share" "$datos"; do privada "$carpeta"; done
+          [ "$2" != 077 ] || test "$(stat -c %a "$HOME/.local/bin")" = 700
+          paso "Repetir la instalación"
+          instala nuevo | tee /tmp/repetida-"$USER".txt
+          grep -q 'ya está al día' /tmp/repetida-"$USER".txt
+          test -f "$datos/omabot.sqlite"
+          echo testigo > "$datos/testigo.txt"
+          paso "Desinstalar"
+          (cd "$HOME/nuevo" && ./install.sh --uninstall --yes) || {
+            # El desinstalador puede pedir que se detenga antes el servicio.
+            systemctl --user stop omabotd.service
+            (cd "$HOME/nuevo" && ./install.sh --uninstall --yes)
+          }
+          sin_programas
+          ! systemctl --user is-active --quiet omabotd.service || exit 1
+          test -f "$datos/omabot.sqlite"
+          grep -qx testigo "$datos/testigo.txt"
+          paso "Quedan los datos y ningún programa"
+          USUARIO
+          cat > /tmp/ensayo.sh <<'ENSAYO'
+          set -euo pipefail
+          uid=$(id -u "$1")
+          sudo -i -u "$1" env "XDG_RUNTIME_DIR=/run/user/$uid" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" bash /tmp/servicio.sh "$2" "$3" || {
+            echo "== Registro del servicio de $1"
+            sudo journalctl "_UID=$uid" _SYSTEMD_USER_UNIT=omabotd.service --no-pager -n 30 -o cat
+            sudo ls -la "/home/$1/.local/share" "/home/$1/.local/share/omabot" "/run/user/$uid/omabot" || true
+            exit 1
+          }
+          ENSAYO
+          chmod 0644 /tmp/servicio.sh /tmp/ensayo.sh
+
+      - name: Instalación limpia con los permisos habituales de Ubuntu
+        run: bash /tmp/ensayo.sh limpio limpia 002
+
+      - name: Instalación limpia con permisos estrictos
+        if: ${{ !cancelled() }}
+        run: bash /tmp/ensayo.sh estricto limpia 077
+
+      - name: Rechazo de una carpeta compartida y reintento
+        if: ${{ !cancelled() }}
+        run: bash /tmp/ensayo.sh compartido compartida 002
+
+      - name: Actualización desde el paquete anterior
+        if: ${{ !cancelled() }}
+        run: |
+          [ -f anterior.validado ] || { echo "::error::No se encontró el último paquete correcto para probar la actualización"; exit 1; }
+          bash /tmp/ensayo.sh actualiza actualiza 022
+
