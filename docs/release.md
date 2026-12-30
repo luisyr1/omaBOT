@@ -4,7 +4,7 @@ El workspace mantiene una única versión SemVer en `[workspace.package].version
 de `Cargo.toml`, `apps/desktop/src-tauri/tauri.conf.json` y
 `apps/desktop/package.json`. `scripts/release.py check` exige que coincidan y
 que la etiqueta introducida tenga la forma exacta `v<versión>`. El número
-actual (`0.1.0-alpha.1`) solo se sube cuando la persona ha decidido publicar.
+actual (`0.1.0-alpha.2`) solo se sube cuando la persona ha decidido publicar.
 
 ## Antes del primer ensayo
 

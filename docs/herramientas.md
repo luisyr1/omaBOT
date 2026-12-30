@@ -471,7 +471,11 @@ el encargo cita la tarea como contenido de fuera y se pregunta más. «Hablarlo 
 con la tarea citada en el cuadro de escribir, detrás de lo que ya hubiera, sin enviarla. Detalles
 en [docs/nucleo.md](nucleo.md#páginas-del-canal-213-primer-corte).
 
-La publicación pasa por las mismas reglas de salida, preguntas y plazos que `page_publish`.
+Publicar no pregunta, tampoco cuando el bot ha leído contenido de fuera: es para la persona, que
+ya lo autorizó en la ficha, y ninguna herramienta de bots la lee. Se trata como una respuesta en el
+chat y tiene sus mismos límites: una tarea puede traer texto engañoso, y un proceso con la cuenta
+de la persona podría leerla en el almacén o por el socket. Escribir en el origen conserva sus
+permisos.
 El evento `work_inbox_updated` solo lleva `bot_id`, `revision` y `count`; la línea de tiempo
 guarda únicamente recuento y revisión. Las lecturas van por el socket de clientes, no por el de
 herramientas, con la misma protección que los mensajes: no son una barrera frente a otro proceso

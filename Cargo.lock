@@ -2977,7 +2977,7 @@ dependencies = [
 
 [[package]]
 name = "omabot-cli"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "base64 0.22.1",
  "dirs",
@@ -3006,7 +3006,7 @@ dependencies = [
 
 [[package]]
 name = "omabot-config"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "dirs",
  "libc",
@@ -3017,7 +3017,7 @@ dependencies = [
 
 [[package]]
 name = "omabot-desktop"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "base64 0.22.1",
  "gio",
@@ -3040,7 +3040,7 @@ dependencies = [
 
 [[package]]
 name = "omabot-engines"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "base64 0.22.1",
  "jiff 1.1.0",
@@ -3059,7 +3059,7 @@ dependencies = [
 
 [[package]]
 name = "omabot-forge"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "async-trait",
  "httpdate",
@@ -3073,14 +3073,14 @@ dependencies = [
 
 [[package]]
 name = "omabot-keyring"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "secret-service",
 ]
 
 [[package]]
 name = "omabot-permissions"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "schemars 0.8.22",
  "serde",
@@ -3089,7 +3089,7 @@ dependencies = [
 
 [[package]]
 name = "omabot-proto"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "criterion",
  "libc",
@@ -3105,7 +3105,7 @@ dependencies = [
 
 [[package]]
 name = "omabot-store"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "criterion",
  "dirs",
@@ -3122,7 +3122,7 @@ dependencies = [
 
 [[package]]
 name = "omabot-transport"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "libc",
  "rustix",
@@ -3132,7 +3132,7 @@ dependencies = [
 
 [[package]]
 name = "omabotd"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "anyhow",
  "async-trait",

@@ -398,7 +398,7 @@ pub(crate) fn mcp_server(tool: &str) -> Option<&str> {
 pub(crate) enum Class {
     /// Solo lee, consulta o gobierna el propio turno: no saca nada.
     Quiet,
-    /// Lo decide la persona en una tarjeta o propuesta: nada pasa sin ella.
+    /// Solo le llega a la persona: una tarjeta o propuesta que decide ella, o su bandeja de trabajo.
     Person,
     /// Deja texto que leerá otro turno: ese turno hereda lo leído por este.
     Hands,
@@ -446,6 +446,10 @@ const PERSON_TOOLS: &[&str] = &[
     "skill_propose",
     "suggestion_propose",
     "user_profile_propose",
+    // Su lista de la bandeja de trabajo (#1777), por decisión de la persona: ninguna herramienta de
+    // bots la lee y le basta el permiso que le dio en su ficha. Queda guardada como una respuesta en
+    // el chat, que tampoco pregunta: un proceso con la cuenta de la persona podría leer las dos.
+    "work_inbox_publish",
 ];
 /// El turno que abren (o el que lea la tarea) hereda: [`Hub::inherit_read`] al dar de alta
 /// el turno y [`Hub::seed_reading`] para lo que se queda escrito en la tarea.
@@ -478,7 +482,6 @@ const HOME_TOOLS: &[&str] = &[
     "memory_add",
     "memory_edit",
     "page_publish",
-    "work_inbox_publish",
     "routine_wait",
 ];
 /// Las demás que pasan por la tabla.
@@ -871,11 +874,6 @@ impl Hub {
                 "guardar algo en su memoria, que usará en otras conversaciones".into()
             }
             "page_publish" => titled("publicar una página en el chat", "title"),
-            "work_inbox_publish" => match args["items"].as_array().map_or(0, Vec::len) {
-                0 => "vaciar su lista de tu bandeja de trabajo".to_owned(),
-                1 => "cambiar toda su lista de tu bandeja de trabajo (1 tarea)".to_owned(),
-                n => format!("cambiar toda su lista de tu bandeja de trabajo ({n} tareas)"),
-            },
             "routine_wait" => "dejar un trabajo en espera para seguir más tarde".into(),
             "channel_post" => titled("escribir en otro canal, que leerán otros bots", "channel"),
             "browser_write" => "escribir en la página web que tiene abierta".into(),
@@ -1905,11 +1903,6 @@ mod tests {
                 "guardar algo en su memoria, que usará en otras conversaciones",
             ),
             (
-                "work_inbox_publish",
-                serde_json::json!({"items": [{"title": "dato privado"}, {}]}),
-                "cambiar toda su lista de tu bandeja de trabajo (2 tareas)",
-            ),
-            (
                 "page_publish",
                 serde_json::json!({"title": "Mis\npendientes", "markdown": "dato privado"}),
                 "publicar una página en el chat: «Mis pendientes»",
@@ -1935,11 +1928,6 @@ mod tests {
                 "issue_update",
                 serde_json::json!({"number": 7, "repo": "a/b", "apply": true}),
                 "cambiar ya la tarea n.º 7 de GitHub o Gitea, en el proyecto «a/b»",
-            ),
-            (
-                "work_inbox_publish",
-                serde_json::json!({"items": []}),
-                "vaciar su lista de tu bandeja de trabajo",
             ),
         ] {
             let act = Act::of_omabot_tool(tool, &args, false).unwrap();
@@ -2320,7 +2308,8 @@ mod tests {
         // abrir una página corriente siguen.
         hub.fake_turn(&bot, TurnOrigin::Person);
         hub.record_engine_tool(bot.id, "mcp__correo__leer", "{}");
-        for tool in ["attach_file", "web_search"] {
+        // Su lista de la bandeja de trabajo, también: es para la persona, como responder (#1777).
+        for tool in ["attach_file", "web_search", "work_inbox_publish"] {
             assert!(
                 hub.check_outflow(&bot, tool, &none, false).await.is_ok(),
                 "{tool}"
@@ -2345,11 +2334,6 @@ mod tests {
                 none.clone(),
                 "publicar una página en el chat",
             ),
-            (
-                "work_inbox_publish",
-                serde_json::json!({"items": [{"id": "1", "title": "dato privado", "state": "pending"}]}),
-                "cambiar toda su lista de tu bandeja de trabajo (1 tarea).",
-            ),
             // Un dato en texto normal no pasa por titular: se enseña la dirección entera.
             ("web_fetch", fetch(data), "ana-lopez-tiene-cita"),
         ] {
@@ -2371,7 +2355,7 @@ mod tests {
         }
         assert_eq!(
             hub.db(|s| s.list_questions(false)).unwrap().len(),
-            cards + 4
+            cards + 3
         );
 
         // Sin nadie delante se niega al momento, también desde la herramienta. No es una
