@@ -259,6 +259,17 @@ pub fn tool() -> Tool {
             }) {
                 return Err("la tarjeta de traspaso solo la crea browser_handoff".into());
             }
+            let approval = a.approval.as_ref().map(|ap| Approval {
+                action: ap.action.clone(),
+                scope: ap.scope.clone(),
+            });
+            // Una tarjeta que la persona aceptaría para nada (#1768).
+            if let Some(why) = ctx
+                .hub
+                .useless_codex_card(&ctx.bot, &a.question, approval.as_ref())
+            {
+                return Err(why);
+            }
             let form = form_from(&mut a)?;
             if form.is_some() && a.approval.is_some() {
                 return Err("una aprobación no lleva formulario (ni multi ni fields)".into());

@@ -19,6 +19,7 @@ pub(crate) mod automatic_permissions;
 pub(crate) mod bots;
 pub(crate) mod browser;
 mod channels;
+mod designs;
 pub(crate) mod dev;
 mod dispatch;
 pub(crate) mod engine_approval;
@@ -112,6 +113,7 @@ impl ToolHost {
         registry.register(channels::tool());
         registry.register(pages::tool());
         registry.register(work_inbox::tool());
+        registry.register(designs::tool());
         registry.register(profile::tool());
         for tool in [
             bots::tools(),
@@ -479,6 +481,16 @@ impl ToolHost {
                 } else {
                     // Y, si el turno ha leído algo de fuera, la tabla de salidas (#1653).
                     match hub.check_omabot_tool_rules(&bot, &name, &args, round).await {
+                        // Estas herramientas resuelven su destino antes de preguntar, dentro
+                        // del manejador que conserva esa misma forja y repositorio.
+                        Ok(())
+                            if matches!(
+                                name.as_str(),
+                                "pr_create" | "pr_update" | "pr_review" | "task_commit_push"
+                            ) =>
+                        {
+                            Ok(())
+                        }
                         Ok(()) => hub.check_outflow(&bot, &name, &args, round).await,
                         denied => denied,
                     }
@@ -487,6 +499,7 @@ impl ToolHost {
                     bot: bot.clone(),
                     hub: hub.clone(),
                     authenticated_turn: self.tokens.turn(&token),
+                    round,
                 };
                 let (turn, task) = hub.turn_of(bot_id);
                 let receipt = crate::hub::receipts::ReceiptDraft::new("herramienta", "iniciada")
@@ -729,6 +742,8 @@ pub fn is_tool_request(req: &Request) -> bool {
 fn timeline_args(name: &str, args: &Value, browser: bool) -> Value {
     if name == "work_inbox_publish" {
         serde_json::json!({"count": args["items"].as_array().map_or(0, Vec::len)})
+    } else if name == "design_propose" {
+        serde_json::json!({"name": args["name"]})
     } else if browser {
         Value::Null
     } else {
@@ -778,6 +793,17 @@ mod private_protocol_tests {
         assert!(!is_tool_request(&Request::WorkInboxList));
         assert!(!is_tool_request(&Request::WorkInboxGet {
             bot_id: BotId::nil()
+        }));
+        // Un bot no puede hacerse pasar por la persona para encargarle algo a otro.
+        assert!(!is_tool_request(&Request::WorkInboxAsk {
+            bot_id: BotId::nil(),
+            item_id: "x".into(),
+            action: omabot_proto::work_inbox::Action::Done,
+        }));
+        // Ni crear el bot que él mismo ha propuesto.
+        assert!(!is_tool_request(&Request::CreateDesignedBot {
+            design_id: BotId::nil(),
+            spec: Box::new(omabot_proto::BotSpec::new("x")),
         }));
     }
 }

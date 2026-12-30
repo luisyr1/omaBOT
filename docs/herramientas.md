@@ -193,6 +193,9 @@ complemento (`plugin:<id>`). Para las herramientas cuentan dos formas:
   `work_inbox_v1` permite `work_inbox_publish`, que sustituye la lista completa de la bandeja
   de ese bot. **No se concede por defecto**. El bot decide su origen; la aplicación la
   recibe con `work_inbox_get`.
+  `bot_design` permite `design_propose`, que enseña a la persona la ficha de un bot nuevo sin
+  crearlo (#1771). **No se concede por defecto**, tampoco con `coordination`. Ver
+  [Un bot a partir de una frase](nucleo.md#un-bot-a-partir-de-una-frase-1605).
 
 Un bot sin capacidades de herramienta no ve ninguna y su motor no recibe servidor MCP.
 El bot principal (`is_front`) se siembra con `coordination`. Las capacidades `plugin:<id>`
@@ -247,7 +250,7 @@ siempre. Ver «Permisos del motor» en `docs/nucleo.md`.
 | Motor | Cómo recibe el servidor |
 |---|---|
 | Claude Code | `--mcp-config '{"mcpServers":{"omabot":{"type":"stdio","command":…,"args":[…]}}}'` y `--allowedTools mcp__omabot__<herramienta>,…`. Solo se autorizan las herramientas del bot; las demás MCP del usuario siguen sujetas a su `permission_mode`. |
-| Codex | `-c mcp_servers.omabot.command=…`, `.args=[…]`, `.env_vars=["OMABOT_TOOL_TOKEN"]`, `.enabled_tools=[…]`. Está cableado y probado en la línea de órdenes. Falta un turno real porque el daemon aún no construye Codex. Puede que haga falta ajustar la aprobación de herramientas MCP en `codex exec`. |
+| Codex | `-c mcp_servers.omabot.command=…`, `.args=[…]`, `.env_vars=["OMABOT_TOOL_TOKEN"]`, `.enabled_tools=[…]`. Las de omaBOT van aprobadas (`default_tools_approval_mode`). Las de los servidores de la persona siguen su configuración, salvo las que permita una regla exacta del bot (ver [Herramientas MCP con `codex` exec](nucleo.md#herramientas-mcp-con-codex-exec-1768)). |
 | Falso | Con `/tool <nombre> [json]` lanza el servidor, inicializa, lista y llama como un motor real. Responde `Herramientas: [...]. <nombre> → <texto>`. |
 | Grok, HTTP | TODO: ignoran `Turn::mcp_servers`. |
 
@@ -282,6 +285,7 @@ escriben queda a su nombre.
 | `attach_file` | `path` (relativo al directorio del turno, o absoluto dentro de él) | la ficha del adjunto (`data.attachment`) |
 | `notes_read` | `path` (Markdown relativo a `OMABOT_NOTES_ROOT`), `block_id` (id sin `^`) | fragmento, ruta relativa, línea e id de bloque; `data.trusted` es `false` |
 | `page_publish` | `channel`, `title`, `markdown`, `page_id?` (UUID al actualizar) | ID estable (`data.page_id`) y número de revisión (`data.version`) |
+| `design_propose` | `name`, `look` (`shape`, `color`…), `personality`, `instructions`, `tests` (tres, con `ask` y `expect`), `permissions?` (`capability` y `reason`) | la ficha queda en el chat (`data.design_id`); solo la persona crea el bot. Otra sustituye a la que siga sin crear |
 | `channel_post` | `channel` (nombre o id de un canal del equipo del que es miembro), `text` | quiénes van a responder (`data.responders`, con su `reply_id`) y si alguno se queda fuera por el límite (`data.limited`) |
 | `routine_list` | `bot?` (id o nombre) | las rutinas (cuándo, próxima hora, última ejecución) y las propuestas pendientes (`data.routines`, `data.proposals`) |
 | `routine_propose` | `name`, `instruction`, `reason`, `bot?` (por defecto, él), y `cron` (+ `tz?`, al menos 5 min entre ejecuciones) u `on` (filtro de suceso); opcionales `precheck` (la de orden admite `on_change`: solo si cambia su salida), `catch_up`, `session` (`continue` o `fresh`), `until` (fecha de fin, RFC 3339 con zona), `max_runs`, `engine` y `model` (el motor del bot o uno de sus respaldos) y `tools` (capacidades o herramientas del bot: solo estrechan, #354). Con `routine` (id) propone **cambiar** esa rutina: solo lo que cambia (`""` quita `until`, `engine` o `model`) (#355) | la propuesta pendiente (`data.proposal`, con `changes` si es un cambio); no crea ni cambia nada |
@@ -456,6 +460,16 @@ y estado, y admite prioridad, grupo, detalle, enlace y fecha opcionales. Se acep
 tareas y 256 KiB en JSON. Los enlaces deben ser URL `http` o `https`; el contenido se presenta
 como texto. Repetir la misma lista, incluso en otro orden, conserva revisión y fecha. Un bot no
 puede publicar en la bandeja de otro.
+
+En la app, cada tarea tiene **Hecho**, **En espera** y **Hablarlo con** el bot. Los dos primeros
+le mandan un encargo a su chat y no cambian nada más: la tarea queda «Pedido a …» hasta que ese
+bot cambia su origen y vuelve a publicar la lista. Si termina sin hacerlo, falla o lo paran, se ve
+por qué y se puede repetir. El encargo no concede ningún permiso nuevo. Conviene que el `id` sea
+el identificador propio del origen, mejor un UUID o un número que una clave como `T-12`: entonces
+el encargo lleva solo ese id y valen los permisos que el bot ya tiene. Con un id de texto libre,
+el encargo cita la tarea como contenido de fuera y se pregunta más. «Hablarlo con» abre el chat
+con la tarea citada en el cuadro de escribir, detrás de lo que ya hubiera, sin enviarla. Detalles
+en [docs/nucleo.md](nucleo.md#páginas-del-canal-213-primer-corte).
 
 La publicación pasa por las mismas reglas de salida, preguntas y plazos que `page_publish`.
 El evento `work_inbox_updated` solo lleva `bot_id`, `revision` y `count`; la línea de tiempo

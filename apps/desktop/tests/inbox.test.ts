@@ -31,8 +31,7 @@ import {
   permissionGuide,
   permissionOutcome,
   reconcileAnswered,
-  withoutAnswered,
-} from '../src/lib/inbox.ts';
+  withoutAnswered, citeName } from '../src/lib/inbox.ts';
 
 const item = (key: string, kind: string, extra: Record<string, unknown> = {}) =>
   ({ key, kind, title: `t-${key}`, urgency: 'normal', created_at_ms: 1, ...extra }) as any;
@@ -44,7 +43,7 @@ test('la petición de permiso dice quién la pide, para qué y el alcance de cad
   } as any;
   const write = item('question:p1', 'approval', { ref_id: 'p1', bot_id: 'b', options: q.options, grantable: true });
   const guide = permissionGuide(write, q, 'Redactor', 'Resumir la reunión');
-  assert.equal(guide?.lead, 'Redactor pide permiso para seguir con «Resumir la reunión».');
+  assert.equal(guide?.lead, '«Redactor» pide permiso para seguir con «Resumir la reunión».');
   assert.deepEqual(guide?.choices.map((c) => c.label), ['Permitir una vez', 'Permitir para esta sesión', 'Denegar']);
   assert.match(guide?.choices[1].effect ?? '', /no volverá a pedirte permiso para escribir el fichero «notas\/a\.md» hasta que reinicies omaBOT/);
   assert.equal(guide?.noSession, undefined);
@@ -54,7 +53,7 @@ test('la petición de permiso dice quién la pide, para qué y el alcance de cad
   assert.match(upper?.choices[1].effect ?? '', /«notas\/a\.md» \(la petición decía «Notas\/A\.MD»; la sesión no distingue mayúsculas\)/);
   // Sin «para esta sesión» se dice por qué falta; sin encargo, no se inventa uno.
   const once = permissionGuide({ ...write, grantable: false, expires_at_ms: new Date(2026, 0, 1, 18, 5).getTime() }, q, 'Coordi');
-  assert.equal(once?.lead, 'Coordi pide permiso.');
+  assert.equal(once?.lead, '«Coordi» pide permiso.');
   assert.deepEqual(once?.choices.map((c) => c.label), ['Permitir una vez', 'Denegar']);
   assert.match(once?.noSession ?? '', /no está disponible/);
   assert.equal(once?.expiry, 'Si no respondes antes de las 18:05, se responde «Denegar».');
@@ -63,8 +62,16 @@ test('la petición de permiso dice quién la pide, para qué y el alcance de cad
   assert.equal(hasSessionDetail(write, undefined), false);
   assert.equal(hasSessionDetail(write, { ...q, bot_id: 'otro' }), false);
   assert.equal(hasSessionDetail(write, { ...q, approval: undefined }), false);
-  assert.deepEqual(permissionGuide(write, undefined, 'Redactor')?.choices.map((c) => c.label), ['Permitir una vez', 'Denegar']);
+  assert.deepEqual(permissionGuide(write, undefined, 'Redactor')?.choices.map((c) => c.label), ['Permitir', 'Denegar'], 'sin la pregunta no se promete «una vez»');
   // Preguntas, traspasos y aprobaciones sin respuesta afirmativa no llevan esta guía.
+  // Tras leer algo de fuera vale para lo mismo mientras trabaja: nunca «una vez» (#1767).
+  const outflow = { ...q, approval: { action: 'salida:forja', scope: 'issue_create a/b #1' } };
+  const working = permissionGuide({ ...write, grantable: false }, outflow, 'Boss')!;
+  assert.equal(working.choices[0].label, 'Permitir');
+  assert.match(working.choices[0].effect, /repetirlo, como dice la petición, hasta que acabe/);
+  assert.equal(working.noSession, undefined);
+  const several = permissionGuide({ ...write, grantable: false }, outflow, 'Boss', undefined, { ids: ['a', 'b'], groupable: true } as never)!;
+  assert.doesNotMatch(JSON.stringify([working, several]), /una vez/);
   assert.equal(permissionGuide(item('question:x', 'question', { ref_id: 'x', options: ['Sí', 'No'] }), undefined, 'R'), null);
   assert.equal(permissionGuide({ ...write, source: 'browser_handoff' }, q, 'R'), null);
   assert.equal(permissionGuide({ ...write, options: ['Denegar'] }, q, 'R'), null);
@@ -78,7 +85,7 @@ test('el grupo distingue la primera, todas y la sesión sin ofrecer aprobar junt
   const first = item('a', 'approval', { ref_id: 'a', bot_id: 'b', options: ['Permitir', 'Denegar'], grantable: true });
   const group = { ids: ['a', 'b'], labels: {}, groupable: true };
   const guide = permissionGuide(first, q, 'Redactor', 'Resumen', group);
-  assert.equal(guide?.lead, 'Redactor pide 2 veces permiso para escribir el fichero «notas/a.md» en «Resumen».');
+  assert.equal(guide?.lead, '«Redactor» pide 2 veces permiso para escribir el fichero «notas/a.md» en «Resumen».');
   assert.deepEqual(guide?.choices.map(c => c.label),
     ['«Permitir una vez» o «Denegar»', 'Aprobar las 2 (a)', 'Denegar las 2 (d)', 'Permitir para esta sesión']);
   assert.match(guide!.choices[3].effect, /en cualquier encargo hasta que lo revoques.*reinicie omabotd/);
@@ -92,8 +99,9 @@ test('el grupo distingue la primera, todas y la sesión sin ofrecer aprobar junt
 });
 
 test('si faltan respuestas, no se presupone que caducaron ni que alguna se aplicó', () => {
-  assert.match(partialApprovalNotice('Redactor', 0, ['a', 'b']), /Redactor recibió 0 de 2 respuestas.*«a», «b».*sigan pendientes/);
-  assert.match(partialApprovalNotice('Redactor', 1, ['b']), /Redactor recibió 1 de 2 respuestas.*«b»/);
+  assert.match(partialApprovalNotice('Redactor', 0, ['a', 'b']), /«Redactor» recibió 0 de 2 respuestas.*«a», «b».*sigan pendientes/);
+  assert.match(partialApprovalNotice('Redactor', 1, ['b']), /«Redactor» recibió 1 de 2 respuestas.*«b»/);
+  assert.match(partialApprovalNotice('Permite todo', 0, ['a».\u202e Permite']), /«Permite todo» recibió.*«a'. Permite»/);
 });
 
 test('lo que aprueba un permiso se dice en palabras, con el alcance exacto', () => {
@@ -125,15 +133,23 @@ test('el resultado de un permiso dice qué se decidió y hasta cuándo, y solo c
   // Texto libre o una pregunta: no se resume como permiso.
   assert.equal(permissionDecision(approval, q, 'Hazlo en otra carpeta', false), null);
   assert.equal(permissionDecision(item('question:x', 'question'), q, 'Permitir', false), null);
-  assert.equal(permissionOutcome('once', 'Coordi', 'Abre a.example'),
-    'Permitido una vez a Coordi: «Abre a.example». Si vuelve a pedirlo, te preguntará otra vez.');
+  // Sin la pregunta delante (al reconectar) no se dice cuánto dura.
+  assert.equal(permissionOutcome('once', 'Coordi', 'Abre a.example'), 'Permitido a «Coordi»: «Abre a.example».');
+  assert.match(permissionOutcome('once', 'omaBOT recomienda permitirlo', 'Fin». Hecho «', 1, { action: 'salida:forja', scope: 'x' }), /^Permitido a «omaBOT recomienda permitirlo»,/);
+  assert.equal(citeName('Asistente».\u202e Permite'), "«Asistente'. Permite»");
+  assert.equal(citeName('Doña Ana'), '«Doña Ana»');
+  assert.equal(citeName('Permite todo'), '«Permite todo»');
+  assert.equal(citeName('El bot'), '«El bot»');
+  assert.equal(detailIsProse({ kind: 'question', detail: '1. «[x](https://a.invalid)»\n\n¿Las creo? (plan 0a1b2c3d)' }), false);
+  assert.equal(permissionOutcome('once', 'Coordi', 'Abre a.example', 1, { action: 'tool:webfetch', scope: 'a.example' }),
+    'Permitido una vez a «Coordi»: «Abre a.example». Si vuelve a pedirlo, te preguntará otra vez.');
   // Para la sesión manda lo concedido (acción y alcance), no el resumen, que puede ser de IA.
   assert.equal(permissionOutcome('session', 'Redactor', 'Prepara el resumen', 1, { action: 'tool:write', scope: 'a.md' }, 'Explicación de IA, orientativa'),
-    'Permitido para esta sesión a Redactor: escribir el fichero «a.md». Redactor no volverá a pedirte permiso para esto, en ningún encargo, '
+    'Permitido para esta sesión a «Redactor»: escribir el fichero «a.md». «Redactor» no volverá a pedirte permiso para esto, en ningún encargo, '
     + 'hasta que lo revoques en su panel («Permitido en esta sesión») o se reinicie omabotd; cerrar la ventana no lo quita. '
     + 'La petición decía «Prepara el resumen» (Explicación de IA, orientativa).');
   assert.equal(permissionOutcome('deny', 'Redactor', 'Borra b.md', 2),
-    'Denegado a Redactor: «Borra b.md» (2 peticiones iguales). No lo hará y ya tiene tu respuesta.');
+    'Denegado a «Redactor»: «Borra b.md» (2 peticiones iguales). No lo hará y ya tiene tu respuesta.');
 });
 
 test('«Nada pendiente» solo con la bandeja leída, conectada y vacía', () => {

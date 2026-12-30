@@ -214,7 +214,7 @@ fn issue_create() -> Tool {
             "additionalProperties": false
         }),
         |ctx: ToolCtx, args: Value| async move {
-            let a: IssueArgs = parse_args(args)?;
+            let a: IssueArgs = parse_args(args.clone())?;
             let title = a.title.trim().to_owned();
             if title.is_empty() || a.context.trim().is_empty() {
                 return Err("la issue necesita título y contexto".into());
@@ -234,6 +234,19 @@ fn issue_create() -> Tool {
                 .await
                 .map_err(fail)?;
             let repo = repo_for(a.repo, &plugin)?;
+            // La tarjeta pudo esperar mientras cambiaba el complemento. La forja y el
+            // repositorio de abajo ya proceden de esta misma configuración inmutable.
+            ctx.hub
+                .check_outflow_with_plugin(
+                    &ctx.bot,
+                    "issue_create",
+                    &args,
+                    ctx.round,
+                    Some(&plugin),
+                )
+                .await?;
+            ctx.hub
+                .check_forge_destination(&ctx.bot, a.plugin.as_deref(), &plugin)?;
             let body = issue_body(
                 &a.context,
                 &todo,
@@ -646,6 +659,68 @@ mod tests {
             )
             .await;
         (hub, forges, plugin.id)
+    }
+
+    #[tokio::test]
+    async fn issue_create_asks_again_if_default_repo_changes_while_waiting() {
+        let (hub, forges, plugin_id) = setup().await;
+        let bot = hub.test_front();
+        hub.test_set_caps(&bot, &[CAP_COORDINATION, &plugin_capability(&plugin_id)]);
+        let bot = hub.test_front();
+        hub.fake_turn(&bot, omabot_proto::TurnOrigin::Person);
+        hub.record_engine_tool(bot.id, "mcp__correo__leer", "{}");
+        let mut events = hub.subscribe();
+        let call = {
+            let (hub, bot) = (hub.clone(), bot.clone());
+            tokio::spawn(async move {
+                hub.tools
+                    .call_as(
+                        &hub,
+                        &bot,
+                        "issue_create",
+                        json!({
+                            "title": "Prueba", "context": "Contexto",
+                            "todo": "Paso", "acceptance": "Resultado"
+                        }),
+                    )
+                    .await
+            })
+        };
+        async fn next_question(events: &mut crate::hub::EventRx) -> omabot_proto::Question {
+            loop {
+                if let omabot_proto::Event::QuestionAsked { question } =
+                    events.recv().await.unwrap()
+                {
+                    break question;
+                }
+            }
+        }
+        let first = tokio::time::timeout(Duration::from_secs(5), next_question(&mut events))
+            .await
+            .unwrap();
+        assert!(first.question.contains("equipo/proyecto"));
+        let mut stored = hub.db(|s| s.get_plugin(&plugin_id)).unwrap().unwrap();
+        stored.plugin.config.default_repo = Some("otro/proyecto".into());
+        hub.db(|s| s.upsert_plugin(&stored)).unwrap();
+        hub.handle(omabot_proto::Request::AnswerQuestion {
+            id: first.id,
+            answer: "Permitir".into(),
+            grant: None,
+        })
+        .await;
+        let second = tokio::time::timeout(Duration::from_secs(5), next_question(&mut events))
+            .await
+            .unwrap();
+        assert!(second.question.contains("otro/proyecto"));
+        assert!(forges.0.lock().unwrap().issues.is_empty());
+        hub.handle(omabot_proto::Request::AnswerQuestion {
+            id: second.id,
+            answer: "Denegar".into(),
+            grant: None,
+        })
+        .await;
+        assert!(err_result(call.await.unwrap()).contains("no ha permitido"));
+        assert!(forges.0.lock().unwrap().issues.is_empty());
     }
 
     #[test]

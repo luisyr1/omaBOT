@@ -414,11 +414,14 @@ impl Hub {
         for mut rule in patch.add_permissions {
             rule.tool = rule.tool.trim().to_owned();
             rule.scope = rule.scope.trim().to_owned();
-            rule.note = Some(format!("Propuesta de {}", proposer.name)).map(|n| {
-                n.chars()
-                    .take(omabot_proto::permissions::MAX_NOTE)
-                    .collect()
-            });
+            // Esa nota solo la pone omaBOT, con su aviso en el motivo (#1768).
+            if !rule.accepts_undeclared() {
+                rule.note = Some(format!("Propuesta de {}", proposer.name)).map(|n| {
+                    n.chars()
+                        .take(omabot_proto::permissions::MAX_NOTE)
+                        .collect()
+                });
+            }
             if !after
                 .permissions
                 .iter()
@@ -431,14 +434,17 @@ impl Hub {
         let permissions = after.permissions.clone();
         // La misma validación que al editar el bot (motor conocido, capacidades que existen,
         // tamaños…), y sus valores normalizados.
-        let spec = self.validate_spec(BotSpec {
-            engine: Some(after.engine.clone()),
-            model: after.model.clone(),
-            soul: Some(after.soul.clone()),
-            instructions: Some(after.instructions.clone()),
-            capabilities: after.capabilities.clone(),
-            ..BotSpec::from(&target)
-        })?;
+        let spec = self.validate_spec_keeping(
+            BotSpec {
+                engine: Some(after.engine.clone()),
+                model: after.model.clone(),
+                soul: Some(after.soul.clone()),
+                instructions: Some(after.instructions.clone()),
+                capabilities: after.capabilities.clone(),
+                ..BotSpec::from(&target)
+            },
+            &before.capabilities,
+        )?;
         let after = BotConfig {
             engine: spec.engine.unwrap_or_default(),
             model: spec.model,
@@ -559,6 +565,8 @@ impl Hub {
         } else {
             Self::merge_config(&stored, &target, &current)?
         };
+        // Aceptar una propuesta no concede lo que solo se da en la ficha.
+        super::only_person_grants(&next.capabilities, &current.capabilities)?;
         if self.ensure_version(&target)?.config != current {
             return Err((
                 ErrorCode::Conflict,

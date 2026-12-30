@@ -52,7 +52,7 @@ macro_rules! catalog {
 }
 
 /// Plantillas embebidas. Dentro de cada grupo, la galería respeta este orden.
-static CATALOG: [RawTemplate; 12] = catalog!(
+static CATALOG: [RawTemplate; 13] = catalog!(
     "assistant",
     "organizer",
     "writer",
@@ -65,6 +65,7 @@ static CATALOG: [RawTemplate; 12] = catalog!(
     "reviewer",
     "planner",
     "coordinator",
+    "dr-cascaron",
 );
 
 static TEMPLATES: LazyLock<Vec<BotTemplate>> = LazyLock::new(|| {
@@ -269,6 +270,18 @@ fn parse(raw: &RawTemplate) -> Result<BotTemplate, String> {
 mod tests {
     use super::*;
     use omabot_proto::{CAP_COORDINATION, CAP_DEV};
+
+    #[test]
+    fn dr_cascaron_is_an_unprivileged_team_template() {
+        let t = by_id("dr-cascaron").unwrap();
+        assert_eq!(t.group, "team");
+        assert!(t.capabilities.is_empty());
+        assert_eq!(t.mascot.kind, "alubia");
+        assert_eq!(t.mascot.material, "mixto");
+        assert_eq!(t.mascot.color, "#FFCE63");
+        assert_eq!(t.mascot.eyes, "rendija");
+        assert_eq!(t.mascot.gaze, "lado");
+    }
 
     #[test]
     fn every_template_is_valid() {

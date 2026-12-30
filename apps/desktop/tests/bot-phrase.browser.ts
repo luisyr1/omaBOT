@@ -664,14 +664,14 @@ test('Un agente con una frase', { timeout: 300_000 }, async (t) => {
 
     await t.test('el formulario completo enseña todo lo que se marcó en la propuesta', async () => {
       const offered = TOOL_CAPS.filter((cap) => permissionInfo(cap, []));
-      assert.equal(offered.length, 15);
+      assert.equal(offered.length, 16);
       await open();
       await propose({ ...DRAFT, skills: [], permissions: offered.map(need) });
       await run(`document.querySelectorAll('.need input').forEach((box) => box.click())`);
       await click('Ajustar en detalle');
       await has('De tu frase');
       const checked = `[...document.querySelectorAll('.caps.grid .toggle input:checked')]`;
-      assert.equal(await run(`return ${checked}.length`), 15);
+      assert.equal(await run(`return ${checked}.length`), offered.length);
       // Quitar «Programar» o «Coordinar» suelta los que van incluidos: hacen falta varias pasadas.
       await until(() => run(`${checked}.forEach((box) => box.click()); return ${checked}.length === 0`), 'todo desmarcado');
       await click('Crear agente');

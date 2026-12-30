@@ -536,6 +536,11 @@ impl Hub {
                              admite ninguna"
                         ));
                     }
+                    EngineEvent::McpToolStarted { .. } => {
+                        return Err(
+                            "el motor intentó usar MCP y el ordenado no admite herramientas".into(),
+                        );
+                    }
                     EngineEvent::Usage(usage) => {
                         self.record_usage(bot, None, None, engine.name(), None, started, usage)
                     }

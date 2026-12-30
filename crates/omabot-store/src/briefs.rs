@@ -53,6 +53,16 @@ impl Store {
         Ok(())
     }
 
+    /// Guarda varios ajustes de forma atómica.
+    pub fn put_settings(&self, values: &[(&str, &str)]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for (key, value) in values {
+            self.put_setting(key, value)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Olvida un ajuste. No falla si no estaba.
     pub fn delete_setting(&self, key: &str) -> Result<()> {
         self.conn
@@ -143,6 +153,31 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+
+    #[test]
+    fn settings_transaction_rolls_back_after_second_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        s.put_setting("mode", "ask").unwrap();
+        s.put_setting("pause", "motivo").unwrap();
+        s.conn
+            .execute_batch(
+                "CREATE TRIGGER reject_pause BEFORE UPDATE ON daemon_settings \
+             WHEN NEW.key = 'pause' BEGIN SELECT RAISE(FAIL, 'error de prueba'); END;",
+            )
+            .unwrap();
+        assert!(s.put_settings(&[("mode", "auto"), ("pause", "")]).is_err());
+        drop(s);
+        let reopened = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            reopened.get_setting("mode").unwrap().as_deref(),
+            Some("ask")
+        );
+        assert_eq!(
+            reopened.get_setting("pause").unwrap().as_deref(),
+            Some("motivo")
+        );
+    }
 
     #[test]
     fn briefs_settings_and_message_edits() {

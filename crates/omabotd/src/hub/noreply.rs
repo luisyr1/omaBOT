@@ -708,6 +708,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_empty_turn_after_a_failed_mcp_call_is_not_replayed() {
+        for command in ["/mcp-fail-empty", "/mcp-open-empty"] {
+            let hub = Hub::for_tests();
+            let bot = hub.test_bot("Agenda", &[]);
+            let (_, status) = say(&hub, &bot, command).await;
+            assert!(
+                matches!(status, TurnStatus::Failed { ref error } if error.contains("sin texto")),
+                "{command}: {status:?}"
+            );
+            let entries = hub.db(|s| s.bot_timeline(bot.id, None, 50)).unwrap().0;
+            assert!(
+                !entries.iter().any(|entry| matches!(
+                    &entry.item,
+                    TimelineItem::Tool { tool, .. } if tool == super::super::EMPTY_RETRY_TOOL
+                )),
+                "{command}: {entries:?}"
+            );
+            let mcp_rows = entries
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        &entry.item,
+                        TimelineItem::Tool { tool, .. } if tool == "mcp_tool_call"
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(mcp_rows.len(), 1, "{command}: {entries:?}");
+            if command == "/mcp-fail-empty" {
+                assert!(
+                    matches!(
+                        &mcp_rows[0].item,
+                        TimelineItem::Tool {
+                            is_error: true,
+                            result: Some(_),
+                            ..
+                        }
+                    ),
+                    "{command}: {entries:?}"
+                );
+            } else {
+                assert!(
+                    matches!(&mcp_rows[0].item, TimelineItem::Tool { result: None, .. }),
+                    "{command}: {entries:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn an_empty_turn_twice_leaves_a_notice_that_can_be_retried() {
         let hub = Hub::for_tests();
         let bot = hub.test_bot("Agenda", &[]);

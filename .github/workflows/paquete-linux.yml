@@ -195,6 +195,11 @@ jobs:
       actions: read
       contents: read
     steps:
+      - name: Obtener el código
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
       - name: Descargar el paquete
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -202,20 +207,11 @@ jobs:
           path: nuevo
 
       - name: Descargar el paquete anterior
+        # La instalación limpia sigue aunque no haya una base para actualizar.
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          # El último paquete correcto de esta misma rama. Un fallo al descargarlo es un fallo.
-          mkdir -p anterior
-          ids=$(gh run list -R "$GITHUB_REPOSITORY" --workflow "$GITHUB_WORKFLOW" --branch "$GITHUB_REF_NAME" --status success --limit 20 --json databaseId --jq '.[].databaseId')
-          for id in $ids; do
-            [ "$id" != "$GITHUB_RUN_ID" ] || continue
-            caducado=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/artifacts" --jq '.artifacts[] | select(.name == "omabot-linux-x86_64") | .expired')
-            [ "$caducado" = false ] || continue
-            gh run download "$id" -R "$GITHUB_REPOSITORY" -n omabot-linux-x86_64 -D anterior
-            break
-          done
-          [ -n "$(ls anterior)" ] || echo "::warning::Sin paquete anterior: no se prueba la actualización"
+        run: python3 scripts/paquete-anterior.py
 
       - name: Preparar los usuarios y las bibliotecas
         run: |
@@ -227,6 +223,7 @@ jobs:
             # El corredor hereda en /home permisos por defecto que un Ubuntu normal no tiene.
             sudo setfacl -R -b -k "/home/$usuario"
             for carpeta in nuevo anterior; do
+              [ "$carpeta" != anterior ] || [ -f anterior.validado ] || continue
               [ -n "$(ls "$carpeta")" ] || continue
               sudo install -d -o "$usuario" "/home/$usuario/$carpeta"
               sudo tar -xzf "$carpeta"/omabot-*-linux-x86_64.tar.gz -C "/home/$usuario/$carpeta" --strip-components 1 --no-same-owner
@@ -341,5 +338,23 @@ jobs:
       - name: Actualización desde el paquete anterior
         if: ${{ !cancelled() }}
         run: |
-          [ -n "$(ls anterior)" ] || { echo "::warning::Actualización omitida: no hay paquete anterior"; exit 0; }
+          [ -f anterior.validado ] || { echo "::error::No se encontró el último paquete correcto para probar la actualización"; exit 1; }
           bash /tmp/ensayo.sh actualiza actualiza 022
+
+  validar-base:
+    name: Validar base para actualizaciones
+    needs: [compilar, probar, servicio]
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Obtener el código
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Acreditar la compilación y las instalaciones limpias
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/paquete-anterior.py --validar

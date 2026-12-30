@@ -4,6 +4,7 @@ import {
   agentSetting, channelSetting, groupSettings, matchesSetting, pageTarget, sectionAlerts,
   sectionForSetting, settingsNotices, SETTINGS_PAGES, SETTINGS_SECTIONS,
 } from '../src/lib/settings.ts';
+import { matchesLiterally } from '../src/lib/palette.ts';
 
 const search = (query: string) => SETTINGS_PAGES.filter((entry) => matchesSetting(query, entry)).map((entry) => entry.kind);
 
@@ -50,6 +51,14 @@ test('notificaciones, avisos e idioma encuentran su ajuste', () => {
   assert.deepEqual(search('avisos'), ['notices']);
   assert.deepEqual(search('idioma'), ['appearance']);
   assert.deepEqual(search('idioma de la interfaz'), ['appearance']);
+});
+
+test('la búsqueda encuentra servicios de proyectos por sus nombres y alias anteriores', () => {
+  for (const query of ['forja', 'forjas', 'Forgejo']) assert.deepEqual(search(query), ['plugins']);
+  const page = SETTINGS_PAGES.find((entry) => entry.kind === 'plugins')!;
+  const item = { id: 'plugins', section: 'settings' as const, label: page.label, keywords: `${page.keywords} ${page.aliases}`, run() {} };
+  for (const query of ['forja', 'forjas', 'Forgejo']) assert.ok(matchesLiterally(query, item));
+  assert.doesNotMatch(page.keywords, /forjas?/i);
 });
 
 test('avisos de escritorio abre la bandeja; el resto de páginas se abren a sí mismas', () => {

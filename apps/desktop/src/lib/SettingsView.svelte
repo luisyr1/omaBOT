@@ -2,6 +2,7 @@
   import { tick } from 'svelte';
   import './settings.css';
   import AgentEditor from './AgentEditor.svelte';
+  import { api, onDaemonEvent } from './api';
   import AppearanceView from './AppearanceView.svelte';
   import ChannelEditor from './ChannelEditor.svelte';
   import CheckSettingsView from './CheckSettingsView.svelte';
@@ -39,6 +40,7 @@
     section: SettingsSection;
     label: string;
     keywords: string;
+    aliases?: string;
     hint?: string;
     target: View;
     bot?: Bot;
@@ -52,6 +54,37 @@
   let selected = $state<SettingsSection>('General');
   let content = $state<HTMLElement>();
   let search = $state<HTMLInputElement>();
+  let pauseReasons = $state<Record<string, string | undefined>>({});
+  $effect(() => {
+    const bots = store.botOrder.map((bot) => bot.id);
+    if (!store.connected || store.view.kind !== 'settings') {
+      pauseReasons = {};
+      return;
+    }
+    let alive = true;
+    let generation = 0;
+    let unlisten: (() => void) | undefined;
+    const refresh = () => {
+      const request = ++generation;
+      void Promise.all(bots.map(async (id) => {
+        try {
+          const reason = (await api.permissionMode(id)).pause_reason;
+          return [id, reason ? `Automático en pausa: ${reason}` : undefined] as const;
+        }
+        catch { return [id, 'Permisos sin confirmar; abre su ficha para volver a intentar.'] as const; }
+      })).then((rows) => {
+        if (alive && request === generation) pauseReasons = Object.fromEntries(rows.filter((row) => row[1]));
+      });
+    };
+    refresh();
+    void onDaemonEvent((event) => {
+      if (event.type === 'timeline_entry' && event.entry.kind === 'error'
+        && event.entry.message.startsWith('Permisos automáticos en pausa:')) refresh();
+    })
+      .then((dispose) => { if (alive) unlisten = dispose; else dispose(); });
+    window.addEventListener('focus', refresh);
+    return () => { alive = false; unlisten?.(); window.removeEventListener('focus', refresh); };
+  });
   // La identidad distingue una entrada nueva desde fuera de un cambio de sección o búsqueda.
   let keepFocus: View | undefined;
   $effect(() => {
@@ -91,6 +124,7 @@
         hint: `${botLabel(bot)} · ${bot.engine === 'default' ? engineName ?? 'Motor predeterminado' : engineLabel(bot.engine)}`,
         bot,
         availability: teamAvailability(bot.id),
+        notice: pauseReasons[bot.id],
         target: { kind: 'agent', botId: bot.id },
       })),
       ...store.publicChannels.map((channel): Entry => ({
@@ -384,8 +418,8 @@
       </div>
     {/if}
     {#if store.view.kind === 'agent'}
-      {#key `${store.view.botId ?? ''}:${store.view.tab ?? ''}`}
-        <AgentEditor botId={store.view.botId} />
+      {#key `${store.view.botId ?? ''}:${store.view.tab ?? ''}:${store.view.design ?? ''}`}
+        <AgentEditor botId={store.view.botId} designId={store.view.design} />
       {/key}
     {:else if store.view.kind === 'channel'}
       {#key store.view.channelId}

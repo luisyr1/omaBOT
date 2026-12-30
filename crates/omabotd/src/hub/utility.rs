@@ -512,6 +512,9 @@ impl Hub {
                     EngineEvent::ToolUse { tool, .. } => {
                         return Err(format!("el motor intentó usar una herramienta ({tool})"));
                     }
+                    EngineEvent::McpToolStarted { .. } => {
+                        return Err("el motor intentó usar MCP en una operación auxiliar".into());
+                    }
                     EngineEvent::UsageLimited { .. } if limited.is_some() => {
                         if let Some(flag) = limited {
                             flag.store(true, Ordering::Relaxed);

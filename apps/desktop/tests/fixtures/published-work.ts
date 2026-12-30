@@ -1,8 +1,10 @@
 import '../../src/app.css';
 import { mount } from 'svelte';
 import PublishedWorkView from '../../src/lib/PublishedWorkView.svelte';
+import { setLanguagePreference } from '../../src/lib/i18n';
 import type { PublishedInbox, PublishedItem } from '../../src/lib/published-work';
 
+setLanguagePreference('es');
 const params = new URLSearchParams(location.search);
 document.documentElement.dataset.skin = params.get('skin') ?? 'noche';
 const real: Partial<PublishedItem>[] = [
@@ -14,5 +16,10 @@ const real: Partial<PublishedItem>[] = [
 const items = Array.from({ length: 63 }, (_, i): PublishedItem => ({
   id: `t${i}`, title: `Tarea de ejemplo ${i}`, state: 'pending', priority: i % 5 ? 'normal' : 'low', group: i % 2 ? 'Oficina' : 'Casa', ...real[i],
 }));
-const inbox: PublishedInbox = { bot_id: 'b', revision: 1, updated_at_ms: Date.UTC(2026, 11, 28, 14, 30), items };
-mount(PublishedWorkView, { target: document.getElementById('app')!, props: { inbox, botName: 'Boss' } });
+const inbox: PublishedInbox = { bot_id: 'b', revision: 1, updated_at_ms: Date.UTC(2026, 11, 28, 14, 30), items,
+  requests: [
+    { item_id: 't2', action: 'done', requested_at_ms: 0 },
+    { item_id: 't6', action: 'waiting', requested_at_ms: 0, failure: 'unfinished' },
+    { item_id: 't8', action: 'done', requested_at_ms: 0, failure: 'interrupted' },
+  ] };
+mount(PublishedWorkView, { target: document.getElementById('app')!, props: { inbox, botName: 'Boss', onAsk: async () => {}, onTalk: () => {} } });

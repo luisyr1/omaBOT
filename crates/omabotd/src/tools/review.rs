@@ -177,7 +177,7 @@ fn pr_review() -> Tool {
             "additionalProperties": false
         }),
         |ctx: ToolCtx, args: Value| async move {
-            let a: ReviewArgs = parse_args(args)?;
+            let a: ReviewArgs = parse_args(args.clone())?;
             let action = parse_event(&a.event)?;
             if a.expected_head_sha
                 .as_deref()
@@ -185,18 +185,44 @@ fn pr_review() -> Tool {
             {
                 return Err("indica el SHA de cabecera completo de pr_diff".into());
             }
+            let resolved = ctx.hub.resolve_review(
+                &ctx.bot,
+                a.task_id,
+                a.number,
+                a.repo.as_deref(),
+                a.plugin.as_deref(),
+            )?;
+            ctx.hub
+                .check_outflow_at(
+                    &ctx.bot,
+                    "pr_review",
+                    &args,
+                    ctx.round,
+                    Some(&resolved.plugin),
+                    Some(&resolved.repo.to_string()),
+                )
+                .await?;
+            let current = ctx.hub.resolve_review(
+                &ctx.bot,
+                a.task_id,
+                a.number,
+                a.repo.as_deref(),
+                a.plugin.as_deref(),
+            ).map_err(|_| "ya no se puede acreditar el destino de la revisión; no se ha escrito. Vuelve a pedir permiso para el nuevo destino")?;
+            if current.repo != resolved.repo
+                || current.number != resolved.number
+                || current.task.as_ref().map(|t| t.id) != resolved.task.as_ref().map(|t| t.id)
+                || current.plugin.id != resolved.plugin.id
+                || current.plugin.kind != resolved.plugin.kind
+                || current.plugin.config != resolved.plugin.config
+            {
+                return Err("ha cambiado el destino de la revisión; no se ha escrito. Vuelve a pedir permiso para el nuevo destino".into());
+            }
             // #346: una llamada por número no solicitada sigue siendo un borrador
             // aunque se pueda resolver a una tarea. Fija el destino y el SHA de la forja.
             if let Some(number) = a.number
                 && ctx.hub.outward_draft_origin(ctx.bot.id).is_some()
             {
-                let resolved = ctx.hub.resolve_review(
-                    &ctx.bot,
-                    a.task_id,
-                    Some(number),
-                    a.repo.as_deref(),
-                    a.plugin.as_deref(),
-                )?;
                 let repo = resolved.repo.to_string();
                 if a.body.trim().is_empty() && a.comments.is_empty() {
                     return Err(
@@ -209,6 +235,7 @@ fn pr_review() -> Tool {
                     .await?;
                 ctx.hub
                     .check_reviewed(&ctx.bot, &resolved, &pr, a.expected_head_sha.as_deref())?;
+                resolved.check_binding(&ctx.hub, &ctx.bot)?;
                 let comments: Vec<NewReviewComment> = a
                     .comments
                     .iter()
@@ -268,7 +295,10 @@ fn pr_review() -> Tool {
                 .hub
                 .open_dispatch(ctx.bot.id)
                 .filter(|d| d.kind == DispatchKind::Review);
-            let p = ctx.hub.publish_review(&ctx.bot, req).await?;
+            let p = ctx
+                .hub
+                .publish_review(&ctx.bot, req, Some(resolved))
+                .await?;
             let what = match p.review.action {
                 ReviewAction::RequestChanges => "pide cambios",
                 ReviewAction::Comment => "comenta",

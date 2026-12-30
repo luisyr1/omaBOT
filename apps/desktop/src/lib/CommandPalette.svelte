@@ -146,7 +146,7 @@
       shortcut: SETTINGS_SHORTCUT, run: () => (store.view = { kind: 'settings' }),
     });
     for (const page of SETTINGS_PAGES) {
-      setting(page.kind, page.label, () => (store.view = pageTarget(page.kind)), page.keywords,
+      setting(page.kind, page.label, () => (store.view = pageTarget(page.kind)), `${page.keywords} ${'aliases' in page ? page.aliases : ''}`,
         page.kind === 'team' ? page.section : undefined);
     }
     for (const b of store.botOrder) {

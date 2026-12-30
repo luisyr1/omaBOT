@@ -31,6 +31,7 @@ ASSETS = (
     "packaging/systemd/omabotd.service",
     "packaging/systemd/restore-install-backup.py",
     "LICENSE",
+    "NOTICE",
     "CHANGELOG.md",
     *(f"apps/desktop/src-tauri/icons/{name}" for name in (
         "icon.svg", "32x32.png", "64x64.png", "128x128.png", "128x128@2x.png", "icon.png"

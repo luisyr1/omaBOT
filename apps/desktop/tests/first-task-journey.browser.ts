@@ -398,7 +398,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
         const asked = await waitUntil(() => item(ASK), driver, attentionPanel);
         await waitUntil(async () => (await head()).startsWith('2 cosas pendientes') || null, driver, head);
         // Quién pregunta y qué falta, y en «Ahora mismo», que el encargo espera esa respuesta.
-        expect(asked.kind === 'Pregunta' && asked.title === 'Redactor: ¿Incluyo la lista de asistentes?' && asked.fits,
+        expect(asked.kind === 'Pregunta' && asked.title === '«Redactor»: ¿Incluyo la lista de asistentes?' && asked.fits,
           `la pregunta se ve como «${asked.kind} · ${asked.title}»${asked.fits ? '' : ', cortada'}`);
         // La de Coordi va primero y es la elegida: la de Redactor aún no enseña sus respuestas.
         expect(!asked.selected && (await item(OTHER))?.selected, 'la petición elegida al llegar no es la de Coordi, la primera');
@@ -536,7 +536,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
         expect(!(await execute(`return document.querySelector('#right-panel section.inbox [role="alert"]')?.textContent ?? ''`)),
           'tras responder queda un error a la vista');
         // La otra petición no se oculta ni se da por respondida.
-        expect(rest.text.includes('Coordi: ¿Reservo la sala pequeña para el jueves?'), 'al contestar a Redactor desaparece la petición de Coordi');
+        expect(rest.text.includes('«Coordi»: ¿Reservo la sala pequeña para el jueves?'), 'al contestar a Redactor desaparece la petición de Coordi');
         expect(!rest.text.includes('Nada pendiente'), 'con la petición de Coordi pendiente se dice «Nada pendiente»');
 
         // El encargo sigue: Redactor vuelve a trabajar y luego entrega.
@@ -616,14 +616,14 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
           assert.match(await alertText(), /Revisa el grupo/);
           for (const name of ['retry', 'last']) await journey(`requestPermission("${name}")`);
           const group = await ready(WRITE, 5);
-          expect(group.fits && group.detail.includes('Redactor pide 5 veces permiso para escribir el fichero «notas/resumen-reunion.md»')
+          expect(group.fits && group.detail.includes('«Redactor» pide 5 veces permiso para escribir el fichero «notas/resumen-reunion.md»')
             && group.detail.includes('Solo respondes a la primera petición')
             && group.detail.includes('una vez por petición') && group.detail.includes('hasta que lo revoques'),
             'no se distinguen la primera, el grupo y la sesión');
           await shot('grupo');
           await journey('requestPermission("separate")');
           const other = await waitUntil(() => item('otra'), driver, attentionPanel);
-          assert.ok(other.title.startsWith('Coordi:') && other.fits);
+          assert.ok(other.title.startsWith('«Coordi»:') && other.fits);
           await press('1');
           await ready('copia', 4);
           assert.deepEqual(await answers(), [{ id: WRITE, answer: 'Permitir' }]);
@@ -633,7 +633,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
             b.click(); b.click(); return true;`, [card('copia')]);
           await ready('pendiente-1', 2);
           assert.equal(await batches(), 1);
-          assert.match(await outcome(), /Permitido una vez a Redactor/);
+          assert.match(await outcome(), /Permitido una vez a «Redactor»/);
           assert.match(await alertText(), /1 de 4 respuestas.*caducada/);
           await shot('parcial');
           await journey('connection("disconnected")');
@@ -647,7 +647,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
           assert.equal(await calls(), 1);
           await pause();
           await press('d');
-          await waitUntil(async () => (await outcome()).includes('Denegado a Redactor') || null, driver, outcome);
+          await waitUntil(async () => (await outcome()).includes('Denegado a «Redactor»') || null, driver, outcome);
           assert.match(await outcome(), /2 peticiones iguales/);
           assert.equal(await batches(), 2);
           assert.deepEqual(await answers(), [
@@ -677,7 +677,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
 
           await pause();
           await press('s');
-          await waitUntil(async () => (await outcome()).includes('Permitido para esta sesión a Redactor') || null, driver, outcome);
+          await waitUntil(async () => (await outcome()).includes('Permitido para esta sesión a «Redactor»') || null, driver, outcome);
           assert.deepEqual((await answers()).slice(5), [{ id: 'sesion', answer: 'Permitir', grant: true }]);
           assert.deepEqual((await grantsOf()).map(g => [g.bot_id, g.approval.action, g.approval.scope]),
             [['bot-redactor', 'tool:write', 'notas/resumen-reunion.md']]);
@@ -696,7 +696,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
         await journey('requestPermission("write", true)');
         const asked = await waitUntil(() => item(WRITE), driver, attentionPanel);
         await waitUntil(async () => (await head()).startsWith('2 cosas pendientes') || null, driver, head);
-        expect(asked.kind.startsWith('Aprobación') && asked.title === 'Redactor: Escribe el fichero notas/resumen-reunion.md' && asked.fits,
+        expect(asked.kind.startsWith('Aprobación') && asked.title === '«Redactor»: Escribe el fichero notas/resumen-reunion.md' && asked.fits,
           `el permiso se ve como «${asked.kind} · ${asked.title}»${asked.fits ? '' : ', cortado'}`);
         expect(!asked.selected && (await item(WEB))?.selected, 'la petición elegida al llegar no es la de Coordi, la primera');
 
@@ -723,7 +723,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
         // La de Coordi, en el panel y en su tarjeta del chat: en palabras («abrir páginas de…») con
         // el dominio exacto, sin el nombre de la herramienta, y «Permitir una vez» en los dos.
         const web = await item(WEB);
-        expect(!!web?.detail.includes('Permitir para esta sesión: Coordi no volverá a pedirte permiso para abrir páginas de «calendario.example»')
+        expect(!!web?.detail.includes('Permitir para esta sesión: «Coordi» no volverá a pedirte permiso para abrir páginas de «calendario.example»')
           && !web.detail.includes('WebFetch') && web.buttons.some((b) => b.text === '1 Permitir una vez'),
         `en el panel, la petición de Coordi dice «${web?.detail}»`);
         const chatCard = (): Promise<{ text: string; buttons: string[] } | null> => execute(`
@@ -767,10 +767,10 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
         assert.deepEqual(await answers(), [], '«Responder ahora» no decide por la persona');
         expect(chosen.inView, 'tras «Responder ahora» la petición de Redactor no se ve');
         for (const [text, problem] of [
-          ['Redactor pide permiso para seguir con «Resumir la reunión de ayer».', 'no dice qué bot pide permiso ni para qué'],
-          ['Permitir una vez: Redactor lo hace solo esta vez; si vuelve a pedirlo, te preguntará otra vez.', 'no explica «Permitir una vez»'],
-          ['Permitir para esta sesión: Redactor no volverá a pedirte permiso para escribir el fichero «notas/resumen-reunion.md» hasta que reinicies omaBOT. Puedes revocarlo en su panel, en «Permitido en esta sesión».', 'no explica «Permitir para esta sesión»'],
-          ['Denegar: Redactor no lo hace y recibe tu negativa.', 'no explica «Denegar»'],
+          ['«Redactor» pide permiso para seguir con «Resumir la reunión de ayer».', 'no dice qué bot pide permiso ni para qué'],
+          ['Permitir una vez: «Redactor» lo hace solo esta vez; si vuelve a pedirlo, te preguntará otra vez.', 'no explica «Permitir una vez»'],
+          ['Permitir para esta sesión: «Redactor» no volverá a pedirte permiso para escribir el fichero «notas/resumen-reunion.md» hasta que reinicies omaBOT. Puedes revocarlo en su panel, en «Permitido en esta sesión».', 'no explica «Permitir para esta sesión»'],
+          ['Denegar: «Redactor» no lo hace y recibe tu negativa.', 'no explica «Denegar»'],
         ] as const) expect(chosen.detail.includes(text), `la petición de Redactor ${problem}: «${chosen.detail}»`);
         const labels = chosen.buttons.map((b) => b.text);
         expect(['1 Permitir una vez', '2 Denegar', 'Permitir para esta sesión'].every((t) => labels.includes(t)), `sus botones son ${JSON.stringify(labels)}`);
@@ -824,7 +824,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
         expect(!!(await item(WEB)), 'al permitir a Redactor desaparece la petición de Coordi');
         const session = await soon(outcome, (v) => !!v);
         // Lo concedido es la acción y el alcance confirmados; el resumen va aparte, como dato.
-        expect(session === 'Permitido para esta sesión a Redactor: escribir el fichero «notas/resumen-reunion.md». Redactor no volverá a pedirte permiso para esto, en ningún encargo, hasta que lo revoques en su panel («Permitido en esta sesión») o se reinicie omabotd; cerrar la ventana no lo quita. La petición decía «Escribe el fichero notas/resumen-reunion.md».',
+        expect(session === 'Permitido para esta sesión a «Redactor»: escribir el fichero «notas/resumen-reunion.md». «Redactor» no volverá a pedirte permiso para esto, en ningún encargo, hasta que lo revoques en su panel («Permitido en esta sesión») o se reinicie omabotd; cerrar la ventana no lo quita. La petición decía «Escribe el fichero notas/resumen-reunion.md».',
           `tras permitir para la sesión, el resultado dice «${session}»`);
         const resumed = await waitUntil(async () => {
           const value = await nowPanel();
@@ -850,7 +850,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
         assert.equal((await grantsOf()).length, 1, '«Permitir una vez» crea una concesión');
         expect(!!(await item(REMOVE)), 'la tecla mantenida se llevó la petición de Redactor');
         const once = await soon(outcome, (v) => v.startsWith('Permitido una vez'));
-        expect(once === 'Permitido una vez a Coordi: «Abre calendario.example». Si vuelve a pedirlo, te preguntará otra vez.',
+        expect(once === 'Permitido una vez a «Coordi»: «Abre calendario.example». Si vuelve a pedirlo, te preguntará otra vez.',
           `tras permitir una vez, el resultado dice «${once}»`);
         await waitUntil(async () => (await head()) === '1 cosa pendiente' || null, driver, head);
         await shot('permitido-una-vez');
@@ -871,7 +871,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
         assert.deepEqual((await answers())[2], { id: REMOVE, answer: 'Denegar' }, 'la negativa no va a su petición');
         assert.equal((await grantsOf()).length, 1, 'denegar crea una concesión');
         const denied = await soon(outcome, (v) => v.startsWith('Denegado'));
-        expect(denied === 'Denegado a Redactor: «Borra el fichero notas/borrador.md». No lo hará y ya tiene tu respuesta.',
+        expect(denied === 'Denegado a «Redactor»: «Borra el fichero notas/borrador.md». No lo hará y ya tiene tu respuesta.',
           `tras denegar, el resultado dice «${denied}»`);
         await waitUntil(async () => (await head()) === 'Nada pendiente.' || null, driver, head);
         await shot('denegado');
@@ -1010,7 +1010,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
         const shown = await waitUntil(failedCard, driver, attentionPanel);
         await waitUntil(async () => (await head()).startsWith('1 cosa pendiente') || null, driver, head);
         // Quién falló y en qué, sin repetir «Tarea fallida» en el título.
-        expect(shown.kind === 'Tarea fallida' && shown.title === 'Redactor: Resumir la reunión de ayer' && shown.fits,
+        expect(shown.kind === 'Tarea fallida' && shown.title === '«Redactor»: Resumir la reunión de ayer' && shown.fits,
           `la tarea fallida se ve como «${shown.kind} · ${shown.title}»${shown.fits ? '' : ', cortada'}`);
         expect(shown.selected, 'la tarea fallida, sola en la bandeja, no está elegida');
         // Por qué, qué queda y cómo seguir: el motivo llega con la lectura tras reconectar.
@@ -1092,7 +1092,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
         });
         const moved = await waitUntil(async () => {
           const value = await failedCard();
-          return value?.title === 'Coordi: Resumir la reunión de ayer' ? value : null;
+          return value?.title === '«Coordi»: Resumir la reunión de ayer' ? value : null;
         }, driver, failedCard);
         await waitUntil(async () => (await journey('dispatchesWaiting')) > 0 || null, driver, head);
         const waitingRead = (await failedCard())?.detail ?? moved.detail;
@@ -3383,7 +3383,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
         assert.ok((await item('permiso-web'))?.selected);
         assert.equal(await item('permiso-escribir'), null);
         assert.match(await execute(`return document.querySelector('#right-panel .inbox .outcome[role="status"]').textContent`),
-          /Permitido una vez a Redactor/);
+          /Permitido una vez a «Redactor»/);
         assert.deepEqual(await journey('sent'), [{ channel: 'canal-coordi', text: REQUEST, attachments: [] }]);
         assert.deepEqual(await journey('requests.filter(r => r.startsWith("answer_question"))'), ['answer_question']);
         assert.deepEqual(await journey('answers'), [{ id: 'permiso-escribir', answer: 'Permitir' }]);
@@ -3620,7 +3620,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
             const value = await item(ask);
             return value?.selected && value.focused ? value : null;
           }, driver, attentionPanel);
-          assert.equal(question.title, 'Redactor: ¿Incluyo la lista de asistentes?');
+          assert.equal(question.title, '«Redactor»: ¿Incluyo la lista de asistentes?');
           assert.ok(question.fits && question.inView);
           assert.equal(await calls(), 0);
           await checkpoint('pregunta', '#right-panel section.inbox');
@@ -3878,7 +3878,7 @@ for (const [width, height] of [[1280, 800], [480, 800]] as const) for (const sce
         if (!title) return null;
         const r = title.getBoundingClientRect();
         return { text: title.textContent.trim(), fits: title.scrollWidth <= title.clientWidth + 1 && r.left >= 0 && r.right <= innerWidth + 1 };`),
-      { text: 'Redactor: ¿Incluyo la lista de asistentes?', fits: true });
+      { text: '«Redactor»: ¿Incluyo la lista de asistentes?', fits: true });
       assert.equal(asked.text.includes('Nada pendiente'), false, 'con una petición no se dice que no hay nada');
       await execute('return window.__journey.ask(false)');
       await waitUntil(async () => (await attentionPanel()).text === 'Te necesita Nada pendiente. Avisos' || null, driver, attentionPanel);

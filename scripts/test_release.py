@@ -147,6 +147,7 @@ class ReleaseTests(unittest.TestCase):
                         "icon.svg", "32x32.png", "64x64.png", "128x128.png", "128x128@2x.png", "icon.png"
                     )),
                     "omabot-1.2.3-linux-x86_64/LICENSE",
+                    "omabot-1.2.3-linux-x86_64/NOTICE",
                     "omabot-1.2.3-linux-x86_64/CHANGELOG.md",
                 },
             )

@@ -115,7 +115,21 @@ impl Store {
         excerpt: usize,
         now_ms: i64,
     ) -> Result<Vec<(Reaction, String)>> {
-        let tx = self.conn.unchecked_transaction()?;
+        self.take_pending_reactions_after_read(bot_id, channel_id, excerpt, now_ms, || {})
+    }
+
+    fn take_pending_reactions_after_read(
+        &self,
+        bot_id: BotId,
+        channel_id: ChannelId,
+        excerpt: usize,
+        now_ms: i64,
+        after_read: impl FnOnce(),
+    ) -> Result<Vec<(Reaction, String)>> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         let mut out = Vec::new();
         {
             let mut st = tx.prepare_cached(
@@ -136,6 +150,7 @@ impl Store {
                 out.push((reaction?, text));
             }
         }
+        after_read();
         for (r, _) in &out {
             tx.execute(
                 "UPDATE reactions SET delivered_at_ms = ?3 WHERE target_id = ?1 AND emoji = ?2",
@@ -301,6 +316,71 @@ mod tests {
         assert!(s.add_reaction(&q, true).unwrap());
         assert!(
             s.take_pending_reactions(bot.id, ch, 5, 31)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn taking_reactions_reserves_the_writer_before_reading_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        let (bot, channel) = s
+            .create_bot_with_channel(&omabot_proto::BotSpec::new("Lupe"))
+            .unwrap();
+        let message = Message {
+            id: Uuid::now_v7(),
+            channel_id: channel.id,
+            author: Author::Bot { bot_id: bot.id },
+            text: "Respuesta".into(),
+            client_id: None,
+            engine: None,
+            model: None,
+            notice_for: None,
+            recipient_bot_id: None,
+            in_reply_to: None,
+            replies_to: None,
+            created_at_ms: 1,
+            attachments: vec![],
+        };
+        s.insert_message(&message).unwrap();
+        let reaction = Reaction {
+            target_id: message.id,
+            target: ReactionTarget::Message,
+            channel_id: channel.id,
+            emoji: "👍".into(),
+            created_at_ms: 10,
+        };
+        assert!(s.add_reaction(&reaction, false).unwrap());
+
+        let writer = rusqlite::Connection::open(dir.path().join(crate::DB_FILE)).unwrap();
+        writer.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let mut competing_write = None;
+        let taken = s
+            .take_pending_reactions_after_read(bot.id, channel.id, 100, 20, || {
+                competing_write = Some(writer.execute(
+                    "INSERT INTO daemon_settings (key, value) VALUES ('prueba-contencion-reacciones', 'ok')",
+                    [],
+                ));
+            })
+            .unwrap();
+        assert!(matches!(
+            competing_write.unwrap(),
+            Err(rusqlite::Error::SqliteFailure(code, _))
+                if code.code == rusqlite::ErrorCode::DatabaseBusy
+        ));
+        assert_eq!(taken, vec![(reaction.clone(), "Respuesta".into())]);
+        let delivered_at: i64 = s
+            .conn
+            .query_row(
+                "SELECT delivered_at_ms FROM reactions WHERE target_id = ?1 AND emoji = ?2",
+                params![reaction.target_id.to_string(), reaction.emoji],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(delivered_at, 20);
+        assert!(
+            s.take_pending_reactions(bot.id, channel.id, 100, 21)
                 .unwrap()
                 .is_empty()
         );

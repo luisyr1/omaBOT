@@ -396,13 +396,24 @@ fn issue_update() -> Tool {
             "additionalProperties": false
         }),
         |ctx: ToolCtx, args: Value| async move {
-            let a: UpdateArgs = parse_args(args)?;
+            let a: UpdateArgs = parse_args(args.clone())?;
             let (forge, plugin) = ctx
                 .hub
                 .forge_for(&ctx.bot, a.plugin.as_deref())
                 .await
                 .map_err(|(_, m)| m)?;
             let repo = repo_for(a.repo, &plugin)?;
+            ctx.hub
+                .check_outflow_with_plugin(
+                    &ctx.bot,
+                    "issue_update",
+                    &args,
+                    ctx.round,
+                    Some(&plugin),
+                )
+                .await?;
+            ctx.hub
+                .check_forge_destination(&ctx.bot, a.plugin.as_deref(), &plugin)?;
             update_issue_safely(forge.as_ref(), &repo, a.number, &a.body, a.labels, a.apply).await
         },
     )
@@ -668,25 +679,46 @@ fn plan_mark(fp: &str) -> String {
 
 /// Texto de la pregunta: el plan entero, en orden de creación, y la huella.
 fn question_text(bot: &str, repo: &str, items: &[Planned], order: &[usize], fp: &str) -> String {
-    let mut text = format!("{bot} propone crear {} issues en {repo}:\n", items.len());
+    // Todo lo escribe el bot: va citado, para que no parezca voz de omaBOT (#1767).
+    let cite = |text: &str| {
+        let plain = crate::injection::approval_text(text).0;
+        format!("«{}»", crate::hub::outflow::inner(&plain))
+    };
+    let mut text = format!(
+        "El bot {} propone crear {} tareas en {}:\n",
+        cite(bot),
+        items.len(),
+        cite(repo)
+    );
     for (n, &i) in order.iter().enumerate() {
         let it = &items[i];
         let mut line = format!(
-            "\n{}. «{}» · {}",
+            "\n{}. {} · {}",
             n + 1,
-            it.title,
-            it.all_labels().join(", ")
+            cite(&it.title),
+            it.all_labels()
+                .iter()
+                .map(|label| cite(label))
+                .collect::<Vec<_>>()
+                .join(", ")
         );
         let deps: Vec<String> = it
             .depends_on
             .iter()
-            .map(|&j| format!("«{}»", items[j].title))
+            .map(|&j| cite(&items[j].title))
             .chain(it.depends_on_existing.iter().map(|n| format!("#{n}")))
             .collect();
         if !deps.is_empty() {
             line.push_str(&format!("\n   Depende de: {}", deps.join(", ")));
         }
-        line.push_str(&format!("\n   Criterios: {}", it.acceptance.join("; ")));
+        line.push_str(&format!(
+            "\n   Criterios: {}",
+            it.acceptance
+                .iter()
+                .map(|text| cite(text))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
         text.push_str(&line);
     }
     let mut text: String = if text.chars().count() > MAX_QUESTION {
@@ -836,7 +868,7 @@ fn plan_issues() -> Tool {
             "additionalProperties": false
         }),
         |ctx: ToolCtx, args: Value| async move {
-            let a: PlanArgs = parse_args(args)?;
+            let a: PlanArgs = parse_args(args.clone())?;
             let (items, order) = validate(a.plan)?;
             let (forge, plugin) = ctx
                 .hub
@@ -844,6 +876,11 @@ fn plan_issues() -> Tool {
                 .await
                 .map_err(|(_, m)| m)?;
             let repo = repo_for(a.repo, &plugin)?;
+            ctx.hub
+                .check_outflow_with_plugin(&ctx.bot, "plan_issues", &args, ctx.round, Some(&plugin))
+                .await?;
+            ctx.hub
+                .check_forge_destination(&ctx.bot, a.plugin.as_deref(), &plugin)?;
             let repo_name = repo.to_string();
             let fp = fingerprint(&repo_name, &items);
             let config = PlanConfig::from_env();

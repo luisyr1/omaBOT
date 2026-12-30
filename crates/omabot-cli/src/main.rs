@@ -1115,6 +1115,12 @@ fn cmd_status() -> Res<()> {
                 "omabotd {daemon_version} · protocolo v{protocol_version} · activo {} · {bots} bots · {channels} canales · motor por defecto: {default_engine}",
                 human_duration(uptime_ms)
             );
+            if daemon_version != env!("CARGO_PKG_VERSION") {
+                eprintln!(
+                    "La CLI es {} y el servicio es {daemon_version}. Tras terminar los turnos, reinicia el servicio de tu usuario para cargar la versión instalada.",
+                    env!("CARGO_PKG_VERSION")
+                );
+            }
             if let Some(k) = keep_awake {
                 println!("{}", k.line());
             }

@@ -390,7 +390,7 @@ fn issue_assign() -> Tool {
             "additionalProperties": false
         }),
         |ctx: ToolCtx, args: Value| async move {
-            let a: AssignArgs = parse_args(args)?;
+            let a: AssignArgs = parse_args(args.clone())?;
             let hub = &ctx.hub;
             let dev = hub.find_bot(&a.bot).map_err(fail)?;
             if !dev.capabilities.iter().any(|c| c == CAP_DEV) {
@@ -404,6 +404,15 @@ fn issue_assign() -> Tool {
                 .await
                 .map_err(fail)?;
             let repo = repo_for(a.repo, &plugin)?;
+            hub.check_outflow_with_plugin(
+                &ctx.bot,
+                "issue_assign",
+                &args,
+                ctx.round,
+                Some(&plugin),
+            )
+            .await?;
+            hub.check_forge_destination(&ctx.bot, a.plugin.as_deref(), &plugin)?;
 
             let _guard = ASSIGN_LOCK.lock().await;
             // Una tarea activa por bot y un límite global.

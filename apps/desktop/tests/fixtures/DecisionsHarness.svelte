@@ -6,6 +6,7 @@
   import InboxView from '../../src/lib/InboxView.svelte';
   import RightPanel from '../../src/lib/RightPanel.svelte';
   import { api } from '../../src/lib/api';
+  import { languagePreference } from '../../src/lib/i18n';
   import { farewell } from '../../src/lib/motion';
   import { store } from '../../src/lib/store.svelte';
   import type { AttentionItem, Bot, Question } from '../../src/lib/types';
@@ -45,9 +46,11 @@
   fake.sendMessage = async (_channel: string, text: string) => { calls.push(`mensaje:${text}`); return { delivery: 'started', reply_id: 'r', bot_id: 'coordi' }; };
   fake.listQuestions = async () => pending;
   fake.attention = async () => ({ count: items.length, items, unread: [] });
-  fake.listDrafts = async () => ['draft-1', 'draft-2'].map((id) => ({ id, kind: 'issue', title: `Borrador ${id}`, body: 'Texto', target: 'ejemplo/web', state: 'open', bot_id: 'coordi', created_at_ms: 0 }));
+  fake.listDrafts = async () => ['draft-1', 'draft-2'].map((id) => ({ id, kind: 'issue', title: `Borrador ${id}`, body: 'Texto', target: 'ejemplo/web', state: 'open', bot_id: 'coordi', created_at_ms: 0, origin: 'event' }));
   fake.mergeReadiness = async () => ({ task_id: 't', repo: 'o/r', pr_number: 7, pr_url: 'https://forja.example/7', pr_title: 'Cambio', head: 'rama', base: 'main', head_sha: 'abc1234',
     draft: false, merged: false, open: true, ci: 'success', conflicts: false, changes_requested: false, ready: true });
+  let releaseReadiness: (() => void) | undefined;
+  let waitingReadiness = false;
   fake.provideSecret = (id: string) => decide('secreto', id)();
   fake.getBotFiles = async () => ['SOUL.md', 'AGENTS.md'].map(name => ({ name, content: '', exists: false, max_bytes: 16384, path: '' }));
   fake.getBotEditSnapshot = async () => ({ bot, files: ['SOUL.md', 'AGENTS.md'].map(name => ({ name, content: '', exists: false, max_bytes: 16384, path: '' })) });
@@ -73,6 +76,26 @@
   }
   Object.assign(window, { __decisions: {
     calls,
+    language: (value: 'es' | 'en') => languagePreference.set(value),
+    movePrHead() {
+      items = items.map((item) => item.kind === 'pr_ready' ? { ...item, head_sha: 'def5678' } : item);
+      store.attention = items;
+    },
+    replacePrHead() {
+      const previous = fake.mergeReadiness;
+      fake.mergeReadiness = async () => {
+        const old = await previous() as Record<string, unknown>;
+        waitingReadiness = true;
+        await new Promise<void>((resolve) => { releaseReadiness = resolve; });
+        waitingReadiness = false;
+        return { ...old, head_sha: 'def5678' };
+      };
+      items = items.map((item) => item.kind === 'pr_ready'
+        ? { ...item, key: 'pr_ready:t:def5678', head_sha: 'def5678' } : item);
+      store.attention = items;
+    },
+    readinessWaiting: () => waitingReadiness,
+    releaseReadiness: () => releaseReadiness?.(),
     /** Como `permissions`, y además se pueden conceder para la sesión. */
     grantable(...risks: string[]) { show(risks.map((risk, i) => ({ ...permission(`p${i + 1}`, risk), grantable: true }))); },
     approvals(...risks: string[]) {
@@ -89,7 +112,7 @@
     inbox(kind: 'proposal' | 'question' | 'draft' | 'pr') {
       const two = [`${kind}-1`, `${kind}-2`];
       show(kind === 'question' ? two.map(yesNo) : [], kind === 'pr'
-        ? [item('pr_ready', 't', { task_id: 't', pr_number: 7, head_sha: 'abc1234' })]
+        ? [item('pr_ready', 't', { key: 'pr_ready:t:abc1234', task_id: 't', pr_number: 7, head_sha: 'abc1234' })]
         : two.map((id) => item(kind, id, kind === 'proposal' ? { source: 'profile' } : kind === 'question' ? { options: ['Sí', 'No'] } : {})));
     },
     /** El PR trae informe de pruebas de su cabecera (`own`) o de otra anterior, con nombres largos. */

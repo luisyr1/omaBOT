@@ -20,6 +20,7 @@ pub struct ToolCtx {
     pub hub: Arc<Hub>,
     /// Turno de la credencial emitida por el daemon, no de los argumentos.
     pub(crate) authenticated_turn: Option<omabot_proto::MessageId>,
+    pub(crate) round: bool,
 }
 
 /// Resultado correcto de una herramienta.

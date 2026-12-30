@@ -32,7 +32,7 @@ persona. Cada fichero empieza por `<!-- omabot-prompt: id vN -->`: si cambias el
 texto, sube la versión.
 
 Capacidades de herramienta (`omabot-proto`): `coordination`, `dev`, `worker`, `memory`,
-`attach_file`, `channel_post`, `omabot_ping` y `plugin:<id>`. Una herramienta nueva
+`attach_file`, `channel_post`, `bot_design`, `omabot_ping` y `plugin:<id>`. Una herramienta nueva
 va detrás de una capacidad y no se concede por defecto.
 
 ## Antes de cada commit

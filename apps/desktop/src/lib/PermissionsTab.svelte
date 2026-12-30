@@ -11,13 +11,13 @@
 -->
 <script lang="ts">
   import { untrack } from 'svelte';
-  import { api } from './api';
+  import { api, onDaemonEvent } from './api';
   import SectionHead from './SectionHead.svelte';
   import { store } from './store.svelte';
-  import { judgeHelp, judgeLabel, parsePermissionRule as parse, ruleText } from './permissionrules';
+  import { codexMcpHint, judgeHelp, judgeLabel, noteAfterChoice, parsePermissionRule as parse, ruleText, severalMcpServers, undeclaredAccepted, undeclaredWarning } from './permissionrules';
   import type { ApprovalReviewStatus, PermissionEffect, PermissionMode, PermissionModeStatus, PermissionRule } from './types';
 
-  let { botId, botName, developer }: { botId: string; botName: string; developer: boolean } = $props();
+  let { botId, botName, developer, engine }: { botId: string; botName: string; developer: boolean; engine: string } = $props();
 
   interface Row {
     key: number;
@@ -42,19 +42,21 @@
   let busy = $state(false);
   let review = $state<ApprovalReviewStatus | null>(null);
   let reviewError = $state<string | null>(null);
+  let reviewWriteError = $state<string | null>(null);
   let reviewBusy = $state(false);
   let mode = $state<PermissionModeStatus | null>(null);
   let modeError = $state<string | null>(null);
+  let modeWriteError = $state<string | null>(null);
   let modeBusy = $state(false);
 
   let draftEffect = $state<PermissionEffect>('allow');
   let draftText = $state('');
   let nextKey = 0;
 
-  const key = (list: { effect: PermissionEffect; text: string }[]) =>
-    JSON.stringify(list.map((r) => [r.effect, r.text.trim()]));
+  const key = (list: { effect: PermissionEffect; text: string; note?: string }[]) =>
+    JSON.stringify(list.map((r) => [r.effect, r.text.trim(), r.note ?? '']));
   const dirty = $derived(
-    saved !== null && key(rows) !== key(saved.map((r) => ({ effect: r.effect, text: ruleText(r) }))),
+    saved !== null && key(rows) !== key(saved.map((r) => ({ effect: r.effect, text: ruleText(r), note: r.note }))),
   );
   const draftError = $derived(draftText.trim() ? parse(draftText) : null);
 
@@ -74,33 +76,42 @@
     });
   });
 
+  let refreshPermissions = () => {};
   $effect(() => {
-    const id = botId;
-    let alive = true;
-    review = null;
-    reviewError = null;
-    reviewBusy = false;
-    api.approvalReview(id)
-      .then((status) => { if (alive) review = status; })
-      .catch((err) => { if (alive) reviewError = `No se pudo leer el estado de la revisión automática de permisos: ${err}`; });
-    return () => { alive = false; };
+    void botId;
+    modeWriteError = null;
+    reviewWriteError = null;
   });
-
   $effect(() => {
     const id = botId;
+    const connected = store.connected;
     mode = null;
     modeError = null;
     modeBusy = false;
+    review = null;
+    reviewError = null;
     let alive = true;
+    let revision = 0;
+    let unlisten: (() => void) | undefined;
     const loadMode = () => {
-      if (untrack(() => modeBusy)) return;
+      const current = ++revision;
+      if (!connected) return;
+      if (untrack(() => modeBusy || reviewBusy)) return;
       api.permissionMode(id)
-        .then((status) => { if (alive && !modeBusy) { mode = status; modeError = null; } })
-        .catch((err) => { if (alive && !modeBusy) modeError = `No se pudo leer el modo: ${err}`; });
+        .then((status) => { if (alive && current === revision) { mode = status; modeError = null; } })
+        .catch((err) => { if (alive && current === revision) modeError = `No se pudo leer el modo: ${err}`; });
+      api.approvalReview(id)
+        .then((status) => { if (alive && current === revision) { review = status; reviewError = null; } })
+        .catch((err) => { if (alive && current === revision) reviewError = `No se pudo leer el estado de la revisión automática de permisos: ${err}`; });
     };
+    refreshPermissions = loadMode;
     loadMode();
+    void onDaemonEvent((event) => {
+      if (event.type === 'timeline_entry' && event.entry.bot_id === id && event.entry.kind === 'error'
+        && event.entry.message.startsWith('Permisos automáticos en pausa:')) loadMode();
+    }).then((dispose) => { if (alive) unlisten = dispose; else dispose(); });
     window.addEventListener('focus', loadMode);
-    return () => { alive = false; window.removeEventListener('focus', loadMode); };
+    return () => { alive = false; ++revision; unlisten?.(); window.removeEventListener('focus', loadMode); };
   });
 
   async function changeMode(global: boolean, value: string) {
@@ -109,18 +120,18 @@
     const next: PermissionMode | undefined = value === 'inherit' ? undefined : value;
     const id = botId;
     modeBusy = true;
-    modeError = null;
+    refreshPermissions();
+    modeWriteError = null;
     try {
       const updated = await api.setPermissionMode(global ? undefined : id, next);
-      const status = global ? await api.permissionMode(id) : updated;
-      if (id === botId) mode = status;
+      if (id === botId) mode = global ? null : updated;
     } catch (err) {
       if (id === botId) {
-        mode = { ...mode };
-        modeError = `No se pudo cambiar el modo: ${err}`;
+        if (mode) mode = { ...mode };
+        modeWriteError = `No se pudo cambiar el modo: ${err}`;
       }
     } finally {
-      if (id === botId) modeBusy = false;
+      if (id === botId) { modeBusy = false; refreshPermissions(); }
     }
   }
 
@@ -128,14 +139,15 @@
     if (!review || reviewBusy) return;
     const id = botId;
     reviewBusy = true;
-    reviewError = null;
+    refreshPermissions();
+    reviewWriteError = null;
     try {
       const status = await api.setApprovalReview(id, !review.enabled);
       if (id === botId) review = status;
     } catch (err) {
-      if (id === botId) reviewError = `No se pudo cambiar el estado de la revisión automática de permisos: ${err}`;
+      if (id === botId) reviewWriteError = `No se pudo cambiar el estado de la revisión automática de permisos: ${err}`;
     } finally {
-      if (id === botId) reviewBusy = false;
+      if (id === botId) { reviewBusy = false; refreshPermissions(); }
     }
   }
 
@@ -223,12 +235,16 @@
   const noEnter = (ev: KeyboardEvent) => ev.key === 'Enter' && ev.preventDefault();
 </script>
 
-<section class="card">
+<section class="card" data-permission-mode>
   <SectionHead title="Modo de permisos de {botName}">
     {#if mode}<span class="pill">{mode.effective === 'auto' ? 'Automático' : 'Preguntar'}</span>{/if}
   </SectionHead>
   <p class="hint">Automático es el valor por defecto. En turnos tuyos sin contaminación, aprueba lecturas verificadas y ediciones dentro del espacio del bot. Si no puede verificar una acción, pregunta.</p>
   {#if mode}
+    {#if mode.pause_reason}
+      <p role="status">Automático en pausa: {mode.pause_reason}. Ahora te pregunta.</p>
+      <button type="button" class="btn apart" disabled={modeBusy || !store.connected} onclick={() => { if (window.confirm('Se activará Automático solo para este bot como excepción. Los cambios posteriores del modo del equipo no lo modificarán. ¿Quieres continuar?')) void changeMode(false, 'auto'); }}>Volver a activar Automático</button>
+    {/if}
     {#key mode}
       <label class="setting">
         <span class="what"><span>Este bot</span></span>
@@ -250,6 +266,7 @@
     <p class="blank" role="status">Leyendo el modo de permisos…</p>
   {/if}
   {#if modeError}<p role="alert">{modeError}</p>{/if}
+  {#if modeWriteError}<p role="alert">{modeWriteError}</p>{/if}
 </section>
 
 <section class="card">
@@ -294,6 +311,8 @@
       <ol class="rules">
         {#each rows as r, i (r.key)}
           {@const bad = parse(r.text)}
+          {@const codexHint = codexMcpHint(engine, r.effect, r.text)}
+          {@const undeclared = undeclaredAccepted(engine, r.effect, r.text, r.note)}
           <li>
             <div class="row">
               <span class="n">{i + 1}</span>
@@ -326,12 +345,28 @@
             {#if typeof bad !== 'string' && bad.scope.startsWith('worktree:')}
               <small class="hint">Solo en la carpeta de trabajo de la tarea.</small>
             {/if}
+            {#if codexHint}
+              <small class="note">{codexHint}</small>
+            {/if}
+            {#if undeclared !== null}
+              <label class="note undeclared">
+                <input type="checkbox" checked={undeclared} disabled={busy}
+                  onchange={(e) => (r.note = noteAfterChoice(r.text, e.currentTarget.checked))} />
+                <span>{undeclaredWarning}</span>
+              </label>
+            {/if}
             {#if r.note}
               <small class="note">{r.note}</small>
             {/if}
           </li>
         {/each}
       </ol>
+      {#if engine === 'codex' && severalMcpServers(rows)}
+        <p class="hint">
+          Has permitido herramientas de más de un servidor. Lo que el bot lea en uno podría acabar en una consulta
+          al otro sin que omaBOT lo vea.
+        </p>
+      {/if}
     {/if}
 
     <div class="row add">
@@ -400,6 +435,7 @@
     <p class="blank" role="status">Leyendo el estado de la revisión automática de permisos…</p>
   {/if}
   {#if reviewError}<p role="alert">{reviewError}</p>{/if}
+  {#if reviewWriteError}<p role="alert">{reviewWriteError}</p>{/if}
 </section>
 
 <style>
@@ -500,6 +536,12 @@
   }
   .note {
     color: var(--muted);
+  }
+  .undeclared {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    cursor: pointer;
   }
   .bad-text {
     color: var(--red);

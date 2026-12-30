@@ -409,18 +409,25 @@ export function permissionGuide(item: AttentionItem, q: Question | undefined, wh
   const allow = approveAnswer(item, q);
   if (!allow) return null;
   const deny = denyAnswer(item, q);
+  who = citeName(who);
+  if (task) task = plain(task);
+  // Sin la pregunta (p. ej., al reconectar) no se sabe cuánto dura: no se promete nada.
+  const once = lastsOnce(q);
   const choices = [];
   const count = group?.ids.length ?? 1;
   if (group) {
     if (item.options?.length) {
-      choices.push({ label: `«${allow} una vez» o «${deny}»`, effect: 'Solo respondes a la primera petición. Las demás siguen pendientes.' });
+      choices.push({ label: `«${allow}${once ? ' una vez' : ''}» o «${deny}»`, effect: 'Solo respondes a la primera petición. Las demás siguen pendientes.' });
     }
     choices.push(group.groupable
-      ? { label: `Aprobar las ${count} (a)`, effect: 'Permites la acción una vez por petición, sin guardar el permiso.' }
-      : { label: 'Aprobar esta (a)', effect: 'Solo permites la primera una vez. Estas peticiones se aprueban de una en una.' });
+      ? { label: `Aprobar las ${count} (a)`, effect: whileWorking(q) ? `Permites las ${count}. ${who} puede repetirlas, como dice cada petición, hasta que acabe lo que está haciendo.` : 'Permites la acción una vez por petición, sin guardar el permiso.' }
+      : { label: 'Aprobar esta (a)', effect: whileWorking(q) ? `Permites la primera. ${who} puede repetirla, como dice la petición, hasta que acabe lo que está haciendo. Estas peticiones se aprueban de una en una.` : 'Solo permites la primera una vez. Estas peticiones se aprueban de una en una.' });
     choices.push({ label: `Denegar las ${count} (d)`, effect: `${who} recibe una negativa para cada petición del grupo.` });
   } else {
-    choices.push({ label: `${allow} una vez`, effect: `${who} lo hace solo esta vez; si vuelve a pedirlo, te preguntará otra vez.` });
+    // Las que saltan tras leer algo de fuera valen mientras dura ese trabajo, no una sola vez.
+    choices.push(whileWorking(q) ? { label: allow, effect: `${who} puede hacerlo y repetirlo, como dice la petición, hasta que acabe lo que está haciendo.` }
+      : !once ? { label: allow, effect: `Falta el detalle de la petición: ábrela en el chat antes de decidir para ver cuánto dura el permiso.` }
+      : { label: `${allow} una vez`, effect: `${who} lo hace solo esta vez; si vuelve a pedirlo, te preguntará otra vez.` });
   }
   const detail = hasSessionDetail(item, q);
   if (item.grantable && detail) {
@@ -439,11 +446,34 @@ export function permissionGuide(item: AttentionItem, q: Question | undefined, wh
       : task ? `${who} pide permiso para seguir con «${task}».` : `${who} pide permiso.`,
     choices,
     // Sin detalle, «para esta sesión» no se explica ni se ofrece: el panel avisa aparte.
-    noSession: item.grantable ? undefined : '«Para esta sesión» no está disponible para esta petición: omaBOT preguntará cada vez.',
+    noSession: item.grantable || !once ? undefined : '«Para esta sesión» no está disponible para esta petición: omaBOT preguntará cada vez.',
     expiry: expires == null
       ? undefined
       : `${group ? 'Primera petición. ' : ''}Si no respondes antes de las ${new Date(expires).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' })}, se responde «${deny}».`,
   };
+}
+
+/** Permiso que salta tras leer contenido de fuera (`outflow.rs`): vale para lo mismo mientras dura el turno. */
+/** «Una vez» solo se dice con la pregunta delante y si de verdad es una vez. */
+export function lastsOnce(q: Question | undefined): boolean {
+  return !!q && !whileWorking(q);
+}
+
+/** Un dato ajeno dentro de una frase nuestra: sin comillas que la cierren ni caracteres invisibles. */
+function plain(text: string): string {
+  return text.replace(/[«»“”„‟"‹›]/g, "'").replace(/[\s\p{Cc}\p{Cf}]+/gu, ' ').trim();
+}
+
+/**
+ * El nombre lo puede haber elegido otro bot: se cita para distinguirlo de una frase de omaBOT.
+ */
+export function citeName(name: string): string {
+  const clean = plain(name);
+  return `«${clean}»`;
+}
+
+export function whileWorking(q: Question | undefined): boolean {
+  return !!q?.approval?.action.startsWith('salida:');
 }
 
 export type PermissionDecision = 'once' | 'session' | 'deny';
@@ -471,12 +501,16 @@ export function hasSessionDetail(item: AttentionItem, q: Question | undefined): 
  * (`what`), que puede ser orientativo (`caption`): el resumen va aparte, como dato.
  */
 export function permissionOutcome(decision: PermissionDecision, who: string, what: string, count = 1, approval?: Approval, caption?: string, original?: string): string {
+  who = citeName(who);
+  what = plain(what);
   const many = count > 1 ? ` (${count} peticiones iguales)` : '';
   if (decision === 'session') {
     const said = `La petición decía «${what}»${caption ? ` (${caption})` : ''}.`;
     return `Permitido para esta sesión a ${who}: ${approvalInWords(approval, original)}. ${who} no volverá a pedirte permiso para esto, en ningún encargo, hasta que lo revoques en su panel («Permitido en esta sesión») o se reinicie omabotd; cerrar la ventana no lo quita. ${said}`;
   }
   if (decision === 'deny') return `Denegado a ${who}: «${what}»${many}. No lo hará y ya tiene tu respuesta.`;
+  if (approval?.action.startsWith('salida:')) return `Permitido a ${who}, también si lo repite como decía la petición, hasta que acabe lo que está haciendo.`;
+  if (!approval) return `Permitido a ${who}: «${what}»${many}.`; // Sin la pregunta no se sabe cuánto dura.
   return `Permitido una vez a ${who}: «${what}»${many}. Si vuelve a pedirlo, te preguntará otra vez.`;
 }
 
@@ -564,7 +598,8 @@ export interface ApprovalGroupSnapshot {
 
 /** El lote solo confirma lo que devuelve el daemon. La relectura dirá qué sigue pendiente. */
 export function partialApprovalNotice(who: string, confirmed: number, unapplied: string[]): string {
-  const labels = unapplied.map((label) => `«${label}»`).join(', ');
+  const labels = unapplied.map((label) => `«${plain(label)}»`).join(', ');
+  who = citeName(who);
   return `${who} recibió ${confirmed} de ${confirmed + unapplied.length} respuestas. Sin confirmar: ${labels}. Puede que ya se hayan respondido, hayan caducado o sigan pendientes. Revisa la bandeja antes de repetir.`;
 }
 
@@ -604,6 +639,9 @@ export function respondToApprovalSelection(
       unapplied: [...remaining].map((id) => labels[id] ?? id),
     };
   }).catch((error: unknown) => {
+    // Una sola: la tarjeta está delante y sigue pendiente; basta el motivo.
+    const reason = String(error).replace(/^(?:Error: )+/, '').replace(/ \(BadRequest\)$/, '');
+    if (attempted.length === 1 && /no se ha permitido nada|No se ha permitido nada/.test(reason)) throw new Error(reason[0].toUpperCase() + reason.slice(1));
     const pending = attempted.map((id) => `«${labels[id] ?? id}»`).join(', ');
     throw new Error(`No se pudo confirmar la respuesta; comprueba las solicitudes que pueden seguir pendientes: ${pending}. ${error}`);
   });
@@ -613,8 +651,9 @@ export function respondToApprovalSelection(
  *  registros de error) se queda en texto literal. */
 const PROSE_KINDS = new Set(['pr_ready', 'proposal', 'suggestion', 'question', 'blocked']);
 
-export function detailIsProse(item: { kind: string }): boolean {
-  return PROSE_KINDS.has(item.kind);
+export function detailIsProse(item: { kind: string; detail?: string }): boolean {
+  // La confirmación de un plan cita textos ajenos: tal cual, sin formato ni enlaces.
+  return PROSE_KINDS.has(item.kind) && !/\(plan [0-9a-f]{8}\)\s*$/.test(item.detail ?? '');
 }
 
 /**

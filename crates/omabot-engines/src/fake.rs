@@ -476,6 +476,30 @@ impl Engine for FakeEngine {
                         return;
                     }
                     let command = turn.prompt.as_str();
+                    if command.starts_with("/mcp-fail-empty")
+                        || command.starts_with("/mcp-open-empty")
+                    {
+                        let mut events = vec![EngineEvent::McpToolStarted {
+                            correlation_id: Some("fake-mcp-call".into()),
+                            tool: None,
+                        }];
+                        if command.starts_with("/mcp-fail-empty") {
+                            events.push(EngineEvent::McpToolFinished {
+                                correlation_id: Some("fake-mcp-call".into()),
+                                status: crate::McpCallStatus::Failed,
+                            });
+                        }
+                        events.push(EngineEvent::Done {
+                            text: String::new(),
+                            session_id: Some(session),
+                        });
+                        for event in events {
+                            if tx.send(event).await.is_err() {
+                                return;
+                            }
+                        }
+                        return;
+                    }
                     if let Some(message) = command.strip_prefix("/error-tras-escribir ") {
                         let events = [
                             EngineEvent::ToolUse {

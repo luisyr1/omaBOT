@@ -30,7 +30,7 @@ thiserror.workspace = true
 dirs.workspace = true
 dom_query = { version = "0.30", default-features = false }
 secret-service = { version = "6.0.0", default-features = false, features = ["rt-tokio", "crypto-rust"] }
-zbus = { version = "6.6.0", default-features = false, features = ["tokio"] }
+zbus = { version = "6.10.0", default-features = false, features = ["tokio"] }
 reqwest = { workspace = true, features = ["multipart"] }
 futures-util = { version = "0.3", features = ["sink"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
@@ -55,4 +55,4 @@ proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 rusqlite.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 wiremock.workspace = true
-zbus = { version = "6.6.0", default-features = false, features = ["service"] }
+zbus = { version = "6.10.0", default-features = false, features = ["service"] }

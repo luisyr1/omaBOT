@@ -63,7 +63,7 @@ test('separa los turnos que pidió la persona de los automáticos y dice por qu�
     { bot_id: 'pixel', origin: 'bot' as const, turns: 1 },
   ];
   assert.equal(askedText(askedTurns(origins, 'coordi')!),
-    '3 pedidos por ti · 11 automáticos (9 por avisos de omaBOT, 2 por novedades de la forja)');
+    '3 pedidos por ti · 11 automáticos (9 por avisos de omaBOT, 2 por novedades del servicio de proyectos)');
   assert.equal(askedText(askedTurns(origins, 'pixel')!), '0 pedidos por ti · 1 automático (1 por encargos de otros agentes)');
   assert.equal(askedTurns(origins)!.automatic, 12);
   // Un daemon anterior no lo manda: no se inventa un cero.

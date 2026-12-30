@@ -55,6 +55,22 @@ class EdadDependencias(unittest.TestCase):
         del lock["packages"]["node_modules/alias"]
         self.assertEqual(edad.npm_versions(json.dumps(lock)), {NPM})
 
+    def test_excepcion_solo_vale_para_la_version_exacta_y_hasta_su_fecha(self):
+        fetch = Mock(return_value=crate(NEW))
+        after = datetime(2026, 12, 6, tzinfo=timezone.utc)
+        with patch.dict(edad.EXCEPTIONS, {CARGO[:3]: after}, clear=True):
+            self.assertEqual(self.review({CARGO}, fetch, strict=True), (0, ""))
+        for name, exceptions in (
+            ("otra versión", {("crates.io", "ejemplo", "2.0.1"): after}),
+            ("otro registro", {("npm", "ejemplo", "2.0.0"): after}),
+            ("caducada", {CARGO[:3]: NOW}),
+        ):
+            with self.subTest(name), patch.dict(edad.EXCEPTIONS, exceptions, clear=True):
+                self.assertEqual(self.review({CARGO}, fetch)[0], 1)
+        other_source = (*CARGO[:3], "otro:git")
+        with patch.dict(edad.EXCEPTIONS, {CARGO[:3]: after}, clear=True):
+            self.assertEqual(self.review({other_source}, fetch)[0], 1)
+
     def test_cargo_joven_falla_con_explicacion_incluso_en_local(self):
         fetch = Mock(return_value=crate(NEW))
         status, message = self.review({CARGO}, fetch, days=3)

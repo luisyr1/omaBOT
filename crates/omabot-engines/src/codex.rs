@@ -4,6 +4,8 @@
 //! (su `approval_policy` interactiva es de la TUI), así que aquí no hay puente: manda la
 //! política configurada (`never` por defecto: lo que el sandbox no deja, falla) y la
 //! herramienta `approval_prompt` del servidor MCP no se habilita.
+//! Las herramientas MCP de la persona que una regla exacta permite se aprueban al lanzar, una a
+//! una (ver [`crate::codex_mcp`]).
 //! Para aprobaciones de verdad, el motor opcional `codex-app` (`codex app-server`, #369).
 
 use std::{collections::HashSet, path::PathBuf};
@@ -14,7 +16,10 @@ use tokio::process::Command;
 
 use crate::cli::{push_delta, run_json_cli, text_at};
 use crate::environment::{engine_command, extend_engine_env};
-use crate::{BoxFuture, ENGINE_CODEX, Engine, EngineError, EngineEvent, EngineStream, Turn};
+use crate::{
+    BoxFuture, ENGINE_CODEX, Engine, EngineError, EngineEvent, EngineStream, McpCallStatus,
+    McpCorrelationId, Turn,
+};
 
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -204,6 +209,11 @@ impl CodexEngine {
             }
             extend_engine_env(&mut command, &server.env);
         }
+        if !turn.read_only && !turn.auxiliary {
+            for o in crate::codex_mcp::overrides(&turn.mcp_grants) {
+                command.args(["-c", &o]);
+            }
+        }
         extend_engine_env(&mut command, &turn.env);
         if let Some(home) = &self.config.home {
             command.env("CODEX_HOME", home);
@@ -280,6 +290,20 @@ impl Engine for CodexEngine {
         self.config.home.as_deref()
     }
 
+    fn check_mcp_tools<'a>(
+        &'a self,
+        turn: &'a Turn,
+        wanted: &'a [String],
+        fresh: bool,
+    ) -> Option<BoxFuture<'a, Result<crate::McpCheck, String>>> {
+        Some(Box::pin(crate::codex_mcp::check(
+            &self.config,
+            turn,
+            wanted,
+            fresh,
+        )))
+    }
+
     fn start(&self, turn: Turn) -> BoxFuture<'_, Result<EngineStream, EngineError>> {
         Box::pin(async move {
             if turn.auxiliary
@@ -294,6 +318,16 @@ impl Engine for CodexEngine {
             }
             let mut parser = CodexStreamParser {
                 auxiliary: turn.auxiliary,
+                omabot_servers: turn
+                    .mcp_servers
+                    .iter()
+                    .map(|server| {
+                        (
+                            server.name.clone(),
+                            server.tools.iter().cloned().collect::<HashSet<_>>(),
+                        )
+                    })
+                    .collect(),
                 ..Default::default()
             };
             let (command, execution) =
@@ -335,13 +369,29 @@ fn codex_usage(u: &Value) -> Option<crate::TurnUsage> {
 }
 
 /// Traduce JSONL de `codex exec --json` sin realizar E/S.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct CodexStreamParser {
     auxiliary: bool,
+    omabot_servers: std::collections::HashMap<String, HashSet<String>>,
+    uncorrelated_mcp_running: usize,
     session_id: Option<String>,
     text: String,
     active_tools: HashSet<String>,
     finished: bool,
+}
+
+impl std::fmt::Debug for CodexStreamParser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodexStreamParser")
+            .field("auxiliary", &self.auxiliary)
+            .field("omabot_servers", &self.omabot_servers)
+            .field("uncorrelated_mcp_running", &self.uncorrelated_mcp_running)
+            .field("has_session_id", &self.session_id.is_some())
+            .field("text_len", &self.text.len())
+            .field("active_tool_count", &self.active_tools.len())
+            .field("finished", &self.finished)
+            .finish()
+    }
 }
 
 impl CodexStreamParser {
@@ -376,6 +426,11 @@ impl CodexStreamParser {
                     if kind == "item.completed"
                         && let Some(result) = tool_result(item)
                     {
+                        events.extend(
+                            self.blocked_tool(item)
+                                .filter(|_| !self.auxiliary)
+                                .map(EngineEvent::McpToolBlocked),
+                        );
                         events.push(result);
                     }
                 }
@@ -405,11 +460,59 @@ impl CodexStreamParser {
         events
     }
 
+    /// La herramienta de la persona que Codex acaba de bloquear, si sus nombres son seguros.
+    fn blocked_tool(&self, item: &Value) -> Option<crate::McpToolRef> {
+        let server = text_at(item, "server");
+        (mcp_status(item) == McpCallStatus::Blocked && !self.omabot_servers.contains_key(server))
+            .then(|| crate::McpToolRef::new(server, text_at(item, "tool")))
+            .flatten()
+    }
+
     fn tool_event(&mut self, item: &Value, kind: &str) -> Option<EngineEvent> {
         let tool = text_at(item, "type");
+        if tool == "mcp_tool_call" {
+            if self.auxiliary {
+                return Some(EngineEvent::ToolUse {
+                    tool: "mcp_tool_call".into(),
+                    detail: "llamada MCP no permitida en una operación auxiliar".into(),
+                });
+            }
+            let engine_id = item["id"].as_str();
+            let id = engine_id.map(str::to_owned);
+            let correlation_id =
+                engine_id.map(|id| McpCorrelationId::from_engine_id(id.to_owned()));
+            let mcp_tool = text_at(item, "tool");
+            let own_tool = self
+                .omabot_servers
+                .get(text_at(item, "server"))
+                .and_then(|tools| tools.get(mcp_tool))
+                .cloned();
+            if kind == "item.started" {
+                if let Some(id) = &id {
+                    self.active_tools.insert(id.clone());
+                } else {
+                    self.uncorrelated_mcp_running += 1;
+                }
+                return Some(EngineEvent::McpToolStarted {
+                    correlation_id,
+                    tool: own_tool,
+                });
+            }
+            if let Some(id) = &id {
+                if self.active_tools.remove(id) {
+                    return None;
+                }
+            } else if self.uncorrelated_mcp_running > 0 {
+                self.uncorrelated_mcp_running -= 1;
+                return None;
+            }
+            return Some(EngineEvent::McpToolStarted {
+                correlation_id,
+                tool: own_tool,
+            });
+        }
         let detail = match tool {
             "command_execution" => text_at(item, "command").to_owned(),
-            "mcp_tool_call" => format!("{}:{}", text_at(item, "server"), text_at(item, "tool")),
             "web_search" => text_at(item, "query").to_owned(),
             "file_change" => item["changes"]
                 .as_array()
@@ -441,17 +544,45 @@ impl CodexStreamParser {
 
 /// Resultado de una orden terminada (`command_execution` con su salida).
 fn tool_result(item: &Value) -> Option<EngineEvent> {
-    if text_at(item, "type") != "command_execution" {
-        return None;
+    match text_at(item, "type") {
+        "command_execution" => {
+            let output = item["aggregated_output"].as_str()?;
+            let failed = item["exit_code"].as_i64().is_some_and(|c| c != 0)
+                || text_at(item, "status") == "failed";
+            Some(EngineEvent::ToolResult {
+                tool: "command_execution".into(),
+                output: crate::clip_tool_output(output),
+                is_error: failed,
+            })
+        }
+        "mcp_tool_call" => mcp_tool_result(item),
+        _ => None,
     }
-    let output = item["aggregated_output"].as_str()?;
-    let failed =
-        item["exit_code"].as_i64().is_some_and(|c| c != 0) || text_at(item, "status") == "failed";
-    Some(EngineEvent::ToolResult {
-        tool: "command_execution".into(),
-        output: crate::clip_tool_output(output),
-        is_error: failed,
+}
+
+/// Informa estados MCP sin propagar campos libres. El diagnóstico usa avisos independientes del
+/// guardián y de la correlación de resultados de herramientas.
+fn mcp_tool_result(item: &Value) -> Option<EngineEvent> {
+    Some(EngineEvent::McpToolFinished {
+        correlation_id: item["id"]
+            .as_str()
+            .map(|id| McpCorrelationId::from_engine_id(id.to_owned())),
+        status: mcp_status(item),
     })
+}
+
+/// Texto fijo con el que Codex rechaza, sin llamar al servidor, una herramienta que pide
+/// aprobación (comprobado con codex-cli 0.177.1). Se compara entero: el error de un servidor
+/// llega siempre con el prefijo «tool call error».
+const NEEDS_APPROVAL: &str = "MCP tool call requires approval, but approval policy is never";
+
+fn mcp_status(item: &Value) -> McpCallStatus {
+    match text_at(item, "status") {
+        "completed" => McpCallStatus::Completed,
+        "failed" if item["error"]["message"] == NEEDS_APPROVAL => McpCallStatus::Blocked,
+        "failed" => McpCallStatus::Failed,
+        _ => McpCallStatus::Unknown,
+    }
 }
 
 #[cfg(test)]
@@ -773,6 +904,81 @@ printf '%s\n' '{"type":"turn.completed","usage":{}}'
     }
 
     #[test]
+    fn granted_mcp_tools_reach_exec_one_by_one() {
+        let engine = CodexEngine::default();
+        let args = |turn: &Turn| -> Vec<String> {
+            engine
+                .configure_command(Command::new("codex"), turn)
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        let mut turn = Turn {
+            mcp_grants: vec![crate::McpToolRef::new("notas", "lee").unwrap()],
+            ..Turn::default()
+        };
+        let expected = r#"mcp_servers.notas.tools={"lee"={approval_mode="approve"}}"#;
+        for session in [None, Some("s".to_owned())] {
+            turn.session_id = session;
+            let args = args(&turn);
+            let i = args.iter().position(|a| a == expected).unwrap();
+            assert_eq!(args[i - 1], "-c");
+            assert!(args.iter().any(|a| a == r#"approval_policy="never""#));
+            assert_eq!(args.iter().filter(|a| a.contains("approve")).count(), 1);
+        }
+        // En una ronda no vale ninguna, y sin concesión no queda rastro.
+        turn.read_only = true;
+        assert!(!args(&turn).iter().any(|a| a.contains("notas")));
+        turn.read_only = false;
+        turn.mcp_grants.clear();
+        assert!(!args(&turn).iter().any(|a| a.contains("notas")));
+    }
+
+    #[test]
+    fn a_call_blocked_by_codex_is_told_apart_from_a_server_failure() {
+        let call = |server: &str, tool: &str, message: &str| {
+            let mut parser = CodexStreamParser {
+                omabot_servers: [("omabot".to_owned(), HashSet::new())].into(),
+                ..Default::default()
+            };
+            let line = serde_json::json!({"type": "item.completed", "item": {
+                "id": "i", "type": "mcp_tool_call", "server": server, "tool": tool,
+                "arguments": {}, "result": null, "error": {"message": message},
+                "status": "failed"}});
+            // El primero es el inicio que faltaba.
+            parser.handle_line(&line.to_string())[1..].to_vec()
+        };
+        let finished = |status| EngineEvent::McpToolFinished {
+            correlation_id: Some("i".into()),
+            status,
+        };
+        assert_eq!(
+            call("notas", "lee", NEEDS_APPROVAL),
+            [
+                EngineEvent::McpToolBlocked(crate::McpToolRef::new("notas", "lee").unwrap()),
+                finished(McpCallStatus::Blocked)
+            ]
+        );
+        // Un servidor que repite la frase: Codex la envuelve.
+        let forged =
+            format!("tool call error: tool call failed for `notas/lee`\n\n{NEEDS_APPROVAL}");
+        for message in [forged.as_str(), "user rejected MCP tool call", ""] {
+            assert_eq!(
+                call("notas", "lee", message),
+                [finished(McpCallStatus::Failed)]
+            );
+        }
+        // Ni un nombre raro ni una herramienta de omaBOT salen del intérprete.
+        for (server, tool) in [("notas", "lee\nfalso"), ("omabot", "ask_human")] {
+            assert_eq!(
+                call(server, tool, NEEDS_APPROVAL),
+                [finished(McpCallStatus::Blocked)]
+            );
+        }
+    }
+
+    #[test]
     fn parses_turn_with_command_and_final_text() {
         let mut parser = CodexStreamParser::default();
         let events: Vec<_> = [
@@ -829,5 +1035,325 @@ printf '%s\n' '{"type":"turn.completed","usage":{}}'
                 .handle_line(r#"{"type":"turn.completed"}"#)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn mcp_starts_and_finishes_keep_a_private_correlation() {
+        let mut parser = CodexStreamParser::default();
+        for (id, status, query) in [("a1", "failed", 1), ("a2", "completed", 2)] {
+            let started = serde_json::json!({
+                "type": "item.started",
+                "item": {"id": id, "type": "mcp_tool_call", "server": "fake", "tool": "read", "arguments": {"secret": query}}
+            });
+            assert_eq!(
+                parser.handle_line(&started.to_string()),
+                [EngineEvent::McpToolStarted {
+                    correlation_id: Some(id.into()),
+                    tool: None,
+                }]
+            );
+            let completed = serde_json::json!({
+                "type": "item.completed",
+                "item": {
+                    "id": id,
+                    "type": "mcp_tool_call",
+                    "server": "fake",
+                    "tool": "read",
+                    "arguments": {"secret": query},
+                    "status": status,
+                    "result": null,
+                    "error": {"message": "private sentinel from server"}
+                }
+            });
+            assert_eq!(
+                parser.handle_line(&completed.to_string()),
+                [EngineEvent::McpToolFinished {
+                    correlation_id: Some(id.into()),
+                    status: if status == "completed" {
+                        McpCallStatus::Completed
+                    } else {
+                        McpCallStatus::Failed
+                    },
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_mcp_event_status_is_fixed_and_not_classified_as_a_rejection() {
+        let mut parser = CodexStreamParser::default();
+        let line = serde_json::json!({
+            "type": "item.completed",
+            "item": {
+                "id": "mcp_unknown",
+                "type": "mcp_tool_call",
+                "server": "fake",
+                "tool": "read",
+                "status": "future-status",
+                "error": {"message": "texto ambiguo"}
+            }
+        });
+
+        assert_eq!(
+            parser.handle_line(&line.to_string()),
+            [
+                EngineEvent::McpToolStarted {
+                    correlation_id: Some("mcp_unknown".into()),
+                    tool: None,
+                },
+                EngineEvent::McpToolFinished {
+                    correlation_id: Some("mcp_unknown".into()),
+                    status: McpCallStatus::Unknown,
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn mcp_start_classifies_only_configured_omabot_tools() {
+        let mut parser = CodexStreamParser {
+            omabot_servers: [(
+                "omabot".to_owned(),
+                ["ask_human".to_owned()].into_iter().collect(),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let owned = serde_json::json!({
+            "type": "item.started",
+            "item": {
+                "id": "owned-1",
+                "type": "mcp_tool_call",
+                "server": "omabot",
+                "tool": "ask_human",
+                "arguments": {"question": "private sentinel"}
+            }
+        });
+        assert_eq!(
+            parser.handle_line(&owned.to_string()),
+            [EngineEvent::McpToolStarted {
+                correlation_id: Some("owned-1".into()),
+                tool: Some("ask_human".into()),
+            }]
+        );
+
+        let untrusted = serde_json::json!({
+            "type": "item.started",
+            "item": {
+                "id": "external-1",
+                "type": "mcp_tool_call",
+                "server": "omabot",
+                "tool": "ask_human\\nspoof",
+                "arguments": {"question": "another sentinel"}
+            }
+        });
+        assert_eq!(
+            parser.handle_line(&untrusted.to_string()),
+            [EngineEvent::McpToolStarted {
+                correlation_id: Some("external-1".into()),
+                tool: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn auxiliary_mcp_attempt_keeps_a_fixed_rejection_signal() {
+        let mut parser = CodexStreamParser {
+            auxiliary: true,
+            ..Default::default()
+        };
+        let event = serde_json::json!({
+            "type": "item.started",
+            "item": {
+                "id": "aux-1",
+                "type": "mcp_tool_call",
+                "server": "private sentinel",
+                "tool": "write sentinel",
+                "arguments": {"text": "not shown"}
+            }
+        });
+        assert_eq!(
+            parser.handle_line(&event.to_string()),
+            [EngineEvent::ToolUse {
+                tool: "mcp_tool_call".into(),
+                detail: "llamada MCP no permitida en una operación auxiliar".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn failed_mcp_event_never_propagates_untrusted_fields() {
+        let item = serde_json::json!({
+            "type": "mcp_tool_call",
+            "server": "server sentinel\\nforged activity",
+            "tool": "write sentinel",
+            "status": "failed",
+            "result": null,
+            "arguments": {"secret": "argument sentinel"},
+            "error": {"message": "error sentinel\\nforged log"}
+        });
+
+        assert_eq!(
+            tool_result(&item),
+            Some(EngineEvent::McpToolFinished {
+                correlation_id: None,
+                status: McpCallStatus::Failed,
+            })
+        );
+        let start = serde_json::json!({
+            "type": "item.started",
+            "item": {
+                "type": "mcp_tool_call",
+                "server": "server sentinel\\nforged activity",
+                "tool": "write sentinel",
+                "arguments": {"secret": "argument sentinel"}
+            }
+        });
+        let events = CodexStreamParser::default().handle_line(
+            &serde_json::json!({
+                "type": "item.started",
+                "item": start["item"].clone()
+            })
+            .to_string(),
+        );
+        assert_eq!(
+            events,
+            [EngineEvent::McpToolStarted {
+                correlation_id: None,
+                tool: None
+            }]
+        );
+    }
+
+    #[test]
+    fn mcp_diagnostics_do_not_correlate_calls_by_completion_order() {
+        for order in [["b", "a"], ["a", "b"]] {
+            let mut parser = CodexStreamParser::default();
+            for id in ["a", "b"] {
+                let started = serde_json::json!({
+                    "type": "item.started",
+                    "item": {
+                        "id": id,
+                        "type": "mcp_tool_call",
+                        "server": format!("server-{id}"),
+                        "tool": format!("tool-{id}"),
+                        "arguments": {"private": format!("args-{id}")}
+                    }
+                });
+                assert!(matches!(
+                    parser.handle_line(&started.to_string()).as_slice(),
+                    [EngineEvent::McpToolStarted { correlation_id: Some(correlation), .. }]
+                        if correlation.as_str() == id
+                ));
+            }
+
+            let mut results = Vec::new();
+            for id in order {
+                let completed = serde_json::json!({
+                    "type": "item.completed",
+                    "item": {
+                        "id": id,
+                        "type": "mcp_tool_call",
+                        "server": format!("server-{id}"),
+                        "tool": format!("tool-{id}"),
+                        "arguments": {"private": format!("args-{id}")},
+                        "status": if id == "a" { "failed" } else { "completed" },
+                        "error": {"message": format!("error-{id}")}
+                    }
+                });
+                results.extend(parser.handle_line(&completed.to_string()));
+            }
+
+            for (event, id) in results.iter().zip(order) {
+                let status = if id == "a" {
+                    McpCallStatus::Failed
+                } else {
+                    McpCallStatus::Completed
+                };
+                assert_eq!(
+                    event,
+                    &EngineEvent::McpToolFinished {
+                        correlation_id: Some(id.into()),
+                        status,
+                    }
+                );
+            }
+            let first_is_failure = order[0] == "a";
+            assert_eq!(
+                matches!(
+                    results[0],
+                    EngineEvent::McpToolFinished {
+                        status: McpCallStatus::Failed,
+                        ..
+                    }
+                ),
+                first_is_failure
+            );
+            assert_eq!(
+                matches!(
+                    results[1],
+                    EngineEvent::McpToolFinished {
+                        status: McpCallStatus::Failed,
+                        ..
+                    }
+                ),
+                !first_is_failure
+            );
+            let text = format!("{results:?}");
+            for secret in [
+                "server-a", "server-b", "tool-a", "tool-b", "args-a", "args-b", "error-a",
+                "error-b",
+            ] {
+                assert!(!text.contains(secret), "exposed {secret}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn parser_debug_hides_session_text_and_active_item_ids() {
+        let item_id = concat!("MCP-ID-", "ACTIVE-", "SENTINEL");
+        let session_id = concat!("SESSION-", "PRIVATE-", "SENTINEL");
+        let answer = concat!("ANSWER-", "PRIVATE-", "SENTINEL");
+        let mut parser = CodexStreamParser::default();
+        let thread_started = serde_json::json!({
+            "type": "thread.started",
+            "thread_id": session_id
+        });
+        parser.handle_line(&thread_started.to_string());
+        let answer_completed = serde_json::json!({
+            "type": "item.completed",
+            "item": {
+                "type": "agent_message",
+                "text": answer
+            }
+        });
+        parser.handle_line(&answer_completed.to_string());
+        let started = serde_json::json!({
+            "type": "item.started",
+            "item": {
+                "id": item_id,
+                "type": "mcp_tool_call",
+                "server": "fake-server",
+                "tool": "read_file",
+                "arguments": {}
+            }
+        });
+        assert!(matches!(
+            parser.handle_line(&started.to_string()).as_slice(),
+            [EngineEvent::McpToolStarted { .. }]
+        ));
+
+        for shown in [format!("{parser:?}"), format!("{parser:#?}")] {
+            for sentinel in [item_id, session_id, answer] {
+                assert!(!shown.contains(sentinel), "{shown}");
+            }
+            assert!(shown.contains("has_session_id: true"), "{shown}");
+            assert!(
+                shown.contains(&format!("text_len: {}", answer.len())),
+                "{shown}"
+            );
+            assert!(shown.contains("active_tool_count: 1"), "{shown}");
+        }
     }
 }

@@ -556,6 +556,8 @@ impl Daemon {
         self.hub.announce_recovery();
         // Los mensajes de la persona que esperaban en cola al apagarse (#357).
         self.hub.resume_queue();
+        // Lo pedido desde la bandeja de trabajo que aún no había empezado (#1777).
+        self.hub.resume_inbox_requests();
         tokio::pin!(shutdown);
         // Plazo de gracia del apagado, cuando empieza (#25). Mientras dura se siguen atendiendo
         // conexiones: las herramientas de los turnos que terminan hablan por el socket.

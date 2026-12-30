@@ -18,6 +18,7 @@ import { mockIPC, mockWindows } from '@tauri-apps/api/mocks';
 import App from '../src/App.svelte';
 import { store } from '../src/lib/store.svelte';
 import type { Dispatch, Message, Task, TimelineEntry } from '../src/lib/types';
+import { version as appVersion } from '../package.json';
 
 const query = new URLSearchParams(location.search);
 /** `guide` (solo Coordi), `alta` (guía en el paso del equipo, solo Coordi), `team` (equipo ya creado), `chat` o `tasks`. */
@@ -1102,7 +1103,7 @@ mockIPC(async (command, args) => {
   if (command === 'connection') return { state: down ? 'disconnected' : 'connected', socket: 'simulado' };
   if (down) throw new Error('Sin conexión con el daemon');
   if (command === 'status') {
-    return { type: 'status', daemon_version: 'fixture', protocol_version: 1, uptime_ms: 60_000, bots: bots.length, channels: channels.length, default_engine: 'claude',
+    return { type: 'status', daemon_version: appVersion, protocol_version: 1, uptime_ms: 60_000, bots: bots.length, channels: channels.length, default_engine: 'claude',
       onboarding_bot_id: fresh && coordi.engine === 'default' ? coordi.id : undefined };
   }
   if (command === 'list_bots') return structuredClone(bots);

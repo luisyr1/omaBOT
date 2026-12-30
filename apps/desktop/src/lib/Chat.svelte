@@ -25,11 +25,15 @@
   import QuestionCard from './QuestionCard.svelte';
   import InboxView from './InboxView.svelte';
   import BriefCard from './BriefCard.svelte';
+  import BotDesignCard from './BotDesignCard.svelte';
+  import { BOT_DESIGNS } from './bot-design';
   import { lookFor, nameOf } from './look';
   import { filePathLinks } from './library-view';
   import { linkParts, renderMarkdown } from './markdown';
   import { activeDispatchId, channelWaiting, chatDispatches, chatRows, countBelow, dayLabel, directRecipient, isAwaitingBot, mentionParts, mentionQuery, orientAction, plainExcerpt, presentSystemNotice, questionRoute, rowRhythm, settledText, type SettledQuestion } from './chat-layout';
   import { language, t } from './i18n';
+  import { orderedItem } from './published-work';
+  import WorkOrderTitle from './WorkOrderTitle.svelte';
   import { failureParts, openNamedFile } from './chat';
   import { usageWaitTime } from './usage-wait';
   import { replaceSuggestionText, requestSuggestion, suggestionsFor } from './chat-suggestions';
@@ -44,6 +48,7 @@
     EFFORT_LEVELS,
     isGroupMode,
     type Bot,
+    type BotDesign,
     type Question,
     type PermissionModeStatus,
     type QueuedMessage,
@@ -77,6 +82,7 @@
   type ChatPermissionMode = PermissionModeStatus & { pause_reason?: string };
   let permissionMode = $state<ChatPermissionMode | null>(null);
   let permissionError = $state('');
+  let permissionWriteError = $state('');
   let permissionBusy = $state(false);
   let activatePermissionMode: () => void = () => {};
 
@@ -87,8 +93,11 @@
     let revision = 0;
     let busy = false;
     let refreshPending = false;
+    let rejectedPauseReason: string | undefined;
+    let rejectedPauseId: string | undefined;
     permissionMode = null;
     permissionError = '';
+    permissionWriteError = '';
     permissionBusy = false;
     async function refresh() {
       if (!id || !alive) return;
@@ -96,7 +105,14 @@
       const current = ++revision;
       try {
         const status: ChatPermissionMode = await api.permissionMode(id);
-        if (alive && current === revision) { permissionMode = status; permissionError = ''; }
+        if (alive && current === revision) {
+          permissionMode = status;
+          permissionError = '';
+          const samePause = status.pause_id && rejectedPauseId
+            ? status.pause_id === rejectedPauseId
+            : status.pause_reason === rejectedPauseReason;
+          if (!status.pause_reason || !samePause) permissionWriteError = '';
+        }
       } catch {
         if (alive && current === revision) {
           permissionMode = null;
@@ -106,9 +122,12 @@
     }
     activatePermissionMode = () => {
       if (!id || !alive || busy || !permissionMode?.pause_reason) return;
+      const pauseReason = permissionMode.pause_reason;
+      const pauseId = permissionMode.pause_id;
+      if (!window.confirm('Se activará Automático solo para este bot como excepción. Los cambios posteriores del modo del equipo no lo modificarán. ¿Quieres continuar?')) return;
       busy = true;
       permissionBusy = true;
-      permissionError = '';
+      permissionWriteError = '';
       ++revision;
       void (async () => {
         let succeeded = false;
@@ -116,7 +135,11 @@
           await api.setPermissionMode(id, 'auto');
           succeeded = true;
         } catch {
-          if (alive) permissionError = 'No se pudo volver a activar el modo automático.';
+          if (alive) {
+            rejectedPauseReason = pauseReason;
+            rejectedPauseId = pauseId;
+            permissionWriteError = 'No se pudo volver a activar el modo automático.';
+          }
         } finally {
           busy = false;
           if (alive) {
@@ -188,6 +211,20 @@
   const rows = $derived(chatRows(store.thread, dispatches));
   const chatAttentionKeys = $derived(store.channelDecisions.map((item) => item.key));
   const rhythm = $derived(rowRhythm(rows));
+  // Agentes que otro ha propuesto aquí (#1771). Los guarda omabotd: se releen al terminar una respuesta, al
+  // reconectar y cuando cambia el equipo.
+  let botDesigns = $state.raw<BotDesign[]>([]);
+  const designs = $derived(botDesigns.filter((design) => design.channel_id === store.channel?.id));
+  const answersDone = $derived(store.thread.filter((message) => message.bot_id && !message.streaming).length);
+  $effect(() => {
+    const channel = store.channel?.id;
+    if (!channel || !store.connected || !store.connection.capabilities?.includes(BOT_DESIGNS)) return;
+    void answersDone;
+    void store.bots.length;
+    let current = true;
+    api.listBotDesigns(channel).then((list) => { if (current) botDesigns = list; }, () => {});
+    return () => { current = false; };
+  });
   let packTrialCard = $state<HTMLElement>();
   $effect(() => {
     const trial = store.packTrial;
@@ -759,6 +796,7 @@
   // Ruta completa: recién instalado, la terminal puede no tener aún ~/.local/bin en PATH.
   const INSTALL_SERVICE = '"$HOME/.local/bin/omabot" service install';
   const START_SERVICE = '"$HOME/.local/bin/omabot" service enable --ahora';
+  const START_PACKAGE_SERVICE = '/usr/bin/omabot service enable --ahora';
 
   async function copyStartCommand(command: string) {
     try {
@@ -1420,8 +1458,11 @@
       <button type="button" class="btn" disabled={!store.connected || permissionBusy} onclick={() => activatePermissionMode()}>
         {permissionBusy ? 'Activando…' : 'Volver a activar'}
       </button>
-      {#if permissionError}<span role="alert">{permissionError}</span>{/if}
+      {#if permissionWriteError}<span role="alert">{permissionWriteError}</span>{/if}
     </div>
+  {/if}
+  {#if isCoordView && coord && permissionError}
+    <p role="alert">{permissionError}</p>
   {/if}
 
   {#if showingPages && store.channel}
@@ -1537,6 +1578,8 @@
             {/if}
           </div>
         {:else if m.bot_id === null}
+          {@const ordered = orderedItem(m.text)}
+          {#if ordered && coord}<WorkOrderTitle botId={coord.id} itemId={ordered} />{/if}
           <div class="user-msg" data-msg={m.id} class:flash={flash === m.id}>
             {#if m.in_reply_to}
               {@const to = msgById(m.in_reply_to)}
@@ -1677,6 +1720,7 @@
         {/if}
         {/if}
         </div>
+        {#each designs.filter((d) => d.message_id === row.key) as d (d.id)}<div class="row"><BotDesignCard design={d} /></div>{/each}
         {#each settled.filter((q) => q.after === row.key) as q (q.id)}<div class="row event"><ChatSettled item={q} /></div>{/each}
       {:else}
         {#if store.channelQuestions.length === 0 && settled.length === 0}
@@ -1713,12 +1757,17 @@
               <p class="offline-title" role="status">omaBOT no puede responder todavía.</p>
               <p>Inicia el servicio de omaBOT y vuelve a comprobar. Cuando arranque, la conexión se recuperará sola.</p>
               <div class="offline-command">
-                <p>Si aún no instalaste el servicio, copia esta orden y pégala en una terminal:</p>
+                <p>Si instalaste un paquete Debian o RPM, inicia su servicio con esta orden:</p>
+                <code>{START_PACKAGE_SERVICE}</code>
+                <button type="button" class="qlink" aria-label="Copiar orden para iniciar el servicio del paquete" onclick={() => void copyStartCommand(START_PACKAGE_SERVICE)}>Copiar orden</button>
+              </div>
+              <div class="offline-command">
+                <p>Si usaste el instalador local y aún no instalaste el servicio, copia esta orden:</p>
                 <code>{INSTALL_SERVICE}</code>
                 <button type="button" class="qlink" aria-label="Copiar orden para instalar el servicio" onclick={() => void copyStartCommand(INSTALL_SERVICE)}>Copiar orden</button>
               </div>
               <div class="offline-command">
-                <p>Después, para iniciarlo ahora:</p>
+                <p>Después, inicia el servicio de la instalación local:</p>
                 <code>{START_SERVICE}</code>
                 <button type="button" class="qlink" aria-label="Copiar orden para iniciar omaBOT ahora" onclick={() => void copyStartCommand(START_SERVICE)}>Copiar orden</button>
               </div>
@@ -1773,6 +1822,7 @@
           <button type="button" class="qlink" onclick={() => (store.packTrial = null)}>Cerrar resultado</button>
         </article>
       {/if}
+      {#each designs.filter((d) => !d.created_bot_id && !rows.some((row) => row.key === d.message_id)) as d (d.id)}<div class="row"><BotDesignCard design={d} /></div>{/each}
       {#each settled.filter((q) => !rows.some((row) => row.key === q.after)) as q (q.id)}<div class="row event"><ChatSettled item={q} /></div>{/each}
       {#if chatAttentionKeys.length}
         <div class="row ask">

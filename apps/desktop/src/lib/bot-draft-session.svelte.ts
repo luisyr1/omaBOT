@@ -5,7 +5,7 @@ import { api } from './api';
 import { draftLook, visibleNeeds } from './bot-draft';
 import type { EditedLook } from './mascotEdit';
 import type { UnconfirmedCreation } from './team-guide';
-import { CAP_SKILLS, type BotDraft, type BotDraftFailure, type BotDraftOutcome, type BotDraftRequest, type Plugin } from './types';
+import { CAP_SKILLS, type BotDesign, type BotDraft, type BotDraftFailure, type BotDraftOutcome, type BotDraftRequest, type Plugin } from './types';
 
 export type DraftWork = 'first' | 'another' | 'change';
 
@@ -31,7 +31,30 @@ export class BotDraftSession {
   creating = $state(false);
   /** Alta enviada sin acuse, para no repetirla al volver. */
   unconfirmed: UnconfirmedCreation | undefined;
+  /** La propuesta viene del chat con otro agente (#1771). */
+  design = $state.raw<BotDesign>();
   #request: string | undefined;
+
+  /** Abre una propuesta del chat. La misma conserva lo que la persona ha retocado y marcado. */
+  open(design: BotDesign) {
+    if (this.proposal && this.design?.id === design.id) this.design = design;
+    if (this.creating || (this.proposal && this.design?.id === design.id)) return;
+    this.reset();
+    this.design = design;
+    const draft = structuredClone(design.draft);
+    this.proposal = { draft, look: draftLook(draft), discarded: design.discarded ?? 0 };
+  }
+
+  /** ¿Salió ya un agente de la propuesta del chat? Lo sabe omabotd, aunque aquí se perdiera la respuesta. */
+  async designCreated(): Promise<boolean> {
+    const { design } = this;
+    if (!design) return false;
+    if (design.created_bot_id) return true;
+    const fresh = (await api.listBotDesigns(design.channel_id)).find(({ id }) => id === design.id);
+    if (!fresh?.created_bot_id) return false;
+    if (this.design?.id === design.id) this.design = fresh;
+    return true;
+  }
 
   /** Una llamada. Devuelve si hay propuesta nueva. */
   async ask(work: DraftWork, expectedEngine: string): Promise<boolean> {
@@ -130,7 +153,10 @@ export class BotDraftSession {
   reset() {
     this.drop();
     this.phrase = '';
+    this.design = undefined;
   }
 }
 
 export const botDraft = new BotDraftSession();
+/** Aparte, para que abrir una propuesta del chat no pise lo que se estaba pidiendo con una frase. */
+export const designDraft = new BotDraftSession();

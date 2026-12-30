@@ -103,8 +103,7 @@ impl LoopGuard {
             return None;
         }
         if !is_error {
-            self.last = None;
-            self.streak = 0;
+            self.success();
             return None;
         }
         // Recortada por el motor: no se sabe si es igual.
@@ -134,6 +133,12 @@ impl LoopGuard {
         } else {
             Verdict::Cut(stuck)
         })
+    }
+
+    /// Una operación MCP completada reinicia la racha sin consumir una herramienta pendiente.
+    pub(crate) fn success(&mut self) {
+        self.last = None;
+        self.streak = 0;
     }
 }
 
@@ -196,6 +201,27 @@ mod tests {
         g.tool_use("Bash", "b");
         assert!(g.tool_result("Bash", "ok", false).is_none());
         assert!(fail(&mut g, "b", "y").is_none());
+    }
+
+    #[test]
+    fn mcp_success_resets_the_streak_without_consuming_an_active_tool() {
+        let mut g = LoopGuard::new(3);
+        let fail = |g: &mut LoopGuard| {
+            g.tool_use("Bash", "cargo check");
+            g.tool_result("Bash", "same error", true)
+        };
+        assert!(fail(&mut g).is_none());
+        assert!(fail(&mut g).is_none());
+        g.tool_use("Read", "still running");
+        g.success();
+        assert!(fail(&mut g).is_none());
+        assert!(fail(&mut g).is_none());
+        assert!(warned(fail(&mut g)));
+        assert!(
+            g.pending
+                .iter()
+                .any(|pending| pending.0 == "Read" && pending.1 == "still running")
+        );
     }
 
     #[test]

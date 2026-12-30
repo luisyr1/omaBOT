@@ -25,8 +25,13 @@
 //! fichero (todos tienen que estar permitidos). Así valen el suelo de seguridad, las reglas del
 //! bot, las concesiones «para esta sesión» y la caducidad. Se contesta `accept` o `decline`
 //! (nunca `acceptForSession`: lo que dura más lo recuerda omaBOT). Sin puente, `decline`. Las
-//! peticiones de permisos extra (`item/permissions/requestApproval`) no conceden nada y las
-//! elicitaciones MCP se rechazan. Las peticiones se atienden en paralelo con el resto del turno.
+//! peticiones de permisos extra (`item/permissions/requestApproval`) no conceden nada. Las
+//! peticiones se atienden en paralelo con el resto del turno.
+//!
+//! **Herramientas MCP de la persona** (#1768): Codex pide permiso con
+//! `mcpServer/elicitation/request` y `_meta.codex_approval_kind = "mcp_tool_call"` (comprobado
+//! con codex-cli 0.177.1). Va al puente como `mcp__servidor__herramienta` si coincide con la
+//! llamada que Codex acaba de anunciar. Cualquier otra consulta de un servidor se rechaza.
 //!
 //! **Escrituras siempre por el puente** (por defecto, `strict_writes`): el esquema del
 //! app-server no permite excluir rutas de las escribibles (`writableRoots` solo añade), así que
@@ -74,6 +79,8 @@ const INTERRUPT_WAIT: Duration = Duration::from_millis(1000);
 const EXIT_WAIT: Duration = Duration::from_millis(500);
 /// Lo que se espera cada respuesta del arranque (presentación y hilo).
 const STARTUP_WAIT: Duration = Duration::from_secs(60);
+/// Llamadas MCP en curso que se recuerdan a la vez.
+const MAX_MCP_CALLS: usize = 64;
 /// Tope del texto de un turno.
 const MAX_TEXT: usize = 4 * 1024 * 1024;
 
@@ -278,6 +285,7 @@ impl Engine for CodexAppEngine {
                     })
                 })
             });
+            let own_servers = turn.mcp_servers.iter().map(|s| s.name.clone()).collect();
             let plan = Plan {
                 thread: self.thread_params(&turn, &cwd),
                 resume: turn.session_id.clone(),
@@ -313,6 +321,7 @@ impl Engine for CodexAppEngine {
                 let _exited = exited;
                 group.observe_scope(&child).await;
                 let mut state = State::new(steering);
+                state.own_servers = own_servers;
                 let result = tokio::select! {
                     biased;
                     () = tx.closed() => Err(Ending::Cancelled),
@@ -607,6 +616,10 @@ struct State {
     /// Orden de cada `commandExecution` y ficheros de cada `fileChange`, por `itemId`.
     commands: HashMap<String, String>,
     paths: HashMap<String, Vec<String>>,
+    /// Llamadas MCP en curso que aún no han pedido permiso, por `itemId`.
+    mcp_calls: HashMap<String, McpCall>,
+    /// Servidores MCP que pone omaBOT en el turno.
+    own_servers: HashSet<String>,
     usage: UsageTrack,
     early_usage: HashMap<String, UsageTrack>,
     /// Último error sin reintento.
@@ -629,6 +642,8 @@ impl State {
             tools: HashSet::new(),
             commands: HashMap::new(),
             paths: HashMap::new(),
+            mcp_calls: HashMap::new(),
+            own_servers: HashSet::new(),
             usage: UsageTrack::default(),
             early_usage: HashMap::new(),
             error: None,
@@ -813,6 +828,22 @@ impl State {
         }
     }
 
+    /// Cómo se cuenta una llamada MCP. Las de servidores de la persona llevan el mismo nombre
+    /// que en el puente (`mcp__servidor__herramienta`): así cuentan como contenido de fuera.
+    fn mcp_event(&self, call: &McpCall) -> (String, String) {
+        if self.own_servers.contains(&call.server) {
+            return (
+                "mcp_tool_call".into(),
+                format!("{}:{}", call.server, call.tool),
+            );
+        }
+        let name = crate::McpToolRef::new(&call.server, &call.tool)
+            .map_or_else(|| "mcp__externo__sin_nombre".into(), |t| t.rule_name());
+        // La dirección, si la hay, es lo que empareja el aviso con su petición de permiso.
+        let url = call.arguments["url"].as_str().unwrap_or_default();
+        (name, url.to_owned())
+    }
+
     /// Órdenes, parches, MCP y búsquedas en la línea de tiempo.
     fn item(&mut self, item: &Value, completed: bool, events: &mut Vec<EngineEvent>) {
         let kind = item["type"].as_str().unwrap_or_default();
@@ -821,7 +852,7 @@ impl State {
             "commandExecution" => {
                 let command = item["command"].as_str().unwrap_or_default().to_owned();
                 self.commands.insert(id.clone(), command.clone());
-                ("command_execution", command)
+                ("command_execution".to_owned(), command)
             }
             "fileChange" => {
                 let paths: Vec<String> = item["changes"]
@@ -836,26 +867,28 @@ impl State {
                     .unwrap_or_default();
                 let detail = paths.join(", ");
                 self.paths.insert(id.clone(), paths);
-                ("file_change", detail)
+                ("file_change".to_owned(), detail)
             }
-            "mcpToolCall" => (
-                "mcp_tool_call",
-                format!(
-                    "{}:{}",
-                    item["server"].as_str().unwrap_or_default(),
-                    item["tool"].as_str().unwrap_or_default()
-                ),
-            ),
+            "mcpToolCall" => {
+                let call = McpCall::of(item);
+                let event = self.mcp_event(&call);
+                if completed {
+                    self.mcp_calls.remove(&id);
+                } else if self.mcp_calls.len() < MAX_MCP_CALLS {
+                    self.mcp_calls.insert(id.clone(), call);
+                }
+                event
+            }
             "dynamicToolCall" => (
-                "dynamic_tool_call",
+                "dynamic_tool_call".to_owned(),
                 item["tool"].as_str().unwrap_or_default().to_owned(),
             ),
             "webSearch" => (
-                "web_search",
+                "web_search".to_owned(),
                 item["query"].as_str().unwrap_or_default().to_owned(),
             ),
             "collabAgentToolCall" => (
-                "collab_tool_call",
+                "collab_tool_call".to_owned(),
                 item["tool"].as_str().unwrap_or_default().to_owned(),
             ),
             _ => return,
@@ -867,7 +900,7 @@ impl State {
         };
         if !seen {
             events.push(EngineEvent::ToolUse {
-                tool: tool.to_owned(),
+                tool: tool.clone(),
                 detail: clean(&detail, 120),
             });
         }
@@ -876,7 +909,7 @@ impl State {
             let output = item["aggregatedOutput"].as_str().unwrap_or_default();
             if !output.is_empty() || status != "completed" {
                 events.push(EngineEvent::ToolResult {
-                    tool: tool.to_owned(),
+                    tool,
                     output: crate::clip_tool_output(output),
                     is_error: status != "completed"
                         || item["exitCode"].as_i64().is_some_and(|c| c != 0),
@@ -886,14 +919,71 @@ impl State {
     }
 }
 
+/// Una llamada a una herramienta MCP, tal como la anuncia Codex.
+#[derive(Debug, Clone, PartialEq)]
+struct McpCall {
+    server: String,
+    tool: String,
+    arguments: Value,
+}
+
+impl McpCall {
+    fn of(item: &Value) -> Self {
+        let text = |key: &str| item[key].as_str().unwrap_or_default().to_owned();
+        Self {
+            server: text("server"),
+            tool: text("tool"),
+            arguments: plain_arguments(&item["arguments"]),
+        }
+    }
+}
+
+/// Sin argumentos, Codex manda `null` o `{}` según el mensaje.
+fn plain_arguments(value: &Value) -> Value {
+    if value.is_null() {
+        json!({})
+    } else {
+        value.clone()
+    }
+}
+
+/// La llamada en curso para la que Codex pide permiso con `mcpServer/elicitation/request`
+/// (#1768), o `None` si la consulta es otra cosa. Un servidor MCP puede mandar sus propias
+/// consultas y poner en `_meta` lo que quiera, así que no basta con lo que dice: tiene que
+/// coincidir con una llamada que Codex haya anunciado, y cada una vale para una pregunta.
+fn mcp_approval(state: &mut State, params: &Value) -> Option<(String, McpCall)> {
+    let meta = &params["_meta"];
+    let empty_form = params["mode"] == "form"
+        && params["requestedSchema"]["properties"]
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty);
+    let this_turn = params["threadId"].as_str() == state.thread.as_deref()
+        && state.turn.is_some()
+        && params["turnId"].as_str() == state.turn.as_deref();
+    if !empty_form || !this_turn || meta["codex_approval_kind"] != "mcp_tool_call" {
+        return None;
+    }
+    let asked = McpCall {
+        server: params["serverName"].as_str()?.to_owned(),
+        tool: meta["tool_name"].as_str()?.to_owned(),
+        arguments: plain_arguments(&meta["tool_params"]),
+    };
+    let id = state
+        .mcp_calls
+        .iter()
+        .find_map(|(id, call)| (*call == asked).then(|| id.clone()))?;
+    let call = state.mcp_calls.remove(&id)?;
+    Some((id, call))
+}
+
 /// Tubería JSON-RPC con el servidor.
-struct Rpc {
-    input: Option<ChildStdin>,
-    lines: Lines<BufReader<ChildStdout>>,
+pub(crate) struct Rpc {
+    pub(crate) input: Option<ChildStdin>,
+    pub(crate) lines: Lines<BufReader<ChildStdout>>,
 }
 
 impl Rpc {
-    async fn send(&mut self, value: &Value) -> Reply<()> {
+    pub(crate) async fn send(&mut self, value: &Value) -> Reply<()> {
         let input = self
             .input
             .as_mut()
@@ -910,7 +1000,7 @@ impl Rpc {
             .map_err(|_| "falló la escritura a codex app-server".into())
     }
 
-    async fn request(&mut self, id: u64, method: &str, params: Value) -> Reply<()> {
+    pub(crate) async fn request(&mut self, id: u64, method: &str, params: Value) -> Reply<()> {
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
             .await
     }
@@ -942,7 +1032,7 @@ impl Rpc {
 
     /// Respuesta a `id` durante el arranque. Las notificaciones se ignoran y las peticiones
     /// del servidor se rechazan (aún no hay turno).
-    async fn response(&mut self, id: u64) -> Reply<Result<Value, String>> {
+    pub(crate) async fn response(&mut self, id: u64) -> Reply<Result<Value, String>> {
         loop {
             let message = timeout(STARTUP_WAIT, self.recv())
                 .await
@@ -1211,6 +1301,27 @@ async fn server_request(
         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval"
     );
     let bridge = plan.bridge.clone().filter(|_| state.ours(params));
+    if method == "mcpServer/elicitation/request" {
+        let asked = bridge.and_then(|bridge| {
+            let (item, call) = mcp_approval(state, params)?;
+            // Un nombre que no se puede escribir en una regla no se concede.
+            let name = crate::McpToolRef::new(&call.server, &call.tool)?.rule_name();
+            Some((bridge, item, name, call.arguments))
+        });
+        let Some((bridge, item, name, input)) = asked else {
+            return io.send(&answer_to(id, refusal(method))).await;
+        };
+        state.approvals.spawn(async move {
+            // Solo esta llamada: ni la sesión ni «siempre» de Codex (`_meta.persist`).
+            let answer = if bridge.allows(&name, input, &item).await {
+                json!({"action": "accept", "content": {}})
+            } else {
+                json!({"action": "decline"})
+            };
+            (id, answer)
+        });
+        return Ok(());
+    }
     let (true, Some(bridge)) = (approval, bridge) else {
         return io.send(&answer_to(id, refusal(method))).await;
     };

@@ -145,7 +145,7 @@
   </header>
 
   {#if readiness === undefined}
-    <p class="hint">Mirando el PR en la forja…</p>
+    <p class="hint">Consultando el PR en el servicio de proyectos…</p>
   {/if}
   <ul class="boxes" aria-label="Estado del PR">
     {#each boxes as b (b.id)}
@@ -190,10 +190,10 @@
                     {/each}
                   </ul>
                   {#if testReport.artifacts.some((artifact) => artifact.state === 'available')}
-                    <p>Consulta los artefactos disponibles con «Abrir en la forja»; omaBOT no descarga su contenido.</p>
+                    <p>Consulta los artefactos disponibles con «Abrir PR»; omaBOT no descarga su contenido.</p>
                   {/if}
                 {:else}
-                  <p>Esta forja no ofrece artefactos.</p>
+                  <p>Este servicio no ofrece artefactos.</p>
                 {/if}
               </details>
             {:else}
@@ -233,7 +233,7 @@
   <div class="bar">
     <DecisionFailure text={failure} onclose={onFailureClose} />
     {#if confirming}
-      <span class="ask">¿Fusionar el PR #{item.pr_number ?? r?.pr_number} en <code>{shortSha(sha ?? '')}</code>? Lo hace omaBOT con la credencial de la forja.</span>
+      <span class="ask">¿Fusionar el PR #{item.pr_number ?? r?.pr_number} del repositorio {seen?.repo || 'desconocido'} en <code>{shortSha(sha ?? '')}</code>? Lo hace omaBOT con la credencial del servicio de proyectos; el servicio no está identificado.</span>
       <button class="btn primary merge" aria-disabled={blocked} aria-describedby={reasonId} onclick={merge}>{busy ? 'Fusionando…' : 'Sí, fusionar'}</button>
       <button class="btn" bind:this={cancelButton} disabled={busy} onclick={() => confirm(false)}>Cancelar</button>
     {:else}
@@ -247,7 +247,7 @@
       >
       <button class="btn" disabled={!item.task_id} onclick={review}>Ver cambios</button>
       {#if bot}<button class="btn" onclick={askChanges}>Pedir cambios a {nameOf(bot)}</button>{/if}
-      {#if r?.pr_url}<button class="btn link" onclick={openForge}>Abrir en la forja</button>{/if}
+      {#if r?.pr_url}<button class="btn link" onclick={openForge}>Abrir PR</button>{/if}
       <span class="later">
       <button class="btn" onclick={onPostpone}>Posponer</button>
       <button

@@ -32,6 +32,11 @@ const families = new Map<string, readonly string[]>([
   ['tasks.dispatch.', Object.keys(DISPATCH_LABELS)],
   ['tasks.state.', Object.keys(TASK_LABELS)],
   ['tasks.column.', COLUMNS.map(column => column.id)],
+  ['workInbox.state.', ['pending', 'in_progress', 'waiting', 'resolved']],
+  ['workInbox.ask.', ['done', 'waiting']],
+  ['workInbox.asked.', ['done', 'waiting']],
+  ['workInbox.wanted.', ['done', 'waiting']],
+  ['workInbox.failure.', ['unfinished', 'unchanged', 'failed', 'stopped', 'interrupted']],
   ['tasks.panel.', ['activity', 'files', 'diff', 'checkpoints', 'terminal', 'merge']],
 ]);
 
@@ -150,7 +155,7 @@ test('las formas y los colores de las mascotas tienen traducción', () => {
 test('los paneles traducidos no conservan literales visibles', () => {
   for (const file of [
     'TerminalPanel.svelte', 'WorktreeFiles.svelte', 'TasksView.svelte', 'ActivityPanel.svelte',
-    'TaskCi.svelte', 'TaskBot.svelte', 'GoalPanel.svelte',
+    'TaskCi.svelte', 'TaskBot.svelte', 'GoalPanel.svelte', 'PublishedWorkView.svelte', 'PublishedWorkSources.svelte', 'WorkOrderTitle.svelte',
   ]) {
     const source = readFileSync(new URL(`../src/lib/${file}`, import.meta.url), 'utf8');
     assert.deepEqual(untranslated(source), [], file);
@@ -224,6 +229,22 @@ test('renderiza Tareas y Actividad en ambos idiomas, incluidas órdenes y etique
       const at = { task_id: task.id, bot_id: bot.id, place: 'here', since_ms: 1 } as const;
       assert.equal(taskBotLine(at, bot.name, undefined, 120001, lang).text, lang === 'es'
         ? 'Luna trabaja en esta tarea desde hace 2 min.' : 'Luna is working on this task (2 min).');
+    }
+  } finally {
+    await vite.close();
+  }
+});
+
+test('la tarjeta de preguntas actualiza el origen de eventos al cambiar de idioma', async () => {
+  const vite = await createServer({ server: { middlewareMode: true, hmr: false, ws: false }, optimizeDeps: { noDiscovery: true, include: [] } });
+  try {
+    const { render } = await vite.ssrLoadModule('svelte/server');
+    const { languagePreference } = await vite.ssrLoadModule('/src/lib/i18n.ts');
+    const { default: Card } = await vite.ssrLoadModule('/src/lib/QuestionCard.svelte');
+    const question = { id: 'q', bot_id: 'b', question: '¿Continuar?', urgency: 'normal', state: 'pending', created_at_ms: 1, origin: 'event' };
+    for (const [lang, label] of [['es', 'Servicio de proyectos'], ['en', 'Project service']] as const) {
+      languagePreference.set(lang);
+      assert.ok(render(Card, { props: { question } }).body.includes(label), lang);
     }
   } finally {
     await vite.close();

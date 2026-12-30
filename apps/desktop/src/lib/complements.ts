@@ -19,7 +19,7 @@ export const FORGES: Record<
   },
   gitea: {
     title: 'Gitea / Forgejo',
-    blurb: 'Tu forja propia: issues y pull requests en Gitea o Forgejo.',
+    blurb: 'Tus proyectos, incidencias y pull requests en Gitea o Forgejo.',
     urlPlaceholder: 'https://git.ejemplo.net',
     urlHint: 'URL de la instancia (también sirve con subruta).',
     tokenHint: 'Token de acceso de la cuenta con la que trabajarán los bots.',
@@ -88,7 +88,7 @@ const forge = (kind: PluginKind): Complement => ({
   requested: FORGES[kind].tokenHint,
   dataOut: `Lo que los bots escriban en issues, PR y revisiones, y el código de las ramas que publiquen. Va a ${
     kind === 'github' ? 'github.com o a tu GitHub Enterprise' : 'la instancia que indiques'}.`,
-  revoke: 'Quita el permiso a un agente en su panel, o pulsa «Quitar» en la conexión: borra el token del llavero y retira el permiso a todos los agentes. Después, revoca el token en la forja.',
+  revoke: 'Quita el permiso a un agente en su panel, o pulsa «Quitar» en la conexión: borra el token del llavero y retira el permiso a todos los agentes. Después, revoca el token en el servicio de proyectos.',
   target: { type: 'forge', kind },
 });
 

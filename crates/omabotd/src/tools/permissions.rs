@@ -26,7 +26,8 @@
 //!   (pedir un secreto que va directo al llavero y le llega como variable de entorno) y
 //!   `secret_list` (sus nombres, nunca valores) (#340), que no se concede por defecto;
 //!   `background` → `command_background` (lanzar una orden larga en segundo plano y despertar
-//!   al acabar, #353), que tampoco se concede por defecto. `dev`, `worker` y `review` dan
+//!   al acabar, #353), que tampoco se concede por defecto; `bot_design` → `design_propose`
+//!   (proponer a la persona un bot nuevo, que solo crea ella, #1771), que tampoco. `dev`, `worker` y `review` dan
 //!   también `routine_done` (dar por terminada la rutina en curso, #352);
 //! - nombres de herramienta sueltos que el daemon acepta como capacidad
 //!   (`omabot_ping`, `attach_file`, `channel_post` y `page_publish`, ver `omabot_proto::TOOL_CAPABILITIES`).
@@ -36,8 +37,9 @@
 //! Un bot sin capacidades de herramienta no ve ninguna y su motor no recibe servidor MCP.
 
 use omabot_proto::{
-    CAP_BACKGROUND, CAP_BROWSER, CAP_COORDINATION, CAP_DEV, CAP_LOCAL_NOTES, CAP_MEMORY,
-    CAP_REVIEW, CAP_SECRETS, CAP_SKILLS, CAP_VAULT, CAP_WEB, CAP_WORK_INBOX, CAP_WORKER,
+    CAP_BACKGROUND, CAP_BOT_DESIGN, CAP_BROWSER, CAP_COORDINATION, CAP_DEV, CAP_LOCAL_NOTES,
+    CAP_MEMORY, CAP_REVIEW, CAP_SECRETS, CAP_SKILLS, CAP_VAULT, CAP_WEB, CAP_WORK_INBOX,
+    CAP_WORKER,
 };
 
 /// Grupos de capacidades: nombre → patrones de herramienta (nombre exacto o prefijo `x_*`).
@@ -124,6 +126,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
     (CAP_BROWSER, super::browser::NAMES),
     (CAP_VAULT, &["vault_login"]),
     (CAP_LOCAL_NOTES, &["notes_read"]),
+    (CAP_BOT_DESIGN, &["design_propose"]),
 ];
 
 /// Patrones de herramienta que concede una capacidad de grupo (vacío si no es un grupo).

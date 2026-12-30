@@ -134,6 +134,7 @@ async fn form_approval_accepts_only_a_clear_decision_before_consuming_the_card()
         bot: bot.clone(),
         hub: hub.clone(),
         authenticated_turn: None,
+        round: false,
     };
     let visit = Visit::get(Url::parse(SITE).unwrap());
     for (answer, expected) in [(DENY, DENY), ("No", DENY), ("¡Sí!", ALLOW), (ALLOW, ALLOW)] {
@@ -305,11 +306,13 @@ async fn chromium_completes_search_without_bypassing_approval_or_profile() {
         bot: bot.clone(),
         hub: hub.clone(),
         authenticated_turn: None,
+        round: false,
     };
     let other_ctx = ToolCtx {
         bot: other,
         hub: hub.clone(),
         authenticated_turn: None,
+        round: false,
     };
     let mut events = hub.subscribe();
     let open = |path: &str| Action::Open(format!("{SITE}{path}"));

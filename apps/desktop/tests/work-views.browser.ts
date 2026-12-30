@@ -130,7 +130,7 @@ test('Vistas de trabajo: movimiento, continuidad y equivalentes accesibles', { t
       await until(() => run(`return document.querySelector('.figures')?.textContent.includes('26 pedidos por ti, 62 automáticos')`), 'resumen');
       await run(`[...document.querySelectorAll('summary')].find((s) => s.textContent.includes('Quién pidió')).click()`);
       const who = await run<string>(`return document.querySelector('.asked').innerText`);
-      assert.match(who, /Nora: 14 pedidos por ti · 22 automáticos \(16 por avisos de omaBOT, 6 por novedades de la forja\)/);
+      assert.match(who, /Nora: 14 pedidos por ti · 22 automáticos \(16 por avisos de omaBOT, 6 por novedades del servicio de proyectos\)/);
       await settled();
       await noOverflow('uso');
       await capture('uso-quien-pidio');

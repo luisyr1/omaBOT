@@ -107,6 +107,7 @@ limpio=(
   "PATH=$temporal/bin:$prefijo/node/bin:$prefijo/bin:$cargo_home/bin:$HOME/.cargo/bin:$PATH"
   "HOME=$temporal/home"
   "TMPDIR=$temporal"
+  "OMABOT_BROWSER_OMISSIONS=$temporal/browser-omissions"
   "XDG_RUNTIME_DIR=$temporal/run"
   "XDG_DATA_HOME=$temporal/data"
   "CARGO_HOME=$cargo_home"
@@ -352,7 +353,10 @@ if (( ligero )); then
   if [[ "$light_status" == ready ]] && ((${#LIGHT_RUST_PACKAGES[@]})); then
     printf '%s\n' 'Ejecuta con tu motor las pruebas dirigidas de Rust; la CI comprueba el workspace completo.'
   fi
-  if [[ "$light_status" == deferred ]]; then
+  if [[ -s "$temporal/browser-omissions" ]]; then
+    printf '\n%s\n' 'Controles parciales: no se validó el navegador.'
+    cat "$temporal/browser-omissions"
+  elif [[ "$light_status" == deferred ]]; then
     printf '\n%s (%s s)\n' 'Controles ligeros en verde; Rust lo comprueba la CI' "$((SECONDS - inicio_total))"
   else
     printf '\n%s (%s s)\n' 'Controles ligeros en verde; falta la CI de la forja.' "$((SECONDS - inicio_total))"
@@ -411,4 +415,9 @@ if [[ "$rapido_alcance" != docs && "$rapido_alcance" != app ]]; then
   paso 'Restos temporales de las pruebas' \
     bash scripts/restos-temporales.sh comparar "$rust_tmp" "$temporal/restos-antes"
 fi
-printf '\n%s (%s s)\n' 'Todos los controles terminaron correctamente.' "$((SECONDS - inicio_total))"
+if [[ -s "$temporal/browser-omissions" ]]; then
+  printf '\n%s\n' 'Controles parciales: no se validó el navegador.'
+  cat "$temporal/browser-omissions"
+else
+  printf '\n%s (%s s)\n' 'Todos los controles terminaron correctamente.' "$((SECONDS - inicio_total))"
+fi

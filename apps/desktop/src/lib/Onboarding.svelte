@@ -598,11 +598,11 @@
     {#if forge}
     <p class="step">Primer arranque · Opcional</p>
     <h1 id="guide-title" bind:this={heading} tabindex="-1">Conecta GitHub, Gitea o Forgejo</h1>
-    <p>Una forja es el servicio donde se guardan proyectos y cambios, como GitHub, Gitea o Forgejo. Puedes conectar una ahora o volver a este paso más adelante. Conectarla no concede permisos a ningún bot.</p>
+    <p>GitHub, Gitea y Forgejo son servicios donde se guardan proyectos y cambios. Puedes conectar uno ahora o volver a este paso más adelante. Conectarlo no concede permisos a ningún bot.</p>
     {#await import('./PluginsView.svelte') then { default: PluginsView }}
       <PluginsView guide bind:working={forgeBusy} />
     {:catch}
-      <p role="alert">No se pudo cargar el formulario de forja. Puedes continuar sin conectarla.</p>
+      <p role="alert">No se pudo cargar el formulario de conexión. Puedes continuar sin conectar un servicio.</p>
     {/await}
     {#if error}<p role="alert" class="error">{error}</p>{/if}
     <footer>

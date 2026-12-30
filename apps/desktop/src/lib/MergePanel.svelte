@@ -83,7 +83,7 @@
 
   const OUTCOMES: Record<MergeApproval['outcome'], string> = {
     merged: 'fusionado',
-    queued: 'en la cola de la forja',
+    queued: 'en la cola del servicio de proyectos',
     refused: 'negado',
     failed: 'ha fallado',
   };
@@ -123,7 +123,7 @@
       {#if onShowDiff && task?.worktree_path}
         <button class="btn" onclick={onShowDiff}>Ver los cambios</button>
       {/if}
-      <button class="btn" onclick={() => open(r.pr_url)}>Abrir en la forja</button>
+      <button class="btn" onclick={() => open(r.pr_url)}>Abrir PR</button>
       <button class="btn" onclick={() => refresh++} disabled={loading}>Recargar</button>
     </div>
 
@@ -141,7 +141,7 @@
       </section>
     {/if}
   {:else}
-    <p class="hint" role="status">Comprobaciones del servidor · Sin datos{loading ? ' · Consultando la forja…' : ''}</p>
+    <p class="hint" role="status">Comprobaciones del servidor · Sin datos{loading ? ' · Consultando el servicio de proyectos…' : ''}</p>
     {#if !loading && store.connected && task?.head_sha && task.pr_number}
       <button class="btn" onclick={() => refresh++}>Recargar</button>
     {/if}

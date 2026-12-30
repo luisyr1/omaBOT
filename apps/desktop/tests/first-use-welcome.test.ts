@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { build } from 'vite';
+import { chromiumFailure, chromiumTitle, chromiumUnavailable } from './chromium-process.ts';
 
 // La galería con start=guide monta App con el puente simulado y solo Coordi.
 // Comprobamos también lo que aún no debe haberse confirmado en cada paso.
@@ -255,11 +256,12 @@ for (const width of [480, 1280]) {
       '--headless', '--no-sandbox', '--disable-background-networking', '--dump-dom',
       '--virtual-time-budget=5000', `--user-data-dir=${dir}/profile`, pathToFileURL(page).href,
     ], { encoding: 'utf8', timeout: 30000 });
-    if (run.error?.code === 'ENOENT' || (run.status === null && run.stderr?.includes('setsockopt: Operation not permitted'))) {
+    if (chromiumUnavailable(run)) {
       return t.skip('Chromium no está disponible o el entorno bloquea su arranque');
     }
-    assert.equal(run.status, 0, run.stderr);
-    assert.equal(run.stdout.match(/<title>(.*?)<\/title>/)?.[1], 'ok ' + width);
+    const title = chromiumTitle(run.stdout);
+    assert.equal(run.status, 0, chromiumFailure(run));
+    assert.equal(title, 'ok ' + width);
   });
 
   for (const [name, check] of [['recuperación del catálogo y foco', 'recoveryCheck'], ['Saltar y rutas para continuar', 'skipRoutesCheck']]) {
@@ -299,11 +301,12 @@ for (const width of [480, 1280]) {
         '--headless', '--no-sandbox', '--disable-background-networking', '--dump-dom',
         '--virtual-time-budget=5000', `--user-data-dir=${dir}/profile`, pathToFileURL(page).href,
       ], { encoding: 'utf8', timeout: 30000 });
-      if (run.error?.code === 'ENOENT' || (run.status === null && run.stderr?.includes('setsockopt: Operation not permitted'))) {
+      if (chromiumUnavailable(run)) {
         return t.skip('Chromium no está disponible o el entorno bloquea su arranque');
       }
-      assert.equal(run.status, 0, run.stderr);
-      assert.equal(run.stdout.match(/<title>(.*?)<\/title>/)?.[1], 'ok ' + width);
+      const title = chromiumTitle(run.stdout);
+      assert.equal(run.status, 0, chromiumFailure(run));
+      assert.equal(title, 'ok ' + width);
     });
   }
 }

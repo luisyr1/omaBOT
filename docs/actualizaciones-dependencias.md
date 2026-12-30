@@ -53,6 +53,9 @@ transitivas, aunque aparezcan en varias rutas de npm. No sustituye a `cargo deny
   umbral. Ante un fallo de conexión o falta de la referencia Git, avisa en local y
   falla en CI si no se puede verificar el resultado. Una fecha ausente o inválida
   no cuenta como fallo de conexión.
+- Si el arreglo de un aviso de seguridad no puede esperar, la persona puede aceptar versiones
+  exactas antes de plazo. Van en `EXCEPTIONS`, en el propio guion, con el aviso que corrigen y
+  una caducidad; cualquier otra versión de la misma dependencia sigue sujeta al mínimo.
 - Requiere Python 3.11 o posterior, sin paquetes adicionales. Para probarlo por
   separado, ejecuta `python3 scripts/edad-dependencias.py`.
 
