@@ -8,6 +8,7 @@
 
 use std::ffi::OsString;
 use std::fs::{File, TryLockError};
+use std::io;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,12 @@ use std::time::{Duration, Instant};
 /// Lo que espera una app nueva a que la anterior termine de cerrarse.
 #[cfg(target_os = "macos")]
 pub const INSTANCE_WAIT: Duration = Duration::from_secs(120);
+
+/// El cerrojo de la app: va con el daemon y no con el socket de la app, para que dos apps con
+/// sockets distintos no compartan un daemon que una de ellas va a parar.
+pub fn instance_lock(daemon_socket: &Path) -> PathBuf {
+    daemon_socket.with_extension("app.lock")
+}
 
 /// Consigue ser la única app. `forward` intenta pasarle el enlace a la que ya esté abierta.
 /// `Ok(None)` si lo ha conseguido y esta sobra; si no, el cerrojo, que hay que conservar.
@@ -50,7 +57,7 @@ pub fn sole_instance(
         }
         if Instant::now() >= limit {
             return Err(
-                "omaBOT todavía se está cerrando. Espera un poco y ábrelo otra vez.".into(),
+                "Ya hay otro omaBOT abierto, o se está cerrando. Ciérralo o espera un poco.".into(),
             );
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -71,6 +78,31 @@ fn search_path(received: Option<OsString>) -> OsString {
         }
     }
     std::env::join_paths(dirs).unwrap_or(received)
+}
+
+/// Pide parar a `pid`. Una orden y no una llamada directa: la app no usa código `unsafe` ni
+/// `libc` en macOS. `Ok(false)` si `kill` ha fallado.
+fn terminate(pid: u32) -> io::Result<bool> {
+    Command::new("/bin/kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .map(|status| status.success())
+}
+
+/// Lo pide hasta tres veces: que falten procesos libres puede ser cosa de un momento.
+fn asked(pid: u32, ask: &impl Fn(u32) -> io::Result<bool>) -> bool {
+    (0..3).any(|attempt| {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        match ask(pid) {
+            Ok(done) => done,
+            Err(e) => {
+                tracing::warn!("no se pudo avisar a omabotd: {e}");
+                false
+            }
+        }
+    })
 }
 
 /// El daemon que ha arrancado esta app, si ha hecho falta.
@@ -114,6 +146,10 @@ impl Bundled {
 
     /// Para el daemon que arrancó esta app. El de otro no se toca.
     pub fn stop(&self) {
+        self.stop_with(terminate);
+    }
+
+    fn stop_with(&self, ask: impl Fn(u32) -> io::Result<bool>) {
         let child = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
         let Some(mut child) = child else {
             return;
@@ -122,10 +158,14 @@ impl Bundled {
         if !matches!(child.try_wait(), Ok(None)) {
             return;
         }
-        // Una orden y no una llamada directa: la app no usa código `unsafe` ni `libc` en macOS.
-        let _ = Command::new("/bin/kill")
-            .args(["-TERM", &child.id().to_string()])
-            .status();
+        if !asked(child.id(), &ask) {
+            // Sin poder pedírselo, esperar sería para siempre. Se corta: SQLite aguanta un corte.
+            tracing::error!("omabotd no ha recibido el aviso de parada: se corta");
+            if let Err(e) = child.kill() {
+                tracing::error!("no se pudo cortar omabotd: {e}");
+                return;
+            }
+        }
         // Sin plazo propio: el daemon ya limita lo que espera a sus turnos. Salir antes dejaría
         // uno a medio cerrar, y la app siguiente se conectaría a él.
         if let Err(e) = child.wait() {
@@ -274,6 +314,46 @@ mod tests {
             });
             assert_eq!(kept.iter().flatten().count(), 1);
         }
+    }
+
+    #[test]
+    fn a_failed_request_to_stop_does_not_wait_forever() {
+        for error in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let app = package(dir.path(), "");
+            let daemon = Bundled::default();
+            daemon.start(&app, &dir.path().join("nadie.sock"));
+            assert!(notes(dir.path(), "en marcha file\n"));
+            let tries = std::cell::Cell::new(0);
+            daemon.stop_with(|_| {
+                tries.set(tries.get() + 1);
+                if error {
+                    Err(io::Error::other("sin procesos libres"))
+                } else {
+                    Ok(false)
+                }
+            });
+            assert_eq!(tries.get(), 3);
+            assert!(daemon.0.lock().unwrap().is_none());
+        }
+    }
+
+    /// Otra app con su propio socket pero el mismo daemon no lo usa: ni antes ni durante el cierre.
+    #[test]
+    fn apps_sharing_a_daemon_share_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("omabotd.sock");
+        let lock = instance_lock(&socket);
+        assert_ne!(lock, socket);
+        let first = sole_instance(&lock, Duration::ZERO, || None).unwrap();
+        assert!(first.is_some());
+        let second = || sole_instance(&instance_lock(&socket), Duration::ZERO, || None);
+        assert!(second().unwrap_err().contains("Ya hay otro omaBOT"));
+        // Solo cuando la primera ha terminado del todo.
+        drop(first);
+        assert!(second().unwrap().is_some());
+        let other = instance_lock(&dir.path().join("otro.sock"));
+        assert_ne!(lock, other);
     }
 
     #[test]

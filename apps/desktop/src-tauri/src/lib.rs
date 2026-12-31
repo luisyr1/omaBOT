@@ -344,10 +344,11 @@ pub fn run(launched: Instant) -> Result<(), String> {
         }
         omabot_proto::links::Forward::Done(Err(e)) => return Err(e),
     }
+    let socket = omabot_proto::paths::socket_path();
     // Se conserva hasta salir: mientras tanto no se abre otra (ver `daemon`).
     #[cfg(target_os = "macos")]
     let Some(_instance) = daemon::sole_instance(
-        &app_socket.with_extension("lock"),
+        &daemon::instance_lock(&socket),
         daemon::INSTANCE_WAIT,
         || match omabot_proto::links::forward_to_app(&app_socket, &url) {
             omabot_proto::links::Forward::NoApp => None,
@@ -359,7 +360,6 @@ pub fn run(launched: Instant) -> Result<(), String> {
     };
     #[cfg(target_os = "macos")]
     let listening = app_socket.clone();
-    let socket = omabot_proto::paths::socket_path();
     let mut context = tauri::generate_context!();
     preferences::configure(context.config_mut(), &socket);
     tracing::info!(socket = %socket.display(), "arrancando omabot-desktop");
