@@ -130,6 +130,9 @@ export const KIND_LABEL: Record<string, string> = {
 /** Un bot que acaba su turno: no es un elemento de la bandeja, pero sigue sus mismos ajustes. */
 export const BOT_DONE_KIND = 'bot_done';
 
+/** Un mensaje que llega a su hora (rutina con horario): sigue los mismos ajustes. */
+export const ROUTINE_MESSAGE_KIND = 'routine_message';
+
 /** Tipos que pueden avisar en el escritorio, con su nombre en los ajustes. */
 export const NOTIFY_KINDS: { kind: string; label: string }[] = [
   { kind: 'approval', label: 'Aprobaciones' },
@@ -145,6 +148,7 @@ export const NOTIFY_KINDS: { kind: string; label: string }[] = [
   { kind: 'proposal', label: 'Propuestas' },
   { kind: 'suggestion', label: 'Sugerencias de los bots' },
   { kind: BOT_DONE_KIND, label: 'Bots que terminan' },
+  { kind: ROUTINE_MESSAGE_KIND, label: 'Mensajes programados' },
 ];
 
 export interface NotifySettings {
@@ -242,6 +246,44 @@ export class TurnOrigins {
     }
     return undefined;
   }
+}
+
+/** Lo que un bot ha escrito a su hora, a la espera del límite de avisos. */
+export interface RoutineItem extends DoneItem {
+  text: string;
+  run: RoutineRunLike;
+}
+
+/** Lo que este cálculo necesita de una ejecución (un subconjunto de `RoutineRun`). */
+export interface RoutineRunLike {
+  id: string;
+  bot_id: string;
+  reason?: string;
+  status: string;
+  report?: string;
+}
+
+/** Una rutina con horario que ha publicado un mensaje es un aviso que la persona programó,
+ * también si llega tarde porque el equipo estaba suspendido (`catch_up`).
+ * Sin novedades (`silent`), a mano o por un suceso del equipo, no avisa. `watching`: ya tiene
+ * ese chat delante. */
+export function routineNoticeable(run: RoutineRunLike, settings: NotifySettings, watching: boolean): boolean {
+  return settings.enabled && !watching && !settings.off.includes(ROUTINE_MESSAGE_KIND)
+    && run.status === 'ok' && (run.reason === 'schedule' || run.reason === 'catch_up') && !!run.report?.trim();
+}
+
+/** Texto del aviso de un mensaje programado: lo que dice el bot, o un resumen de varios. */
+export function routineNoticeFor(items: RoutineItem[], botName: (id: string) => string): Notice | null {
+  if (!items.length) return null;
+  const channelId = items.every((i) => i.channelId === items[0].channelId) ? items[0].channelId : undefined;
+  const base = { key: items[0].key, channelId, urgency: 'normal' as const };
+  if (items.length === 1) {
+    // El aviso no pinta Markdown: sin marcas de título, lista o negrita, y en una línea.
+    const body = items[0].text.replace(/^\s*(?:#{1,6}|[-*>])\s+/gm, '').replace(/\*\*|__|`/g, '').replace(/\s+/g, ' ').trim();
+    return { ...base, title: `omaBOT · ${botName(items[0].botId)}`, body };
+  }
+  const names = [...new Set(items.map((i) => botName(i.botId)))].join(', ');
+  return { ...base, title: `omaBOT · ${items.length} mensajes programados`, body: names };
 }
 
 /** Texto del aviso de fin de turno: uno solo con el nombre del bot, o un resumen de varios. */

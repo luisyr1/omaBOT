@@ -1,6 +1,6 @@
 // Lleva el borrador abierto de un editor: guarda lo que cambia, se entera de lo que hacen otras ventanas y
 // no deja cerrar ni cambiar de borrador sin decir qué falta por guardar. Lo usan documento, hoja y presentación.
-import { draftStorage, onDraftSaved, type AsideText, type DraftShape, type DraftStorage, type LocalStorageLike, type SaveState } from './draft-storage.ts';
+import { draftStorage, onDraftSaved, type AsideRead, type AsideText, type DraftShape, type DraftStorage, type LocalStorageLike, type SaveState } from './draft-storage.ts';
 
 /** Lo que la persona tiene que saber del guardado. */
 export interface DraftView {
@@ -15,8 +15,8 @@ export interface DraftView {
   split: boolean;
   /** Había un borrador guardado que no se puede leer. */
   damaged: boolean;
-  /** Lo que se apartó por no poder leerse, para copiarlo o descartarlo. */
-  aside?: { text: () => string; /** `false` si no se ha podido quitar todo. */ discard: () => boolean };
+  /** Textos apartados individualmente para copiarlos o descartarlos. */
+  aside?: { items: { id: string; read: () => AsideRead; /** `false` si cambió o no se pudo quitar. */ discard: () => boolean }[] };
   /** Lo que se ha pedido y no se ha hecho porque hay algo sin guardar. */
   blocked?: 'close' | 'switch';
 }
@@ -164,16 +164,17 @@ export function draftKeeper<T extends object>(options: KeeperOptions<T>) {
     const items = storage.aside();
     if (items !== asideSeen) {
       asideSeen = items;
-      asideShown = !items.length ? undefined : {
-        text: () => storage.asideText(items),
+      asideShown = !items.length ? undefined : { items: items.map((item) => ({
+        id: item.name,
+        read: () => storage.asideText([item]),
         discard() {
-          storage.dropAside(items);
+          const discarded = storage.dropAside([item]);
           tell(unreadable());
           // Se ha hecho sitio: quizá ya quepa lo que no cabía.
           if (view.state === 'failed' || view.state === 'partial') refresh();
-          return !storage.aside().length;
+          return discarded;
         },
-      };
+      })) };
     }
     return { damaged: storage.damaged(), aside: asideShown };
   }

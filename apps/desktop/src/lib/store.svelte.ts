@@ -9,7 +9,7 @@ import { GatewaySync } from './gateway-sync';
 import { findBot, findChannel, findTask, LAST_BOT_KEY, type AppLink } from './quick';
 import { describeStop } from './stop';
 import { ReadPool, TaskSnapshots, latestWorkDispatch, openWithoutPr, rememberSeenResult, taskCounts } from './tasks';
-import { applyApprovalExplanation, attentionLoadFailed, reconcileAnswered, NoticeLimiter, loadNotifySettings, noticeFor, noticeable, saveNotifySettings, doneNoticeFor, finishedNoticeable, TurnOrigins, type AttentionLoad, type DoneItem, type NotifySettings } from './inbox';
+import { applyApprovalExplanation, attentionLoadFailed, reconcileAnswered, NoticeLimiter, loadNotifySettings, noticeFor, noticeable, saveNotifySettings, doneNoticeFor, finishedNoticeable, routineNoticeable, routineNoticeFor, TurnOrigins, type AttentionLoad, type DoneItem, type RoutineItem, type RoutineRunLike, type NotifySettings } from './inbox';
 import { mergeCreatedBot } from './team-guide';
 import { templates } from './templates.svelte';
 import { orderNotices } from './notice-order';
@@ -421,6 +421,8 @@ class OmabotStore {
   #limiter = new NoticeLimiter((items) => this.#sendNotice(items));
   /** Fines de turno de los bots: el mismo límite de avisos que la bandeja. */
   #doneLimiter = new NoticeLimiter<DoneItem>((items) => this.#sendDoneNotice(items));
+  /** Mensajes programados (rutinas con horario), con el mismo límite. */
+  #routineLimiter = new NoticeLimiter<RoutineItem>((items) => this.#sendRoutineNotice(items));
   #turnOrigins = new TurnOrigins();
   /** La ventana está a la vista (Hyprland) y la pestaña no está oculta. */
   visible = $state(true);
@@ -1288,6 +1290,28 @@ class OmabotStore {
 
   #sendDoneNotice(items: DoneItem[]) {
     const n = doneNoticeFor(items, (id) => this.botById(id)?.name ?? 'Un bot');
+    if (!n) return;
+    api.notify(n.title, n.body, n.key, n.urgency, n.channelId).catch(() => {
+      // Sin notify-send (o sin servidor de avisos): nada que hacer.
+    });
+  }
+
+  /** ¿Merece aviso ahora, con los ajustes y el chat que hay delante en este momento? */
+  #routineDue(run: RoutineRunLike): boolean {
+    const channelId = this.botById(run.bot_id)?.channel_id;
+    const watching = this.visible && document.hasFocus() && this.view.kind === 'chat' && !!channelId && this.channel?.id === channelId;
+    return routineNoticeable(run, this.notify, watching);
+  }
+
+  /** Avisa de lo que un bot ha escrito a su hora, salvo que ya se esté mirando ese chat. */
+  #noticeRoutine(run: RoutineRunLike) {
+    if (!this.#routineDue(run)) return;
+    this.#routineLimiter.push([{ key: `routine:${run.id}`, botId: run.bot_id, channelId: this.botById(run.bot_id)?.channel_id, text: run.report ?? '', run }]);
+  }
+
+  #sendRoutineNotice(items: RoutineItem[]) {
+    // En la cola puede haber esperado unos segundos: mientras, se apagan los avisos o se abre el chat.
+    const n = routineNoticeFor(items.filter((i) => this.#routineDue(i.run)), (id) => this.botById(id)?.name ?? 'Un bot');
     if (!n) return;
     api.notify(n.title, n.body, n.key, n.urgency, n.channelId).catch(() => {
       // Sin notify-send (o sin servidor de avisos): nada que hacer.
@@ -2179,6 +2203,9 @@ class OmabotStore {
         for (const cb of this.#timelineListeners) cb(e.entry);
         break;
       }
+      case 'routine_run':
+        this.#noticeRoutine(e.run);
+        break;
       case 'round_changed':
         this.rounds[e.round.bot_id] = e.round;
         break;

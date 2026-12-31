@@ -168,7 +168,10 @@ fn task_update() -> Tool {
          pregunta suya sin responder (responde conflict con los motivos). Reasignar \
          (assigned_bot a otro bot, o unassign para devolvérsela a la persona) cierra el \
          intento del anterior y lo apunta en su línea de tiempo con reason; la rama, el \
-         worktree y el PR se quedan. Los campos que no pases no cambian.",
+         worktree y el PR se quedan. Si juntas una reasignación y el cambio de una tarea \
+         fallida a pending, la reasignación ocurre primero: si el bot ya está ocupado, el \
+         cambio de estado da conflict y la tarea queda reasignada pero sigue fallida. \
+         Consulta task_list antes de reintentar. Los campos que no pases no cambian.",
         json!({
             "type": "object",
             "properties": {

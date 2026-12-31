@@ -785,6 +785,11 @@ dice y no deja seguir con la versión antigua. Si no puede volver a leer las rut
   (aprobaciones, preguntas, PR listos, errores de bots, tareas fallidas, borradores, propuestas, sugerencias) en «Avisos»
   de la bandeja; los ajustes son de este equipo (`localStorage`). Por defecto, todo salvo
   propuestas y sugerencias.
+  Una rutina con horario que publica un mensaje también avisa («Mensajes programados»), con lo
+  que ha escrito el bot, aunque la ventana esté enfocada en otro sitio; no avisa si ya se está
+  mirando ese chat, si responde sin novedades o si la lanzó un suceso o «Ejecutar ahora». Se
+  vuelve a mirar al salir de la cola de 15 s. La app de escritorio tiene que estar abierta: la
+  versión web no manda avisos.
 - Código: `InboxView.svelte`, `inbox.ts` (avisos, limitador y respuestas de los atajos; sus
   pruebas en `tests/inbox.test.ts`, `npm run test:unit`) y `src-tauri/src/notify.rs`.
 - **Peticiones de secreto (#340)**: la pregunta de `secret_request` sale en el chat

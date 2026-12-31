@@ -9,10 +9,14 @@ import {
   DEFAULT_NOTIFY,
   NOTIFY_KINDS,
   NoticeLimiter,
+  ROUTINE_MESSAGE_KIND,
   TurnOrigins,
   doneNoticeFor,
   finishedNoticeable,
+  routineNoticeFor,
+  routineNoticeable,
   type DoneItem,
+  type RoutineRunLike,
 } from '../src/lib/inbox.ts';
 
 const done = (botId: string, channelId?: string): DoneItem => ({ key: `bot-done:${botId}`, botId, channelId });
@@ -117,4 +121,33 @@ test('el flujo emite el aviso con la ventana detrás solo para turnos de la pers
     opened(`i-${origin}`, origin), state(`i-${origin}`, 'working'), state(`i-${origin}`, 'idle'),
   ]);
   assert.deepEqual(emitted(internal, false), []);
+});
+
+// Mensajes programados (#1772): una rutina con horario es un aviso que la persona pidió.
+const run = (over: Partial<RoutineRunLike> = {}): RoutineRunLike => ({ id: 'r1', bot_id: 'a', reason: 'schedule', status: 'ok', report: 'Bebe agua', ...over });
+
+test('un mensaje programado avisa, salvo con su chat delante o apagado en los ajustes', () => {
+  assert.ok(NOTIFY_KINDS.some((k) => k.kind === ROUTINE_MESSAGE_KIND));
+  assert.equal(routineNoticeable(run(), DEFAULT_NOTIFY, false), true);
+  assert.equal(routineNoticeable(run({ reason: 'catch_up' }), DEFAULT_NOTIFY, false), true);
+  assert.equal(routineNoticeable(run(), DEFAULT_NOTIFY, true), false);
+  assert.equal(routineNoticeable(run(), { enabled: false, off: [] }, false), false);
+  assert.equal(routineNoticeable(run(), { enabled: true, off: [ROUTINE_MESSAGE_KIND] }, false), false);
+});
+
+test('una rutina en marcha, sin novedades, fallida, a mano o por un suceso no avisa', () => {
+  for (const status of ['running', 'silent', 'failed', 'cancelled', 'skipped_missed'])
+    assert.equal(routineNoticeable(run({ status }), DEFAULT_NOTIFY, false), false, status);
+  for (const reason of ['event', 'deadline', 'manual', undefined])
+    assert.equal(routineNoticeable(run({ reason }), DEFAULT_NOTIFY, false), false, String(reason));
+  assert.equal(routineNoticeable(run({ report: ' \n' }), DEFAULT_NOTIFY, false), false);
+});
+
+test('el aviso programado dice lo que escribió el bot, sin marcas; varios se resumen', () => {
+  const item = (botId: string, text: string, channelId?: string) => ({ ...done(botId, channelId), text, run: run() });
+  const one = routineNoticeFor([item('a', '## Hora de **beber**\n- Un vaso de `agua`', 'c1')], names);
+  assert.deepEqual([one?.title, one?.body, one?.channelId], ['omaBOT · Atlas', 'Hora de beber Un vaso de agua', 'c1']);
+  const many = routineNoticeFor([item('a', 'x', 'c1'), item('b', 'y', 'c2')], names);
+  assert.deepEqual([many?.title, many?.body, many?.channelId], ['omaBOT · 2 mensajes programados', 'Atlas, Pixel', undefined]);
+  assert.equal(routineNoticeFor([], names), null);
 });

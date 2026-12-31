@@ -199,7 +199,16 @@ pub(crate) fn render_diff(d: &TaskDiff, detail: &DiffDetail) -> String {
         .files
         .iter()
         .enumerate()
-        .map(|(i, f)| file_stat(f, detail.modes.get(i).and_then(Option::as_deref)))
+        .map(|(i, f)| {
+            file_stat(
+                f,
+                detail.modes.get(i).and_then(Option::as_deref),
+                detail
+                    .link_targets
+                    .get(i)
+                    .and_then(|target| target.as_ref()),
+            )
+        })
         .collect();
     let mut room = MAX_DIFF_CHARS.saturating_sub(out.chars().count());
     if !detail.clipped && detail.patch_error.is_none() && !d.truncated {
@@ -321,6 +330,12 @@ fn mask_diff(d: &mut TaskDiff, detail: &mut DiffDetail, known: &[String]) -> boo
             }
         }
     }
+    for target in detail.link_targets.iter_mut().flatten() {
+        match target {
+            Ok(text) => hidden |= mask(text),
+            Err(error) => hidden |= mask(error),
+        }
+    }
     hidden
 }
 
@@ -342,7 +357,11 @@ fn shown_path(path: &str) -> String {
     out
 }
 
-fn file_stat(f: &omabot_proto::DiffFile, mode: Option<&str>) -> String {
+fn file_stat(
+    f: &omabot_proto::DiffFile,
+    mode: Option<&str>,
+    link_target: Option<&Result<String, String>>,
+) -> String {
     let mut line = format!("{} (", shown_path(&f.path));
     // Sin la sección del parche, --numstat no distingue altas, bajas y cambios.
     if !f.truncated && !f.binary || f.status != omabot_proto::DiffFileStatus::Modified {
@@ -358,6 +377,14 @@ fn file_stat(f: &omabot_proto::DiffFile, mode: Option<&str>) -> String {
     }
     if f.binary {
         line.push_str(" [binario]");
+    }
+    if f.binary
+        && let Some(target) = link_target
+    {
+        match target {
+            Ok(target) => line.push_str(&format!(" [destino del enlace: {}]", shown_path(target))),
+            Err(reason) => line.push_str(&format!(" [destino del enlace omitido: {reason}]")),
+        }
     }
     line
 }
@@ -5377,6 +5404,63 @@ mod tests {
                 "### raro\\n### src/falso.rs (added, +9 −0) (modified, +1 −1) \
                  [antes de\\tantes\\r] [permisos 644 → 755]\n"
             ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn pr_diff_shows_the_target_of_a_binary_changed_to_a_symlink() {
+        let mut d = diff();
+        d.files[0].binary = true;
+        d.files[0].hunks.clear();
+        let detail = DiffDetail {
+            modes: vec![Some("pasa de fichero a enlace simbólico".into())],
+            link_targets: vec![Some(Ok("recursos/actual.bin".into()))],
+            ..DiffDetail::default()
+        };
+        let text = render_diff(&d, &detail);
+        assert!(
+            text.contains("[binario] [destino del enlace: recursos/actual.bin]"),
+            "{text}"
+        );
+        assert!(!text.contains("no cabe"), "{text}");
+    }
+
+    #[test]
+    fn mask_diff_redacts_binary_link_targets() {
+        let mut d = diff();
+        d.files[0].binary = true;
+        d.files[0].hunks.clear();
+        let fictional = "credential-ficticia-de-prueba";
+        let mut detail = DiffDetail {
+            modes: vec![Some("pasa de fichero a enlace simbólico".into())],
+            link_targets: vec![Some(Ok(format!("credenciales/{fictional}")))],
+            ..DiffDetail::default()
+        };
+
+        assert!(mask_diff(&mut d, &mut detail, &[fictional.to_owned()]));
+        let text = render_diff(&d, &detail);
+        assert!(!text.contains(fictional), "{text}");
+        assert!(text.contains("[redactado]"), "{text}");
+    }
+
+    #[test]
+    fn mask_diff_redacts_and_renders_binary_link_target_errors() {
+        let mut d = diff();
+        d.files[0].binary = true;
+        d.files[0].hunks.clear();
+        let fictional = "credential-ficticia-de-error";
+        let mut detail = DiffDetail {
+            modes: vec![Some("pasa de fichero a enlace simbólico".into())],
+            link_targets: vec![Some(Err(format!("Git falló con {fictional}")))],
+            ..DiffDetail::default()
+        };
+
+        assert!(mask_diff(&mut d, &mut detail, &[fictional.to_owned()]));
+        let text = render_diff(&d, &detail);
+        assert!(!text.contains(fictional), "{text}");
+        assert!(
+            text.contains("[destino del enlace omitido: Git falló con [redactado]]"),
             "{text}"
         );
     }

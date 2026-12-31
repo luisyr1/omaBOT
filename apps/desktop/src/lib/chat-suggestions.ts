@@ -31,7 +31,7 @@ export function replaceSuggestionText(
 const BY_TEMPLATE: Record<string, readonly string[]> = {
   analyst: ['¿Qué puedes sacar de una hoja de cálculo?', 'Explícame cómo comparar dos meses de ventas', '¿Qué datos necesitas para empezar?'],
   assistant: ['Ayúdame a ordenar lo que tengo pendiente', 'Prepara una lista para mañana', '¿En qué me puedes quitar trabajo?'],
-  companion: ['Cuéntame algo interesante', 'Ayúdame a pensar una decisión', '¿Cómo te gusta trabajar conmigo?'],
+  companion: ['Quiero crear un hábito pequeño', 'Quiero que me avises cada día a una hora', 'Llevo unos días sin cumplir lo que me propuse'],
   developer: ['Preséntate en una frase', '¿Qué necesitas para arreglar un fallo?', '¿Cómo compruebas que un cambio funciona?'],
   home: ['Propón un menú sencillo para la semana', 'Hazme una lista de la compra básica', 'Reparte las tareas de casa'],
   organizer: ['Ayúdame a planificar la semana', 'Redacta un correo para mover una reunión', '¿Cómo ordeno una bandeja de entrada llena?'],

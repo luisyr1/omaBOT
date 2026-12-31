@@ -95,7 +95,8 @@ pub(crate) struct AskOptions {
     /// Origen de la pregunta para la bandeja cuando no se deduce de ella (p. ej.
     /// `worktree_setup`, que es una aprobación sin `approval`).
     pub source: Option<&'static str>,
-    /// Quien pregunta ya tiene el turno en pausa y recuperará él la plaza al acabar.
+    /// Quien pregunta ya tiene el turno en pausa y recuperará él la plaza al acabar. Si pasa
+    /// `false`, `ask_human` intentaría ceder otra vez la plaza y podría quedarse esperando.
     pub seat_held: bool,
     /// Petición de secreto (`secret_request`, #340): la pregunta se responde con
     /// `provide_secret` y nunca admite concesiones.

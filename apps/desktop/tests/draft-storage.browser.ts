@@ -323,34 +323,93 @@ test('Borradores: sin sitio, con versión nueva de la página y en dos ventanas'
       });
 
       await t.test(`${editor.name}: lo que no se puede leer se aparta, no se pisa`, async () => {
-        await run(`localStorage.clear(); localStorage.setItem(arguments[0], '{roto');`, editor.key);
+        const sharedPrefix = 'cabecera'.repeat(20);
+        const literal = `${sharedPrefix} final A`;
+        const twin = `${sharedPrefix} final B <img data-aside-test="tag" src=x> & \"literal\"`;
+        await run(`localStorage.clear(); localStorage.setItem(arguments[0], '{roto'); localStorage.setItem(arguments[0] + ':v4:ilegible', arguments[1]); localStorage.setItem(arguments[0] + ':v3:ilegible', arguments[2]);`, editor.key, literal, twin);
         await show();
         await says('que no se puede leer');
+        assert.deepEqual(await run(`return [...document.querySelectorAll('[data-aside-row]')].map((row) => row.querySelector('.aside-preview')?.textContent)`, literal), [literal.slice(0, 120), literal.slice(0, 120)], 'dos textos con el mismo prefijo se ven iguales hasta inspeccionarlos');
+        assert.deepEqual(await run(`return [...document.querySelectorAll('[data-aside-row]')].map((row) => row.querySelector('pre')?.textContent)`, literal), [twin, literal], 'se puede inspeccionar completo cada texto antes de actuar');
+        assert.equal(await run(`return document.querySelector('[data-aside-row] pre')?.querySelectorAll('*').length`), 0, 'las etiquetas HTML se muestran como texto y no se crean nodos');
         await put('Nuevo');
         await until(async () => (await saved()).includes('Nuevo'), 'guardado');
         assert.equal(await run(`return localStorage.getItem(arguments[0] + ':ilegible')`, editor.key), '{roto');
-        // Se puede copiar tal como estaba; para descartarlo hay que confirmar.
+        await until(() => run(`return document.querySelectorAll('[data-aside-row]').length === 3`), 'los tres textos apartados');
+        // El portapapeles inaccesible deja el texto literal disponible para copiarlo a mano.
         const stub = (fails: boolean) => run(`Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text) => { if (${fails}) throw new Error('no'); window.__copied = text; } } });`);
         await stub(true);
-        await click('Copiar lo apartado');
+        await click('Copiar el texto');
         await until(() => run(`return document.querySelector('textarea[aria-label="Texto apartado"]')?.value === '{roto'`), 'copia a mano');
         await stub(false);
-        await click('Copiar lo apartado');
-        await until(() => run(`return window.__copied === '{roto'`), 'copiado');
-        await click('Descartar lo apartado');
-        await until(() => run(`return document.activeElement.textContent.trim() === 'No, conservarlo'`), 'el foco, en lo que no borra');
-        await click('No, conservarlo');
+        await run(`const row = [...document.querySelectorAll('[data-aside-row]')].find((item) => item.querySelector('pre')?.textContent === arguments[0]); row.querySelector('button').click();`, literal);
+        await until(() => run(`return window.__copied === arguments[0]`, literal), 'copia literal, sin interpretar markup');
+
+        // Si otra ventana cambia la entrada después de mostrarla, no copia la instantánea equivocada.
+        const replacement = `${sharedPrefix} texto sustituido`;
+        await run(`window.__copied = ''; localStorage.setItem(arguments[0], arguments[1]);`, `${editor.key}:v4:ilegible`, replacement);
+        await run(`const row = [...document.querySelectorAll('[data-aside-row]')].find((item) => item.querySelector('pre')?.textContent === arguments[0]); row.querySelector('button').click();`, literal);
+        await says('cambió en otra ventana');
+        assert.equal(await run(`return window.__copied`), '', 'no copia contenido distinto del que se identificaba');
+        await until(() => run(`return [...document.querySelectorAll('[data-aside-row] pre')].some((pre) => pre.textContent === arguments[0])`, replacement), 'vista actualizada');
+        await run(`const row = [...document.querySelectorAll('[data-aside-row]')].find((item) => item.querySelector('pre')?.textContent === arguments[0]); row.querySelector('button').click();`, replacement);
+        await until(() => run(`return window.__copied === arguments[0]`, replacement), 'copia el contenido después de revisar la vista actualizada');
+
+        // Un fallo de lectura es distinto de una entrada borrada y ofrece reintento.
+        await run(`window.__copied = ''; window.__asideFailKey = arguments[0]; window.__asideGetItem = Storage.prototype.getItem; Storage.prototype.getItem = function (key) { if (key === window.__asideFailKey) throw new Error('inaccesible'); return window.__asideGetItem.call(this, key); };`, `${editor.key}:v3:ilegible`);
+        await run(`const row = [...document.querySelectorAll('[data-aside-row]')].find((item) => item.querySelector('pre')?.textContent === arguments[0]); row.querySelector('button').click();`, twin);
+        await says('No se pudo leer este texto apartado');
+        await run(`Storage.prototype.getItem = window.__asideGetItem;`);
+        await click('Reintentar lectura');
+        await says('Ya se puede leer. Revísalo antes de copiarlo o descartarlo.');
+        assert.equal(await run(`return window.__copied`), '', 'reintentar lectura no copia');
+        await run(`const row = [...document.querySelectorAll('[data-aside-row]')].find((item) => item.querySelector('pre')?.textContent === arguments[0]); row.querySelector('button').click();`, twin);
+        await until(() => run(`return window.__copied === arguments[0]`, twin), 'copia tras revisar el contenido recuperado');
+
+        const corruptRow = `const row = [...document.querySelectorAll('[data-aside-row]')].find((item) => item.textContent.includes('{roto'));`;
+        await run(`${corruptRow} row.querySelector('[data-ask]').click();`);
+        await until(() => run(`return document.activeElement.getAttribute('data-keep') === arguments[0]`, editor.key + ':ilegible'), 'el foco va a conservar');
+        await run(`${corruptRow} row.querySelector('[data-keep]').click();`);
+        await until(() => run(`return document.activeElement.getAttribute('data-ask') === arguments[0]`, editor.key + ':ilegible'), 'al cancelar el foco vuelve a descartar');
         assert.equal(await run(`return localStorage.getItem(arguments[0] + ':ilegible')`, editor.key), '{roto', 'sin confirmar no se borra');
-        // Sigue ofreciéndose otro día.
-        await show();
         if (process.env.OMABOT_SHOT) await writeFile(`${process.env.OMABOT_SHOT}-${editor.name}.png`, Buffer.from(await command('GET', '/screenshot'), 'base64'));
-        await click('Descartar lo apartado');
-        await click('Sí, borrar lo apartado');
+        await run(`${corruptRow} row.querySelector('[data-ask]').click();`);
+        await click('Sí, descartar');
         await says('Descartado.');
         assert.equal(await run(`return localStorage.getItem(arguments[0] + ':ilegible')`, editor.key), null);
+        assert.equal(await run(`return localStorage.getItem(arguments[0])`, `${editor.key}:v4:ilegible`), replacement, 'solo se borra el apartado elegido');
+        assert.equal(await run(`return localStorage.getItem(arguments[0])`, `${editor.key}:v3:ilegible`), twin, 'el otro texto parecido se conserva');
         assert.equal(await text(), 'Nuevo', 'el borrador sigue igual');
+      });
+
+      await t.test(`${editor.name}: no confirma ni borra textos apartados mientras el almacenamiento no se lee`, async () => {
+        const firstText = '<b>primero & literal</b>';
+        const secondText = 'segundo <img src=x> & literal';
+        const firstKey = `${editor.key}:ilegible`;
+        const secondKey = `${editor.key}:ilegible-2`;
+        await run(`localStorage.clear(); localStorage.setItem(arguments[0], arguments[2]); localStorage.setItem(arguments[1], arguments[3]);`, firstKey, secondKey, firstText, secondText);
         await show();
-        assert.equal(await run(`return document.body.textContent.includes('lo apartado')`), false);
+        // La página se acaba de cargar: el portapapeles simulado se pone ahora.
+        await run(`window.__copied = ''; Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text) => { window.__copied = text; } } });`);
+        await run(`window.__asideFailKeys = new Set(arguments); window.__asideGetItem = Storage.prototype.getItem; Storage.prototype.getItem = function (key) { if (window.__asideFailKeys.has(key)) throw new Error('inaccesible'); return window.__asideGetItem.call(this, key); };`, firstKey, secondKey);
+        try {
+          await click('Copiar el texto');
+          await says('No se pudo leer este texto apartado');
+          assert.equal(await run(`return document.querySelectorAll('[data-ask]').length`), 0, 'no se ofrece confirmar el descarte de una entrada ilegible');
+          assert.equal(await run(`return [...document.querySelectorAll('button')].some((button) => button.textContent.trim() === 'Sí, descartar')`), false);
+          assert.deepEqual(await run(`return [window.__asideGetItem.call(localStorage, arguments[0]), window.__asideGetItem.call(localStorage, arguments[1])]`, firstKey, secondKey), [firstText, secondText], 'no se borra mientras no se puede revisar');
+        } finally {
+          await run(`Storage.prototype.getItem = window.__asideGetItem;`);
+        }
+        await click('Reintentar lectura');
+        await says('Ya se puede leer. Revísalo antes de copiarlo o descartarlo.');
+        assert.equal(await run(`return window.__copied`), '', 'restaurar el almacenamiento solo vuelve a mostrar los textos');
+        assert.deepEqual(await run(`return [...document.querySelectorAll('[data-aside-row] pre')].map((pre) => pre.textContent)`), [firstText, secondText]);
+        await run(`const row = [...document.querySelectorAll('[data-aside-row]')].find((item) => item.querySelector('pre')?.textContent === arguments[0]); row.querySelector('[data-ask]').click();`, firstText);
+        await until(() => run(`return [...document.querySelectorAll('[data-aside-row]')].some((row) => row.querySelector('details[open] pre')?.textContent === arguments[0])`, firstText), 'la confirmación enseña el texto completo');
+        assert.deepEqual(await run(`return [...document.querySelectorAll('[data-aside-row] pre')].map((pre) => pre.textContent)`), [firstText, secondText], 'los dos textos vistos siguen disponibles hasta confirmar');
+        await click('Sí, descartar');
+        assert.deepEqual(await run(`return [localStorage.getItem(arguments[0]), localStorage.getItem(arguments[1])]`, firstKey, secondKey), [null, secondText], 'solo se borra el texto inspeccionado y elegido');
       });
 
       if (!editor.history) continue;

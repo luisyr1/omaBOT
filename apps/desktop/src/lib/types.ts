@@ -1864,6 +1864,8 @@ export interface RoutineRun {
   id: string;
   routine_id: string;
   bot_id: string;
+  /** `schedule`, `catch_up`, `event`, `manual`… */
+  reason?: string;
   status: string;
   started_at_ms: number;
   note?: string;
