@@ -344,6 +344,21 @@ pub fn run(launched: Instant) -> Result<(), String> {
         }
         omabot_proto::links::Forward::Done(Err(e)) => return Err(e),
     }
+    // Se conserva hasta salir: mientras tanto no se abre otra (ver `daemon`).
+    #[cfg(target_os = "macos")]
+    let Some(_instance) = daemon::sole_instance(
+        &app_socket.with_extension("lock"),
+        daemon::INSTANCE_WAIT,
+        || match omabot_proto::links::forward_to_app(&app_socket, &url) {
+            omabot_proto::links::Forward::NoApp => None,
+            omabot_proto::links::Forward::Done(done) => Some(done),
+        },
+    )?
+    else {
+        return Ok(());
+    };
+    #[cfg(target_os = "macos")]
+    let listening = app_socket.clone();
     let socket = omabot_proto::paths::socket_path();
     let mut context = tauri::generate_context!();
     preferences::configure(context.config_mut(), &socket);
@@ -473,6 +488,8 @@ pub fn run(launched: Instant) -> Result<(), String> {
         .run(move |_, _event| {
             #[cfg(target_os = "macos")]
             if matches!(_event, tauri::RunEvent::Exit) {
+                // Quien abra omaBOT ahora espera en vez de pasarle el enlace a una app que se va.
+                let _ = std::fs::remove_file(&listening);
                 daemon.stop();
             }
             #[cfg(target_os = "linux")]

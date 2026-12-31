@@ -2,8 +2,12 @@
 //!
 //! En Linux lo lleva un servicio de usuario y la app no lo toca. En macOS no hay servicio: sin
 //! esto, abrir la app solo mostraría «sin conexión». Si ya hay uno escuchando, se usa ese. El que
-//! arranca la app termina con ella: se le pide que pare (SIGTERM) y se le espera un momento.
+//! arranca la app termina con ella: se le pide que pare (SIGTERM) y la app no sale hasta que
+//! acaba, con el plazo que él mismo da a los turnos. Solo hay una app a la vez, desde antes de
+//! arrancarlo hasta que ha terminado: así ninguna usa un daemon que otra va a parar.
 
+use std::ffi::OsString;
+use std::fs::{File, TryLockError};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -11,8 +15,63 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// Lo que se espera a que guarde y pare antes de dejarlo.
-const STOP_WAIT: Duration = Duration::from_secs(5);
+/// Lo que espera una app nueva a que la anterior termine de cerrarse.
+#[cfg(target_os = "macos")]
+pub const INSTANCE_WAIT: Duration = Duration::from_secs(120);
+
+/// Consigue ser la única app. `forward` intenta pasarle el enlace a la que ya esté abierta.
+/// `Ok(None)` si lo ha conseguido y esta sobra; si no, el cerrojo, que hay que conservar.
+pub fn sole_instance(
+    lock: &Path,
+    wait: Duration,
+    mut forward: impl FnMut() -> Option<Result<(), String>>,
+) -> Result<Option<File>, String> {
+    if let Some(dir) = lock.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lock)
+        .map_err(|e| format!("no se pudo preparar el arranque de omaBOT: {e}"))?;
+    let limit = Instant::now() + wait;
+    loop {
+        if let Some(done) = forward() {
+            return done.map(|()| None);
+        }
+        // Libre: no hay otra. Ocupado y sin contestar: está abriéndose o cerrándose.
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) => {
+                return Err(format!("no se pudo preparar el arranque de omaBOT: {e}"));
+            }
+        }
+        if Instant::now() >= limit {
+            return Err(
+                "omaBOT todavía se está cerrando. Espera un poco y ábrelo otra vez.".into(),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Donde Homebrew y otros instaladores dejan los programas en macOS.
+const EXTRA_BINS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
+
+/// El `PATH` del daemon. Abierta desde el Finder, la app solo recibe el del sistema y no
+/// encontraría un motor instalado con Homebrew. Van al final: no cambian lo que ya se encontraba.
+fn search_path(received: Option<OsString>) -> OsString {
+    let received = received.unwrap_or_else(|| "/usr/bin:/bin:/usr/sbin:/sbin".into());
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&received).collect();
+    for dir in EXTRA_BINS {
+        if !dirs.iter().any(|known| known == Path::new(dir)) {
+            dirs.push(dir.into());
+        }
+    }
+    std::env::join_paths(dirs).unwrap_or(received)
+}
 
 /// El daemon que ha arrancado esta app, si ha hecho falta.
 #[derive(Default)]
@@ -42,6 +101,7 @@ impl Bundled {
             .process_group(0)
             // La app abierta desde el Finder no tiene dónde escribir: el registro va a su archivo.
             .env("OMABOT_LOG_SINK", "file")
+            .env("PATH", search_path(std::env::var_os("PATH")))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -66,14 +126,18 @@ impl Bundled {
         let _ = Command::new("/bin/kill")
             .args(["-TERM", &child.id().to_string()])
             .status();
-        let limit = Instant::now() + STOP_WAIT;
-        while Instant::now() < limit {
-            if !matches!(child.try_wait(), Ok(None)) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
+        // Sin plazo propio: el daemon ya limita lo que espera a sus turnos. Salir antes dejaría
+        // uno a medio cerrar, y la app siguiente se conectaría a él.
+        if let Err(e) = child.wait() {
+            tracing::warn!("no se pudo esperar a omabotd: {e}");
         }
-        tracing::warn!("omabotd sigue terminando después de cerrar la app");
+    }
+}
+
+/// También si la app no llega a abrirse o se cae: nunca queda un daemon suelto.
+impl Drop for Bundled {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -84,7 +148,7 @@ mod tests {
     use std::os::unix::net::UnixListener;
 
     /// Un paquete ficticio cuyo «daemon» apunta cuándo arranca y cuándo le piden parar.
-    fn package(dir: &Path) -> PathBuf {
+    fn package(dir: &Path, before_stopping: &str) -> PathBuf {
         let programs = dir.join("omaBOT.app/Contents/MacOS");
         std::fs::create_dir_all(&programs).unwrap();
         let daemon = programs.join("omabotd");
@@ -92,8 +156,9 @@ mod tests {
         std::fs::write(
             &daemon,
             format!(
-                "#!/bin/sh\ntrap 'echo parado >> \"{0}\"; exit 0' TERM\necho \"en marcha $OMABOT_LOG_SINK\" >> \"{0}\"\nwhile :; do sleep 0.05; done\n",
-                notes.display()
+                "#!/bin/sh\ntrap '{1}echo parado >> \"{0}\"; exit 0' TERM\necho \"en marcha $OMABOT_LOG_SINK\" >> \"{0}\"\nwhile :; do sleep 0.05; done\n",
+                notes.display(),
+                before_stopping
             ),
         )
         .unwrap();
@@ -115,7 +180,7 @@ mod tests {
     #[test]
     fn starts_and_stops_the_bundled_daemon() {
         let dir = tempfile::tempdir().unwrap();
-        let app = package(dir.path());
+        let app = package(dir.path(), "");
         let daemon = Bundled::default();
         daemon.start(&app, &dir.path().join("nadie.sock"));
         assert!(notes(dir.path(), "en marcha file\n"));
@@ -125,9 +190,96 @@ mod tests {
     }
 
     #[test]
+    fn adds_the_usual_macos_folders_last_and_once() {
+        let path = |received: &str| search_path(Some(received.into())).into_string().unwrap();
+        assert_eq!(
+            path("/usr/bin:/bin"),
+            "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin"
+        );
+        assert_eq!(
+            path("/usr/local/bin:/usr/bin"),
+            "/usr/local/bin:/usr/bin:/opt/homebrew/bin"
+        );
+        assert!(
+            search_path(None)
+                .into_string()
+                .unwrap()
+                .starts_with("/usr/bin:")
+        );
+    }
+
+    #[test]
+    fn a_failed_start_leaves_nothing_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = package(dir.path(), "");
+        let failed = std::panic::catch_unwind(|| {
+            let daemon = Bundled::default();
+            daemon.start(&app, &dir.path().join("nadie.sock"));
+            assert!(notes(dir.path(), "en marcha file\n"));
+            panic!("la app no ha podido abrirse");
+        });
+        assert!(failed.is_err());
+        assert!(notes(dir.path(), "en marcha file\nparado\n"));
+    }
+
+    /// Con un turno en marcha, quien cierra espera, y quien abre mientras tanto también.
+    #[test]
+    fn reopening_waits_for_the_previous_daemon_to_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = package(dir.path(), "sleep 1; ");
+        let lock = dir.path().join("app.lock");
+        let first = sole_instance(&lock, Duration::ZERO, || None).unwrap();
+        assert!(first.is_some());
+        let daemon = Bundled::default();
+        daemon.start(&app, &dir.path().join("nadie.sock"));
+        assert!(notes(dir.path(), "en marcha file\n"));
+        assert!(sole_instance(&lock, Duration::from_millis(100), || None).is_err());
+        std::thread::scope(|scope| {
+            let next = scope.spawn(|| {
+                let instance = sole_instance(&lock, Duration::from_secs(20), || None).unwrap();
+                let text = std::fs::read_to_string(dir.path().join("notas")).unwrap();
+                (instance.is_some(), text)
+            });
+            daemon.stop();
+            drop(first);
+            let (alone, text) = next.join().unwrap();
+            assert!(alone);
+            assert_eq!(text, "en marcha file\nparado\n");
+        });
+    }
+
+    /// Dos arranques a la vez: uno se queda y el otro le pasa el enlace, sea cual sea el orden.
+    #[test]
+    fn two_starts_at_once_leave_a_single_app() {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..20 {
+            let lock = dir.path().join(format!("{round}.lock"));
+            let listening = std::sync::atomic::AtomicBool::new(false);
+            let start = || {
+                let instance = sole_instance(&lock, Duration::from_secs(20), || {
+                    use std::sync::atomic::Ordering;
+                    listening.load(Ordering::SeqCst).then_some(Ok(()))
+                })
+                .unwrap();
+                if instance.is_some() {
+                    // Tarda en escuchar, como la app de verdad.
+                    std::thread::sleep(Duration::from_millis(20));
+                    listening.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                instance
+            };
+            let kept = std::thread::scope(|scope| {
+                let both = [scope.spawn(start), scope.spawn(start)];
+                both.map(|one| one.join().unwrap())
+            });
+            assert_eq!(kept.iter().flatten().count(), 1);
+        }
+    }
+
+    #[test]
     fn respects_a_running_daemon_and_other_installations() {
         let dir = tempfile::tempdir().unwrap();
-        let app = package(dir.path());
+        let app = package(dir.path(), "");
         let socket = dir.path().join("vivo.sock");
         let _listener = UnixListener::bind(&socket).unwrap();
         let daemon = Bundled::default();
