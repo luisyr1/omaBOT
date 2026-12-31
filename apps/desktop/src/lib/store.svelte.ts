@@ -9,7 +9,7 @@ import { GatewaySync } from './gateway-sync';
 import { findBot, findChannel, findTask, LAST_BOT_KEY, type AppLink } from './quick';
 import { describeStop } from './stop';
 import { ReadPool, TaskSnapshots, latestWorkDispatch, openWithoutPr, rememberSeenResult, taskCounts } from './tasks';
-import { applyApprovalExplanation, attentionLoadFailed, reconcileAnswered, NoticeLimiter, loadNotifySettings, noticeFor, noticeable, saveNotifySettings, doneNoticeFor, finishedNoticeable, TurnOrigins, type AttentionLoad, type DoneItem, type NotifySettings } from './inbox';
+import { applyApprovalExplanation, attentionLoadFailed, reconcileAnswered, NoticeLimiter, loadNotifySettings, noticeFor, noticeable, saveNotifySettings, doneNoticeFor, finishedNoticeable, routineNoticeable, routineNoticeFor, TurnOrigins, type AttentionLoad, type DoneItem, type RoutineItem, type RoutineRunLike, type NotifySettings } from './inbox';
 import { mergeCreatedBot } from './team-guide';
 import { templates } from './templates.svelte';
 import { orderNotices } from './notice-order';
@@ -91,7 +91,8 @@ export type View =
   | { kind: 'team-onboarding' }
   | { kind: 'routines'; botId?: string; routineId?: string }
   /** Abre el editor del agente en una pestaña concreta. */
-  | { kind: 'agent'; botId: string | null; tab?: 'history' | 'memory' | 'files' }
+  /** `design`: agente nuevo desde la propuesta abierta en `designDraft` (#1771). */
+  | { kind: 'agent'; botId: string | null; tab?: 'history' | 'memory' | 'files' | 'permissions'; design?: string }
   | { kind: 'channel'; channelId: string | null }
   | { kind: 'settings' | SettingsPage }
   /** Tablero de tareas; `taskId` o `botId`: cuya actividad se ve en el panel. */
@@ -99,7 +100,7 @@ export type View =
   | { kind: 'minutes' }
   /** Bandeja «Te necesita»; `key`: el elemento seleccionado. */
   | { kind: 'inbox'; key?: string | null }
-  /** Buzón ficticio local de la bandeja de trabajo (#909). */
+  /** Pendientes de Logseq y borradores locales. */
   | { kind: 'work-inbox' }
   /** Una skill de la biblioteca (#412), desde la búsqueda. */
   | { kind: 'skill'; name: string };
@@ -420,6 +421,8 @@ class OmabotStore {
   #limiter = new NoticeLimiter((items) => this.#sendNotice(items));
   /** Fines de turno de los bots: el mismo límite de avisos que la bandeja. */
   #doneLimiter = new NoticeLimiter<DoneItem>((items) => this.#sendDoneNotice(items));
+  /** Mensajes programados (rutinas con horario), con el mismo límite. */
+  #routineLimiter = new NoticeLimiter<RoutineItem>((items) => this.#sendRoutineNotice(items));
   #turnOrigins = new TurnOrigins();
   /** La ventana está a la vista (Hyprland) y la pestaña no está oculta. */
   visible = $state(true);
@@ -448,10 +451,27 @@ class OmabotStore {
   /** Preguntas pendientes que se muestran en el canal abierto. */
   channelQuestions = $derived(
     oneHandoffPerBot(this.questions.filter((q) => {
+      if (q.audience === 'coordinator') return false; // La responde el principal, no la persona.
       const where = q.channel_id ?? this.botById(q.bot_id)?.channel_id;
       return !!this.channel && where === this.channel.id;
     })),
   );
+  /** Lo que espera una decisión y no es una pregunta (esas ya tienen su tarjeta en el chat): propuestas,
+   * sugerencias y PR listos del bot de este chat. Los borradores siguen en la bandeja: allí se editan, y
+   * cambiar de chat a medias perdería lo escrito. */
+  channelDecisions = $derived.by(() => {
+    const channel = this.channel;
+    if (!channel) return [];
+    return this.attention.filter((item) => {
+      if (!item.bot_id || this.answeredKeys.includes(item.key)
+        || !['pr_ready', 'proposal', 'suggestion'].includes(item.kind)) return false;
+      if (item.kind === 'pr_ready' && (!item.task_id || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(item.head_sha ?? ''))) return false;
+      const own = channel.bot_id === item.bot_id
+        || (!channel.bot_id && channel.name === 'general' && item.bot_id === this.front?.id
+          && (!channel.members?.length || channel.members.includes(item.bot_id)));
+      return own && (item.channel_id ?? channel.id) === channel.id;
+    });
+  });
   /** Botón con el que se resolvió cada cesión del navegador, aquí o en otra ventana. */
   handoffAnswers = new Map<string, string>();
   #handoffTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -770,11 +790,11 @@ class OmabotStore {
     for (const changes of this.#pendingSaves) changes.add(id);
   }
 
-  async saveAgent(id: string | null, spec: BotSpec, expected?: Bot, files?: Parameters<typeof api.updateBotComposite>[3]) {
+  async saveAgent(id: string | null, spec: BotSpec, expected?: Bot, files?: Parameters<typeof api.updateBotComposite>[3], create = api.createBot) {
     const changes = new Set<string>();
     this.#pendingSaves.add(changes);
     try {
-      const bot = id ? (expected && files ? await api.updateBotComposite(id, expected, spec, files) : expected ? await api.updateBotChecked(id, expected, spec) : await api.updateBot(id, spec)) : await api.createBot(spec);
+      const bot = id ? (expected && files ? await api.updateBotComposite(id, expected, spec, files) : expected ? await api.updateBotChecked(id, expected, spec) : await api.updateBot(id, spec)) : await create(spec);
       if (!changes.has(bot.id)) {
         const list = this.bots.map(b => {
           if (b.id === bot.id) return bot;
@@ -1270,6 +1290,28 @@ class OmabotStore {
 
   #sendDoneNotice(items: DoneItem[]) {
     const n = doneNoticeFor(items, (id) => this.botById(id)?.name ?? 'Un bot');
+    if (!n) return;
+    api.notify(n.title, n.body, n.key, n.urgency, n.channelId).catch(() => {
+      // Sin notify-send (o sin servidor de avisos): nada que hacer.
+    });
+  }
+
+  /** ¿Merece aviso ahora, con los ajustes y el chat que hay delante en este momento? */
+  #routineDue(run: RoutineRunLike): boolean {
+    const channelId = this.botById(run.bot_id)?.channel_id;
+    const watching = this.visible && document.hasFocus() && this.view.kind === 'chat' && !!channelId && this.channel?.id === channelId;
+    return routineNoticeable(run, this.notify, watching);
+  }
+
+  /** Avisa de lo que un bot ha escrito a su hora, salvo que ya se esté mirando ese chat. */
+  #noticeRoutine(run: RoutineRunLike) {
+    if (!this.#routineDue(run)) return;
+    this.#routineLimiter.push([{ key: `routine:${run.id}`, botId: run.bot_id, channelId: this.botById(run.bot_id)?.channel_id, text: run.report ?? '', run }]);
+  }
+
+  #sendRoutineNotice(items: RoutineItem[]) {
+    // En la cola puede haber esperado unos segundos: mientras, se apagan los avisos o se abre el chat.
+    const n = routineNoticeFor(items.filter((i) => this.#routineDue(i.run)), (id) => this.botById(id)?.name ?? 'Un bot');
     if (!n) return;
     api.notify(n.title, n.body, n.key, n.urgency, n.channelId).catch(() => {
       // Sin notify-send (o sin servidor de avisos): nada que hacer.
@@ -2161,6 +2203,9 @@ class OmabotStore {
         for (const cb of this.#timelineListeners) cb(e.entry);
         break;
       }
+      case 'routine_run':
+        this.#noticeRoutine(e.run);
+        break;
       case 'round_changed':
         this.rounds[e.round.bot_id] = e.round;
         break;

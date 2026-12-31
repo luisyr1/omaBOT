@@ -80,6 +80,7 @@ pub mod trello;
 pub mod update;
 pub mod usage;
 pub mod vault;
+pub mod work_inbox;
 pub mod worktrees;
 pub mod zendesk;
 
@@ -101,8 +102,8 @@ pub use attention::{
 };
 pub use awake::{AwakeHolder, AwakeKind, AwakeWork, KeepAwakeMode, KeepAwakeStatus};
 pub use bot_draft::{
-    BotDraft, BotDraftFailure, BotDraftOutcome, BotDraftPermission, MAX_BOT_DRAFT_PHRASE_CHARS,
-    MAX_BOT_DRAFT_TEXT_BYTES,
+    BOT_DESIGN_TESTS, BotDesign, BotDesignTest, BotDraft, BotDraftFailure, BotDraftOutcome,
+    BotDraftPermission, MAX_BOT_DRAFT_PHRASE_CHARS, MAX_BOT_DRAFT_TEXT_BYTES,
 };
 pub use botversions::{
     BotConfig, BotProposal, BotProposalId, BotProposalState, BotVersion, BotVersionSource,
@@ -363,8 +364,13 @@ pub const CAP_VAULT: &str = "vault";
 pub const CAP_LOCAL_NOTES: &str = "local_notes";
 /// Publicar páginas Markdown en los canales del bot (`page_publish`). No se concede por defecto.
 pub const CAP_PAGE_PUBLISH: &str = "page_publish";
+/// Capacidad para completar la bandeja de trabajo propia (`work_inbox_publish`). No se concede por defecto.
+pub const CAP_WORK_INBOX: &str = "work_inbox_v1";
+/// Proponer un bot nuevo a la persona, sin crearlo (`design_propose`, #1771). No se concede por
+/// defecto ni se puede proponer para otro bot.
+pub const CAP_BOT_DESIGN: &str = "bot_design";
 /// Capacidades de herramienta conocidas (las de complemento son `plugin:<id>`).
-pub const TOOL_CAPABILITIES: [&str; 16] = [
+pub const TOOL_CAPABILITIES: [&str; 18] = [
     CAP_COORDINATION,
     CAP_DEV,
     CAP_WORKER,
@@ -381,6 +387,8 @@ pub const TOOL_CAPABILITIES: [&str; 16] = [
     CAP_VAULT,
     CAP_LOCAL_NOTES,
     CAP_PAGE_PUBLISH,
+    CAP_WORK_INBOX,
+    CAP_BOT_DESIGN,
 ];
 /// Prefijo de las capacidades que dan acceso a un complemento.
 pub const PLUGIN_CAPABILITY_PREFIX: &str = "plugin:";
@@ -2009,6 +2017,17 @@ pub enum Request {
     CancelBotDraft {
         request_id: Uuid,
     },
+    /// Bots diseñados en un chat (`design_propose`, #1771): el que espera a la persona y los que
+    /// ya creó. Responde [`Reply::BotDesigns`].
+    ListBotDesigns {
+        channel_id: ChannelId,
+    },
+    /// Crea el bot de un diseño con lo que la persona ha dejado en la ficha, permisos incluidos.
+    /// Un diseño se crea una sola vez: repetirla devuelve el mismo bot. Responde [`Reply::Bot`].
+    CreateDesignedBot {
+        design_id: Uuid,
+        spec: Box<BotSpec>,
+    },
     /// Activa o desactiva la explicación orientativa (#554).
     SetApprovalDescription {
         enabled: bool,
@@ -2068,6 +2087,21 @@ pub enum Request {
     GetChannelPage {
         channel: String,
         page_id: Uuid,
+    },
+    /// Bandejas de trabajo publicadas por los bots, sin sus tareas. Solo por el socket de clientes,
+    /// con la misma protección que los mensajes.
+    WorkInboxList,
+    /// Tareas de la bandeja que ha publicado un bot. Solo por el socket de clientes.
+    WorkInboxGet {
+        bot_id: BotId,
+    },
+    /// La persona pide al bot que cambie en su origen una tarea de su última lista publicada.
+    /// Deja el encargo en el chat del bot; repetirlo mientras sigue pedido no manda otro. Solo por
+    /// el socket de clientes. Responde [`Reply::WorkInbox`].
+    WorkInboxAsk {
+        bot_id: BotId,
+        item_id: String,
+        action: work_inbox::Action,
     },
     /// Crea un canal del equipo. Responde [`Reply::Channel`] y emite `channel_created`.
     CreateChannel(ChannelSpec),
@@ -3487,6 +3521,14 @@ pub enum Reply {
     ChannelPage {
         page: ChannelPage,
     },
+    /// Fuentes de bandeja disponibles, sin títulos ni contenido de tareas.
+    WorkInboxList {
+        sources: Vec<work_inbox::Source>,
+    },
+    /// Contenido de una fuente de bandeja solicitado por un cliente.
+    WorkInbox {
+        inbox: Option<work_inbox::Inbox>,
+    },
     Channel {
         channel: Channel,
     },
@@ -3678,6 +3720,10 @@ pub enum Reply {
     BotDraftCancelled {
         request_id: Uuid,
     },
+    /// Bots diseñados en un chat (#1771), del más antiguo al más reciente.
+    BotDesigns {
+        designs: Vec<BotDesign>,
+    },
     /// Interruptor de explicación orientativa y motor utilitario destinatario.
     ApprovalDescription {
         enabled: bool,
@@ -3697,6 +3743,12 @@ pub enum Reply {
         override_mode: Option<PermissionMode>,
         #[serde(default)]
         effective: PermissionMode,
+        /// Motivo de la pausa automática de este bot, si existe.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pause_reason: Option<String>,
+        /// Referencia opaca de la pausa actual, si existe.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pause_id: Option<Uuid>,
     },
     /// Motores de respaldo de un bot (#40).
     Fallback {
@@ -4237,6 +4289,12 @@ pub enum Event {
     ChannelUpdated {
         channel: Channel,
     },
+    /// Una bandeja cambió, o lo pedido sobre ella; el contenido se solicita por `work_inbox_get`.
+    WorkInboxUpdated {
+        bot_id: BotId,
+        revision: i64,
+        count: usize,
+    },
     TaskCreated {
         task: Task,
     },
@@ -4458,6 +4516,7 @@ impl Event {
             Event::BotDeleted { .. } => "bot_deleted",
             Event::ChannelCreated { .. } => "channel_created",
             Event::ChannelUpdated { .. } => "channel_updated",
+            Event::WorkInboxUpdated { .. } => "work_inbox_updated",
             Event::TaskCreated { .. } => "task_created",
             Event::TaskUpdated { .. } => "task_updated",
             Event::DispatchUpdated { .. } => "dispatch_updated",

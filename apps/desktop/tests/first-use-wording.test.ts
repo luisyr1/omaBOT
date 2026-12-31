@@ -6,6 +6,13 @@ import { taskBoardColumn, taskStatus } from '../src/lib/tasks.ts';
 const onboarding = readFileSync(new URL('../src/lib/Onboarding.svelte', import.meta.url), 'utf8');
 const tasks = readFileSync(new URL('../src/lib/tasks.ts', import.meta.url), 'utf8');
 
+test('el origen de actividad identifica el servicio en español e inglés', () => {
+  const es = JSON.parse(readFileSync(new URL('../src/locales/es.json', import.meta.url), 'utf8'));
+  const en = JSON.parse(readFileSync(new URL('../src/locales/en.json', import.meta.url), 'utf8'));
+  assert.equal(es['activity.origin.event'], 'Servicio de proyectos');
+  assert.equal(en['activity.origin.event'], 'Project service');
+});
+
 test('la guía explica la terminal solo cuando ninguna IA está lista y sin recomendar marcas', () => {
   assert.match(onboarding, /\{#if !readyEngines\.length\}\s*<div class="guide-help">/);
   assert.match(onboarding, /Con una sola IA basta\. omaBOT no ejecuta estas órdenes por ti\./);

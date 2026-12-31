@@ -1,0 +1,253 @@
+name: Paquetes deb y rpm (prueba)
+
+# Solo sirve en el repositorio público de GitHub: Gitea usa .gitea/workflows.
+# A mano. Construye los paquetes, los instala y actualiza en sistemas limpios y los guarda.
+# No publica nada ni necesita secretos.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: paquetes-distros-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  construir:
+    name: Construir ${{ matrix.formato }}
+    runs-on: ubuntu-latest
+    # La distribución más antigua de cada familia: sus bibliotecas fijan los mínimos.
+    container: ${{ matrix.imagen }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - formato: deb
+            imagen: rust:1.100.1-bookworm
+            base: "apt-get update && apt-get install -y python3 git dpkg-dev"
+          - formato: rpm
+            imagen: fedora:44
+            base: "dnf install -y python3 git tar gzip findutils diffutils util-linux rpm-build rustup && rustup-init -y --default-toolchain none"
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: "0"
+      FORMATO: ${{ matrix.formato }}
+    steps:
+      - name: Preparar el sistema
+        env:
+          BASE: ${{ matrix.base }}
+        run: |
+          bash -c "$BASE" > /tmp/base.log 2>&1 || { tail -20 /tmp/base.log; exit 1; }
+          if [ -d "$HOME/.cargo/bin" ]; then echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; fi
+          . /etc/os-release; echo "$PRETTY_NAME"
+
+      - name: Obtener el código
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Preparar Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      - name: Instalar las bibliotecas de compilación
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$PWD"
+          rustup toolchain install
+          orden=$(scripts/entorno-linux.sh --build --sin-servicio 2>&1 | grep -oE 'sudo (apt|dnf) install .*' | head -1 || true)
+          echo "Orden propuesta: ${orden:-ninguna}"
+          if [ -n "$orden" ]; then
+            read -r -a partes <<< "$orden"
+            for paquete in "${partes[@]:3}"; do [[ $paquete =~ ^[a-z0-9][a-z0-9._+-]*$ ]] || { echo "Paquete inesperado"; exit 1; }; done
+            case "${partes[1]}" in
+              apt) apt-get install -y -- "${partes[@]:3}" ;;
+              dnf) dnf install -y -- "${partes[@]:3}" ;;
+            esac > /tmp/deps.log 2>&1 || { tail -20 /tmp/deps.log; exit 1; }
+          fi
+          scripts/entorno-linux.sh --build --sin-servicio
+
+      # La actualización necesita dos versiones de verdad: la actual y otra anterior ficticia.
+      - name: Construir las dos versiones
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          anterior=0.0.9
+          (cd apps/desktop && npm ci --no-audit --no-fund)
+          construir() {
+            (cd apps/desktop && npm run build)
+            OMABOT_REQUIRE_WEB=1 cargo build --locked --release -p omabotd -p omabot-cli -p omabot-desktop --features omabot-desktop/custom-protocol
+            rm -rf dist
+            export OMABOT_RELEASE_TAG="v$1"
+            python3 -I scripts/changelog.py --output CHANGELOG.md
+            python3 -I scripts/release.py package --target target/release --output dist
+            python3 -I scripts/release.py verify-package dist
+            python3 -B scripts/build_linux_packages.py --formato "$FORMATO" --tarball "dist/omabot-$1-linux-x86_64.tar.gz" --salida "$PWD/paquetes/$2"
+            for paquete in "paquetes/$2"/*."$FORMATO"; do python3 -B scripts/check_linux_package.py "$paquete"; done
+          }
+          archivos=(Cargo.toml Cargo.lock apps/desktop/package.json apps/desktop/package-lock.json apps/desktop/src-tauri/tauri.conf.json)
+          sed -i "s/\"${version//./\\.}\"/\"$anterior\"/" "${archivos[@]}"
+          construir "$anterior" anterior
+          git checkout -- "${archivos[@]}"
+          construir "$version" nuevo
+          python3 -B -m unittest discover -s scripts -p test_linux_package.py
+          if [ "$FORMATO" = deb ]; then
+            dpkg-deb -f paquetes/nuevo/*.deb
+          else
+            rpm -qpi paquetes/nuevo/*.rpm; rpm -qpR paquetes/nuevo/*.rpm
+          fi
+          (cd paquetes && sha256sum */*."$FORMATO" | tee SHA256SUMS)
+
+      - name: Guardar los paquetes
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: paquetes-${{ matrix.formato }}
+          path: paquetes/
+          if-no-files-found: error
+          retention-days: 7
+
+  instalar:
+    name: Instalar en ${{ matrix.imagen }}
+    needs: construir
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { imagen: "debian:12", formato: deb }
+          - { imagen: "debian:13", formato: deb }
+          - { imagen: "ubuntu:24.04", formato: deb }
+          - { imagen: "ubuntu:26.04", formato: deb }
+          - { imagen: "fedora:44", formato: rpm }
+          - { imagen: "fedora:45", formato: rpm }
+    steps:
+      - name: Obtener el código
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Descargar los paquetes
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: paquetes-${{ matrix.formato }}
+          path: paquetes
+
+      - name: Instalar, actualizar y retirar en un sistema limpio
+        env:
+          IMAGEN: ${{ matrix.imagen }}
+          FORMATO: ${{ matrix.formato }}
+        run: |
+          cat > prueba.sh <<'SH'
+          set -euo pipefail
+          callado() { "$@" > /tmp/orden.log 2>&1 || { tail -30 /tmp/orden.log; exit 1; }; }
+          . /etc/os-release; echo "== $PRETTY_NAME"
+          (cd /paquetes && sha256sum --check SHA256SUMS)
+          nuevo=$(ls /paquetes/nuevo/*."$FORMATO"); anterior=$(ls /paquetes/anterior/*."$FORMATO")
+          if [ "$FORMATO" = deb ]; then
+            callado apt-get update
+            callado apt-get install -y python3 dpkg-dev
+            echo "== Dependencias resueltas por el sistema"
+            callado apt-get install -y "$nuevo"
+          else
+            callado dnf install -y python3 rpm-build
+            echo "== Dependencias resueltas por el sistema"
+            callado dnf install -y "$nuevo"
+          fi
+          for programa in omabot omabotd omabot-desktop; do
+            ldd "/usr/bin/$programa" > /tmp/ldd.txt
+            if grep 'not found' /tmp/ldd.txt; then echo "Faltan bibliotecas de $programa"; exit 1; fi
+          done
+          omabot --version
+          if [ "$FORMATO" = deb ]; then callado dpkg --purge omabot; else callado rpm -e omabot; fi
+          test ! -e /usr/bin/omabot
+          echo "== Actualización y retirada"
+          python3 -B /codigo/scripts/test_linux_package_install.py --maquina-desechable "$anterior" "$nuevo"
+          SH
+          docker run --rm -e FORMATO -v "$PWD:/codigo:ro" -v "$PWD/paquetes:/paquetes:ro" "$IMAGEN" bash /codigo/prueba.sh
+
+  servicio:
+    name: Servicio real en Ubuntu
+    needs: construir
+    if: ${{ !cancelled() }}
+    # Máquina virtual desechable con systemd y un usuario nuevo.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Descargar los paquetes
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: paquetes-deb
+          path: paquetes
+
+      - name: Activar el servicio y rechazar protecciones debilitadas
+        run: |
+          set -euo pipefail
+          (cd paquetes && sha256sum --check SHA256SUMS)
+          # La imagen de GitHub fija para todos las carpetas de su propio usuario.
+          sudo sed -i -E '/^XDG_/d; /^[A-Z_]+=.*(\/home\/runner|\/run\/user\/)/{/^PATH=/!d}' /etc/environment
+          sudo apt-get update -q
+          sudo apt-get install -y ./paquetes/nuevo/*.deb > /tmp/deps.log 2>&1 || { tail -20 /tmp/deps.log; exit 1; }
+          systemctl --version | head -1
+          cat > /tmp/usuario.sh <<'USUARIO'
+          set -euo pipefail
+          paso() { printf '\n== %s: %s\n' "$USER" "$1"; }
+          unidad=omabotd.service
+          dropin=$HOME/.config/systemd/user/$unidad.d
+          paso "Tras instalar el paquete no se activa solo"
+          if systemctl --user is-active --quiet $unidad || systemctl --user is-enabled --quiet $unidad; then echo "Se activó sin pedirlo"; exit 1; fi
+          paso "Protecciones debilitadas: se rechazan sin arrancar"
+          mkdir -p "$dropin"
+          while IFS= read -r cambio; do
+            printf '[Service]\n%b\n' "$cambio" > "$dropin/debil.conf"
+            systemctl --user daemon-reload
+            if omabot service enable --ahora > /tmp/rechazo-"$USER".txt 2>&1; then echo "Debió rechazar: $cambio"; exit 1; fi
+            echo "-- $cambio"; tail -3 /tmp/rechazo-"$USER".txt
+            # Otro error, como no poder hablar con systemd, no cuenta como rechazo.
+            grep -qF 'No se pueden verificar las protecciones efectivas' /tmp/rechazo-"$USER".txt || { echo "Rechazo por otro motivo: $cambio"; exit 1; }
+            if systemctl --user is-active --quiet $unidad || systemctl --user is-enabled --quiet $unidad; then echo "Quedó activo con: $cambio"; exit 1; fi
+          done <<'CAMBIOS'
+          NoNewPrivileges=no
+          PrivateTmp=no
+          ProtectSystem=no
+          RestrictRealtime=no
+          RestrictAddressFamilies=AF_PACKET
+          SystemCallFilter=
+          SystemCallFilter=@swap
+          ExecStart=\nExecStart=/usr/bin/sleep 60
+          ExecStart=\nExecStart=+/usr/bin/omabotd
+          CAMBIOS
+          rm "$dropin/debil.conf"
+          systemctl --user daemon-reload
+          paso "Unidad intacta: se activa y responde"
+          omabot service enable --ahora
+          systemctl --user is-active $unidad
+          systemctl --user is-enabled $unidad
+          listo=0
+          for _ in {1..30}; do if timeout 10 omabot status; then listo=1; break; fi; sleep 1; done
+          test "$listo" = 1
+          USUARIO
+          for usuario in uno dos; do
+            sudo useradd -m -s /bin/bash "$usuario"
+            sudo setfacl -R -b -k "/home/$usuario"
+            sudo loginctl enable-linger "$usuario"
+            uid=$(id -u "$usuario")
+            sudo systemctl restart "user@$uid.service"
+            for _ in {1..30}; do sudo test -S "/run/user/$uid/bus" && break; sleep 1; done
+            sudo -i -u "$usuario" env "XDG_RUNTIME_DIR=/run/user/$uid" "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" bash /tmp/usuario.sh || {
+              sudo journalctl "_UID=$uid" --no-pager -n 40 -o cat; exit 1; }
+          done
+          echo "== Retirar el paquete conserva datos y no detiene los servicios"
+          sudo apt-get purge -y omabot > /tmp/purga.log 2>&1 || { tail -20 /tmp/purga.log; exit 1; }
+          for usuario in uno dos; do
+            uid=$(id -u "$usuario")
+            sudo test -f "/home/$usuario/.local/share/omabot/omabot.sqlite"
+            sudo -i -u "$usuario" env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user is-active omabotd.service
+          done

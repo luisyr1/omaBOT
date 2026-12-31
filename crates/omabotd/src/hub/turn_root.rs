@@ -1629,6 +1629,47 @@ mod tests {
 
     /// Si el motor ya no tiene la sesión de una tarea, se olvida esa y no las demás.
     #[tokio::test]
+    async fn a_session_that_receives_an_inbox_order_inherits_its_taint() {
+        use omabot_proto::CAP_WORK_INBOX;
+        use omabot_proto::work_inbox::{Action, Item};
+        for (id, clean) in [("#4217", true), ("T-1", false)] {
+            let hub = quiet_hub();
+            let bot = hub.test_bot("Trazo", &[CAP_DEV, CAP_WORK_INBOX]);
+            let repo = Repo::new();
+            let tasks = started(&hub, &bot, &repo, &["Primera", "Segunda"]).await;
+            work(&hub, &bot, &tasks[0], "/say uno").await;
+            let item: Item = serde_json::from_value(
+                serde_json::json!({"id": id, "title": "Pedir cita", "state": "pending"}),
+            )
+            .unwrap();
+            hub.publish_work_inbox(&bot, &[item]).unwrap();
+            let (reply, _) = hub
+                .handle(Request::WorkInboxAsk {
+                    bot_id: bot.id,
+                    item_id: id.into(),
+                    action: Action::Done,
+                })
+                .await;
+            assert!(matches!(reply, Reply::WorkInbox { .. }), "{reply:?}");
+            let order = hub.last_turn_for_tests(bot.id).unwrap();
+            finished(&hub, order).await;
+            // La segunda tarea no tenía sesión; la primera retoma la suya. A las dos se les pasa
+            // lo hablado, con el encargo dentro.
+            for (task, note) in [
+                (&tasks[1], "Abro una sesión"),
+                (&tasks[0], "Retomas la sesión"),
+            ] {
+                let turn = work(&hub, &bot, task, "/contexto").await;
+                let text = finished(&hub, turn).await;
+                assert!(text.contains(note), "{text}");
+                assert!(text.contains("la tarea de tu bandeja"), "{text}");
+                let strict = hub.stored_reading(turn).and_then(|(_, why)| why);
+                assert_eq!(strict.is_none(), clean, "{id}, {note}: {strict:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_lost_engine_session_is_replaced_and_the_others_stay() {
         let hub = quiet_hub();
         let bot = hub.test_bot("Trazo", &[CAP_DEV]);

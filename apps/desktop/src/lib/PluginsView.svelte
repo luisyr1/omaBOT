@@ -162,7 +162,7 @@
     const base = forgeBase(d.kind, d.base_url);
     if (guide && base === undefined) {
       field.value = '';
-      d.error = 'No se pudo guardar la forja. Usa una URL http(s) sin credenciales, consulta ni fragmento.';
+      d.error = 'No se pudo guardar la conexión. Usa una URL http(s) sin credenciales, consulta ni fragmento.';
       return;
     }
     d.busy = true;
@@ -191,12 +191,12 @@
           () => api.saveGuideForge(input));
         if (result.status === 'blocked') return;
         if (result.status === 'rejected') {
-          d.error = 'No se pudo guardar la forja. Revisa la URL, el repositorio y la cuenta.';
+          d.error = 'No se pudo guardar la conexión. Revisa la URL, el repositorio y la cuenta.';
           return;
         }
         if (result.status === 'uncertain') {
           d.uncertain = true;
-          d.error = 'No se pudo confirmar el alta de la forja. Revisa las conexiones guardadas antes de iniciar otra alta.';
+          d.error = 'No se pudo confirmar el alta de la conexión. Revisa las conexiones guardadas antes de iniciar otra alta.';
           await loadConnections();
           return;
         }
@@ -212,10 +212,10 @@
       await loadConnections();
     } catch {
       if (confirmedSave) {
-        d.error = 'Forja guardada. No se pudo comprobar la conexión.';
+        d.error = 'Conexión guardada. No se pudo comprobar la conexión.';
       } else if (newConnection) {
         d.uncertain = true;
-        d.error = 'No se pudo confirmar el alta de la forja. Revisa las conexiones guardadas antes de iniciar otra alta.';
+        d.error = 'No se pudo confirmar el alta de la conexión. Revisa las conexiones guardadas antes de iniciar otra alta.';
         await loadConnections();
       } else {
         d.error = 'No se pudo guardar el cambio. Revisa la URL, el repositorio y el llavero. Si has cambiado de servidor, escribe un token nuevo.';
@@ -297,7 +297,7 @@
         {#if guide && d.id}
           <article class="card plugin">
             <h3>{d.display_name}</h3>
-            <p class="hint">Forja guardada · Edita esta conexión desde Ajustes → Complementos.</p>
+            <p class="hint">Conexión guardada · Edita esta conexión desde Ajustes → Complementos.</p>
             {#if d.busy}<p role="status">Comprobando la conexión…</p>
             {:else if d.error}<p role="alert">{d.error}</p>
             {:else if d.result !== null}

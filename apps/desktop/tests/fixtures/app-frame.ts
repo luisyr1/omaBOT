@@ -13,6 +13,9 @@ import { initSkin, setSkin, updateOmarchyTheme } from '../../src/lib/skin';
 import { omarchyTheme } from '../../src/lib/omarchyTheme';
 import { setLanguagePreference } from '../../src/lib/i18n';
 import { store } from '../../src/lib/store.svelte';
+import { designDaemon } from './bot-design';
+import type { Bot, Channel } from '../../src/lib/types';
+import { version as appVersion } from '../../package.json';
 
 // Los textos que se comprueban son los españoles, sea cual sea el idioma del equipo.
 setLanguagePreference('es');
@@ -134,10 +137,38 @@ const waitEntry = (turn: string, result?: string) => ({
 
 const send = (payload: Record<string, unknown>) => emit('omabot:event', payload);
 
+/** `disenador`: agentes que diseña otro agente (#1771); ver `bot-design.ts`. */
+const designer = query.has('disenador')
+  ? designDaemon(query.get('disenador') ?? '', bots as unknown as Bot[], channels as unknown as Channel[], send, messages) : undefined;
+
 /** Lo que la app ha pedido exportar. */
 const exported: Record<string, unknown>[] = [];
 
+interface WorkRequest { item_id: string; action: string; requested_at_ms: number; failure?: string }
+/** Encargos que han llegado a omabotd desde la bandeja, uno por pulsación atendida. */
+const workAsks: string[] = [];
+/** `work_inbox_ask` se queda sin responder hasta que se suelta. */
+let workGate: Promise<void> | undefined;
+let openWorkGate = () => {};
+let workInboxes = [['coordi', 63], ['redactor', 2]].map(([bot_id, count]) => ({
+  bot_id: String(bot_id), revision: 1, updated_at_ms: now,
+  items: Array.from({ length: Number(count) }, (_, i) => ({ id: i === 2 ? '#42' : `t${i}`, title: `Tarea ${i + 1} de ${bot_id}`, state: 'pending', priority: 'normal' })),
+  requests: [] as WorkRequest[],
+}));
 async function reply(req: Record<string, unknown>) {
+  const designed = await designer?.reply(req);
+  if (designed) return designed;
+  // `bandeja`: listas de trabajo que han publicado dos bots (#1777).
+  if (query.has('bandeja') && req.type === 'work_inbox_list') return { type: 'work_inbox_list', sources: workInboxes.map(({ items, requests: _, ...source }) => ({ ...source, count: items.length })) };
+  if (query.has('bandeja') && req.type === 'work_inbox_get') return { type: 'work_inbox', inbox: workInboxes.find((inbox) => inbox.bot_id === req.bot_id) ?? null };
+  if (query.has('bandeja') && req.type === 'work_inbox_ask') {
+    workAsks.push(`${req.bot_id}:${req.item_id}:${req.action}`);
+    await workGate;
+    const inbox = workInboxes.find((entry) => entry.bot_id === req.bot_id);
+    if (!inbox?.items.some((item) => item.id === req.item_id)) throw 'Esa tarea ya no está en la última lista del bot.';
+    inbox.requests = [...inbox.requests.filter((r) => r.item_id !== req.item_id), { item_id: String(req.item_id), action: String(req.action), requested_at_ms: now }];
+    return { type: 'work_inbox', inbox: structuredClone(inbox) };
+  }
   if (String(req.type).startsWith('export_office_report')) {
     exported.push(req);
     return { file: { source: 'workspace', path: 'borrador.docx' }, name: 'borrador.docx', size: 10, warnings: [] };
@@ -181,9 +212,9 @@ if (query.has('escritorio')) Object.assign(window, { isTauri: true });
 mockWindows('main');
 mockIPC((command, args) => {
   if (command === 'visibility') return true;
-  if (command === 'connection') return { state: 'connected', socket: 'simulado', capabilities: ['set_routine_enabled', 'bot_update_checked', 'bot_update_composite'] };
+  if (command === 'connection') return { state: 'connected', socket: 'simulado', capabilities: ['set_routine_enabled', 'bot_update_checked', 'bot_update_composite', ...(query.has('anterior') ? [] : ['work_inbox_ask', ...(designer?.capabilities ?? [])])] };
   if (command === 'status') {
-    return { type: 'status', daemon_version: 'fixture', protocol_version: 1, uptime_ms: 1, bots: bots.length, channels: channels.length, default_engine: 'claude' };
+    return { type: 'status', daemon_version: appVersion, protocol_version: 1, uptime_ms: 1, bots: bots.length, channels: channels.length, default_engine: 'claude' };
   }
   if (command === 'list_bots') return structuredClone(bots);
   if (command === 'list_channels') return structuredClone(channels);
@@ -203,8 +234,28 @@ const plan = (done: number) => ['Buscar', 'Repartir', 'Escribir', 'Revisar', 'En
 Object.assign(window, {
   __frame: {
     store,
+    design: designer?.control,
     exported,
     destroyed: () => destroyed,
+    /** Borra un bot como lo haría otra ventana: su lista desaparece con él. */
+    deleteBot: (id: string) => {
+      workInboxes = workInboxes.filter((inbox) => inbox.bot_id !== id);
+      return send({ type: 'bot_deleted', bot_id: id });
+    },
+    workAsks,
+    holdWorkAsks: () => { workGate = new Promise((resolve) => { openWorkGate = resolve; }); },
+    releaseWorkAsks: () => { openWorkGate(); workGate = undefined; },
+    /** El bot cambia una tarea y publica, o termina sin hacerlo (`failure`). */
+    settleWork: (id: string, item: string, change: { state?: string; failure?: string }) => {
+      workInboxes = workInboxes.map((inbox) => inbox.bot_id !== id ? inbox : {
+        ...inbox,
+        revision: inbox.revision + (change.state ? 1 : 0),
+        items: inbox.items.map((entry) => entry.id === item && change.state ? { ...entry, state: change.state } : entry),
+        requests: change.failure ? inbox.requests.map((r) => r.item_id === item ? { ...r, failure: change.failure } : r) : inbox.requests.filter((r) => r.item_id !== item),
+      });
+      const { revision, items } = workInboxes.find((inbox) => inbox.bot_id === id)!;
+      return send({ type: 'work_inbox_updated', bot_id: id, revision, count: items.length });
+    },
     closeWindow: () => emit('tauri://close-requested'),
     /** Pasos terminados del plan de un bot. */
     plan: (bot: string, done: number) => send({ type: 'turn_plan', bot_id: bot, message_id: `turno-${bot}`, steps: plan(done) }),

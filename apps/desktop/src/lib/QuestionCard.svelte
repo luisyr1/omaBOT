@@ -13,9 +13,10 @@
   // Una pregunta rica (#380: varias opciones, pasos o formulario) enseña sus campos con los
   // valores por defecto puestos (`QuestionFormFields`).
   import ApprovalExplain from './ApprovalExplain.svelte';
-  import { APPROVAL_SOON_MS, approvalExpiringSoon, approvalInWords, approveAnswer, hiddenParts, mustSeeOrder } from './inbox';
+  import { APPROVAL_SOON_MS, approvalExpiringSoon, approvalInWords, approveAnswer, whileWorking, hiddenParts, mustSeeOrder } from './inbox';
   import { REACTION_NO, REACTION_YES, reactionAnswer } from './chat';
   import { lookFor, nameOf } from './look';
+  import { language, t } from './i18n';
   import Mascot from './Mascot.svelte';
   import HandoffText from './HandoffText.svelte';
   import HandoffTime from './HandoffTime.svelte';
@@ -89,7 +90,7 @@
    * y lo dice («Permitir una vez», #760). Con una casilla marcada, concede más y no lo dice.
    */
   const allowOnce = $derived(
-    question.approval && !fromVault && !session && !always && !always_rule
+    question.approval && !whileWorking(question) && !fromVault && !session && !always && !always_rule
       ? approveAnswer({ options: question.options }, question)
       : null,
   );
@@ -233,7 +234,7 @@
           ? 'Turno sin nadie delante: el bot no se quedó esperando y siguió sin ello. Si lo permites, se lo diré para que lo reintente.'
           : 'Quién lanzó el turno en el que se pide'}
       >
-        {TURN_ORIGIN_LABELS[question.origin] ?? question.origin}
+        {question.origin === 'event' ? t('activity.origin.event', {}, $language) : TURN_ORIGIN_LABELS[question.origin] ?? question.origin}
       </span>
     {/if}
     {#if phase}

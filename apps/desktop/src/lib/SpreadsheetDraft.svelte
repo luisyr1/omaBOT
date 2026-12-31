@@ -10,7 +10,7 @@
     isSpreadsheetReviewSent,
     hasOwnSheetWork, keepBothSheets, spreadsheetDraftShape, restoreSpreadsheetDraft, restoreSpreadsheetRevision, serializeDelimited, serializeXlsx, spreadsheetReviewMessage, type SpreadsheetDraft, xlsxExportNotice,
   } from './spreadsheet-draft';
-  import { decideSheetChanges, realignChanges, realignComments, sheetChangeName, sheetChangeNotes, sheetChangeState, sheetProposal, strandedFormulas, type SheetChange } from './sheet-proposal';
+  import { clearReviewedPaste, decideSheetChanges, realignChanges, realignComments, sheetChangeName, sheetChangeNotes, sheetChangeState, sheetProposal, strandedFormulas, type SheetChange } from './sheet-proposal';
   import { decisionGuard } from './decision-guard';
   import { removeSent, sentReview } from './sent-review';
   import SheetGrid from './SheetGrid.svelte';
@@ -125,6 +125,8 @@
     Array.isArray(value) && value.length > 0 && value.every((row) => Array.isArray(row) && row.every((cell) => typeof cell === 'string')));
   let replyIds = $state.raw<string[]>(untrack(() => sentSheet.open(slots.home)));
   let pastedProposal = $state('');
+  /** Solo se vacía el texto pegado si esa misma propuesta ya se cargó y se resolvió. */
+  let reviewedPastedProposal = '';
   let fetchingProposal = $state(false);
   /** Lo que eligió la persona con la casilla; mientras no la toque, manda lo que dice la hoja. */
   let formulaChoice = $state<boolean | undefined>(undefined);
@@ -196,6 +198,7 @@
       if (!pending.length) clearProposal();
       replyIds = expectedReplies(result.accepted as Parameters<typeof expectedReplies>[0]);
       pastedProposal = '';
+      reviewedPastedProposal = '';
       sentSheet.remember(rows, replyIds);
     }
     else sendError = result.error;
@@ -224,7 +227,11 @@
   $effect(() => {
     if (!changes.length) return;
     if (pending.length) sentSheet.reopen();
-    else { sentSheet.finish(); pastedProposal = ''; }
+    else {
+      sentSheet.finish();
+      pastedProposal = clearReviewedPaste(pastedProposal, reviewedPastedProposal);
+      if (!pastedProposal) reviewedPastedProposal = '';
+    }
   });
   function clearProposal() {
     changes = [];
@@ -275,7 +282,10 @@
   }
 
   async function reviewPastedProposal() {
-    if (loadProposal(pastedProposal, false) && pending.length) await grid?.show();
+    if (loadProposal(pastedProposal, false)) {
+      reviewedPastedProposal = pastedProposal;
+      if (pending.length) await grid?.show();
+    }
   }
 
   async function step(by: 1 | -1) {

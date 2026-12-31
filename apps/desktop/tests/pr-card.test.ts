@@ -49,6 +49,11 @@ const shown = (r: MergeReadiness, id: string) => {
   return [b.tone, b.title, b.sub];
 };
 
+test('la lectura pertenece solo a la cabecera indicada', () => {
+  assert.equal(forHead(ready(), 'abc1234def')?.repo, 'equipo/proyecto');
+  assert.equal(forHead(ready(), 'otra-cabecera'), null);
+});
+
 test('CI: cada estado con su tono, y sin inventar trabajos', () => {
   const cases: [MergeCi, string, string][] = [
     ['success', 'ok', 'Comprobaciones en verde'],
@@ -138,7 +143,7 @@ test('fixture de forja simulada: resumen estructurado, omisiones y artefactos po
   assert.equal(report.artifacts.length, 0);
   assert.match(prReadyCard, /Pruebas omitidas/);
   assert.match(prReadyCard, /Controles verdes sin informe de pruebas/);
-  assert.match(prReadyCard, /Esta forja no ofrece artefactos/);
+  assert.match(prReadyCard, /Este servicio no ofrece artefactos/);
 });
 
 test('repetir CI mantiene el intento y separa pendiente de fallido; sin informe dice Sin detalle', () => {
@@ -169,7 +174,7 @@ test('artefactos caducados y sin permisos muestran estado y procedencia sin URL'
   assert.doesNotMatch(encoded, /https?:|token|\/home\//i);
   assert.match(prReadyCard, /caducado/);
   assert.match(prReadyCard, /sin permisos/);
-  assert.match(prReadyCard, /Abrir en la forja/);
+  assert.match(prReadyCard, /Abrir PR/);
   assert.match(prReadyCard, /<details class="test-evidence">/);
   assert.match(prReadyCard, /overflow-wrap:\s*anywhere/);
 });

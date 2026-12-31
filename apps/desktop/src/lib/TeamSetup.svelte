@@ -117,7 +117,7 @@
   const allowedTemplateIds: readonly string[] = [...FIRST_TEAM_TEMPLATE_IDS, ...OPTIONAL_TEAM_TEMPLATE_IDS];
   const groups = $derived([
     { title: 'Propuestas para empezar', entries: firstTeamTemplates(catalog) },
-    { title: 'Programación (opcional)', entries: optionalTeamTemplates(catalog) },
+    { title: 'Más opciones', entries: optionalTeamTemplates(catalog) },
   ].filter((group) => group.entries.length));
   /** Primera ficha que muestra el alta recién confirmada: allí va la acción principal. */
   const successEntryId = $derived(successBotId === undefined ? undefined : groups.flatMap((group) => group.entries)

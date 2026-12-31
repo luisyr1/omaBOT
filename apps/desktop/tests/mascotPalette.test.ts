@@ -3,7 +3,8 @@ import { test } from 'node:test';
 
 import { MATERIALS } from '../src/lib/mascot.ts';
 import { paint } from '../src/lib/mascotArt.ts';
-import { EYE_INK, MASCOT_COLORS, SKIN_BACKGROUNDS, blend, contrast, nearestColor } from '../src/lib/mascotPalette.ts';
+import { EYE_INK, MASCOT_COLORS, SKIN_BACKGROUNDS, blend, contrast, mascotThemeColor, mascotThemeOpacity, nearestColor } from '../src/lib/mascotPalette.ts';
+import { mascotThemeFor } from '../src/lib/skin.ts';
 
 test('16 colores distintos y con nombre', () => {
   assert.equal(MASCOT_COLORS.length, 16);
@@ -30,6 +31,26 @@ test('los ojos de cada estilo pasan 3:1 sobre su relleno efectivo en las tres pi
       for (const bg of Object.values(SKIN_BACKGROUNDS).flat()) {
         const r = contrast(p.eye, blend(p.fill, bg, p.fillOpacity));
         assert.ok(r >= 3, `${m} ${c.id} sobre ${bg}: ${r.toFixed(2)}`);
+      }
+    }
+  }
+});
+
+test('colores y ojos de todos los materiales contrastan en las pieles puras', () => {
+  for (const skin of ['negro', 'blanco'] as const) {
+    const theme = mascotThemeFor(skin, null);
+    const backgrounds = skin === 'negro' ? ['#000000', '#111111', '#333333']
+      : [theme!.tokens.bg, theme!.tokens['bg-dark'], theme!.tokens.surface, theme!.tokens.user];
+    for (const color of MASCOT_COLORS) {
+      const ink = mascotThemeColor(color, theme?.tokens);
+      for (const material of MATERIALS) {
+        const art = paint(material, ink);
+        if (theme && material === 'solido') art.eye = contrast(ink, '#ffffff') >= (theme.scheme === 'light' ? 3 : 4.7) ? '#ffffff' : '#000000';
+        if (theme && material !== 'solido') art.fillOpacity = mascotThemeOpacity(ink, art.fillOpacity, backgrounds);
+        for (const bg of backgrounds) {
+          assert.ok(contrast(ink, bg) >= 3, `${skin} ${color.id} sobre ${bg}`);
+          assert.ok(contrast(art.eye, blend(art.fill, bg, art.fillOpacity)) >= 3, `${skin} ${material} ${color.id} ojos sobre ${bg}`);
+        }
       }
     }
   }

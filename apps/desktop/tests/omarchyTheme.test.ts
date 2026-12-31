@@ -3,7 +3,7 @@ import test from 'node:test';
 import { blend, contrast, mascotThemeColor, mascotThemeOpacity, MASCOT_COLORS } from '../src/lib/mascotPalette.ts';
 import { omarchySession } from '../src/lib/omarchySession.ts';
 import { omarchyTheme } from '../src/lib/omarchyTheme.ts';
-import { initSkin, setSkin, updateOmarchyTheme } from '../src/lib/skin.ts';
+import { initSkin, setSkin, skinState, updateOmarchyTheme } from '../src/lib/skin.ts';
 
 const colors = { background: '#111111', foreground: '#eeeeee', accent: '#ee8800' };
 
@@ -180,4 +180,27 @@ test('al perder el tema se eliminan sus tokens sin modificar la elección guarda
   updateOmarchyTheme(secondTheme);
   assert.equal(dataset.skin, 'grafito');
   assert.equal(styles.size, 0);
+  for (const skin of ['negro', 'blanco'] as const) {
+    setSkin(skin);
+    assert.equal(saved, skin);
+    updateOmarchyTheme(theme);
+    assert.equal(dataset.skin, skin);
+    assert.equal(dataset.omarchyScheme, undefined);
+    assert.equal(styles.size, 0);
+    initSkin();
+    assert.equal(dataset.skin, skin);
+    if (skin === 'blanco') {
+      const unsubscribe = skinState.subscribe((state) => {
+        assert.ok(state.mascotTheme);
+        const palette = state.mascotTheme.tokens;
+        for (const swatch of MASCOT_COLORS) {
+          const ink = mascotThemeColor(swatch, palette);
+          for (const bg of [palette.bg, palette['bg-dark'], palette.surface, palette.user]) {
+            assert.ok(contrast(ink, bg) >= 3, `${swatch.id} sobre ${bg}`);
+          }
+        }
+      });
+      unsubscribe();
+    }
+  }
 });

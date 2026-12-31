@@ -72,6 +72,7 @@ export function fingerprint(raw: string | null): string {
 
 /** Algo guardado que no se pudo leer y se apartó. La huella dice si sigue siendo lo mismo que se enseñó. */
 export interface AsideText { name: string; huella: string }
+export type AsideRead = { state: 'ok'; text: string; huella: string } | { state: 'missing' } | { state: 'unavailable' };
 
 /** Guarda y recupera un borrador en `key`. `getStorage` puede fallar: hay perfiles sin almacenamiento. */
 export function draftStorage<T extends object>(getStorage: () => LocalStorageLike | undefined, key: string, shape: DraftShape<T> = {}) {
@@ -126,7 +127,7 @@ export function draftStorage<T extends object>(getStorage: () => LocalStorageLik
     return !!target && seen !== null && [markKey(key), key, coreKey(key)].every((name) => get(target, name) === null);
   }
 
-  function findAside(target: LocalStorageLike): AsideText[] {
+  function findAside(target: LocalStorageLike): AsideText[] | undefined {
     const home = key.replace(/:v\d+(-\d+)?$/, '');
     const found: AsideText[] = [];
     try {
@@ -135,7 +136,7 @@ export function draftStorage<T extends object>(getStorage: () => LocalStorageLik
         if (!name?.startsWith(home) || !/^(:v\d+(-\d+)?)?(:actual)?:ilegible(-\d+)?$/.test(name.slice(home.length))) continue;
         found.push({ name, huella: fingerprint(get(target, name)) });
       }
-    } catch { /* Sin almacenamiento no hay nada apartado. */ }
+    } catch { return undefined; }
     return found.sort((a, b) => (a.name < b.name ? -1 : 1));
   }
 
@@ -153,7 +154,8 @@ export function draftStorage<T extends object>(getStorage: () => LocalStorageLik
     }
     if (broken.length) {
       known = fingerprint(get(target, key));
-      aside = findAside(target);
+      const found = findAside(target);
+      if (found) aside = found;
     }
     broken = [];
     return true;
@@ -180,7 +182,10 @@ export function draftStorage<T extends object>(getStorage: () => LocalStorageLik
     const target = storage();
     stored = split = null;
     broken = [];
-    aside = target ? findAside(target) : [];
+    if (target) {
+      const found = findAside(target);
+      if (found) aside = found;
+    }
     if (!target) return null;
     seen = mark(target);
     parent = markId(seen);
@@ -215,20 +220,33 @@ export function draftStorage<T extends object>(getStorage: () => LocalStorageLik
     /** Lo apartado por no poder leerse; siempre la misma lista mientras no cambie. */
     aside: () => aside,
     /** Lo apartado, tal como se guardó. */
-    asideText(items: AsideText[]): string {
+    asideText(items: AsideText[]): AsideRead {
       const target = storage();
-      return items.map(({ name }) => (target && get(target, name)) ?? '').filter(Boolean).join('\n\n');
+      if (!target) return { state: 'unavailable' };
+      const texts: string[] = [];
+      try {
+        for (const { name } of items) {
+          const text = target.getItem(name);
+          if (text === null) return { state: 'missing' };
+          texts.push(text);
+        }
+      } catch { return { state: 'unavailable' }; }
+      const text = texts.join('\n\n');
+      return { state: 'ok', text, huella: fingerprint(text) };
     },
     /** Borra lo apartado que se enseñó. Si otra ventana ha puesto algo distinto en su sitio, eso no se toca. */
-    dropAside(items: AsideText[]): void {
+    dropAside(items: AsideText[]): boolean {
       const target = storage();
-      if (!target) return;
+      if (!target) return false;
       for (const { name, huella } of items) {
         const raw = get(target, name);
         if (raw === null || fingerprint(raw) !== huella) continue;
-        try { target.removeItem(name); } catch { /* Sigue en la lista. */ }
+        try { target.removeItem(name); } catch { return false; }
       }
-      aside = findAside(target);
+      const found = findAside(target);
+      if (!found) return false;
+      aside = found;
+      return items.every(({ name }) => !found.some((item) => item.name === name));
     },
     /** Las copias guardadas distintas de la que se tiene delante, de más antigua a más nueva. */
     others(): string[] {

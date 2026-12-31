@@ -16,7 +16,7 @@
   import { EYE_INK, blend, contrast, mascotThemeColor, mascotThemeOpacity, nearestColor } from './mascotPalette';
   import { MascotRig, type Gesture, type Pose } from './mascotRig';
   import { reducedMotion } from './anim';
-  import { skinState } from './skin';
+  import { skinState, type mascotThemeFor } from './skin';
   import type { Tone, TraitPart } from './mascotTraits';
 
   interface Props {
@@ -41,6 +41,8 @@
     pad?: number;
     /** Quieta (sin reloj ni mirada): para las que se repiten mucho. Solo se mueve al tocarla. */
     still?: boolean;
+    /** Paleta explícita para previsualizaciones; por defecto se usa la piel activa. */
+    mascotTheme?: ReturnType<typeof mascotThemeFor>;
   }
 
   let {
@@ -55,12 +57,14 @@
     size = 200,
     pad = 20,
     still = false,
+    mascotTheme,
   }: Props = $props();
 
   const look = $derived(normalizeShape({ kind, material, eyes, gaze, accessory }));
   const swatch = $derived(nearestColor(color));
+  const drawingTheme = $derived(mascotTheme === undefined ? $skinState.mascotTheme : mascotTheme);
   const p = $derived.by(() => {
-    const theme = $skinState.theme;
+    const theme = drawingTheme;
     const hex = mascotThemeColor(swatch, theme?.tokens);
     const result = paint(look.material, hex);
     if (theme) {
@@ -77,7 +81,7 @@
   });
   /** Colores de los trazos del rasgo. Lo que lleva puesto contrasta con el fondo y con el cuerpo. */
   const tones = $derived.by<Record<Tone, string>>(() => {
-    const light = $skinState.theme?.scheme === 'light';
+    const light = drawingTheme?.scheme === 'light';
     const dark = blend(EYE_INK, p.fill, 0.62);
     return {
       body: p.fill,
@@ -200,7 +204,7 @@
 {/snippet}
 
 <div class="mascot" style:width="{size + pad * 2}px" style:height="{size + pad * 2}px">
-  <svg bind:this={svg} viewBox="-8 -8 116 116" width={size} height={size} role="img" aria-label={label} class:grab={!still && size >= 48}>
+  <svg bind:this={svg} viewBox="-8 -8 116 116" width={size} height={size} role="img" aria-label={label} class:grab={!still && size >= 48} class:light={drawingTheme?.scheme === 'light'}>
     <g class="m {MOTION[botState] ?? 'breathe'}" class:still>
       {#if fig.shadow}
         <g bind:this={shadowEl} class="shadow">
@@ -255,7 +259,7 @@
   .shadow {
     fill: #000;
   }
-  :global([data-omarchy-scheme='light']) .shadow {
+  svg.light .shadow {
     fill: #0006;
   }
   .glint {

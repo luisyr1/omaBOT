@@ -190,6 +190,12 @@ complemento (`plugin:<id>`). Para las herramientas cuentan dos formas:
   **No se concede por defecto**, tampoco con `coordination`. `local_notes`
   (`CAP_LOCAL_NOTES`) habilita `notes_read`, que solo lee un bloque Markdown bajo la raíz
   configurada por el daemon en `OMABOT_NOTES_ROOT`; tampoco se concede por defecto.
+  `work_inbox_v1` permite `work_inbox_publish`, que sustituye la lista completa de la bandeja
+  de ese bot. **No se concede por defecto**. El bot decide su origen; la aplicación la
+  recibe con `work_inbox_get`.
+  `bot_design` permite `design_propose`, que enseña a la persona la ficha de un bot nuevo sin
+  crearlo (#1771). **No se concede por defecto**, tampoco con `coordination`. Ver
+  [Un bot a partir de una frase](nucleo.md#un-bot-a-partir-de-una-frase-1605).
 
 Un bot sin capacidades de herramienta no ve ninguna y su motor no recibe servidor MCP.
 El bot principal (`is_front`) se siembra con `coordination`. Las capacidades `plugin:<id>`
@@ -244,7 +250,7 @@ siempre. Ver «Permisos del motor» en `docs/nucleo.md`.
 | Motor | Cómo recibe el servidor |
 |---|---|
 | Claude Code | `--mcp-config '{"mcpServers":{"omabot":{"type":"stdio","command":…,"args":[…]}}}'` y `--allowedTools mcp__omabot__<herramienta>,…`. Solo se autorizan las herramientas del bot; las demás MCP del usuario siguen sujetas a su `permission_mode`. |
-| Codex | `-c mcp_servers.omabot.command=…`, `.args=[…]`, `.env_vars=["OMABOT_TOOL_TOKEN"]`, `.enabled_tools=[…]`. Está cableado y probado en la línea de órdenes. Falta un turno real porque el daemon aún no construye Codex. Puede que haga falta ajustar la aprobación de herramientas MCP en `codex exec`. |
+| Codex | `-c mcp_servers.omabot.command=…`, `.args=[…]`, `.env_vars=["OMABOT_TOOL_TOKEN"]`, `.enabled_tools=[…]`. Las de omaBOT van aprobadas (`default_tools_approval_mode`). Las de los servidores de la persona siguen su configuración, salvo las que permita una regla exacta del bot (ver [Herramientas MCP con `codex` exec](nucleo.md#herramientas-mcp-con-codex-exec-1768)). |
 | Falso | Con `/tool <nombre> [json]` lanza el servidor, inicializa, lista y llama como un motor real. Responde `Herramientas: [...]. <nombre> → <texto>`. |
 | Grok, HTTP | TODO: ignoran `Turn::mcp_servers`. |
 
@@ -279,6 +285,7 @@ escriben queda a su nombre.
 | `attach_file` | `path` (relativo al directorio del turno, o absoluto dentro de él) | la ficha del adjunto (`data.attachment`) |
 | `notes_read` | `path` (Markdown relativo a `OMABOT_NOTES_ROOT`), `block_id` (id sin `^`) | fragmento, ruta relativa, línea e id de bloque; `data.trusted` es `false` |
 | `page_publish` | `channel`, `title`, `markdown`, `page_id?` (UUID al actualizar) | ID estable (`data.page_id`) y número de revisión (`data.version`) |
+| `design_propose` | `name`, `look` (`shape`, `color`…), `personality`, `instructions`, `tests` (tres, con `ask` y `expect`), `permissions?` (`capability` y `reason`) | la ficha queda en el chat (`data.design_id`); solo la persona crea el bot. Otra sustituye a la que siga sin crear |
 | `channel_post` | `channel` (nombre o id de un canal del equipo del que es miembro), `text` | quiénes van a responder (`data.responders`, con su `reply_id`) y si alguno se queda fuera por el límite (`data.limited`) |
 | `routine_list` | `bot?` (id o nombre) | las rutinas (cuándo, próxima hora, última ejecución) y las propuestas pendientes (`data.routines`, `data.proposals`) |
 | `routine_propose` | `name`, `instruction`, `reason`, `bot?` (por defecto, él), y `cron` (+ `tz?`, al menos 5 min entre ejecuciones) u `on` (filtro de suceso); opcionales `precheck` (la de orden admite `on_change`: solo si cambia su salida), `catch_up`, `session` (`continue` o `fresh`), `until` (fecha de fin, RFC 3339 con zona), `max_runs`, `engine` y `model` (el motor del bot o uno de sus respaldos) y `tools` (capacidades o herramientas del bot: solo estrechan, #354). Con `routine` (id) propone **cambiar** esa rutina: solo lo que cambia (`""` quita `until`, `engine` o `model`) (#355) | la propuesta pendiente (`data.proposal`, con `changes` si es un cambio); no crea ni cambia nada |
@@ -444,6 +451,35 @@ el título y el cuerpo completos para añadir una revisión de la misma página.
 del mismo bot puede usar ese ID fijo en sus instrucciones para actualizar el informe sin
 crear otro. Si la rutina limita sus herramientas, incluye `page_publish` en la lista.
 La herramienta no envía mensajes ni despierta a otros bots.
+
+### `work_inbox_publish` (#1777)
+
+Activa **Rellenar tu bandeja de trabajo** en la ficha del agente para conceder `work_inbox_v1`.
+La herramienta sustituye la lista completa del bot; cada tarea requiere un `id` estable, título
+y estado, y admite prioridad, grupo, detalle, enlace y fecha opcionales. Se aceptan hasta 250
+tareas y 256 KiB en JSON. Los enlaces deben ser URL `http` o `https`; el contenido se presenta
+como texto. Repetir la misma lista, incluso en otro orden, conserva revisión y fecha. Un bot no
+puede publicar en la bandeja de otro.
+
+En la app, cada tarea tiene **Hecho**, **En espera** y **Hablarlo con** el bot. Los dos primeros
+le mandan un encargo a su chat y no cambian nada más: la tarea queda «Pedido a …» hasta que ese
+bot cambia su origen y vuelve a publicar la lista. Si termina sin hacerlo, falla o lo paran, se ve
+por qué y se puede repetir. El encargo no concede ningún permiso nuevo. Conviene que el `id` sea
+el identificador propio del origen, mejor un UUID o un número que una clave como `T-12`: entonces
+el encargo lleva solo ese id y valen los permisos que el bot ya tiene. Con un id de texto libre,
+el encargo cita la tarea como contenido de fuera y se pregunta más. «Hablarlo con» abre el chat
+con la tarea citada en el cuadro de escribir, detrás de lo que ya hubiera, sin enviarla. Detalles
+en [docs/nucleo.md](nucleo.md#páginas-del-canal-213-primer-corte).
+
+Publicar no pregunta, tampoco cuando el bot ha leído contenido de fuera: es para la persona, que
+ya lo autorizó en la ficha, y ninguna herramienta de bots la lee. Se trata como una respuesta en el
+chat y tiene sus mismos límites: una tarea puede traer texto engañoso, y un proceso con la cuenta
+de la persona podría leerla en el almacén o por el socket. Escribir en el origen conserva sus
+permisos.
+El evento `work_inbox_updated` solo lleva `bot_id`, `revision` y `count`; la línea de tiempo
+guarda únicamente recuento y revisión. Las lecturas van por el socket de clientes, no por el de
+herramientas, con la misma protección que los mensajes: no son una barrera frente a otro proceso
+de tu misma cuenta.
 
 #### Recorrido: actualizar un informe de campaña y comprobar la vista sin red
 
@@ -1237,3 +1273,24 @@ dar al principal la capacidad `omabot_ping` desde la app o con `update_bot`:
 OMABOT_SOCKET=/tmp/x/omabotd.sock OMABOT_DATA_DIR=/tmp/x/data OMABOT_ENGINE=claude ./target/debug/omabotd &
 OMABOT_SOCKET=/tmp/x/omabotd.sock ./target/debug/omabot say "Llama a omabot_ping con message='humo' y dime qué devuelve"
 ```
+
+### Bandeja de trabajo de Logseq
+
+En Linux, pulsa **Elegir carpeta** en la bandeja y selecciona el grafo; la app recuerda
+la elección en su perfil. Debe contener `pages` o `journals`. Si usas
+Logseq con base de datos, exporta a Markdown y vuelve a exportar para reflejar cambios.
+La bandeja lee directamente los archivos visibles `.md` de esas dos carpetas al abrir
+la vista y al pulsar **Actualizar**. No sigue enlaces en el grafo ni recorre subcarpetas.
+Reconoce bloques de lista con TODO, DOING, NOW, LATER, WAITING o DONE y muestra la página de
+origen. Dos bloques con el mismo texto en líneas distintas son tareas distintas.
+
+La lectura es local y no necesita un bot ni concede acceso a las notas a los bots.
+Agrupa por página o fecha, permite buscar y pone primero las prioridades `[#A]`, `[#B]` y
+`[#C]`. Una tarea está en espera si usa WAITING o la etiqueta `#esperando`, `#en-espera` o
+`#waiting`. Las resueltas se muestran durante 30 días naturales desde su `CLOSED:`; sin él
+vale la fecha de la nota diaria, y si no hay ninguna de las dos no se muestran. Si la última
+nota diaria tiene más de una semana, avisa de que la carpeta puede no estar sincronizada.
+Los pendientes solo se mantienen en memoria. Si falla la actualización se avisa y se
+conserva la última lectura de la vista. Los límites son 1 MiB por archivo, 64 MiB por
+lectura, 20 000 entradas de directorio y 10 000 tareas con hasta 8192 bytes de texto.
+Los borradores del antiguo buzón siguen en **Hilos y borradores locales**.

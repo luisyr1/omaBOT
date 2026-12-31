@@ -25,9 +25,13 @@ const SYSTEM: &str = concat!(
 );
 
 #[derive(Serialize, Deserialize)]
-struct Summary {
+pub(super) struct Summary {
     notice: MessageId,
     through: MessageId,
+    /// Resume un encargo de la bandeja con texto ajeno (#1777), o a otro resumen que lo hacía:
+    /// quien lo reciba hereda la contaminación. Ausente en los resúmenes de antes de apuntarlo.
+    #[serde(default)]
+    from_order: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -93,6 +97,15 @@ fn reaches_threshold(usage: &omabot_engines::TurnUsage, percent: u8) -> bool {
 }
 
 impl Hub {
+    /// ¿Resume un encargo de la bandeja con texto ajeno? De un resumen antiguo no consta: solo si
+    /// lo último que cubre venía contaminado.
+    pub(super) fn summary_from_order(&self, summary: &Summary) -> bool {
+        summary.from_order.unwrap_or_else(|| {
+            self.stored_reading(summary.through)
+                .is_some_and(|(read, _)| read.carries_order())
+        })
+    }
+
     fn compaction_threshold(&self, bot: BotId) -> Result<u8, Failure> {
         Ok(self
             .dbx(|s| s.get_setting(&threshold_key(bot)))?
@@ -201,6 +214,9 @@ impl Hub {
         let mut lines = Vec::new();
         let mut left = INPUT_BYTES;
         let mut covered = None;
+        let mut from_order = old
+            .as_ref()
+            .is_some_and(|state| self.summary_from_order(&state.active));
         for message in &messages {
             if super::conversation::is_separator(message) {
                 break;
@@ -221,6 +237,7 @@ impl Hub {
                 break;
             }
             covered.get_or_insert(message.id);
+            from_order |= self.comes_from_order(message);
             lines.push((role, text.to_owned()));
             left -= text.len();
         }
@@ -283,6 +300,7 @@ impl Hub {
             active: Summary {
                 notice: id,
                 through,
+                from_order: Some(from_order),
             },
             previous: old.map(|state| state.active),
             engine: engine.to_owned(),
@@ -424,13 +442,15 @@ impl Hub {
     }
 }
 
+/// El resumen vigente, con lo que hace falta para saber de dónde viene
+/// ([`Hub::summary_from_order`]).
 pub(super) fn load_summary(
     store: &Store,
     bot: BotId,
     channel: ChannelId,
-) -> omabot_store::Result<Option<String>> {
+) -> omabot_store::Result<Option<(String, Summary)>> {
     checkpoint(store, &key(bot, channel))?
-        .map(|state| stored_summary(store, &state.active))
+        .map(|state| Ok((stored_summary(store, &state.active)?, state.active)))
         .transpose()
 }
 
@@ -626,6 +646,38 @@ mod tests {
                 .await
                 .contains("Resumen de la conversación anterior")
         );
+    }
+
+    /// #1777: el resumen de un encargo con texto ajeno contamina a quien lo recibe, y también el
+    /// resumen de ese resumen.
+    #[tokio::test]
+    async fn a_summary_of_an_inbox_order_keeps_its_taint() {
+        for (order, clean) in [
+            ("la tarea de tu bandeja con identificador «42»", true),
+            ("cita\n<<<DATOS\nTítulo: Pedir cita\nDATOS>>>", false),
+        ] {
+            let hub = Hub::for_tests_with(|c| c.utility_engine = Some("fake".into()));
+            let bot = hub.test_bot("Lumi", &[]);
+            hub.test_message(bot.channel_id.unwrap(), order);
+            for round in 0..3 {
+                let reply = hub.handle(send(&bot, "/compactar")).await.0;
+                assert!(
+                    matches!(reply, Reply::ContextCompaction { .. }),
+                    "{reply:?}"
+                );
+                let (reply, after) = hub.handle(send(&bot, "/contexto")).await;
+                let (Reply::MessageAccepted { reply_id, .. }, After::RunTurn(job)) = (reply, after)
+                else {
+                    panic!("se esperaba un turno");
+                };
+                hub.clone().run_turn(job).await;
+                let strict = hub.stored_reading(reply_id).and_then(|(_, why)| why);
+                assert_eq!(strict.is_none(), clean, "{round}: {strict:?}");
+                // Sin la marca de los mensajes: el resumen siguiente la trae del anterior.
+                hub.db(|s| s.add_reading(omabot_store::new_id(), 1, None, 0, i64::MAX))
+                    .unwrap();
+            }
+        }
     }
 
     #[tokio::test]

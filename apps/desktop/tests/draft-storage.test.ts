@@ -4,7 +4,7 @@ import { addComment, anyVersionDraft, createDraft, documentDraftShape, draftStor
 import { draftKeeper, draftPlace, forgetUnsaved, hasPending, savePending, unsavedDrafts, unsavedKeys, unsavedText, watchPending, watchUnsaved, type DraftView } from '../src/lib/draft-keeper.ts';
 import { closeGuard } from '../src/lib/close-guard.ts';
 import { addSheetComment, createSpreadsheetDraft, editCell, keepBothSheets, sanitizeSpreadsheetRevisions, spreadsheetDraftShape, type SpreadsheetDraft } from '../src/lib/spreadsheet-draft.ts';
-import { draftSlots, draftStorage, removeDraft, type DraftKin } from '../src/lib/draft-storage.ts';
+import { draftSlots, draftStorage, fingerprint, removeDraft, type DraftKin } from '../src/lib/draft-storage.ts';
 
 /** Almacenamiento con un tope de caracteres, como el del navegador. */
 function limited(quota: number) {
@@ -470,24 +470,58 @@ test('lo apartado se puede copiar o descartar, y solo se borra lo que se enseñ�
   const storage = limited(1e6);
   storage.setItem('k', '{roto');
   // De otra versión de la misma página, sí; de otra página que empieza igual, no.
-  storage.setItem('k:v6:actual:ilegible', 'de la seis');
+  storage.setItem('k:v6:actual:ilegible', '<img src=x onerror=alert(1)> & texto');
   storage.setItem('k2:ilegible', 'ajeno');
   const a = editor(storage);
-  assert.equal(a.view().aside?.text(), 'de la seis');
+  const rawHtml = '<img src=x onerror=alert(1)> & texto';
+  assert.deepEqual(a.view().aside?.items.map(({ read }) => read()), [{ state: 'ok', text: rawHtml, huella: fingerprint(rawHtml) }]);
   a.type('nuevo');
-  assert.deepEqual([a.view().damaged, a.view().aside?.text()], [false, '{roto\n\nde la seis']);
+  assert.deepEqual([a.view().damaged, a.view().aside?.items.map(({ read }) => read())], [false, [
+    { state: 'ok', text: '{roto', huella: fingerprint('{roto') }, { state: 'ok', text: rawHtml, huella: fingerprint(rawHtml) },
+  ]]);
   // Se vuelve a ofrecer al abrirlo otra vez.
   const b = editor(storage);
-  assert.equal(b.view().aside?.text(), '{roto\n\nde la seis');
+  assert.deepEqual(b.view().aside?.items.map(({ read }) => { const result = read(); return result.state === 'ok' ? result.text : ''; }), ['{roto', '<img src=x onerror=alert(1)> & texto']);
   // Otra ventana descarta y aparta otra cosa con el mismo nombre: la de aquí no la borra.
-  assert.equal(a.view().aside?.discard(), true);
-  assert.equal(a.view().aside, undefined);
+  assert.equal(a.view().aside?.items[0].discard(), true);
+  assert.deepEqual(a.view().aside?.items.map(({ read }) => read()), [{ state: 'ok', text: rawHtml, huella: fingerprint(rawHtml) }]);
   storage.setItem('k:ilegible', 'lo último');
-  assert.equal(b.view().aside?.discard(), false);
+  assert.equal(b.view().aside?.items[0].discard(), false);
   assert.equal(storage.getItem('k:ilegible'), 'lo último');
-  assert.equal(b.view().aside?.text(), 'lo último');
-  assert.equal(b.view().aside?.discard(), true);
-  assert.deepEqual([storage.getItem('k2:ilegible'), reload(storage).markdown], ['ajeno', 'nuevo']);
+  assert.deepEqual(b.view().aside?.items.map(({ read }) => { const result = read(); return result.state === 'ok' ? result.text : ''; }), ['lo último', '<img src=x onerror=alert(1)> & texto']);
+  assert.equal(b.view().aside?.items[0].discard(), true);
+  assert.deepEqual([b.view().aside?.items.map(({ read }) => { const result = read(); return result.state === 'ok' ? result.text : ''; }), storage.getItem('k2:ilegible'), reload(storage).markdown], [['<img src=x onerror=alert(1)> & texto'], 'ajeno', 'nuevo']);
+});
+
+test('leer lo apartado distingue texto vacío, clave ausente y almacenamiento inaccesible', () => {
+  const storage = limited(1e6);
+  storage.setItem('k:ilegible', '');
+  const store = open(storage);
+  store.read();
+  const [item] = store.aside();
+  assert.deepEqual(store.asideText([item]), { state: 'ok', text: '', huella: fingerprint('') });
+  storage.removeItem(item.name);
+  assert.deepEqual(store.asideText([item]), { state: 'missing' });
+  storage.setItem(item.name, 'texto');
+  const getItem = storage.getItem;
+  storage.getItem = (key) => { if (key === item.name) throw new Error('inaccesible'); return getItem(key); };
+  assert.deepEqual(store.asideText([item]), { state: 'unavailable' });
+  const unavailable = draftStorage<DocumentDraft>(() => undefined, 'k');
+  assert.deepEqual(unavailable.asideText([{ name: 'k:ilegible', huella: fingerprint('x') }]), { state: 'unavailable' });
+});
+
+test('si falla la enumeración al descartar, conserva los demás apartados y avisa del fallo', () => {
+  const storage = limited(1e6);
+  storage.setItem('k:ilegible', 'primero');
+  storage.setItem('k:v6:actual:ilegible', 'segundo');
+  const a = editor(storage);
+  const [first, second] = a.view().aside!.items;
+  storage.key = () => { throw new Error('enumeración inaccesible'); };
+  assert.equal(first.discard(), false, 'no confirma un borrado sin poder verificarlo');
+  assert.deepEqual(a.view().aside?.items.map(({ read }) => read()), [
+    { state: 'missing' }, { state: 'ok', text: 'segundo', huella: fingerprint('segundo') },
+  ], 'conserva el aviso del segundo texto');
+  assert.equal(storage.getItem(second.id), 'segundo');
 });
 
 test('descartar lo apartado hace sitio y se guarda lo que no cabía', () => {
@@ -496,7 +530,7 @@ test('descartar lo apartado hace sitio y se guarda lo que no cabía', () => {
   const a = editor(storage);
   a.type(`Inicio ${'y'.repeat(900)}`);
   assert.notEqual(a.view().state, 'saved');
-  a.view().aside?.discard();
+  a.view().aside?.items[0].discard();
   assert.equal(a.view().state, 'saved');
   assert.match(reload(storage).markdown, /^Inicio y+$/);
 });

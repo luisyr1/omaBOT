@@ -1,3 +1,5 @@
+import { lstatSync } from 'node:fs';
+import path from 'node:path';
 import { defineConfig, searchForWorkspaceRoot, type Plugin } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 
@@ -20,8 +22,23 @@ function componentBeforeStyles(): Plugin {
   };
 }
 
+// Vite vacía la carpeta de salida antes de escribir. Si es un enlace, borraría lo que hay al otro lado.
+function realOutDir(): Plugin {
+  return {
+    name: 'omabot:real-out-dir',
+    apply: 'build',
+    configResolved(config) {
+      const out = path.resolve(config.root, config.build.outDir);
+      const stat = lstatSync(out, { throwIfNoEntry: false });
+      if (stat && !stat.isDirectory()) {
+        throw new Error(`${out} no es una carpeta normal. Quítalo y repite la compilación; no se ha borrado nada.`);
+      }
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [componentBeforeStyles(), svelte()],
+  plugins: [componentBeforeStyles(), realOutDir(), svelte()],
   clearScreen: false,
   server: {
     port,

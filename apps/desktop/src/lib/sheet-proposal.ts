@@ -5,6 +5,10 @@ import { plainNotes } from './proposal-notes.ts';
 import { formulaNotes, formulaRows } from './sheet-formula.ts';
 
 export type SheetChangeStatus = 'pending' | 'accepted' | 'rejected';
+/** Vacía únicamente la propuesta pegada que se llegó a revisar, no una pegada después. */
+export function clearReviewedPaste(current: string, reviewed: string): string {
+  return reviewed && current === reviewed ? '' : current;
+}
 interface Base { id: number; status: SheetChangeStatus; /** Su fila ya no está en la hoja. */ lost?: boolean }
 /** Las filas son siempre las de la hoja de ahora: se corrigen al añadir o quitar otras. */
 export type SheetChange =

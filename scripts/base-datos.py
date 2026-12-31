@@ -184,6 +184,72 @@ def comprobar_descriptores(proc: Path, raiz_datos: str, inodos: set[tuple[int, i
     return inaccesible
 
 
+def es_de_otra_cuenta(proc: Path) -> bool:
+    """El proceso es de otra persona del equipo, ni de esta cuenta ni de root.
+
+    Se mira `Uid:` y no el dueño de /proc/PID, que es root en los procesos protegidos. El
+    nombre lo elige el proceso: solo vale una fila `Uid:` única, separada por saltos de línea
+    del núcleo y con sus cuatro números. Ante cualquier duda, que no.
+    """
+    try:
+        filas = [f for f in (proc / "status").read_bytes().split(b"\n") if f.startswith(b"Uid:")]
+    except OSError:
+        return False
+    if len(filas) != 1:
+        return False
+    fila = re.fullmatch(rb"Uid:\t(\d{1,10})\t(\d{1,10})\t(\d{1,10})\t(\d{1,10})", filas[0])
+    return fila is not None and not {int(uid) for uid in fila.groups()} & {0, os.geteuid()}
+
+
+def datos_aislados(datos: Path) -> bool:
+    """Ninguna otra cuenta, salvo root, puede tener abierto lo que hay en `datos`.
+
+    La carpeta es privada (con ACL, la máscara también es la del grupo) y todo lo que contiene
+    es de esta cuenta y no tiene otro nombre fuera de ella. Sin carpeta no hay nada que abrir.
+    """
+    try:
+        info = datos.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        return False
+    def fallo(error):
+        raise error
+
+    vistos: dict[tuple[int, int], list[int]] = {}
+    directorios: set[tuple[int, int]] = set()
+    try:
+        # Un montaje puede exponer ficheros o carpetas por otra ruta sin añadir
+        # enlaces físicos. No se puede acreditar el aislamiento de su origen.
+        raiz_datos = os.path.realpath(datos)
+        for linea in Path("/proc/self/mountinfo").read_bytes().splitlines():
+            campos = linea.split()
+            if len(campos) < 10 or b"-" not in campos:
+                return False
+            punto = os.fsdecode(re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m[1], 8)]), campos[4]))
+            if punto == raiz_datos or punto.startswith(raiz_datos + os.sep):
+                return False
+        for raiz, carpetas, ficheros in os.walk(datos, followlinks=False, onerror=fallo):
+            directorio = os.stat(raiz, follow_symlinks=False)
+            identidad = (directorio.st_dev, directorio.st_ino)
+            if identidad in directorios:
+                carpetas[:] = []
+                continue
+            directorios.add(identidad)
+            for nombre in (*carpetas, *ficheros):
+                info = os.lstat(os.path.join(raiz, nombre))
+                if info.st_uid != os.geteuid():
+                    return False
+                if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+                    vistos.setdefault((info.st_dev, info.st_ino), [info.st_nlink, 0])[1] += 1
+    except (OSError, ValueError):
+        return False
+    # Los enlaces entre ficheros de aquí dentro (los hace git) no sacan nada fuera.
+    return all(nombres == dentro for nombres, dentro in vistos.values())
+
+
 def usa_otros_datos(proc: Path, raiz_datos: str) -> bool:
     """El entorno del daemon lleva a otra carpeta de datos, ni dentro ni alrededor de esta.
 
@@ -236,6 +302,10 @@ def comprobar_procesos(datos: Path, *, admitir_ausente=False):
                 continue
             if estado == "omabotd":
                 # Otra instancia con sus propios datos no estorba, pero tiene que quedar probado.
+                if es_de_otra_cuenta(proc) and datos_aislados(datos):
+                    # Sus descriptores no suelen poder leerse; si se puede, se miran igual.
+                    comprobar_descriptores(proc, raiz_datos, inodos)
+                    continue
                 if usa_otros_datos(proc, raiz_datos) and not comprobar_descriptores(proc, raiz_datos, inodos):
                     continue
                 raise ErrorCopia("Hay un omabotd de tu usuario en marcha; deténlo y vuelve a intentarlo.")

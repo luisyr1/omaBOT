@@ -44,6 +44,7 @@ test('la línea de permisos dice que se heredan los del equipo sin prometer auto
 test('los permisos de un bot existente distinguen herencia, excepción y lectura fallida', () => {
   assert.equal(botPermissions(undefined), 'Comprobando sus permisos…');
   assert.match(botPermissions(null), /^Permisos sin confirmar/);
+  assert.match(botPermissions({ global: 'auto', override_mode: 'ask', effective: 'ask', pause_reason: 'tres denegaciones seguidas' }), /Automático en pausa: tres denegaciones seguidas/);
   assert.equal(botPermissions({ global: 'auto', effective: 'auto' }), inheritedPermissions('auto'));
   assert.equal(botPermissions({ global: 'ask', effective: 'ask' }), inheritedPermissions('ask'));
   assert.equal(botPermissions({ global: 'auto', override_mode: 'ask', effective: 'ask' }),
@@ -232,7 +233,12 @@ test('Ajustes lleva a crear el equipo y muestra el estado y el siguiente paso de
         const box = legend.getBoundingClientRect();
         return { legend: legend.textContent.trim(), hidden: box.width <= 1 && box.height <= 1,
           headings: [...fieldset.querySelectorAll('h2')].map((h) => h.textContent.trim()) };
-      `), { legend: 'Elige una propuesta', hidden: true, headings: ['Propuestas para empezar', 'Programación (opcional)'] });
+      `), { legend: 'Elige una propuesta', hidden: true, headings: ['Propuestas para empezar', 'Más opciones'] });
+      assert.deepEqual(await execute(`
+        const heading = [...document.querySelectorAll('main[aria-labelledby=team-guide-title] fieldset h2')]
+          .find((h) => h.textContent.trim() === 'Más opciones');
+        return [...heading.nextElementSibling.querySelectorAll('.card h3')].map((h) => h.textContent.trim());
+      `), ['Programador', 'Dr. Cascarón'], `alternativas visibles a ${width} px`);
       // El foco por programa no deja contorno; el de teclado en los controles, sí.
       assert.equal(await execute(`
         const el = document.activeElement;

@@ -8,6 +8,7 @@ import { createServer as createNetServer, type AddressInfo } from 'node:net';
 import path from 'node:path';
 import { test } from 'node:test';
 import { permissionInfo } from '../src/lib/bot-draft.ts';
+import { MASCOT_COLORS } from '../src/lib/mascotPalette.ts';
 import type { BotDraft } from '../src/lib/types.ts';
 import { TOOL_CAPS } from './fixtures/tool-caps.ts';
 import { createServer } from './vite-server.ts';
@@ -286,6 +287,8 @@ test('Un agente con una frase', { timeout: 300_000 }, async (t) => {
       await type('.edit textarea', 'Que sea más breve');
       await click('Proponer cambios');
       await has('Corrige el borrador');
+      await type('.edit fieldset textarea', 'Dos frases');
+      assert.equal(await run("return document.querySelector('.edit fieldset input[value=vault]').checked"), false);
       await click('General');
       const initialColor = await run("return document.querySelector('input[name=mascot-color]:checked').value");
       await run("document.querySelector('input[name=mascot-color]:not(:checked)').click()");
@@ -300,10 +303,13 @@ test('Un agente con una frase', { timeout: 300_000 }, async (t) => {
       const second = (await calls('update'))[1];
       assert.notEqual(second.spec.keep_mascot, true);
       assert.deepEqual(second.expected.mascot, first.spec.mascot);
+      assert.equal(second.spec.mascot.color, MASCOT_COLORS.find((color) => color.id === initialColor)?.hex);
+      assert.notEqual(second.spec.mascot.color, first.spec.mascot.color);
       await until(() => run("return document.querySelector('.saved')?.textContent.includes('Todo guardado')"), 'segundo estado guardado');
       await click('Historial');
       await click('Dejar pendiente');
       await until(async () => (await calls('pending')).length === 1, 'borrador enviado');
+      assert.deepEqual((await calls('pending'))[0].edit, { soul: 'Dos frases', add: [], remove: [] });
     });
 
     await t.test('el editor bloquea las entradas mientras espera el guardado', async () => {
@@ -658,14 +664,14 @@ test('Un agente con una frase', { timeout: 300_000 }, async (t) => {
 
     await t.test('el formulario completo enseña todo lo que se marcó en la propuesta', async () => {
       const offered = TOOL_CAPS.filter((cap) => permissionInfo(cap, []));
-      assert.equal(offered.length, 15);
+      assert.equal(offered.length, 16);
       await open();
       await propose({ ...DRAFT, skills: [], permissions: offered.map(need) });
       await run(`document.querySelectorAll('.need input').forEach((box) => box.click())`);
       await click('Ajustar en detalle');
       await has('De tu frase');
       const checked = `[...document.querySelectorAll('.caps.grid .toggle input:checked')]`;
-      assert.equal(await run(`return ${checked}.length`), 15);
+      assert.equal(await run(`return ${checked}.length`), offered.length);
       // Quitar «Programar» o «Coordinar» suelta los que van incluidos: hacen falta varias pasadas.
       await until(() => run(`${checked}.forEach((box) => box.click()); return ${checked}.length === 0`), 'todo desmarcado');
       await click('Crear agente');

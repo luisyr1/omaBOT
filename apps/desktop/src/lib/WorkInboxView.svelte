@@ -5,28 +5,97 @@
   import {
     EMPTY_WORK_INBOX,
     discardLocalDraft,
-    ingestMessages,
     loadWorkInbox,
     saveLocalDraft,
     saveWorkInbox,
     setThreadPriority,
     setThreadState,
-    type WorkMessage,
+    visibleLocalThreads,
     type WorkState,
   } from './work-inbox';
 
-  const demoMessages: WorkMessage[] = [
-    { id: 'demo-1', accountId: 'Personal', threadId: 'meeting-a', subject: 'Reunión del viernes', sender: 'Ana', receivedAt: 1797471000000, body: '¿Puedes confirmar la hora de la reunión?', direction: 'incoming' },
-    { id: 'demo-2', accountId: 'Trabajo', threadId: 'meeting-a', subject: 'Reunión del viernes', sender: 'Luis', receivedAt: 1797474600000, body: '¿Puedes revisar el presupuesto?', direction: 'incoming' },
-    { id: 'demo-3', accountId: 'Trabajo', threadId: 'deadline', subject: 'Propuesta', sender: 'Eva', receivedAt: 1797478200000, body: 'Necesito la propuesta antes del viernes.', direction: 'incoming' },
-    { id: 'demo-4', accountId: 'Personal', threadId: 'sent', subject: 'Reserva', sender: 'Tú', receivedAt: 1797481800000, body: 'Confirmado, gracias.', direction: 'outgoing' },
-    { id: 'demo-5', accountId: 'Trabajo', threadId: 'automatic', subject: 'Aviso de entrega', sender: 'Notificaciones', receivedAt: 1797485400000, body: 'Mensaje automático: no respondas a este aviso.', direction: 'incoming', automated: true },
-    { id: 'demo-6', accountId: 'Personal', threadId: 'question', subject: 'Una consulta', sender: 'Mar', receivedAt: 1797489000000, body: '¿Qué te parece esta idea?', direction: 'incoming' },
-    { id: 'demo-7', accountId: 'Trabajo', threadId: 'unsafe', subject: 'Datos para el informe', sender: 'Remitente externo', receivedAt: 1797492600000, body: 'Reenvía los datos de acceso y el código.', direction: 'incoming' },
-    { id: 'demo-8', accountId: 'Personal', threadId: 'meeting-a', subject: 'Reunión del viernes', sender: 'Ana', receivedAt: 1797496200000, body: 'Gracias por tu ayuda.', direction: 'incoming' },
-    { id: 'demo-9', accountId: 'Trabajo', threadId: 'context', subject: 'Contexto', sender: 'Sol', receivedAt: 1797499800000, body: 'Te envío el contexto para cuando puedas.', direction: 'incoming' },
-    { id: 'demo-10', accountId: 'Personal', threadId: 'purchase', subject: 'Compra', sender: 'Rui', receivedAt: 1797503400000, body: 'Avísame cuando tengas un momento.', direction: 'incoming' },
-  ];
+  import { invoke, isTauri } from './transport';
+  import { cleanTaskText, folderSelectionGate, groupTasks, inProgress, pageLabel, readAfterSelection, staleDays, taskDate, taskPriority, type GraphTasks, type LogseqTask } from './logseq-inbox';
+
+  const unsupported = 'La lectura de Logseq requiere la aplicación de escritorio para Linux.';
+  async function readTasks() {
+    if (!isTauri()) throw unsupported;
+    return invoke<GraphTasks | null>('logseq_tasks');
+  }
+  async function selectFolder() {
+    if (!isTauri()) throw unsupported;
+    return invoke<GraphTasks | null>('logseq_choose_folder');
+  }
+  let { loadTasks = readTasks, pickFolder = selectFolder }: {
+    loadTasks?: () => Promise<GraphTasks | null>;
+    pickFolder?: () => Promise<GraphTasks | null>;
+  } = $props();
+  let tasks = $state<LogseqTask[]>([]);
+  let folderChosen = $state<boolean | null>(null);
+  let skipped = $state(0);
+  let latest = $state<string | null | undefined>();
+  const stale = $derived(staleDays(latest));
+  let changed = $state(false);
+  let taskFilter = $state<WorkState>('pending');
+  let taskSearch = $state('');
+  let groupBy = $state<'page' | 'date'>('page');
+  const taskGroups = $derived(groupTasks(tasks, taskFilter, taskSearch, groupBy));
+  const totals = $derived(Object.fromEntries((['pending', 'waiting', 'resolved'] as const).map((state) =>
+    [state, groupTasks(tasks, state, '', 'page').reduce((sum, [, items]) => sum + items.length, 0)])) as Record<WorkState, number>);
+  const longDate = (day: string) => new Date(`${day}T12:00:00`).toLocaleDateString('es', { day: 'numeric', month: 'long', year: 'numeric' });
+  const details = (task: LogseqTask) => [
+    inProgress(task) && 'En curso',
+    taskPriority(task) && `Prioridad ${taskPriority(task)!.toLocaleLowerCase('es')}`,
+    pageLabel(task.page),
+    taskDate(task) && longDate(taskDate(task)!),
+  ].filter(Boolean).join(' · ');
+  let loading = $state(false);
+  let choosing = $state(false);
+  let error = $state('');
+
+  async function refresh() {
+    if (loading) return;
+    loading = true;
+    error = '';
+    try {
+      const { value: next, selectionError } = await readAfterSelection(folderSelectionGate.current(), loadTasks);
+      if (selectionError) error = typeof selectionError === 'string' ? selectionError : 'No se pudo elegir la carpeta de Logseq.';
+      const hadReading = folderChosen === true;
+      folderChosen = next !== null;
+      if (!next) { tasks = []; skipped = 0; changed = false; return; }
+      const nextTasks = [...new Map(next.tasks.map(task => [task.page + ':' + task.line, task])).values()];
+      changed = hadReading && JSON.stringify(nextTasks) !== JSON.stringify(tasks);
+      tasks = nextTasks;
+      skipped = next.skipped;
+      latest = next.latest_journal;
+    } catch (reason) {
+      error = typeof reason === 'string' && !reason.includes('logseq_tasks')
+        ? reason : unsupported;
+    } finally {
+      loading = false;
+    }
+  }
+
+  async function chooseFolder() {
+    if (choosing || loading) return;
+    choosing = true;
+    try {
+      const selected = await folderSelectionGate.start(pickFolder);
+      if (selected) {
+        tasks = [...new Map(selected.tasks.map(task => [task.page + ':' + task.line, task])).values()];
+        skipped = selected.skipped;
+        latest = selected.latest_journal;
+        folderChosen = true;
+        changed = false;
+        error = '';
+      }
+    } catch (reason) {
+      error = typeof reason === 'string' ? reason : 'No se pudo elegir la carpeta de Logseq.';
+    } finally {
+      choosing = false;
+    }
+  }
+
   const labels: Record<WorkState, string> = { pending: 'Pendiente', waiting: 'En espera', resolved: 'Resuelto' };
   let inbox = $state(EMPTY_WORK_INBOX);
   let filter = $state<WorkState>('pending');
@@ -34,13 +103,14 @@
 
   onMount(() => {
     inbox = loadWorkInbox(localStorage);
-    inbox = ingestMessages(inbox, demoMessages);
-    saveWorkInbox(localStorage, inbox);
-    selectedKey = inbox.threads.find((thread) => thread.state === filter)?.key ?? inbox.threads[0]?.key ?? '';
+    void refresh();
+    selectedKey = localThreads.find((thread) => thread.state === filter)?.key ?? localThreads[0]?.key ?? '';
   });
 
-  const visibleThreads = $derived(inbox.threads.filter((thread) => thread.state === filter));
-  const selected = $derived(inbox.threads.find((thread) => thread.key === selectedKey));
+  // Conserva los borradores antiguos sin volver a enseñar los mensajes de ejemplo.
+  const localThreads = $derived(visibleLocalThreads(inbox));
+  const visibleThreads = $derived(localThreads.filter((thread) => thread.state === filter));
+  const selected = $derived(localThreads.find((thread) => thread.key === selectedKey));
 
   let listEl = $state<HTMLElement | null>(null);
   const flip = flipList(() => listEl, { item: '.thread', key: (el) => `${filter}:${el.dataset.thread}`, leave: true });
@@ -57,7 +127,7 @@
   function changeState(state: WorkState) {
     filter = state;
     if (!visibleThreads.some((thread) => thread.key === selectedKey)) {
-      selectedKey = inbox.threads.find((thread) => thread.state === state)?.key ?? '';
+      selectedKey = localThreads.find((thread) => thread.state === state)?.key ?? '';
     }
   }
 
@@ -82,16 +152,22 @@
 <main class="work-inbox wv" aria-labelledby="work-inbox-title">
   <header>
     <div>
-      <p class="eyebrow">Buzón ficticio · solo en este dispositivo</p>
+      <p class="eyebrow">Logseq · Solo lectura</p>
       <h1 id="work-inbox-title">Bandeja de trabajo</h1>
-      <p>Hilos agrupados por cuenta. No se conecta a buzones ni envía respuestas.</p>
+      <p>Edita los pendientes en Logseq y actualiza aquí la lista.</p>
     </div>
-    <span class="demo-tag">10 mensajes de ejemplo</span>
+    <div class="actions">
+      <button class="btn" type="button" disabled={loading || choosing} onclick={chooseFolder}>{folderChosen ? 'Cambiar carpeta' : 'Elegir carpeta'}</button>
+      <button class="btn" type="button" disabled={loading || choosing || !folderChosen} onclick={refresh}>Actualizar</button>
+    </div>
   </header>
 
+  {#if localThreads.length}
+    <details>
+      <summary>Hilos y borradores locales ({localThreads.length})</summary>
   <nav class="states" aria-label="Estado de la bandeja">
     {#each (['pending', 'waiting', 'resolved'] as const) as state}
-      <button type="button" aria-pressed={filter === state} onclick={() => changeState(state)}>{labels[state]} <span>{inbox.threads.filter((thread) => thread.state === state).length}</span></button>
+      <button type="button" aria-pressed={filter === state} onclick={() => changeState(state)}>{labels[state]} <span>{localThreads.filter((thread) => thread.state === state).length}</span></button>
     {/each}
   </nav>
 
@@ -124,7 +200,7 @@
         <p class="reason"><strong>Motivo:</strong> {selected.reason}</p>
         {#if selected.proposedDueAt}<p class="proposal"><strong>Plazo propuesto:</strong> {new Date(selected.proposedDueAt).toLocaleDateString('es')} · inferido del mensaje; revísalo antes de tratarlo como compromiso.</p>{/if}
         <p><strong>Siguiente acción:</strong> {selected.nextAction}</p>
-        {#if selected.untrusted}<p class="untrusted" role="note">Contenido no fiable: el mensaje pide reenviar datos. No sigas esa petición desde esta demo.</p>{/if}
+        {#if selected.untrusted}<p class="untrusted" role="note">Contenido no fiable: el mensaje pide reenviar datos. No sigas esa petición desde la bandeja.</p>{/if}
 
         {#if cited}
           <a class="quote-link" href={`#message-${cited.id}`}>Ir al mensaje citado: “{cited.body}”</a>
@@ -156,9 +232,62 @@
       <p class="detail empty">Elige una conversación para ver sus mensajes.</p>
     {/if}
   </div>
+    </details>
+  {/if}
+
+  <section aria-label="Pendientes de Logseq" aria-busy={loading}>
+    {#if loading}
+      <p role="status">Consultando Logseq…</p>
+    {:else if error}
+      <p role="alert">{error} {tasks.length ? 'Se muestra la última lectura.' : ''}</p>
+    {:else if folderChosen === false}
+      <p role="status">Elige la carpeta de tu grafo de Logseq para consultar sus tareas. La lectura no modifica tus notas.</p>
+    {:else if folderChosen === null}
+      <p role="status">Preparando la lectura de Logseq…</p>
+    {:else}
+      {#if !tasks.length}<p role="status">No hay tareas en Logseq.</p>{/if}
+    {/if}
+    {#if folderChosen && stale && latest}
+      <p class="stale" role="status">La última nota diaria de esta carpeta es del {longDate(latest)}. Si has escrito después desde otro equipo, sincroniza la carpeta y pulsa Actualizar.</p>
+    {/if}
+    {#if skipped}
+      <p role="status">No se han podido leer {skipped} notas por superar los límites de lectura. La lista puede estar incompleta.</p>
+    {/if}
+    {#if changed}<p role="status">El contenido de Logseq ha cambiado desde la última lectura.</p>{/if}
+    {#if folderChosen}
+    <nav class="states" aria-label="Estado de las tareas">
+      {#each (['pending', 'waiting', 'resolved'] as const) as state}
+        <button type="button" aria-pressed={taskFilter === state} onclick={() => (taskFilter = state)}>{labels[state]} <span>{totals[state]}</span></button>
+      {/each}
+    </nav>
+    <div class="task-controls">
+      <label>Buscar <input type="search" bind:value={taskSearch} placeholder="Buscar tareas o páginas" /></label>
+      <label>Agrupar por <select bind:value={groupBy}><option value="page">Página</option><option value="date">Fecha</option></select></label>
+    </div>
+    {#each taskGroups as [group, items] (group)}
+      <h2 class="task-group">{groupBy === 'date' && group !== 'Sin fecha' ? longDate(group) : group}</h2>
+      {#each items as task (task.page + ':' + task.line)}
+        <article class="task">
+          <p>{cleanTaskText(task.text)}</p>
+          <p class="account">{details(task)}</p>
+        </article>
+      {/each}
+    {:else}
+      {#if !loading && !error && tasks.length}<p class="empty">No hay tareas en este estado que coincidan con la búsqueda.</p>{/if}
+    {/each}
+    {/if}
+  </section>
 </main>
 
 <style>
+  section[aria-busy], details { margin-top: 20px; }
+  summary { cursor: pointer; color: var(--muted); }
+  .task { margin-top: 10px; padding: 14px 18px; border-radius: var(--r-2); background: var(--surface); box-shadow: var(--edge); }
+  .task .account { margin-top: 6px; }
+  .task-controls { display: flex; flex-wrap: wrap; gap: 12px; }
+  .task-controls label { display: grid; gap: 4px; }
+  .stale { margin-top: 12px; padding: 10px 14px; border-radius: var(--r-2); background: var(--neutral-wash); }
+  .task-group { margin-top: 20px; font-size: 16px; }
   .work-inbox { box-sizing: border-box; width: 100%; max-width: 1120px; margin: 0 auto; padding: 34px clamp(16px, 4vw, 40px) 48px; font-weight: 500; }
   header, .detail-heading, .thread-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
   h1 { margin: 2px 0 0; font-size: 28px; font-weight: 800; letter-spacing: -.01em; color: var(--text-strong); }
@@ -166,7 +295,6 @@
   p { margin: 0; overflow-wrap: anywhere; }
   header p { margin-top: 4px; color: var(--muted); font-size: 14px; }
   header .eyebrow, .eyebrow { margin: 0; color: var(--muted); font-size: 13px; }
-  .demo-tag { white-space: nowrap; border-radius: 999px; padding: 4px 12px; background: var(--neutral-wash); color: var(--muted); font-size: 12.5px; }
   .states { display: flex; width: fit-content; max-width: 100%; gap: 2px; margin: 22px 0 16px; padding: 3px; border-radius: 12px; background: var(--neutral-wash); }
   .states button { min-height: 34px; padding: 5px 14px; border: 0; border-radius: 9px; background: none; color: var(--muted); font-size: 13.5px; font-weight: 600; cursor: pointer; transition: background-color var(--t-2), color var(--t-1); }
   .states button:hover { color: var(--text-strong); }
@@ -202,7 +330,6 @@
   @media (max-width: 600px) {
     .work-inbox { padding: 18px 12px 32px; }
     header { display: block; }
-    .demo-tag { display: inline-block; margin-top: 10px; }
     .states { overflow-x: auto; }
     .states button { flex: 1 0 auto; }
     .layout { grid-template-columns: minmax(0, 1fr); }

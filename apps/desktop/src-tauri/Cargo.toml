@@ -35,5 +35,7 @@ tauri = { version = "2", features = [] }
 [target.'cfg(target_os = "linux")'.dependencies]
 glib = "0.18"
 gio = "0.18"
+gtk = "0.18"
+jiff.workspace = true
 libc.workspace = true
 toml = "0.8"

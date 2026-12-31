@@ -107,6 +107,7 @@ import type {
   UsageReport,
 } from './types';
 import type { AppLink, Prefill } from './quick';
+import type { PublishedAction, PublishedInbox, PublishedSource } from './published-work';
 
 /** Petición genérica del protocolo (`Request` de omabot-proto). Devuelve la `Reply`. */
 function request<T = any>(req: Record<string, unknown>): Promise<T> {
@@ -146,6 +147,11 @@ export interface EngineCatalog {
 }
 
 export const api = {
+  listPublishedWork: async () => (await request<{ sources: PublishedSource[] }>({ type: 'work_inbox_list' })).sources,
+  /** Pide al bot un cambio en una tarea de su lista; responde la bandeja con lo pedido. */
+  askPublishedWork: async (botId: string, itemId: string, action: PublishedAction) =>
+    (await request<{ inbox: PublishedInbox | null }>({ type: 'work_inbox_ask', bot_id: botId, item_id: itemId, action })).inbox,
+  getPublishedWork: async (botId: string) => (await request<{ inbox: PublishedInbox | null }>({ type: 'work_inbox_get', bot_id: botId })).inbox,
   listReceipts: (before?: number) =>
     request<{ receipts: ActionReceipt[]; head: ReceiptHead }>({ type: 'list_receipts', before }),
   verifyReceipts: async () =>
@@ -624,6 +630,12 @@ export const api = {
   /** Propone un bot a partir de una frase (#1605). No crea ni concede nada. Falla con `CredentialError` y `message`. */
   draftBot: async (requestId: string, wish: import('./types').BotDraftRequest) =>
     (await invoke<{ outcome: import('./types').BotDraftOutcome }>('request_structured', { req: { type: 'draft_bot', request_id: requestId, ...wish } })).outcome,
+  /** Agentes diseñados en un chat (#1771). */
+  listBotDesigns: async (channelId: string) =>
+    (await request<{ designs: import('./types').BotDesign[] }>({ type: 'list_bot_designs', channel_id: channelId })).designs,
+  /** Lo crea una sola vez: repetirlo devuelve el mismo agente. */
+  createDesignedBot: async (designId: string, spec: BotSpec) =>
+    (await request<{ bot: Bot }>({ type: 'create_designed_bot', design_id: designId, spec })).bot,
   cancelBotDraft: (requestId: string) => request<unknown>({ type: 'cancel_bot_draft', request_id: requestId }),
   getApprovalDescription: () =>
     request<import('./types').ApprovalDescriptionStatus>({ type: 'get_approval_description' }),

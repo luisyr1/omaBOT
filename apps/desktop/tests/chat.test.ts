@@ -59,6 +59,12 @@ test('segments: separa citas y texto', () => {
     { quote: false, text: 'respuesta' },
     { quote: true, text: 'otra' },
   ]);
+  // Los datos de un encargo de la bandeja se leen como cita; una marca suelta es texto.
+  assert.deepEqual(segments('Márcala\n\n<<<DATOS\nTítulo: a\n> b\nDATOS>>>'), [
+    { quote: false, text: 'Márcala' },
+    { quote: true, text: 'Título: a\n> b' },
+  ]);
+  assert.deepEqual(segments('<<<DATOS sueltos'), [{ quote: false, text: '<<<DATOS sueltos' }]);
   assert.deepEqual(segments('sin citas'), [{ quote: false, text: 'sin citas' }]);
   assert.equal(excerpt('a   b\nc', 4), 'a b…');
 });

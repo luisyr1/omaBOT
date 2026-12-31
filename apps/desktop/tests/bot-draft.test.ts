@@ -40,8 +40,9 @@ test('cada fallo se explica, también uno que esta app no conoce', () => {
 });
 
 test('explica todo permiso que el daemon puede proponer y calla el que no conoce', () => {
-  const offered = [...daemon.slice(daemon.indexOf('const PERMISSIONS'), daemon.indexOf('const NAMES')).matchAll(/\bCAP_([A-Z_]+)/g)].map(([, name]) => name.toLowerCase());
-  assert.equal(offered.length, 15);
+  const proto = readFileSync(new URL('crates/omabot-proto/src/lib.rs', root), 'utf8');
+  const offered = [...daemon.slice(daemon.indexOf('const PERMISSIONS'), daemon.indexOf('const NAMES')).matchAll(/\bCAP_([A-Z_]+)/g)].map(([, name]) => new RegExp(`pub const CAP_${name}: &str = "(\\w+)"`).exec(proto)?.[1]);
+  assert.equal(offered.length, 16);
   for (const capability of offered) assert.ok(permissionInfo(capability, []), capability);
   for (const unknown of ['todo', 'constructor', '__proto__', 'plugin:inventado']) assert.equal(permissionInfo(unknown, []), undefined, unknown);
   assert.equal(permissionInfo('plugin:g1', [{ id: 'g1', display_name: 'Forja' }])?.label, 'Forja');

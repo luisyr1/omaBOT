@@ -19,10 +19,11 @@ use omabot_proto::{
     BotDraft, BotDraftFailure, BotDraftOutcome, BotDraftPermission, CAP_ATTACH_FILE,
     CAP_BACKGROUND, CAP_BROWSER, CAP_CHANNEL_POST, CAP_COORDINATION, CAP_DEV, CAP_LOCAL_NOTES,
     CAP_MEMORY, CAP_PAGE_PUBLISH, CAP_REVIEW, CAP_SECRETS, CAP_SKILLS, CAP_VAULT, CAP_WEB,
-    CAP_WORKER, EngineStatus, ErrorCode, MASCOT_ACCESSORIES, MASCOT_EYES, MASCOT_GAZES,
-    MASCOT_KINDS, MASCOT_MATERIALS, MAX_BOT_DRAFT_PHRASE_CHARS, MAX_BOT_DRAFT_TEXT_BYTES,
-    MENTION_EVERYONE, MascotLook, Reply, UtilityUse, plugin_capability,
+    CAP_WORK_INBOX, CAP_WORKER, EngineStatus, ErrorCode, MASCOT_ACCESSORIES, MASCOT_EYES,
+    MASCOT_GAZES, MASCOT_KINDS, MASCOT_MATERIALS, MAX_BOT_DRAFT_PHRASE_CHARS,
+    MAX_BOT_DRAFT_TEXT_BYTES, MENTION_EVERYONE, MascotLook, Reply, UtilityUse, plugin_capability,
 };
+use omabot_store::StoredPlugin;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::json;
@@ -32,7 +33,9 @@ use uuid::Uuid;
 use super::{Failure, Hub, MAX_NAME, bad, cancel_requested, lock};
 use crate::config::{ENGINE_DEFAULT, KNOWN_ENGINES};
 
+mod design;
 mod edit;
+pub(crate) use design::{DesignArgs, schema as design_schema};
 pub(super) use edit::EditBase;
 
 /// Plazo de todo: preparar el motor y su única llamada.
@@ -76,8 +79,8 @@ const SYSTEM: &str = "Diseñas un asistente («bot») a partir de lo que pide un
     petición.";
 
 /// Permisos que se pueden proponer, con lo que se le cuenta al modelo. `omabot_ping` es de
-/// diagnóstico y no se ofrece.
-const PERMISSIONS: [(&str, &str); 14] = [
+/// diagnóstico y no se ofrece; `bot_design`, proponer bots, tampoco: no se propaga de uno a otro.
+const PERMISSIONS: [(&str, &str); 15] = [
     (CAP_WEB, "buscar y leer páginas públicas de internet"),
     (
         CAP_BROWSER,
@@ -92,6 +95,7 @@ const PERMISSIONS: [(&str, &str); 14] = [
         CAP_PAGE_PUBLISH,
         "publicar páginas dentro de los canales de la aplicación",
     ),
+    (CAP_WORK_INBOX, "Rellenar tu bandeja de trabajo"),
     (
         CAP_CHANNEL_POST,
         "escribir por su cuenta en un canal de la aplicación",
@@ -495,7 +499,19 @@ impl Hub {
                 (s.name, about)
             })
             .collect();
-        let permissions = PERMISSIONS
+        let permissions = self.offered_permissions(plugins);
+        Ok(Choices {
+            names,
+            taken,
+            engines,
+            skills,
+            permissions,
+        })
+    }
+
+    /// Los permisos que se pueden proponer ahora en este equipo, con lo que son.
+    fn offered_permissions(&self, plugins: Vec<StoredPlugin>) -> Vec<(String, String)> {
+        PERMISSIONS
             .into_iter()
             .chain([VAULT])
             .map(|(id, about)| (id.to_owned(), about.to_owned()))
@@ -513,14 +529,7 @@ impl Hub {
                         )
                     }),
             )
-            .collect();
-        Ok(Choices {
-            names,
-            taken,
-            engines,
-            skills,
-            permissions,
-        })
+            .collect()
     }
 
     /// `Err` si no sigue el esquema, con el motivo si se le puede contar a la persona. Lo que no
@@ -598,20 +607,14 @@ impl Hub {
                 skills.push(skill);
             }
         }
-        let mut permissions: Vec<BotDraftPermission> = Vec::new();
-        for need in answer.permisos {
-            let reason = text(&need.motivo, MAX_REASON_CHARS);
-            if !known(&choices.permissions, &need.permiso) || reason.is_empty() {
-                discarded += 1;
-            } else if permissions.len() < MAX_PERMISSIONS
-                && !permissions.iter().any(|p| p.capability == need.permiso)
-            {
-                permissions.push(BotDraftPermission {
-                    capability: need.permiso,
-                    reason,
-                });
-            }
-        }
+        let (mut permissions, unknown) = needed(
+            answer
+                .permisos
+                .into_iter()
+                .map(|need| (need.permiso, text(&need.motivo, MAX_REASON_CHARS))),
+            &choices.permissions,
+        );
+        discarded += unknown;
         if !skills.is_empty() && !permissions.iter().any(|p| p.capability == CAP_SKILLS) {
             permissions.push(BotDraftPermission {
                 capability: CAP_SKILLS.into(),
@@ -642,6 +645,35 @@ impl Hub {
         let detail = clip(&plain(&self.redact(error), ""), MAX_DETAIL_CHARS);
         (!detail.is_empty()).then_some(detail)
     }
+}
+
+/// Los permisos que existen y dicen para qué, sin repetir, y cuántos se han quitado.
+fn needed(
+    asked: impl Iterator<Item = (String, String)>,
+    offered: &[(String, String)],
+) -> (Vec<BotDraftPermission>, u32) {
+    let mut discarded = 0;
+    let mut permissions: Vec<BotDraftPermission> = Vec::new();
+    for (capability, reason) in asked {
+        if !offered.iter().any(|(id, _)| *id == capability) || reason.is_empty() {
+            discarded += 1;
+        } else if permissions.len() < MAX_PERMISSIONS
+            && !permissions.iter().any(|p| p.capability == capability)
+        {
+            permissions.push(BotDraftPermission { capability, reason });
+        }
+    }
+    (permissions, discarded)
+}
+
+/// ¿Vale `name`, ya limpio, para un bot nuevo? `taken`: los que hay, en minúsculas.
+fn usable_name(name: &str, taken: &[String]) -> bool {
+    let lower = name.to_lowercase();
+    name.chars().any(char::is_alphanumeric)
+        && name.chars().count() <= MAX_NAME
+        && !name.starts_with('@')
+        && !MENTION_EVERYONE.contains(&lower.as_str())
+        && !taken.contains(&lower)
 }
 
 fn prompt(wish: &Wish, choices: &Choices) -> String {
@@ -696,14 +728,7 @@ fn draft_name(proposed: &str, wish: &Wish, choices: &Choices) -> String {
         return kept.name.clone();
     }
     let asked = wish.change.as_deref().unwrap_or(&wish.phrase);
-    if !lower.is_empty()
-        && name.chars().count() <= MAX_NAME
-        && name.chars().any(char::is_alphanumeric)
-        && !name.starts_with('@')
-        && !MENTION_EVERYONE.contains(&lower.as_str())
-        && !choices.taken.contains(&lower)
-        && named_by_the_person(asked, &lower)
-    {
+    if usable_name(&name, &choices.taken) && named_by_the_person(asked, &lower) {
         return name;
     }
     if let Some(kept) = kept.filter(|d| !d.name.is_empty()) {

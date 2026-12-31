@@ -309,6 +309,14 @@ test('Propuestas en su sitio: hoja y presentación', { timeout: 300_000 }, async
       await until(async () => (await boxes()).length === 0 && await pasted() === '', 'casilla vacía al terminar');
       await type('#cell-1-1', '777');
       await type('#sheet-proposal', AGAIN);
+      await type('#cell-1-1', '778');
+      assert.equal(await pasted(), AGAIN, 'editar una celda conserva una propuesta pegada que aún no se ha revisado');
+      await click('Revisar propuesta');
+      await until(async () => (await boxes()).length === 1, 'propuesta pegada tras resolver una anterior');
+      await click('Rechazar: B2');
+      await until(async () => (await boxes()).length === 0, 'rechazo de la segunda propuesta');
+      await type('#cell-1-1', '777');
+      await type('#sheet-proposal', AGAIN);
       await click('Enviar cambios al chat');
       await until(async () => await run('return window.__spreadsheetDraftTest.calls.length') === 2 && await pasted() === '', 'casilla vacía al enviar');
       await type('#sheet-proposal', AGAIN);

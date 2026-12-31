@@ -488,6 +488,67 @@ async fn other_server_requests_grant_nothing() {
 }
 
 #[tokio::test]
+async fn mcp_tool_approval_goes_through_the_bridge() {
+    for (decision, expected) in [("allow", "accept"), ("deny", "decline")] {
+        let (dir, engine, mut turn) = setup("mcp-normal");
+        let record = dir.path().join("puente");
+        turn.mcp_servers = vec![bridge(&record, decision)];
+        let events = collect(&engine, turn).await;
+        assert_eq!(decisions(dir.path()), [expected]);
+        let args = bridge_call(&record);
+        assert_eq!(args["tool_name"], "mcp__notas__lee");
+        assert_eq!(args["input"], json!({"q": "x"}));
+        assert_eq!(args["tool_use_id"], "h1");
+        // Con el mismo nombre en la actividad: así cuenta como contenido de fuera.
+        assert!(events.contains(&EngineEvent::ToolUse {
+            tool: "mcp__notas__lee".into(),
+            detail: String::new(),
+        }));
+        // Ni «esta sesión» ni «siempre» de Codex: cada llamada vuelve a pasar por omaBOT.
+        let answer = requests(dir.path())
+            .into_iter()
+            .find(|r| r["id"] == 21 && r.get("method").is_none())
+            .unwrap();
+        assert!(answer["result"].get("_meta").is_none(), "{answer}");
+    }
+}
+
+#[tokio::test]
+async fn anything_else_an_mcp_server_asks_is_declined_without_asking() {
+    // Un servidor puede imitar la forma de una aprobación: solo vale si coincide con la llamada
+    // que ha anunciado Codex en este hilo y turno.
+    for case in [
+        "mcp-otra",
+        "mcp-parametros",
+        "mcp-hilo",
+        "mcp-turno",
+        "mcp-url",
+        "mcp-formulario",
+        "mcp-clase",
+        "mcp-raro",
+    ] {
+        let (dir, engine, mut turn) = setup(case);
+        let record = dir.path().join("puente");
+        turn.mcp_servers = vec![bridge(&record, "allow")];
+        collect(&engine, turn).await;
+        assert_eq!(decisions(dir.path()), ["decline"], "{case}");
+        assert!(!record.exists(), "{case}: llegó al puente");
+    }
+}
+
+#[tokio::test]
+async fn an_mcp_call_is_approved_only_once_and_never_without_bridge() {
+    let (dir, engine, mut turn) = setup("mcp-dos");
+    turn.mcp_servers = vec![bridge(&dir.path().join("puente"), "allow")];
+    collect(&engine, turn).await;
+    assert_eq!(decisions(dir.path()), ["accept", "decline"]);
+
+    let (dir, engine, turn) = setup("mcp-normal");
+    collect(&engine, turn).await;
+    assert_eq!(decisions(dir.path()), ["decline"]);
+}
+
+#[tokio::test]
 async fn steer_goes_into_the_running_turn() {
     let (dir, engine, turn) = setup("dirigir");
     let mut stream = engine.start(turn).await.unwrap();

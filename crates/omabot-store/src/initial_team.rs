@@ -123,10 +123,22 @@ impl Store {
     }
 
     pub fn publish_initial_team_bot(&self, id: BotId) -> Result<Vec<(i64, Event)>> {
-        let tx = self.conn.unchecked_transaction()?;
+        self.publish_initial_team_bot_with(id, || {})
+    }
+
+    fn publish_initial_team_bot_with(
+        &self,
+        id: BotId,
+        after_read: impl FnOnce(),
+    ) -> Result<Vec<(i64, Event)>> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         let Some((bot, _)) = self.pending_initial_team_bot(id)? else {
             return Ok(Vec::new());
         };
+        after_read();
         self.finish_initial_team_identity(id)?;
         let channel = bot
             .channel_id
@@ -154,6 +166,97 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publication_reserves_the_writer_before_reading_the_pending_bot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let requested = vec![InitialTeamMember {
+            template: "writer".into(),
+            name: None,
+            engine: None,
+            model: None,
+        }];
+        let members = store
+            .create_initial_team(
+                Uuid::now_v7(),
+                &requested,
+                vec![(
+                    BotSpec {
+                        template: Some("writer".into()),
+                        ..BotSpec::new("Escritora")
+                    },
+                    vec![],
+                )],
+            )
+            .unwrap();
+        let bot_id = members[0].bot_id;
+        let writer = rusqlite::Connection::open(dir.path().join(crate::DB_FILE)).unwrap();
+        writer.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let mut competing_write = None;
+        let events = store
+            .publish_initial_team_bot_with(bot_id, || {
+                competing_write = Some(writer.execute(
+                    "INSERT INTO approval_loss_days (day) VALUES ('2000-01-01')",
+                    [],
+                ));
+            })
+            .unwrap();
+        assert!(matches!(
+            competing_write.unwrap(),
+            Err(rusqlite::Error::SqliteFailure(code, _))
+                if code.code == rusqlite::ErrorCode::DatabaseBusy
+        ));
+        assert!(matches!(
+            &events[..],
+            [
+                (_, Event::ChannelCreated { .. }),
+                (_, Event::BotCreated { .. })
+            ]
+        ));
+        assert!(!store.initial_team_identity_pending(bot_id).unwrap());
+        let seq = store.last_event_seq().unwrap();
+        assert!(store.publish_initial_team_bot(bot_id).unwrap().is_empty());
+        assert_eq!(store.last_event_seq().unwrap(), seq);
+    }
+
+    #[test]
+    fn pending_team_snapshot_cannot_be_upgraded_after_another_writer_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let requested = vec![InitialTeamMember {
+            template: "writer".into(),
+            name: None,
+            engine: None,
+            model: None,
+        }];
+        let members = store
+            .create_initial_team(
+                Uuid::now_v7(),
+                &requested,
+                vec![(
+                    BotSpec {
+                        template: Some("writer".into()),
+                        ..BotSpec::new("Escritora")
+                    },
+                    vec![],
+                )],
+            )
+            .unwrap();
+        let bot_id = members[0].bot_id;
+        let writer = store.approval_writer().unwrap().unwrap();
+        let tx = store.conn.unchecked_transaction().unwrap();
+        assert!(store.pending_initial_team_bot(bot_id).unwrap().is_some());
+        writer.lose_day("2000-01-01").unwrap();
+        let error = store.finish_initial_team_identity(bot_id).unwrap_err();
+        assert!(matches!(
+            error,
+            StoreError::Sqlite(rusqlite::Error::SqliteFailure(code, _))
+                if code.extended_code == rusqlite::ffi::SQLITE_BUSY_SNAPSHOT
+        ));
+        drop(tx);
+        assert!(store.initial_team_identity_pending(bot_id).unwrap());
+    }
 
     #[test]
     fn receipt_quota_keeps_replays_after_deleting_a_pending_bot() {

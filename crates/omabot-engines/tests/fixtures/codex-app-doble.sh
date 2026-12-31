@@ -145,6 +145,33 @@ case "$l" in
         leer
         trozo Hecho
         fin completed ;;
+    *'"text":"mcp-'*)
+        # Aprobación de una herramienta MCP como la manda codex-cli 0.177.1 (#1768).
+        srv=notas; dice=lee; hilo=$t; turno=$u; modo=form; pide='{}'; clase=mcp_tool_call
+        veces=1; anuncia=lee; parametros='{"q":"x"}'
+        case "$l" in
+            *'"mcp-otra"'*) dice=escribe ;;
+            *'"mcp-parametros"'*) parametros='{"q":"y"}' ;;
+            *'"mcp-hilo"'*) hilo=otro ;;
+            *'"mcp-turno"'*) turno=otro ;;
+            *'"mcp-url"'*) modo=url ;;
+            *'"mcp-formulario"'*) pide='{"clave":{"type":"string"}}' ;;
+            *'"mcp-clase"'*) clase=otra ;;
+            *'"mcp-dos"'*) veces=2 ;;
+            *'"mcp-raro"'*) dice='lee\ntodo'; anuncia=$dice ;;
+        esac
+        item="{\"type\":\"mcpToolCall\",\"id\":\"h1\",\"server\":\"notas\",\"tool\":\"$anuncia\",\"arguments\":{\"q\":\"x\"}"
+        elemento started "$item,\"status\":\"inProgress\"}"
+        while [ "$veces" -gt 0 ]; do
+            printf '{"id":%s,"method":"mcpServer/elicitation/request","params":{"threadId":"%s","turnId":"%s","serverName":"%s","mode":"%s","_meta":{"codex_approval_kind":"%s","persist":["session","always"],"tool_name":"%s","tool_params":%s},"message":"m","requestedSchema":{"type":"object","properties":%s}}}\n' \
+                "$((20 + veces))" "$hilo" "$turno" "$srv" "$modo" "$clase" "$dice" "$parametros" "$pide"
+            leer
+            printf '%s\n' "$l" | sed -n 's/.*"action":"\([a-z]*\)".*/\1/p' >> decision
+            veces=$((veces - 1))
+        done
+        elemento completed "$item,\"status\":\"completed\"}"
+        trozo Hecho
+        fin completed ;;
     *'"text":"dirigir"'*)
         trozo Leyendo
         leer

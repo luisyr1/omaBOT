@@ -133,6 +133,7 @@ fn start(
         bot: bot.clone(),
         hub: hub.clone(),
         authenticated_turn: None,
+        round: false,
     };
     // El registro MCP adquiere el cerrojo del hub antes de invocar el manejador.
     tokio::spawn(async move {
@@ -674,6 +675,7 @@ async fn real_handoff(ending: &str) {
         bot: bot.clone(),
         hub: hub.clone(),
         authenticated_turn: None,
+        round: false,
     };
     // Había un proceso previo. Chromium no arrancaría la ventana sobre ese mismo perfil.
     let slot = host.slot(bot.id);

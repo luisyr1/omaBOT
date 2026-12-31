@@ -111,6 +111,9 @@ fn one_line(hub: &Hub, text: &str, max: usize) -> String {
 }
 
 /// Texto completo, redactado y recortado a `max`. `None` si está vacío.
+/// Una pregunta con la lista de lo que haría no se recorta como un resumen.
+const MAX_QUESTION_DETAIL_CHARS: usize = 12_000;
+
 fn detail(hub: &Hub, text: &str, max: usize) -> Option<String> {
     let text = text.trim();
     (!text.is_empty()).then(|| redact::clip(&hub.redact(text), max).0)
@@ -380,7 +383,8 @@ impl Hub {
             );
             item.source = source.into();
             if q.explain.is_none() {
-                item.detail = detail(self, &q.question, MAX_ATTENTION_DETAIL_CHARS);
+                // Entera, con los secretos tapados: hay que verla toda antes de decidir (#1767).
+                item.detail = detail(self, &q.question, MAX_QUESTION_DETAIL_CHARS);
             }
             item.bot_id = Some(q.bot_id);
             item.channel_id = q
@@ -1910,7 +1914,7 @@ mod tests {
         let hub = hub();
         let bot = hub.dbx(|s| s.front_bot()).unwrap().unwrap();
         let token = concat!("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789");
-        let long = "x".repeat(MAX_ATTENTION_DETAIL_CHARS + 50);
+        let long = "x".repeat(MAX_QUESTION_DETAIL_CHARS + 50);
         let q = omabot_proto::Question {
             id: Uuid::now_v7(),
             bot_id: bot.id,
@@ -1941,7 +1945,7 @@ mod tests {
         let detail = item.detail.as_deref().unwrap();
         assert!(!detail.contains(token));
         assert!(detail.ends_with('…'));
-        assert_eq!(detail.chars().count(), MAX_ATTENTION_DETAIL_CHARS + 1);
+        assert_eq!(detail.chars().count(), MAX_QUESTION_DETAIL_CHARS + 1);
         let long_title = "y".repeat(MAX_ATTENTION_TITLE_CHARS * 2);
         hub.add_attention_provider(Arc::new(Fixed(vec![AttentionItem::new(
             "plugin:1",

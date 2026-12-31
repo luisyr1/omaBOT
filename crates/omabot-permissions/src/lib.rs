@@ -214,14 +214,36 @@ impl PermissionRule {
         }
     }
 
-    /// `allow Bash(git status*)` (con ` @persona` si solo vale para ciertos orígenes).
+    /// `allow Bash(git status*)` (con ` @persona` si solo vale para ciertos orígenes y, detrás,
+    /// si la persona aceptó que pueda cambiar datos).
     pub fn describe(&self) -> String {
+        let undeclared = if self.accepts_undeclared() {
+            " (podría cambiar datos)"
+        } else {
+            ""
+        };
         format!(
-            "{} {}{}",
+            "{} {}{}{undeclared}",
             self.effect,
             self.pattern(),
             self.origins_suffix()
         )
+    }
+
+    /// Nota de una regla que la persona aceptó tras leer que el servidor MCP no aclara si la
+    /// herramienta solo consulta (#1768). Lleva el nombre: no vale para otra herramienta.
+    pub fn undeclared_note(tool: &str) -> String {
+        format!("Aceptada con aviso: {tool} no aclara si solo consulta y podría cambiar datos.")
+    }
+
+    /// ¿Aceptó la persona esta regla después de ese aviso? Las anteriores no llevan la nota, así
+    /// que no.
+    pub fn accepts_undeclared(&self) -> bool {
+        self.effect == Effect::Allow
+            && self.scope.is_empty()
+            && self.tool.starts_with("mcp__")
+            && !has_wildcards(&self.tool, false)
+            && self.note.as_deref() == Some(Self::undeclared_note(&self.tool).as_str())
     }
 
     /// Solo vale tras verificar el worktree de la tarea en el puente de permisos.

@@ -9,6 +9,25 @@
     }
   ],
   "definitions": {
+    "Action": {
+      "description": "Lo que la persona puede pedir al bot sobre una de sus tareas.",
+      "oneOf": [
+        {
+          "description": "Darla por hecha en su origen.",
+          "enum": [
+            "done"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Dejarla en espera en su origen.",
+          "enum": [
+            "waiting"
+          ],
+          "type": "string"
+        }
+      ]
+    },
     "ActiveReply": {
       "description": "Respuesta que aún está en curso en el canal del historial.",
       "properties": {
@@ -841,6 +860,92 @@
       ],
       "type": "object"
     },
+    "BotDesign": {
+      "description": "Un bot que otro ha diseñado conversando con la persona (`design_propose`, #1771). Como [`BotDraft`], es solo un borrador: se guarda en el chat y nada se crea ni se concede hasta que la persona manda `create_designed_bot`.",
+      "properties": {
+        "bot_id": {
+          "description": "Quién lo propone.",
+          "format": "uuid",
+          "type": "string"
+        },
+        "channel_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "created_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "created_bot_id": {
+          "description": "El bot que la persona creó con él.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "discarded": {
+          "default": 0,
+          "description": "Permisos propuestos que no existen y se han quitado.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "draft": {
+          "$ref": "#/definitions/BotDraft"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "message_id": {
+          "description": "Respuesta en la que lo propuso.",
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outside": {
+          "description": "Contenido de fuera que se había leído en esa conversación: `project`, `web`, `service` o `private`. Vacío: nada. Un valor desconocido también es contenido de fuera.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tests": {
+          "items": {
+            "$ref": "#/definitions/BotDesignTest"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "bot_id",
+        "channel_id",
+        "created_at_ms",
+        "draft",
+        "id",
+        "tests"
+      ],
+      "type": "object"
+    },
+    "BotDesignTest": {
+      "description": "Una prueba de ejemplo: qué pedirle al bot nuevo y qué debería hacer.",
+      "properties": {
+        "ask": {
+          "type": "string"
+        },
+        "expect": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ask",
+        "expect"
+      ],
+      "type": "object"
+    },
     "BotDraft": {
       "description": "Lo que se propone. El daemon ha validado cada id contra lo que hay en este equipo.",
       "properties": {
@@ -1320,6 +1425,101 @@
         "created_at_ms",
         "name",
         "updated_at_ms"
+      ],
+      "type": "object"
+    },
+    "BotSpec": {
+      "description": "Lo que se puede elegir al crear o editar un bot.",
+      "properties": {
+        "capabilities": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "effort": {
+          "description": "Esfuerzo de razonamiento (#370). Al crear, `None` lo deja en el del motor; al editar, `None` lo deja como está, `Some(\"\")` vuelve al del motor y `Some(nivel)` lo cambia.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "engine": {
+          "description": "`None` → `default`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "instructions": {
+          "description": "Contenido de `AGENTS.md`, con las mismas reglas que `soul`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "is_front": {
+          "default": false,
+          "description": "`true` lo convierte en el interlocutor principal (el anterior deja de serlo).",
+          "type": "boolean"
+        },
+        "keep_mascot": {
+          "description": "Solo en `update_bot` (#544): no tocar la mascota guardada, se mande lo que se mande en `mascot`. Sin él, `mascot` la sustituye y su ausencia la quita, como siempre.",
+          "type": "boolean"
+        },
+        "mascot": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/MascotLook"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "personal_config": {
+          "description": "Configuración personal de las CLI (#372, ver [`Bot::personal_config`]). Al crear, `None` es apagada; al editar, `None` la deja como está.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "skip_welcome": {
+          "description": "Omite el saludo y el formulario automáticos. Solo afecta a `create_bot`.",
+          "type": "boolean"
+        },
+        "soul": {
+          "description": "Contenido de `SOUL.md`. Al crear, `None` lo deja vacío; al editar, `None` lo deja como está y `Some` lo sustituye (`\"\"` lo vacía).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "template": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workdir": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name"
       ],
       "type": "object"
     },
@@ -4354,6 +4554,37 @@
           "type": "object"
         },
         {
+          "description": "Una bandeja cambió, o lo pedido sobre ella; el contenido se solicita por `work_inbox_get`.",
+          "properties": {
+            "bot_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "count": {
+              "format": "uint",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "revision": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "work_inbox_updated"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "bot_id",
+            "count",
+            "revision",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "task": {
               "$ref": "#/definitions/Task"
@@ -5147,6 +5378,7 @@
                   "bot_deleted",
                   "channel_created",
                   "channel_updated",
+                  "work_inbox_updated",
                   "task_created",
                   "task_updated",
                   "dispatch_updated",
@@ -5306,6 +5538,46 @@
         "soul_md"
       ],
       "type": "string"
+    },
+    "Failure": {
+      "description": "Por qué el bot terminó sin actualizar la tarea que se le pidió.",
+      "oneOf": [
+        {
+          "description": "Terminó sin volver a publicar la lista.",
+          "enum": [
+            "unfinished"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Publicó la lista, pero la tarea sigue sin el estado pedido.",
+          "enum": [
+            "unchanged"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "No pudo responder.",
+          "enum": [
+            "failed"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Lo pararon antes de terminar.",
+          "enum": [
+            "stopped"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "omaBOT se cerró mientras lo atendía.",
+          "enum": [
+            "interrupted"
+          ],
+          "type": "string"
+        }
+      ]
     },
     "FallbackConfig": {
       "description": "Motores de respaldo de un bot (#40). Si su motor agota el límite de uso o falla por la cuenta (cuota, credenciales, facturación), el turno se repite una vez en el siguiente motor disponible de la lista, en una sesión nueva. Vacía: sin respaldo (se espera al reinicio del límite, como siempre).",
@@ -6062,6 +6334,42 @@
       ],
       "type": "object"
     },
+    "Inbox": {
+      "properties": {
+        "bot_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "items": {
+          "items": {
+            "$ref": "#/definitions/Item"
+          },
+          "type": "array"
+        },
+        "requests": {
+          "description": "Lo pedido al bot sobre estas tareas (capacidad `work_inbox_ask` del protocolo).",
+          "items": {
+            "$ref": "#/definitions/ItemRequest"
+          },
+          "type": "array"
+        },
+        "revision": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "updated_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "bot_id",
+        "items",
+        "revision",
+        "updated_at_ms"
+      ],
+      "type": "object"
+    },
     "InitialTeamBot": {
       "description": "Resultado original, conservado para repetir la petición.",
       "properties": {
@@ -6136,6 +6444,86 @@
           "type": "string"
         }
       ]
+    },
+    "Item": {
+      "additionalProperties": false,
+      "properties": {
+        "date": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "group": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "priority": {
+          "$ref": "#/definitions/Priority",
+          "default": "normal"
+        },
+        "state": {
+          "$ref": "#/definitions/State"
+        },
+        "title": {
+          "type": "string"
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "state",
+        "title"
+      ],
+      "type": "object"
+    },
+    "ItemRequest": {
+      "description": "Petición de la persona sobre una tarea. Vive hasta que el bot publica después de atenderla.",
+      "properties": {
+        "action": {
+          "$ref": "#/definitions/Action"
+        },
+        "failure": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Failure"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Ausente: sigue pedido."
+        },
+        "item_id": {
+          "type": "string"
+        },
+        "requested_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "action",
+        "item_id",
+        "requested_at_ms"
+      ],
+      "type": "object"
     },
     "KeepAwakeMode": {
       "description": "Qué impide `omabotd` mientras hay trabajo en marcha (`OMABOT_KEEP_AWAKE`).",
@@ -8084,6 +8472,14 @@
         }
       ]
     },
+    "Priority": {
+      "enum": [
+        "low",
+        "normal",
+        "high"
+      ],
+      "type": "string"
+    },
     "ProcessKind": {
       "description": "De dónde sale un proceso.",
       "oneOf": [
@@ -9581,6 +9977,53 @@
           "type": "object"
         },
         {
+          "description": "Fuentes de bandeja disponibles, sin títulos ni contenido de tareas.",
+          "properties": {
+            "sources": {
+              "items": {
+                "$ref": "#/definitions/Source"
+              },
+              "type": "array"
+            },
+            "type": {
+              "enum": [
+                "work_inbox_list"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "sources",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Contenido de una fuente de bandeja solicitado por un cliente.",
+          "properties": {
+            "inbox": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/Inbox"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "enum": [
+                "work_inbox"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "channel": {
               "$ref": "#/definitions/Channel"
@@ -10503,6 +10946,28 @@
           "type": "object"
         },
         {
+          "description": "Bots diseñados en un chat (#1771), del más antiguo al más reciente.",
+          "properties": {
+            "designs": {
+              "items": {
+                "$ref": "#/definitions/BotDesign"
+              },
+              "type": "array"
+            },
+            "type": {
+              "enum": [
+                "bot_designs"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "designs",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Interruptor de explicación orientativa y motor utilitario destinatario.",
           "properties": {
             "enabled": {
@@ -10577,6 +11042,21 @@
                 {
                   "type": "null"
                 }
+              ]
+            },
+            "pause_id": {
+              "description": "Referencia opaca de la pausa actual, si existe.",
+              "format": "uuid",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "pause_reason": {
+              "description": "Motivo de la pausa automática de este bot, si existe.",
+              "type": [
+                "string",
+                "null"
               ]
             },
             "type": {
@@ -14466,6 +14946,50 @@
           "type": "object"
         },
         {
+          "description": "Bots diseñados en un chat (`design_propose`, #1771): el que espera a la persona y los que ya creó. Responde [`Reply::BotDesigns`].",
+          "properties": {
+            "channel_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "list_bot_designs"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "channel_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Crea el bot de un diseño con lo que la persona ha dejado en la ficha, permisos incluidos. Un diseño se crea una sola vez: repetirla devuelve el mismo bot. Responde [`Reply::Bot`].",
+          "properties": {
+            "design_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "spec": {
+              "$ref": "#/definitions/BotSpec"
+            },
+            "type": {
+              "enum": [
+                "create_designed_bot"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "design_id",
+            "spec",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Activa o desactiva la explicación orientativa (#554).",
           "properties": {
             "enabled": {
@@ -14751,6 +15275,69 @@
           "required": [
             "channel",
             "page_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Bandejas de trabajo publicadas por los bots, sin sus tareas. Solo por el socket de clientes, con la misma protección que los mensajes.",
+          "properties": {
+            "type": {
+              "enum": [
+                "work_inbox_list"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Tareas de la bandeja que ha publicado un bot. Solo por el socket de clientes.",
+          "properties": {
+            "bot_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "work_inbox_get"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "bot_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "La persona pide al bot que cambie en su origen una tarea de su última lista publicada. Deja el encargo en el chat del bot; repetirlo mientras sigue pedido no manda otro. Solo por el socket de clientes. Responde [`Reply::WorkInbox`].",
+          "properties": {
+            "action": {
+              "$ref": "#/definitions/Action"
+            },
+            "bot_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "item_id": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "work_inbox_ask"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "action",
+            "bot_id",
+            "item_id",
             "type"
           ],
           "type": "object"
@@ -20699,6 +21286,34 @@
       ],
       "type": "string"
     },
+    "Source": {
+      "properties": {
+        "bot_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "count": {
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "revision": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "updated_at_ms": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "bot_id",
+        "count",
+        "revision",
+        "updated_at_ms"
+      ],
+      "type": "object"
+    },
     "SourceRows": {
       "properties": {
         "rows": {
@@ -20718,6 +21333,15 @@
         "source"
       ],
       "type": "object"
+    },
+    "State": {
+      "enum": [
+        "pending",
+        "in_progress",
+        "waiting",
+        "resolved"
+      ],
+      "type": "string"
     },
     "StopSummary": {
       "description": "Lo que se ha parado (#358, [`crate::Reply::Stopped`]).",

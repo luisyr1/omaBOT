@@ -162,6 +162,14 @@ impl<'a> StallWatch<'a> {
                 self.spoke = true;
                 self.tools_running += 1;
             }
+            EngineEvent::McpToolStarted { .. } => {
+                self.spoke = true;
+                self.tools_running += 1;
+            }
+            EngineEvent::McpToolFinished { .. } => {
+                self.spoke = true;
+                self.tools_running = self.tools_running.saturating_sub(1);
+            }
             EngineEvent::ToolResult { .. } => {
                 self.spoke = true;
                 self.tools_running = self.tools_running.saturating_sub(1);
@@ -532,6 +540,51 @@ mod tests {
         });
         hub.set_default_expiry(Duration::from_secs(1));
         hub
+    }
+
+    #[test]
+    fn mcp_finish_balances_its_start_around_another_running_tool() {
+        for finish_mcp_first in [true, false] {
+            let hub = hub();
+            let bot = hub.test_front();
+            let channel = hub
+                .db(|s| s.find_channel(&bot.channel_id.unwrap().to_string()))
+                .unwrap()
+                .unwrap();
+            let mut watch = StallWatch::new(&hub, hub.config.stall, &bot, &channel, Uuid::now_v7());
+            watch.progress(&EngineEvent::ToolUse {
+                tool: "command_execution".into(),
+                detail: "sleep".into(),
+            });
+            watch.progress(&EngineEvent::McpToolStarted {
+                correlation_id: Some("mcp-read".into()),
+                tool: None,
+            });
+            if finish_mcp_first {
+                watch.progress(&EngineEvent::McpToolFinished {
+                    correlation_id: Some("mcp-read".into()),
+                    status: omabot_engines::McpCallStatus::Completed,
+                });
+                assert_eq!(watch.tools_running, 1);
+                watch.progress(&EngineEvent::ToolResult {
+                    tool: "command_execution".into(),
+                    output: String::new(),
+                    is_error: false,
+                });
+            } else {
+                watch.progress(&EngineEvent::ToolResult {
+                    tool: "command_execution".into(),
+                    output: String::new(),
+                    is_error: false,
+                });
+                assert_eq!(watch.tools_running, 1);
+                watch.progress(&EngineEvent::McpToolFinished {
+                    correlation_id: Some("mcp-read".into()),
+                    status: omabot_engines::McpCallStatus::Completed,
+                });
+            }
+            assert_eq!(watch.tools_running, 0);
+        }
     }
 
     async fn send(hub: &Arc<Hub>, bot: &Bot, text: &str) -> TurnId {

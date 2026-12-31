@@ -94,6 +94,14 @@ after(async () => {
 });
 const browserTest = (name: string, body: () => Promise<void>) => test(name, { skip: !ready && 'Chromium y ChromeDriver no están instalados', timeout: 90_000 }, body);
 
+browserTest('el origen de un borrador cambia con el idioma de la bandeja', async () => {
+  await open('bandeja');
+  await run("window.__decisions.inbox('draft'); window.__decisions.language('es')");
+  await until(() => run("return document.body.textContent.includes('Servicio de proyectos')"), 'origen en español');
+  await run("window.__decisions.language('en')");
+  await until(() => run("return document.body.textContent.includes('Project service')"), 'origen en inglés');
+});
+
 browserTest('el chat solo cuenta como respondido lo que omabotd ha aceptado', async () => {
   await open('chat');
   // Otro cliente la resolvió antes: no se dice que se respondió «Permitir».
@@ -291,6 +299,47 @@ browserTest('en «Te necesita», con la app atascada cuenta cuándo se pulsó la
   assert.deepEqual(await calls(), ['acceptProfileProposal:proposal-1']);
 });
 
+browserTest('la confirmación identifica repositorio y versión solo para la lectura vigente', async () => {
+  await open('inbox');
+  await run('window.__decisions.inbox("pr")');
+  await until(() => run('return document.querySelector("button.merge")?.getAttribute("aria-disabled") === "false"'));
+  await click((await spot('Fusionar'))!);
+  await until(() => run('return !!document.querySelector(".ask")'));
+  const confirmation = () => run('return document.querySelector(".ask")?.innerText');
+  const first = await confirmation();
+  assert.match(first, /repositorio o\/r/);
+  assert.match(first, /abc1234/);
+  assert.match(first, /el servicio no está identificado/);
+  await run('window.__decisions.movePrHead()');
+  await until(async () => (await confirmation())?.includes('def5678'));
+  const moved = await confirmation();
+  assert.match(moved, /repositorio desconocido/);
+  assert.doesNotMatch(moved, /o\/r|abc1234/);
+  assert.equal(await run('return document.querySelector("button.merge")?.getAttribute("aria-disabled")'), 'true');
+});
+
+browserTest('una nueva cabecera sustituye la tarjeta y exige una nueva confirmación', async () => {
+  await open('inbox');
+  await run('window.__decisions.inbox("pr")');
+  await until(() => run('return document.querySelector("button.merge")?.getAttribute("aria-disabled") === "false"'));
+  await click((await spot('Fusionar'))!);
+  await until(() => run('return !!document.querySelector(".ask")'));
+  await run('window.__decisions.replacePrHead()');
+  await until(() => run('return window.__decisions.readinessWaiting() && !!document.querySelector(\'[data-attention-key="pr_ready:t:def5678"]\')'));
+  const card = '[data-attention-key="pr_ready:t:def5678"]';
+  assert.equal(await run(`return !!document.querySelector('${card} .ask')`), false);
+  assert.equal(await run(`return document.querySelector('${card} button.merge')?.getAttribute('aria-disabled')`), 'true');
+  assert.deepEqual(await calls(), []);
+  await run('window.__decisions.releaseReadiness()');
+  await until(() => run(`return document.querySelector('${card} button.merge')?.getAttribute('aria-disabled') === 'false'`));
+  assert.equal(await run(`return !!document.querySelector('${card} .ask')`), false);
+  assert.deepEqual(await calls(), []);
+  await wait(LATE);
+  await click(await settledSpot('Fusionar'));
+  await until(() => run(`return document.querySelector('${card} .ask')?.innerText.includes('def5678')`));
+  assert.deepEqual(await calls(), []);
+});
+
 browserTest('un doble clic en «Fusionar» no confirma la fusión', async () => {
   await open('inbox');
   for (const [clickCount, pause] of [[2, 0.05], [1, 0.2]]) {
@@ -442,7 +491,8 @@ browserTest('con riesgo alto o sin clasificar, el aviso de error no tapa la orde
       [1000, 900, 'chat', 'permissions("medium")', false],
       [1000, 900, 'bandeja', 'approvals("high", "high")', true],
       [480, 700, 'bandeja', 'approvals("otro", "high")', true],
-      [360, 740, 'inbox', 'approvals("high")', true],
+      // Sin casilla de texto debajo (#1767) no hay hueco bajo los botones: se recoloca, sin tapar nada.
+      [360, 740, 'inbox', 'approvals("high")', 'recolocado'],
     ] as const) {
       const where = `${view} ${show} a ${width} px`;
       await size(width, height);
@@ -465,7 +515,7 @@ browserTest('con riesgo alto o sin clasificar, el aviso de error no tapa la orde
         return { order: [...document.querySelectorAll('[data-decision] pre')].filter(hits).length, under: r.top >= b.bottom, moved: Math.abs(b.y + b.height / 2 - ${at.y}),
           others: [...document.querySelectorAll('[data-decision] :is(button, input)')].filter((el) => !box.contains(el) && !el.matches('.main') && !(mine.contains(el) && el.closest('form')) && hits(el)).length,
           seen: r.top >= 0 && r.bottom <= innerHeight && r.height >= 44 && box.contains(document.elementFromPoint(r.x + r.width / 2, r.bottom - 4)) };`);
-      assert.deepEqual({ ...seen, moved: seen.moved < 3 }, { order: under ? 0 : seen.order, under, moved: true, others: 0, seen: true }, where);
+      assert.deepEqual({ ...seen, moved: seen.moved < 3 }, { order: under ? 0 : seen.order, under: under === true, moved: true, others: 0, seen: true }, where);
     }
   } finally {
     await cdp('Emulation.clearDeviceMetricsOverride', {});

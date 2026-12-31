@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { alignRows, decideSheetChanges, realignChanges, realignComments, sheetChangeName, sheetChangeNotes, sheetChanges, sheetChangeState, sheetProposal, strandedFormulas, type SheetChange } from '../src/lib/sheet-proposal.ts';
+import { alignRows, clearReviewedPaste, decideSheetChanges, realignChanges, realignComments, sheetChangeName, sheetChangeNotes, sheetChanges, sheetChangeState, sheetProposal, strandedFormulas, type SheetChange } from '../src/lib/sheet-proposal.ts';
 import { addSheetComment, createSpreadsheetDraft, editCell, parseDelimited, restoreSpreadsheetDraft, restoreSpreadsheetRevision } from '../src/lib/spreadsheet-draft.ts';
 import { formulaNotes, formulaRows, formulaResult, shownResult } from '../src/lib/sheet-formula.ts';
 import { plainNotes } from '../src/lib/proposal-notes.ts';
@@ -9,6 +9,12 @@ const table = (text: string) => parseDelimited(text, ',');
 const SHEET = 'Concepto,Mes,Coste\nAlquiler,enero,900\nLuz,enero,80\nAgua,enero,40\nTotal,,=SUM(C2:C4)';
 const brief = (changes: SheetChange[]) => changes.map((change) => `${change.kind} ${sheetChangeName(change)}`);
 const all = (changes: SheetChange[]) => changes.map((change) => change.id);
+
+test('al resolver una propuesta solo se limpia el texto que se revisó', () => {
+  assert.equal(clearReviewedPaste('A,B\nx,2', 'A,B\nx,2'), '');
+  assert.equal(clearReviewedPaste('A,B\nx,3', 'A,B\nx,2'), 'A,B\nx,3', 'conserva una propuesta pegada después');
+  assert.equal(clearReviewedPaste('A,B\nx,2', ''), 'A,B\nx,2', 'editar la hoja antes de revisar no consume el texto');
+});
 
 test('una fila añadida o quitada es un solo cambio, no una hoja entera distinta', () => {
   const added = sheetChanges(table(SHEET), table('Concepto,Mes,Coste\nAlquiler,enero,900\nInternet,enero,35\nLuz,enero,80\nAgua,enero,40\nTotal,,=SUM(C2:C5)'));

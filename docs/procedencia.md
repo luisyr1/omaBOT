@@ -213,6 +213,10 @@ Para Rust (cambia el comentario según el lenguaje; en Markdown, usa un comentar
 
 ## Ideas tomadas de Grok Bot
 
+La plantilla `prompts/templates/dr-cascaron/` (#1771) toma la idea funcional de un bot de Grok
+que diseña otros bots. El nombre, el texto y la mascota son propios; no se ha copiado texto ni
+código de Grok.
+
 Las herramientas `bot_*` (#43) siguen la idea de la API multiagente de Grok Bot: crear un
 agente, enviarle un prompt, esperar su turno y leer su transcripción. Lo mismo ocurre con
 `ask_human` (#45) y las aprobaciones de Grok Bot. Solo se toma la idea funcional de su

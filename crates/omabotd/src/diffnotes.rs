@@ -30,6 +30,10 @@ use crate::worktrees::base_branch_of;
 const MAX_PATHSPEC_FILES: usize = 500;
 /// Limita el tamaño total de los argumentos de rutas para no superar `ARG_MAX` al invocar Git.
 const MAX_PATHSPEC_BYTES: usize = 64 * 1024;
+/// Número máximo de destinos de enlaces binarios que se leen por diff.
+const MAX_BINARY_LINK_TARGETS: usize = 32;
+/// Tamaño máximo de un destino extraído de un blob Git.
+const MAX_BINARY_LINK_TARGET_BYTES: u64 = 4096;
 /// Tamaño, como mucho, de un fichero del que se leen líneas (las notas de ficheros mayores no
 /// citan código).
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -275,6 +279,7 @@ fn parse_numstat(raw: &[u8]) -> Vec<NumStat> {
 struct RawChange {
     old_mode: String,
     new_mode: String,
+    new_oid: String,
     /// Un fichero que pasa a enlace (o al revés): su parche lleva dos secciones.
     type_changed: bool,
 }
@@ -288,12 +293,13 @@ fn parse_raw(raw: &[u8]) -> Vec<RawChange> {
             continue;
         };
         let parts: Vec<&str> = head.split(' ').collect();
-        let [old_mode, new_mode, _, _, status] = parts[..] else {
+        let [old_mode, new_mode, _, new_oid, status] = parts[..] else {
             continue;
         };
         out.push(RawChange {
             old_mode: old_mode.to_owned(),
             new_mode: new_mode.to_owned(),
+            new_oid: new_oid.to_owned(),
             type_changed: status.starts_with('T'),
         });
         // Las rutas no se vuelven a mirar: una podría empezar por «:».
@@ -322,6 +328,53 @@ fn mode_note(change: &RawChange) -> Option<String> {
         _ if kind(old) != kind(new) => Some(format!("pasa de {} a {}", kind(old), kind(new))),
         _ => Some(format!("permisos {} → {}", bits(old), bits(new))),
     }
+}
+
+/// Lee un destino solo después de comprobar el tamaño del blob, sin cargar objetos grandes.
+fn read_link_target(repo: &Path, objects: &Path, oid: &str) -> Result<String, String> {
+    let mut size_command = git_diff_cmd(repo, objects);
+    size_command.args(["cat-file", "-s", oid]);
+    let size = run_text(size_command)?
+        .parse::<u64>()
+        .map_err(|_| "Git devolvió un tamaño de destino no válido".to_owned())?;
+    if size > MAX_BINARY_LINK_TARGET_BYTES {
+        return Err(format!(
+            "el destino supera {MAX_BINARY_LINK_TARGET_BYTES} bytes; se omite"
+        ));
+    }
+    let mut blob_command = git_diff_cmd(repo, objects);
+    blob_command.args(["cat-file", "blob", oid]);
+    let bytes = run_raw(blob_command)?;
+    if bytes.len() as u64 > MAX_BINARY_LINK_TARGET_BYTES {
+        return Err(format!(
+            "el destino supera {MAX_BINARY_LINK_TARGET_BYTES} bytes; se omite"
+        ));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Limita también las consultas fallidas: cada destino binario consume un intento.
+fn collect_link_targets(
+    changes: &[RawChange],
+    stats: &[NumStat],
+    mut read: impl FnMut(&str) -> Result<String, String>,
+) -> Vec<Option<Result<String, String>>> {
+    let mut attempted = 0;
+    changes
+        .iter()
+        .zip(stats)
+        .map(|(change, stat)| {
+            (change.new_mode == "120000" && stat.binary).then(|| {
+                if attempted >= MAX_BINARY_LINK_TARGETS {
+                    return Err(format!(
+                        "se omite el destino: el diff supera {MAX_BINARY_LINK_TARGETS} enlaces binarios"
+                    ));
+                }
+                attempted += 1;
+                read(&change.new_oid)
+            })
+        })
+        .collect()
 }
 
 /// Agrupa rutas en lotes acotados por cantidad y bytes de argumentos.
@@ -485,12 +538,18 @@ pub(crate) struct DiffDetail {
     pub patch_error: Option<String>,
     /// Cambio de permisos o de tipo de cada fichero, en el orden de `files`.
     pub modes: Vec<Option<String>>,
+    /// Destino de un enlace nuevo cuando Git clasifica como binario su cambio de tipo.
+    pub link_targets: Vec<Option<Result<String, String>>>,
 }
 
 /// Cabeceras cuyo parche falla a propósito: sin atributos ni configuración del repositorio no
 /// queda una forma de que Git falle solo ahí.
 #[cfg(test)]
 pub(crate) static BROKEN_PATCHES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// Cabeceras de prueba cuya salida tiene menos secciones que las estadísticas.
+#[cfg(test)]
+pub(crate) static MISALIGNED_PATCHES: std::sync::Mutex<Vec<String>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// El diff del worktree `dir` de la tarea `task_id` contra su base (ver el módulo).
 pub fn task_diff(dir: &Path, task_id: TaskId) -> Result<TaskDiff, String> {
@@ -605,14 +664,18 @@ fn diff_commits(
     } else {
         sections
     };
-    let (sections, patch_error) = match sections {
+    #[cfg(test)]
+    let sections = if MISALIGNED_PATCHES.lock().unwrap().contains(&head_sha) {
+        sections.map(|mut sections| {
+            sections.pop();
+            sections
+        })
+    } else {
+        sections
+    };
+    let (sections, mut patch_error) = match sections {
         Ok(sections) => (sections, None),
         Err(error) => (Vec::new(), Some(error)),
-    };
-    let detail = DiffDetail {
-        clipped: sections.iter().any(|s| s.clipped),
-        patch_error,
-        modes: changes.iter().map(mode_note).collect(),
     };
     // Las secciones salen en el mismo orden que `--numstat`, dos por cada cambio de tipo; si no
     // cuadran, mejor sin trozos que con los de otro fichero.
@@ -621,6 +684,20 @@ fn diff_commits(
         .map(|(i, _)| if changes[*i].type_changed { 2 } else { 1 })
         .sum();
     let aligned = sections.len() == expected;
+    if !aligned && patch_error.is_none() {
+        patch_error = Some(format!(
+            "Git devolvió {} secciones, pero se esperaban {expected}",
+            sections.len()
+        ));
+    }
+    let detail = DiffDetail {
+        clipped: sections.iter().any(|s| s.clipped),
+        patch_error,
+        modes: changes.iter().map(mode_note).collect(),
+        link_targets: collect_link_targets(&changes, &stats, |oid| {
+            read_link_target(repo.path(), objects, oid)
+        }),
+    };
     let mut sections = sections.into_iter();
     let mut truncated = false;
     let mut wanted_mask = vec![false; stats.len()];
@@ -945,7 +1022,8 @@ fn openat_file(
     parent: &File,
     name: &std::ffi::CStr,
     flags: libc::c_int,
-    mode: libc::mode_t,
+    // Argumento variádico de openat: mode_t es u16 en macOS y C lo promueve.
+    mode: libc::c_uint,
 ) -> std::io::Result<File> {
     use std::os::fd::{AsRawFd, FromRawFd};
     // SAFETY: el descriptor parent es válido y name está terminado en NUL.
@@ -1644,6 +1722,153 @@ mod tests {
                 ("tipo", "pasa de fichero a enlace simbólico")
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn published_diff_keeps_symlink_target_when_replacing_binary() {
+        let repo = Repo::new();
+        std::fs::write(repo.path().join("artefacto"), [0, 1, 2, 255]).unwrap();
+        git_in(repo.path(), &["add", "."]);
+        git_in(repo.path(), &["commit", "-qm", "base binaria"]);
+        let (_root, wt) = worktree(&repo);
+        std::fs::remove_file(wt.join("artefacto")).unwrap();
+        std::os::unix::fs::symlink("recursos/actual.bin", wt.join("artefacto")).unwrap();
+        git_in(&wt, &["add", "."]);
+        git_in(&wt, &["commit", "-qm", "cambia a enlace"]);
+        let head = git_in(&wt, &["rev-parse", "HEAD"]);
+
+        let (diff, detail) = published_diff(&wt, uuid::Uuid::nil(), "main", &head).unwrap();
+        let index = diff
+            .files
+            .iter()
+            .position(|file| file.path == "artefacto")
+            .unwrap();
+        assert!(diff.files[index].binary, "{:?}", diff.files[index]);
+        assert_eq!(
+            detail.link_targets[index]
+                .as_ref()
+                .and_then(|target| target.as_ref().ok())
+                .map(String::as_str),
+            Some("recursos/actual.bin")
+        );
+    }
+
+    #[test]
+    fn oversized_link_target_is_rejected_before_reading_the_blob() {
+        let repo = Repo::new();
+        std::fs::write(repo.path().join("destino"), vec![b'x'; 2 * 1024 * 1024]).unwrap();
+        let oid = git_in(repo.path(), &["hash-object", "-w", "destino"]);
+        let isolated = plain_repo(&oid).unwrap();
+        let objects = repo.path().join(".git/objects");
+        let error = read_link_target(isolated.path(), &objects, &oid).unwrap_err();
+        assert!(error.contains("supera 4096 bytes"), "{error}");
+    }
+
+    #[test]
+    fn link_target_size_limit_allows_4096_and_rejects_4097_bytes() {
+        let repo = Repo::new();
+        for size in [4096, 4097] {
+            let path = repo.path().join(format!("destino-{size}"));
+            std::fs::write(&path, vec![b'x'; size]).unwrap();
+            let oid = git_in(
+                repo.path(),
+                &[
+                    "hash-object",
+                    "-w",
+                    path.file_name().unwrap().to_str().unwrap(),
+                ],
+            );
+            let isolated = plain_repo(&oid).unwrap();
+            let objects = repo.path().join(".git/objects");
+            let result = read_link_target(isolated.path(), &objects, &oid);
+            if size == 4096 {
+                assert_eq!(result.unwrap().len(), size);
+            } else {
+                assert!(result.unwrap_err().contains("supera 4096 bytes"));
+            }
+        }
+    }
+
+    #[test]
+    fn link_target_query_limit_allows_32_and_marks_the_33rd_omitted() {
+        let changes: Vec<_> = (0..35)
+            .map(|index| RawChange {
+                old_mode: if index == 1 { "100644" } else { "120000" }.into(),
+                new_mode: if index == 0 { "100644" } else { "120000" }.into(),
+                new_oid: format!("oid-{index}"),
+                type_changed: true,
+            })
+            .collect();
+        let stats: Vec<_> = (0..35)
+            .map(|index| NumStat {
+                path: format!("path-{index}"),
+                old_path: None,
+                additions: 0,
+                deletions: 0,
+                binary: index != 1,
+            })
+            .collect();
+        let mut calls = 0;
+        let targets = collect_link_targets(&changes, &stats, |_| {
+            calls += 1;
+            if calls == 1 {
+                Err("fallo simulado".into())
+            } else {
+                Ok("destino".into())
+            }
+        });
+
+        assert_eq!(calls, 32);
+        assert_eq!(targets[0], None, "el fichero normal no consume intento");
+        assert_eq!(targets[1], None, "el enlace no binario no consume intento");
+        assert!(matches!(targets[2].as_ref(), Some(Err(error)) if error == "fallo simulado"));
+        assert!(
+            targets[3..34]
+                .iter()
+                .all(|target| matches!(target, Some(Ok(_))))
+        );
+        assert!(matches!(
+            targets[34].as_ref(),
+            Some(Err(error)) if error.contains("32 enlaces binarios")
+        ));
+    }
+
+    #[test]
+    fn missing_link_target_object_returns_a_diagnostic() {
+        let repo = Repo::new();
+        let oid = "f".repeat(40);
+        let isolated = plain_repo(&oid).unwrap();
+        let objects = repo.path().join(".git/objects");
+        let error = read_link_target(isolated.path(), &objects, &oid).unwrap_err();
+        assert!(error.contains("git falló"), "{error}");
+    }
+
+    #[test]
+    fn published_diff_marks_misaligned_sections_as_git_failure() {
+        let repo = Repo::new();
+        std::fs::write(repo.path().join("archivo"), "uno\ndos\n").unwrap();
+        git_in(repo.path(), &["add", "."]);
+        git_in(repo.path(), &["commit", "-qm", "base"]);
+        let (_root, wt) = worktree(&repo);
+        std::fs::write(wt.join("archivo"), "uno\ntres\n").unwrap();
+        git_in(&wt, &["add", "."]);
+        git_in(&wt, &["commit", "-qm", "cambio"]);
+        let head = git_in(&wt, &["rev-parse", "HEAD"]);
+        MISALIGNED_PATCHES.lock().unwrap().push(head.clone());
+
+        let (diff, detail) = published_diff(&wt, uuid::Uuid::nil(), "main", &head).unwrap();
+        assert!(
+            detail
+                .patch_error
+                .as_deref()
+                .is_some_and(|error| error.contains("secciones"))
+        );
+        assert!(diff.files[0].truncated && diff.files[0].hunks.is_empty());
+        MISALIGNED_PATCHES
+            .lock()
+            .unwrap()
+            .retain(|value| value != &head);
     }
 
     #[test]

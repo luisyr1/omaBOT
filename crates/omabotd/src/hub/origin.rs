@@ -281,7 +281,7 @@ impl Hub {
     pub(crate) fn save_reading(&self, id: uuid::Uuid, read: Read, why: Option<&str>) {
         // La marca que nace de no poder leer lo guardado no se guarda: es de ese fallo.
         let why = why.filter(|w| *w != UNREADABLE_WHY);
-        if read.bits() == 0 && why.is_none() {
+        if read.nothing_to_store() && why.is_none() {
             return;
         }
         let now = omabot_proto::now_ms();
@@ -297,7 +297,7 @@ impl Hub {
     /// como contenido de un tercero, nunca como «nada leído».
     pub(crate) fn stored_reading(&self, id: uuid::Uuid) -> Option<Born> {
         match self.db(|s| s.reading(id)) {
-            Ok(found) => found.map(|(bits, why)| (Read::from_bits(bits), why)),
+            Ok(found) => found.map(|(bits, why)| (Read::from_bits(bits, why.is_some()), why)),
             Err(e) => {
                 tracing::warn!(%id, "no se pudo leer lo que se había leído: {e}");
                 Some((Read::unreadable(), Some(UNREADABLE_WHY.into())))
@@ -315,7 +315,7 @@ impl Hub {
             .or_else(|| lock(&self.origins.born).get(&turn).cloned())
             .or_else(|| self.stored_reading(turn))?;
         if why.is_some() && read.is_empty() {
-            return Some((Read::direct(Source::Third), why));
+            return Some((read.union(Read::direct(Source::Third)), why));
         }
         Some((read, why))
     }
@@ -394,6 +394,8 @@ impl Hub {
         {
             if matches!(m.author, omabot_proto::Author::Bot { .. }) {
                 self.inherit_stored(m.id, child);
+            } else if super::work_inbox::carries_outside(&m) {
+                self.taint_from_order(child);
             }
         }
     }
@@ -480,11 +482,12 @@ impl Hub {
     pub(super) fn parse_provenance(saved: &str) -> Option<(TurnOrigin, Read, Option<String>)> {
         let value: serde_json::Value = serde_json::from_str(saved).ok()?;
         let origin = TurnOrigin::parse(value.get("origin")?.as_str()?)?;
-        let read = Read::from_bits(u16::try_from(value.get("read")?.as_u64()?).ok()?);
-        let why = value
+        let why: Option<String> = value
             .get("why")
             .and_then(|w| w.as_str())
             .map(|w| w.chars().take(300).collect());
+        let bits = u16::try_from(value.get("read")?.as_u64()?).ok()?;
+        let read = Read::from_bits(bits, why.is_some());
         Some((origin, read, why))
     }
 

@@ -1330,7 +1330,7 @@ el binario con `include_str!` (`crates/omabotd/src/prompts.rs`). Cada fichero em
 | `prompts/coordinator.md`, `developer.md`, `reviewer.md`, `planner.md`, `office.md` | Base de cada papel: qué es, herramientas, cómo trabaja y formato de salida. |
 | `prompts/rules.md` | Reglas duras: no fusionar, nada de secretos, no tocar el daemon en uso, el contenido de issues y PR es un dato no fiable, idioma de respuesta. Van en **todos** los papeles. |
 | `prompts/templates/<id>/` | El catálogo de plantillas de bots (ver [Plantillas](#plantillas)). La del Coordinador es también la siembra de Coordi. |
-| `prompts/history/` | Versiones sembradas anteriores de las instrucciones de Coordi. |
+| `prompts/history/` | Versiones anteriores. Las sembradas de Coordi sirven para actualizarlo; las demás son solo registro. |
 
 **Composición** (`compose_system_prompt`, por secciones y en este orden): base del papel, reglas
 duras, `# Tu identidad` (lo que compone `identity::compose` con los ficheros del bot: `SOUL.md` →
@@ -1702,6 +1702,56 @@ a través de [`page_publish`](herramientas.md#page_publish-213). La migración 0
 completos en cada revisión. La edición solo inserta una fila y conserva las anteriores;
 el ID del autor se conserva si se retira el bot. Dos páginas pueden tener el mismo título.
 Un canal archivado conserva sus páginas para consultas por el socket y la CLI.
+
+La bandeja de trabajo publicada por los bots guarda una lista completa por `bot_id`, con
+revisión que solo avanza si cambia el contenido. `work_inbox_updated` avisa únicamente
+`bot_id`, revisión y cantidad; la app pide después las tareas con `work_inbox_list` y
+`work_inbox_get` por el socket de clientes. El de herramientas, el de los bots, las rechaza. Como
+con los mensajes, no es una barrera frente a otro proceso de la misma cuenta.
+
+`work_inbox_ask {bot_id, item_id, action}` (capacidad `work_inbox_ask` del saludo) pide al bot que
+dé por hecha (`done`) o deje en espera (`waiting`) una tarea de **su última lista**; un id que no
+esté en ella se rechaza. No cambia la tarea: guarda en la misma transacción la petición
+(`work_inbox_requests`, migración 0067) y un mensaje de la persona en el chat del bot, y le abre un
+turno propio, sin juntarlo con otros mensajes ni ligarlo a una tarea de código. `work_inbox` trae
+las peticiones en `requests`:
+
+- Hay como mucho una sin terminar por tarea. Repetirla responde lo mismo sin mandar otro mensaje;
+  pedir otra cosa mientras tanto es un `conflict`.
+- Se quita cuando la lista trae la tarea con el estado pedido o ya no la trae. Mientras el encargo
+  espera en la cola, lo que el bot publique por otra cosa no lo cierra. Mientras lo atiende, una lista
+  sin el cambio tampoco: puede no haber terminado.
+- Si el turno acaba sin eso queda con `failure`: `unfinished` (no publicó), `unchanged` (publicó y la
+  tarea no tiene el estado pedido), `failed`, `stopped` o `interrupted`. El motivo se conserva,
+  aunque el bot publique otras listas, hasta que se repite la petición o se cumple.
+- Al arrancar, lo que no había empezado se retoma con el mismo mensaje. Lo cortado a medias queda
+  `interrupted` y no se repite solo: el bot pudo llegar a cambiar algo.
+
+Cada cambio emite `work_inbox_updated`, con la misma revisión si la lista es la misma. El título y
+el id los escribió el bot, quizá con texto de fuera, así que el encargo tiene dos formas:
+
+- **Id de máquina**: un UUID; un número, con `#` o sin él; o un hexadecimal sin separadores, todo
+  en minúsculas o todo en mayúsculas, de 8 a 64 caracteres y con 3 cifras o más. Todo ASCII: no
+  cabe ni una palabra de instrucción. Una clave como `PROJ-123` no entra. El bot recibe una frase
+  fija con ese id y nada más del bot. El turno nace limpio, como cualquier mensaje de la persona;
+  así valen sus reglas, también las de herramientas MCP en `codex` exec. Leer el origen lo
+  contamina como siempre. La app pinta el título junto al mensaje, sacado de la bandeja: no está
+  en el texto, el historial ni la búsqueda, y no se copia ni se cita.
+- **Cualquier otro id**: título e id en un bloque `<<<DATOS … DATOS>>>` que no pueden cerrar. El
+  turno nace contaminado, como si el bot hubiera leído un servicio externo y datos privados: se le
+  puede preguntar a la persona, pero no valen solas las reglas ni las concesiones, no decide el juez
+  automático y escribir en el origen pide permiso. Lo hereda todo turno que reciba ese texto: quien
+  responde al mensaje, una sesión del motor nueva o retomada a la que se le pasa lo hablado, el
+  resumen de una compactación y la conversación reciente de un canal. La procedencia es una marca
+  propia en lo leído por el turno (`readings`), que se suma a cualquier otra causa y viaja con la
+  respuesta del bot. De lo guardado antes de que existiera, cuenta solo lo que conste contaminado.
+
+**«Hablarlo con…» no contamina.** Decisión del integrador (#1777): es un borrador que la persona ve
+entero, edita y envía, así que es texto suyo, igual que si lo hubiera escrito. Contaminarlo impediría
+al bot trabajar en lo que ella le pide. A cambio, lo que se ve es exactamente lo que se envía: la app
+quita del título y del id los caracteres invisibles o de formato (categoría Unicode C, bidi, ancho
+cero, rellenos y selectores de variación), junta los espacios, deja el título en 200 caracteres como
+mucho y lo pone en una sola línea citada, de la que no puede salir.
 
 El protocolo añade dos consultas sin cambiar la versión ni añadir eventos que puedan
 afectar a clientes antiguos. En ambas, `channel` es un nombre (con o sin `#`) o un UUID.
@@ -4009,8 +4059,13 @@ pregunta a esa herramienta interna del servidor MCP (ver `docs/herramientas.md`)
   y cada `item/fileChange/requestApproval` lo hace como `Edit`, una vez por fichero del parche
   (con la ruta absoluta). Todos tienen que estar permitidos. A Codex se le contesta `accept` o
   `decline`, nunca «para la sesión»: lo que dura más lo recuerda omaBOT. Sin puente, `decline`.
-  Las peticiones de permisos extra (`item/permissions/requestApproval`) no conceden nada y las
-  elicitaciones MCP se rechazan.
+  Las peticiones de permisos extra (`item/permissions/requestApproval`) no conceden nada.
+  El permiso para una herramienta de un servidor MCP de la persona llega como
+  `mcpServer/elicitation/request` con `_meta.codex_approval_kind` `mcp_tool_call`, y va al puente
+  como `mcp__servidor__herramienta` si coincide con la llamada que Codex acaba de anunciar en
+  ese turno (servidor, herramienta y argumentos), una vez por llamada. Las demás consultas de un
+  servidor se rechazan. Codex no pide permiso para las herramientas que declaran ser de solo
+  lectura, salvo que la persona lo haya configurado: esas no pasan por las reglas del bot.
 - **Toda escritura de `codex-app` pasa por el puente** (opción `strict_writes`, activa por
   defecto). El esquema del app-server no deja excluir rutas de las escribibles (`writableRoots`
   solo añade), así que con `workspace-write` Codex editaría sin preguntar las rutas protegidas
@@ -4715,7 +4770,7 @@ propia: `attention` la arma en cada petición (`hub/attention.rs`) a partir de l
   clave. `key` es estable (`question:<id>`, `pr_ready:<id>`…): los clientes la usan para saber qué
   es nuevo.
 - **Textos**: `title` es la primera línea (160 caracteres como mucho) y `detail` el texto
-  completo (1200); los dos pasan por la [redacción de secretos](#redacción-de-secretos) antes de
+  completo (1200; 12 000 en una pregunta o un permiso, que hay que ver enteros); los dos pasan por la [redacción de secretos](#redacción-de-secretos) antes de
   salir. Los avisos de escritorio salen de aquí.
 - **Enlaces**: `channel_id` (el de la pregunta o el directo del bot), `bot_id` y `task_id`, para
   abrir el chat o la tarea. Las preguntas llevan `options`, `grantable` y `expires_at_ms`.
@@ -5914,7 +5969,7 @@ fragmentos de texto y un evento final `Done` o `Error`.
 | ID | Motor y configuración |
 |---|---|
 | `claude` | Claude Code en modo `stream-json` (entrada y salida). Acepta `model` y las opciones `program`, `permission_mode` y `extra_args` en `extra`. Se deja dirigir (#357): stdin sigue abierto durante el turno y lo que mete la persona va como otro mensaje de usuario, que Claude incorpora tras el siguiente resultado de herramienta; si llega cuando ya no quedan herramientas, lo atiende justo después en el mismo proceso y la respuesta junta los dos textos. Comprobado con la CLI real (2.1). |
-| `codex` | `codex exec --json` y `codex exec resume`. Lee el prompt por stdin. Acepta `model` y las opciones `program`, `sandbox` y `approval_policy`. Por defecto usa `workspace-write` desde el directorio del turno y la política `never`. |
+| `codex` | `codex exec --json` y `codex exec resume`. Lee el prompt por stdin. Acepta `model` y las opciones `program`, `sandbox` y `approval_policy`. Por defecto usa `workspace-write` desde el directorio del turno y la política `never`. Las herramientas de los servidores MCP de la persona se permiten una a una al lanzar (ver [Herramientas MCP con `codex` exec](#herramientas-mcp-con-codex-exec-1768)). Un bloqueo de Codex se distingue de un fallo del servidor. |
 | `codex-app` | **Experimental y opcional** (#369). Usa la misma CLI que `codex`, pero con `codex app-server` (JSON-RPC 2.0 por stdio). Lanza un proceso por turno: `initialize`, `thread/start` (o `thread/resume` con la sesión del bot en ese canal; si Codex ya no tiene el hilo, abre uno nuevo) y `turn/start`. Traduce las notificaciones hasta `turn/completed`. Acepta `model` y las opciones `program`, `sandbox`, `approval_policy` y `strict_writes`. Por defecto, `strict_writes` deja el sandbox en `read-only` con `on-request`, y toda escritura pasa por una aprobación (ver el puente de permisos). Sin `strict_writes`, se usa el `sandbox` configurado (`workspace-write` por defecto). Las rondas usan `read-only` y `never`. El prompt de sistema va en `developerInstructions`. Las aprobaciones pasan por el puente de permisos del motor (#70; ver «Permisos del motor» en [Preguntas](#preguntas-ask_human)). La persona puede dirigir el turno con `turn/steer` (#357). Cancelar manda `turn/interrupt`, espera hasta 1 s a que el turno se cierre, cierra stdin y para el scope o el grupo de procesos. Comprobado con codex-cli 0.172 a partir del esquema que genera `codex app-server generate-json-schema`. El motor `codex` sigue siendo el normal. |
 | `grok` | Grok Build en modo headless con `--output-format streaming-json` y `--resume`. Lee el prompt desde un fichero temporal privado. Acepta `model` y las opciones `program` y `permission_mode`. Grok comunica el ID de sesión en el evento final. |
 | `openai-compat` | Chat Completions por SSE. Requiere `base_url` y `model`. Admite `api_key` cuando el servidor la requiere. |
@@ -5924,6 +5979,57 @@ fragmentos de texto y un evento final `Done` o `Error`.
 | `hermes` | **Experimental.** Preset del motor ACP para Hermes Agent (`hermes-acp`). Solo aparece en el catálogo si está instalado. |
 | `opencode` | **Experimental.** Preset del motor ACP para opencode (`opencode acp`): da órdenes, ficheros, navegador y herramientas de omaBOT a modelos de API propios (compatibles con OpenAI o locales). Ver [opencode](#opencode-modelos-propios-con-herramientas). |
 | `fake` | Motor de pruebas. La feature de Cargo `debug-engine` lo incluye en el catálogo y en la fábrica. |
+
+#### Herramientas MCP con `codex` exec (#1768)
+
+`codex exec` va con `approval_policy=never` y no puede preguntar. Rechaza por su cuenta las
+herramientas MCP que piden aprobación: las que no declaran `readOnlyHint` o las que la persona ha
+puesto a preguntar en Codex. No hay puente, así que omaBOT nunca crea una tarjeta del motor para
+ellas. Las que se aceptaban sin efecto las pedía el bot con `ask_human` o con `bot_update`.
+
+- **Al lanzar.** Una regla `allow` con el nombre exacto (`mcp__servidor__herramienta`, sin
+  comodines ni alcance) y sin otra regla que la recorte se traduce a
+  `-c mcp_servers.<servidor>.tools={"<herramienta>"={approval_mode="approve"}}`. Nunca se aprueba
+  el servidor ni se escribe en la configuración de la persona. Solo vale en turnos de la persona,
+  sin contaminar, que no sean ronda ni objetivo. Quitar la regla la retira en el siguiente turno.
+- **Qué declara la herramienta.** Codex solo bloquea las que no declaran ser de lectura, así que
+  hay tres casos:
+
+  | Anotaciones MCP | Con la regla exacta |
+  |---|---|
+  | `readOnlyHint: true` | Vale. |
+  | Sin `readOnlyHint` y sin `destructiveHint: true` | Vale solo si la persona la aceptó tras leer que podría cambiar datos. |
+  | `readOnlyHint: false`, `destructiveHint: true` o un valor que no se entiende | Bloqueada. Remedio: `codex-app`, que pregunta cada vez. |
+
+  La aceptación con aviso queda en la nota de la regla, con el nombre de la herramienta
+  (`PermissionRule::undeclared_note`). Solo la ponen la propuesta de omaBOT, cuyo motivo empieza
+  por el aviso, y la casilla de la ficha. Las reglas anteriores no la llevan y no abren este
+  caso: tras el bloqueo se propone sustituirlas.
+- **Comprobación previa.** Si hay alguna regla así, omaBOT lanza `codex app-server` con la misma
+  carpeta y configuración, sin hilo ni modelo. En cada mensaje mira la versión (0.177.1 o
+  posterior) y la configuración (`config/read`), que no arrancan ningún servidor. Lo que declaran
+  las herramientas (`mcpServerStatus/list`, que sí lo arranca) y que Codex entienda el ajuste se
+  guardan 5 minutos, mientras no cambien esa configuración, la versión ni las herramientas
+  permitidas. Que una herramienta declara `readOnlyHint: true` no se toma nunca de lo guardado: se
+  pregunta en cada mensaje. Una que no aclaraba nada y pasa a declarar que escribe deja de valer al
+  caducar; la persona ya había aceptado que podía cambiar datos. Tras un bloqueo y antes de
+  proponer una regla se vuelve a preguntar siempre.
+- **Si un servidor no responde** en 12 s, el mensaje sale igual, sin ese permiso y con un aviso.
+  Tampoco se le vuelve a esperar en 5 minutos. Los demás servidores conservan el suyo.
+- **Nombres.** Solo letras, cifras, `_`, `-` y, en la herramienta, `.`. Un servidor con `__` o
+  acabado en `_` no se admite: su regla sería ambigua. Si dos nombres solo difieren en
+  mayúsculas, tampoco.
+- **Tras un bloqueo.** Un aviso en el chat dice que lo ha bloqueado Codex y qué hacer. Si solo
+  falta el permiso, omaBOT deja una propuesta con la regla exacta en «Te necesita». No se repite
+  hasta que cambien las reglas de esa herramienta, el motor o la versión de Codex.
+- **Lo que pide el bot.** `ask_human` no crea una tarjeta sobre una herramienta que Codex ha
+  bloqueado, y `bot_update` comprueba la regla antes de proponerla.
+- **Contaminación.** En un turno con alguna de estas herramientas permitida, cualquier llamada a
+  un servidor MCP de la persona lo contamina, como en los motores con puente.
+- **Límites.** El permiso se fija al lanzar: si el turno lee después algo de fuera, sigue valiendo
+  hasta que acaba, y omaBOT no ve los argumentos. Con dos servidores permitidos, lo leído en uno
+  puede ir en una consulta al otro: el permiso y la ficha lo avisan. Las reglas `ask` y `deny` no
+  alcanzan a las herramientas que Codex usa sin pedir aprobación.
 
 `detect_engines().await` devuelve fichas `EngineInfo` serializables para la UI con
 identificador, nombre, tipo `cli` o `api`, disponibilidad, estado, versión, modelos y
@@ -6196,6 +6302,26 @@ app manda después su `create_bot` de siempre, con lo que haya marcado la person
   ajustar no se recorta nada y se conserva lo que ya había; si no cabe (8 KiB por texto), se rechaza y se dice.
 - **Fallos**: `no_engine`, `engine_changed`, `engine_unavailable`, `quota`, `timeout`, `malformed`,
   `cancelled` y `failed`. La frase y la respuesta no van al log.
+
+**Diseñarlo conversando** (#1771). Un bot con la capacidad `bot_design` tiene `design_propose`: deja en su
+chat la ficha de un bot (nombre, aspecto, personalidad, instrucciones, permisos con su motivo y tres
+pruebas) para que la persona la revise. **No crea ni concede nada.** Está en
+`crates/omabotd/src/hub/bot_draft/design.rs`; el protocolo lo anuncia como `bot_designs`.
+
+- **Quién la tiene**: nadie de serie, tampoco la plantilla `dr-cascaron` ni `coordination`. La app se la da
+  al dar de alta esa plantilla desde «Nuevo agente», después de decir qué podrá hacer y de que la persona
+  lo confirme. **Solo la concede la persona** con `create_bot`, `create_designed_bot` o al editar la ficha:
+  `bot_create`, `bot_update`, aceptar una propuesta, el fichero de equipo y las importaciones la rechazan
+  o la quitan (`only_person_grants`). Un bot que ya la tiene la conserva, y no viaja al exportarlo.
+- **Qué se acepta**: los permisos salen de la misma lista que en `draft_bot`; los demás se quitan, se
+  cuentan y se le dicen al bot. No admite motor ni habilidades. Los textos pierden caracteres ocultos y
+  tienen los topes de `SOUL.md` y `AGENTS.md`; lo que no cabe, o lleva un posible secreto, se devuelve sin
+  recortar.
+- **Lo leído de fuera**: `outside` suma lo que ha leído el turno y lo que se leyó para escribir los
+  mensajes anteriores de ese chat. No impide proponer: la ficha lo dice antes de crear.
+- **Se guarda** en `bot_designs` (migración 0068). Cada bot tiene como mucho un diseño sin crear: otro lo
+  sustituye. `create_designed_bot` crea el bot y lo apunta en la misma transacción, así que un doble clic,
+  dos ventanas o un reintento tras un corte devuelven el mismo.
 
 **Editar un agente existente.** En Agentes → Editar → Historial → Cambiar con una frase,
 revisa la IA auxiliar y el coste antes de pulsar «Proponer cambios». Se envían la frase
@@ -6602,8 +6728,8 @@ OMABOT_ACP_COMMAND=gemini OMABOT_ACP_ARGS=--experimental-acp omabotd   # otro ag
   cancelan cortando la petición.
 - Permisos: reglas por bot (#69) y que «recordar» las guarde en la configuración del bot (hoy
   las concesiones viven en memoria); en `codex-app`, atender de verdad las peticiones de
-  permisos extra (`item/permissions/requestApproval`) y las elicitaciones MCP (hoy no se
-  concede nada); aprobar sin preguntar a la persona las órdenes de desarrollo de un bot
+  permisos extra (`item/permissions/requestApproval`) y las consultas propias de un servidor
+  MCP (hoy no se concede nada); aprobar sin preguntar a la persona las órdenes de desarrollo de un bot
   programador (hoy, en `codex-app`, `cargo test` se pregunta salvo que lo cubra una regla).
 - Enrutado: reparto automático de revisores (hoy los elige el Coordinador). Chats de grupo: un clasificador con un modelo local para el modo
   `auto` (hoy, palabras clave), turnos en paralelo en `all` para bots que no se leen entre sí,

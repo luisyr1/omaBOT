@@ -337,6 +337,8 @@ fn open_state(base: &Path, profile: &str) -> Result<File, Failure> {
     }
     let mut dir = File::open("/").map_err(|_| STORAGE)?;
     let system_uid = dir.metadata().map_err(|_| STORAGE)?.uid();
+    // NOFOLLOW protege cada componente. El descriptor final necesita RDONLY para
+    // sync_all al publicar el resultado; O_PATH daría EBADF y no es portable.
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     // SAFETY: geteuid no recibe argumentos ni requiere precondiciones.
     let uid = unsafe { libc::geteuid() };

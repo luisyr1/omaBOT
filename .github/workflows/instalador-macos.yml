@@ -37,9 +37,11 @@ jobs:
 
       - name: Instalar las dependencias de la interfaz
         working-directory: apps/desktop
-        run: npm ci --no-audit --no-fund
+        run: npm ci --no-audit --no-fund && npm run build:web
 
       - name: Compilar daemon y CLI
+        env:
+          OMABOT_REQUIRE_WEB: "1"
         run: cargo build --release --locked --keep-going -p omabotd -p omabot-cli
 
       # La firma «-» es ad hoc: sin ella, un Mac con Apple Silicon no ejecuta el programa.
@@ -63,7 +65,8 @@ jobs:
             }
           }
           JSON
-          npm run tauri -- build --ci --features custom-protocol --config "$RUNNER_TEMP/macos.json" -- --locked
+          # La API de JavaScript va una versión menor por delante de la de Rust, igual que en Linux.
+          npm run tauri -- build --ci --ignore-version-mismatches --features custom-protocol --config "$RUNNER_TEMP/macos.json" -- --locked
 
       - name: Comprobar el contenido del .dmg
         timeout-minutes: 15
@@ -102,6 +105,30 @@ jobs:
           test "$listo" = 1 || { cat "$t/log"; exit 1; }
           cp "${dmg[0]}" paquete/omaBOT-macos-arm64-sin-firma.dmg
           cd paquete && shasum -a 256 omaBOT-macos-arm64-sin-firma.dmg > SHA256SUMS
+
+      # Como lo hará una persona: copiar a Aplicaciones, abrir y salir. Con las rutas de serie.
+      - name: Abrir la app instalada
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg" paquete/omaBOT-macos-arm64-sin-firma.dmg
+          ditto "$RUNNER_TEMP/dmg/omaBOT.app" /Applications/omaBOT.app
+          hdiutil detach "$RUNNER_TEMP/dmg"
+          cli=/Applications/omaBOT.app/Contents/MacOS/omabot
+          open -a /Applications/omaBOT.app
+          listo=0
+          for _ in {1..60}; do
+            if perl -e 'alarm 10; exec @ARGV or exit 127' "$cli" status > estado; then
+              grep -q omabot-desktop estado && { listo=1; break; }
+            fi
+            sleep 1
+          done
+          cat estado
+          test "$listo" = 1 || { tail -50 "$HOME"/.local/state/omabot/logs/* || true; exit 1; }
+          # Al salir de la app no queda nada en marcha.
+          osascript -e 'tell application "omaBOT" to quit' || pkill -x -TERM omabot-desktop
+          for _ in {1..20}; do pgrep -x omabotd >/dev/null || exit 0; sleep 1; done
+          echo "omabotd sigue en marcha"; exit 1
 
       - name: Guardar el .dmg
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

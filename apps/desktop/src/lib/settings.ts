@@ -35,7 +35,7 @@ export const SETTINGS_PAGES = [
   { kind: 'models', section: 'Motores', label: 'Modelos', keywords: 'Detección, Claude, Codex, Grok, Ollama y API' },
   { kind: 'usage', section: 'Motores', label: 'Uso', keywords: 'Tokens, cuotas, costes y límites de gasto' },
   { kind: 'vault', section: 'Privacidad y seguridad', label: 'Bóveda', keywords: 'Credenciales, contraseñas y permisos de uso' },
-  { kind: 'plugins', section: 'Avanzado', label: 'Complementos', keywords: 'Plugins, Google Calendar, calendario, agenda, GitHub, Gitea, forjas y tokens' },
+  { kind: 'plugins', section: 'Avanzado', label: 'Complementos', keywords: 'Plugins, Google Calendar, calendario, agenda, GitHub, Gitea, Forgejo y tokens', aliases: 'forjas' },
   { kind: 'system', section: 'Avanzado', label: 'Sistema', keywords: 'Disco, limpieza, umbral de espacio y procesos' },
   { kind: 'checks', section: 'Avanzado', label: 'Controles de compilación', keywords: 'Cola, paralelismo, prioridad, Cargo, RAM, memoria, CPU y PSI' },
   { kind: 'compaction', section: 'Avanzado', label: 'Compactación de contexto', keywords: 'Umbral automático por bot' },
@@ -45,6 +45,7 @@ export const SETTINGS_PAGES = [
   label: string;
   hint?: string;
   keywords: string;
+  aliases?: string;
 }[];
 
 export type SettingsPage = (typeof SETTINGS_PAGES)[number]['kind'];
@@ -103,7 +104,7 @@ export function agentSetting(name?: string) {
   };
 }
 
-export function matchesSetting(query: string, entry: { section: SettingsSection; label: string; keywords: string }): boolean {
-  const searchable = fold(`${entry.section} ${entry.label} ${entry.keywords}`);
+export function matchesSetting(query: string, entry: { section: SettingsSection; label: string; keywords: string; aliases?: string }): boolean {
+  const searchable = fold(`${entry.section} ${entry.label} ${entry.keywords} ${entry.aliases ?? ''}`);
   return fold(query).trim().split(/\s+/).every((word) => searchable.includes(word));
 }

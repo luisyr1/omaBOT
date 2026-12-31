@@ -78,6 +78,7 @@ const PERMISSIONS: Record<string, PermissionInfo> = {
   memory: { label: 'Recordar cosas', allows: 'Guarda apuntes de una conversación a otra. Puedes verlos y borrarlos.' },
   attach_file: { label: 'Adjuntar ficheros', allows: 'Añade a sus respuestas ficheros de su carpeta de trabajo.' },
   page_publish: { label: 'Publicar páginas', allows: 'Publica páginas en sus canales de omaBOT.' },
+  work_inbox_v1: { label: 'Rellenar tu bandeja de trabajo', allows: 'Actualiza la bandeja de trabajo con la lista que obtiene de su origen.' },
   channel_post: { label: 'Escribir en canales', allows: 'Escribe por su cuenta en los canales de omaBOT.' },
   local_notes: { label: 'Leer tus notas', allows: 'Lee las notas de la carpeta configurada en omaBOT.', sensitive: true },
   skills: { label: 'Usar habilidades', allows: 'Usa las habilidades que le actives y te propone otras.' },

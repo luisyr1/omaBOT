@@ -3,7 +3,7 @@
   import spaceLicense from '@fontsource-variable/space-grotesk/LICENSE?url';
   import nunitoLicense from '@fontsource/nunito/LICENSE?url';
   import monoLicense from '@fontsource/jetbrains-mono/LICENSE?url';
-  import { setSkin, skinFrom, skinState, SKINS } from './skin';
+  import { mascotThemeFor, setSkin, skinFrom, skinState, SKINS } from './skin';
   import { skinVariables, withSkinFade } from './skinPreview';
   import { onMount } from 'svelte';
   import Mascot from './Mascot.svelte';
@@ -48,11 +48,11 @@
           <label class="skin" data-option={id}>
             <input type="radio" name="skin" value={id} checked={chosen === id} onchange={() => change(id)} />
             <!-- Miniatura de la app con las variables de cada piel; Omarchy solo se conoce al usarlo. -->
-            <span class="mini" class:unknown={id === 'omarchy' && chosen !== 'omarchy'} style={variables[id]} aria-hidden="true">
+            <span class="mini" class:unknown={id === 'omarchy' && chosen !== 'omarchy'} style={id === 'omarchy' && chosen !== 'omarchy' ? variables.noche : variables[id]} aria-hidden="true">
               <span class="m-rail"><i></i><i></i><i></i></span>
               <span class="m-side">
                 {#each cast as look, i (i)}
-                  <span class="m-bot" class:on={i === 0}><Mascot {...look} size={20} pad={1} still /><i></i></span>
+                  <span class="m-bot" class:on={i === 0}><Mascot {...look} size={20} pad={1} still mascotTheme={mascotThemeFor(skinFrom(id), $skinState.theme)} /><i></i></span>
                 {/each}
               </span>
               <span class="m-chat">

@@ -4404,15 +4404,51 @@ mod tests {
                 }
             )
         };
-        assert!(is_ask(
+        let rules_before = hub.db(|s| s.bot_permissions(bot.id)).unwrap();
+        assert!(matches!(
+            hub.handle(Request::GetPermissionMode { bot_id: Some(bot.id) }).await.0,
+            Reply::PermissionMode { effective: PermissionMode::Ask, pause_reason: Some(reason), .. }
+                if reason == "tres denegaciones seguidas de la persona"
+        ));
+
+        set_auto(&hub, &bot).await;
+        assert!(matches!(
             hub.handle(Request::GetPermissionMode {
                 bot_id: Some(bot.id)
             })
             .await
-            .0
+            .0,
+            Reply::PermissionMode {
+                effective: PermissionMode::Auto,
+                pause_reason: None,
+                ..
+            }
         ));
-
-        set_auto(&hub, &bot).await;
+        assert_eq!(hub.db(|s| s.bot_permissions(bot.id)).unwrap(), rules_before);
+        // Las negativas de la época anterior no se acumulan en la nueva.
+        for n in 4..=5 {
+            let call = spawn_prompt(
+                &hub,
+                &bot,
+                "Bash",
+                json!({"command": format!("programa {n}")}),
+            );
+            let q = next_question(&mut events).await;
+            answer(&hub, &q, DENY, None).await;
+            assert_eq!(call.await.unwrap()["behavior"], "deny");
+        }
+        assert!(matches!(
+            hub.handle(Request::GetPermissionMode {
+                bot_id: Some(bot.id)
+            })
+            .await
+            .0,
+            Reply::PermissionMode {
+                effective: PermissionMode::Auto,
+                pause_reason: None,
+                ..
+            }
+        ));
         hub.db(|s| {
             s.put_setting(
                 "approval_review:daily",

@@ -8,17 +8,17 @@ omaBOT es un proyecto independiente: no es un producto oficial de Omarchy ni est
 
 > **Versión alfa.** Sirve para probar, no para trabajo importante: puede fallar y cambiar sin aviso. Los bots se ejecutan con tu usuario y pueden leer y cambiar tus ficheros. Lee antes los [límites de seguridad](SECURITY.md#lo-que-omabot-no-garantiza). Es un proyecto independiente, sin relación oficial con Omarchy.
 >
-> **Fallo conocido (27 de diciembre de 2026):** la biblioteca `zbus` 6.6.0 tiene un aviso de seguridad de gravedad media, [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724.html). Otro programa de tu mismo ordenador puede cortar la conexión de omaBOT con el llavero y los avisos hasta que lo reinicies; no expone tus datos. La versión corregida entrará a partir del 2 de enero, al cumplir los siete días que esperamos con cualquier dependencia nueva.
->
 > **Fallo conocido (28 de diciembre de 2026):** el autor de `field-offset` ha retirado la versión 0.3.6, que usa la ventana en Linux, sin explicar el motivo. La parte que sabemos afectada sirve para plantillas de ventana que omaBOT no usa. Pasaremos a la 0.3.8 a partir del 3 de enero, al cumplir los mismos siete días de espera.
 
-Funciona en Linux x86_64 con escritorio y systemd. Necesitas al menos una IA, por ejemplo Claude Code o Codex con la sesión iniciada. Se compila en tu equipo.
+Funciona en Linux x86_64 con escritorio y systemd. Necesitas al menos una IA, por ejemplo Claude Code o Codex con la sesión iniciada. Puedes instalar el paquete ya hecho o compilarlo en tu equipo.
 
-**Con un agente**, pégale esto:
+**Sin compilar:** descarga la [versión 0.1.0-alpha.2](https://github.com/luisyr1/omaBOT/releases/tag/v0.1.0-alpha.2) y sigue los pasos que trae. El servicio se ha probado en Ubuntu 24.04; el paquete, sin el servicio, en Arch, Debian 12 y Fedora.
+
+**Compilando, con un agente**, pégale esto:
 
 > Clona https://github.com/luisyr1/omaBOT e instala omaBOT en mi equipo siguiendo docs/instalar-con-agente.md. Pídeme permiso antes de instalar paquetes del sistema.
 
-**A mano:**
+**Compilando, a mano:**
 
 ```sh
 git clone https://github.com/luisyr1/omaBOT.git

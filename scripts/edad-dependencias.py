@@ -25,6 +25,19 @@ CRATES_IO = {
     "sparse+https://index.crates.io/",
 }
 LOCKS = ("Cargo.lock", "apps/desktop/package-lock.json")
+# Versiones exactas que la persona ha aceptado antes de cumplir la edad mínima, por ser el
+# arreglo de un aviso de seguridad. Cada una caduca cuando ya habría cumplido el plazo.
+# RUSTSEC-2026-0740 y RUSTSEC-2026-0724: zbus 6.10.0 y las piezas que exige.
+EXCEPTIONS = {
+    ("crates.io", name, version): datetime(2027, 1, 6, tzinfo=timezone.utc)
+    for name, version in (
+        ("zbus", "6.10.0"),
+        ("zbus_macros", "6.10.0"),
+        ("zbus_utils", "6.2.1"),
+        ("zocket", "0.2.3"),
+        ("zruntime", "0.3.1"),
+    )
+}
 
 
 class Unavailable(Exception):
@@ -126,7 +139,10 @@ def review(added, days, strict, cache_dir, fetch=registry_json, now=None):
             print(f"Error: {label}: no se pudo verificar la fecha de esta versión en el registro público.", file=sys.stderr)
         else:
             age = (now - date).total_seconds() / DAY
-            if age < days:
+            until = EXCEPTIONS.get((registry, name, version))
+            if age < days and until and now < until:
+                print(f"Excepción: {label}: {age:.2f} días, aceptada hasta el {until.date().isoformat()}.")
+            elif age < days:
                 errors += 1
                 print(f"Error: {label}: publicado el {date.isoformat()} ({age:.2f} días). "
                       f"Se requieren {days} días completos. Usa una versión anterior o espera.", file=sys.stderr)

@@ -60,7 +60,9 @@ export interface Segment {
 /** Parte un mensaje en citas y texto, para pintar las citas aparte. */
 export function segments(text: string): Segment[] {
   const out: Segment[] = [];
-  for (const line of text.replace(/\r\n?/g, '\n').split('\n')) {
+  // Los datos que omabotd delimita dentro de un encargo (`<<<DATOS … DATOS>>>`) se leen como cita.
+  const plain = text.replace(/\r\n?/g, '\n').replace(/^<<<DATOS\n([\s\S]*?)\nDATOS>>>$/gm, (_, body: string) => body.replace(/^/gm, '> '));
+  for (const line of plain.split('\n')) {
     const m = /^\s*>\s?(.*)$/.exec(line);
     const quote = !!m;
     const body = m ? m[1] : line;

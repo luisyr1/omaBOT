@@ -199,7 +199,16 @@ pub(crate) fn render_diff(d: &TaskDiff, detail: &DiffDetail) -> String {
         .files
         .iter()
         .enumerate()
-        .map(|(i, f)| file_stat(f, detail.modes.get(i).and_then(Option::as_deref)))
+        .map(|(i, f)| {
+            file_stat(
+                f,
+                detail.modes.get(i).and_then(Option::as_deref),
+                detail
+                    .link_targets
+                    .get(i)
+                    .and_then(|target| target.as_ref()),
+            )
+        })
         .collect();
     let mut room = MAX_DIFF_CHARS.saturating_sub(out.chars().count());
     if !detail.clipped && detail.patch_error.is_none() && !d.truncated {
@@ -321,6 +330,12 @@ fn mask_diff(d: &mut TaskDiff, detail: &mut DiffDetail, known: &[String]) -> boo
             }
         }
     }
+    for target in detail.link_targets.iter_mut().flatten() {
+        match target {
+            Ok(text) => hidden |= mask(text),
+            Err(error) => hidden |= mask(error),
+        }
+    }
     hidden
 }
 
@@ -342,7 +357,11 @@ fn shown_path(path: &str) -> String {
     out
 }
 
-fn file_stat(f: &omabot_proto::DiffFile, mode: Option<&str>) -> String {
+fn file_stat(
+    f: &omabot_proto::DiffFile,
+    mode: Option<&str>,
+    link_target: Option<&Result<String, String>>,
+) -> String {
     let mut line = format!("{} (", shown_path(&f.path));
     // Sin la sección del parche, --numstat no distingue altas, bajas y cambios.
     if !f.truncated && !f.binary || f.status != omabot_proto::DiffFileStatus::Modified {
@@ -358,6 +377,14 @@ fn file_stat(f: &omabot_proto::DiffFile, mode: Option<&str>) -> String {
     }
     if f.binary {
         line.push_str(" [binario]");
+    }
+    if f.binary
+        && let Some(target) = link_target
+    {
+        match target {
+            Ok(target) => line.push_str(&format!(" [destino del enlace: {}]", shown_path(target))),
+            Err(reason) => line.push_str(&format!(" [destino del enlace omitido: {reason}]")),
+        }
     }
     line
 }
@@ -861,6 +888,7 @@ impl Hub {
         self: &Arc<Self>,
         reviewer: &Bot,
         req: ReviewRequest,
+        resolved: Option<target::ReviewTarget>,
     ) -> Result<Published, String> {
         if req.action == ReviewAction::Approve {
             return Err(
@@ -886,13 +914,16 @@ impl Hub {
         if req.body.trim().is_empty() && req.comments.is_empty() {
             return Err("la revisión necesita un texto (body) o comentarios en línea".into());
         }
-        let target = self.resolve_review(
-            reviewer,
-            req.task_id,
-            req.number,
-            req.repo.as_deref(),
-            req.plugin.as_deref(),
-        )?;
+        let target = match resolved {
+            Some(target) => target,
+            None => self.resolve_review(
+                reviewer,
+                req.task_id,
+                req.number,
+                req.repo.as_deref(),
+                req.plugin.as_deref(),
+            )?,
+        };
         if req.external_draft && target.task.is_some() {
             return Err("el PR del borrador ahora tiene tarea, vuelve a revisarlo".into());
         }
@@ -3946,6 +3977,289 @@ mod tests {
     mod by_number;
 
     #[tokio::test]
+    async fn pr_writes_stop_if_task_repo_changes_while_approval_is_pending() {
+        use crate::worktrees::tests::git_in;
+        for (tool, change) in [
+            ("pr_create", "repo"),
+            ("pr_create", "commit"),
+            ("pr_create", "branch"),
+            ("pr_create", "detached"),
+            ("pr_update", "repo"),
+        ] {
+            let t = team().await;
+            let bot = t.hub.test_bot(
+                "Programador",
+                &[CAP_DEV, &plugin_capability(&t.pixel_plugin)],
+            );
+            let (_source, task, path) = unchecked_task(&t, &bot, "destino");
+            if tool == "pr_update" {
+                t.hub
+                    .update_task(task.id, |task| task.pr_number = Some(7))
+                    .unwrap();
+            } else {
+                git_in(&path, &["add", "-A"]);
+                git_in(&path, &["commit", "-qm", "Prepara el cambio"]);
+                let tracked = format!("refs/remotes/origin/{}", task.branch.as_deref().unwrap());
+                git_in(&path, &["update-ref", &tracked, "HEAD"]);
+            }
+            t.hub.fake_turn(&bot, omabot_proto::TurnOrigin::Person);
+            t.hub.test_bind_task_turn(bot.id, task.id);
+            t.hub.test_turn_cwd(bot.id, path.clone());
+            t.hub.record_engine_tool(bot.id, "mcp__correo__leer", "{}");
+            let mut events = t.hub.subscribe();
+            let mut call = {
+                let hub = t.hub.clone();
+                tokio::spawn(async move {
+                    hub.tools
+                        .call_as(
+                            &hub,
+                            &bot,
+                            tool,
+                            json!({"title": "Cambio", "body": "Detalle"}),
+                        )
+                        .await
+                })
+            };
+            let question = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    tokio::select! {
+                        event = events.recv() => {
+                            if let omabot_proto::Event::QuestionAsked { question } = event.unwrap() {
+                                break question;
+                            }
+                        }
+                        done = &mut call => panic!("{tool} acabó sin preguntar: {:?}", done.unwrap()),
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert!(question.question.contains("equipo/destino"));
+            if change == "branch" {
+                git_in(&path, &["switch", "-qc", "bot/otra"]);
+            } else if change == "detached" {
+                git_in(&path, &["switch", "-q", "--detach"]);
+            } else if change == "commit" {
+                // Otro commit empujado durante la espera: los controles eran de otra versión.
+                git_in(
+                    &path,
+                    &["commit", "-q", "--allow-empty", "-m", "Otro cambio"],
+                );
+                let tracked = format!("refs/remotes/origin/{}", task.branch.as_deref().unwrap());
+                git_in(&path, &["update-ref", &tracked, "HEAD"]);
+            } else {
+                t.hub
+                    .update_task(task.id, |task| task.repo = Some("otro/proyecto".into()))
+                    .unwrap();
+            }
+            t.hub
+                .handle(omabot_proto::Request::AnswerQuestion {
+                    id: question.id,
+                    answer: "Permitir".into(),
+                    grant: None,
+                })
+                .await;
+            let error = err_result(call.await.unwrap());
+            if matches!(change, "repo" | "commit") {
+                assert!(error.contains("no se ha escrito"), "{tool}: {error}");
+            } else {
+                assert!(error.contains("no en la de la tarea"), "{change}: {error}");
+            }
+            let seen = lock(&t.forges.0);
+            assert_eq!(seen.open_attempts, 0);
+            assert_eq!(seen.title_edits, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn ambiguous_git_destination_does_not_create_a_question() {
+        use crate::worktrees::tests::git_in;
+        for url in [
+            "clave-ficticia@forja.invalid/equipo:repo.git",
+            "clave-ficticia@forja.invalid/equipo/repo",
+            "//clave-ficticia@forja.invalid/equipo/repo",
+            "//usuario:clave-ficticia@forja.invalid/equipo/repo",
+            "nombre@dominio.invalid:clave-ficticia@forja.invalid/equipo/repo",
+            "usuario:clave-ficticia@forja.invalid/equipo/repo",
+            "https//usuario:clave-ficticia@forja.invalid/equipo/repo",
+            "https:/usuario:clave-ficticia@forja.invalid/equipo/repo",
+        ] {
+            let t = team().await;
+            let bot = t.hub.test_bot(
+                "Programador",
+                &[CAP_DEV, &plugin_capability(&t.pixel_plugin)],
+            );
+            let (_source, task, path) = unchecked_task(&t, &bot, "destino");
+            git_in(&path, &["remote", "add", "origin", url]);
+            t.hub.fake_turn(&bot, omabot_proto::TurnOrigin::Person);
+            t.hub.test_bind_task_turn(bot.id, task.id);
+            t.hub.test_turn_cwd(bot.id, path);
+            t.hub.record_engine_tool(bot.id, "mcp__correo__leer", "{}");
+            let mut events = t.hub.subscribe();
+            let mut call = {
+                let hub = t.hub.clone();
+                tokio::spawn(async move {
+                    hub.tools
+                        .call_as(&hub, &bot, "task_commit_push", json!({"message": "Cambio"}))
+                        .await
+                })
+            };
+            let result = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    tokio::select! {
+                        event = events.recv() => {
+                            if matches!(event.unwrap(), omabot_proto::Event::QuestionAsked { .. }) {
+                                panic!("se emitió una pregunta para un destino ambiguo");
+                            }
+                        }
+                        done = &mut call => break done.unwrap(),
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert!(!err_result(result).contains("clave-ficticia"));
+            while let Ok(event) = events.try_recv() {
+                assert!(!matches!(event, omabot_proto::Event::QuestionAsked { .. }));
+            }
+        }
+    }
+
+    /// El código va al sitio que enseñó la tarjeta, o a ninguno.
+    #[tokio::test]
+    async fn code_goes_only_to_the_destination_shown_in_the_card() {
+        use crate::worktrees::tests::git_in;
+        for moves in [false, true] {
+            let t = team().await;
+            let bot = t.hub.test_bot(
+                "Programador",
+                &[CAP_DEV, &plugin_capability(&t.pixel_plugin)],
+            );
+            let (_source, task, path) = unchecked_task(&t, &bot, "destino");
+            let [read, shown, other] = [(); 3].map(|()| {
+                let dir = tempfile::tempdir().unwrap();
+                git_in(dir.path(), &["init", "-q", "--bare", "-b", "main"]);
+                dir
+            });
+            let address = |dir: &tempfile::TempDir| dir.path().to_string_lossy().into_owned();
+            git_in(&path, &["remote", "add", "origin", &address(&read)]);
+            git_in(
+                &path,
+                &["config", "remote.origin.pushurl", &address(&shown)],
+            );
+            t.hub.fake_turn(&bot, omabot_proto::TurnOrigin::Person);
+            t.hub.test_bind_task_turn(bot.id, task.id);
+            t.hub.test_turn_cwd(bot.id, path.clone());
+            t.hub.record_engine_tool(bot.id, "mcp__correo__leer", "{}");
+            let mut events = t.hub.subscribe();
+            let mut call = {
+                let hub = t.hub.clone();
+                tokio::spawn(async move {
+                    hub.tools
+                        .call_as(&hub, &bot, "task_commit_push", json!({"message": "Cambio"}))
+                        .await
+                })
+            };
+            let question = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    tokio::select! {
+                        event = events.recv() => {
+                            if let omabot_proto::Event::QuestionAsked { question } = event.unwrap() {
+                                break question;
+                            }
+                        }
+                        done = &mut call => panic!("acabó sin preguntar: {:?}", done.unwrap()),
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                question.question.contains(&address(&shown)),
+                "{}",
+                question.question
+            );
+            assert!(!question.question.contains(&address(&read)));
+            if moves {
+                git_in(
+                    &path,
+                    &["config", "remote.origin.pushurl", &address(&other)],
+                );
+            }
+            t.hub
+                .handle(omabot_proto::Request::AnswerQuestion {
+                    id: question.id,
+                    answer: "Permitir".into(),
+                    grant: None,
+                })
+                .await;
+            let reply = call.await.unwrap();
+            if moves {
+                let error = err_result(reply);
+                assert!(error.contains("no se ha enviado nada"), "{error}");
+            } else {
+                ok_result(reply);
+            }
+            let branches = |dir: &tempfile::TempDir| git_in(dir.path(), &["branch", "--list"]);
+            assert_eq!(branches(&shown).is_empty(), moves);
+            assert!(branches(&read).is_empty() && branches(&other).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn review_does_not_publish_when_plugin_changes_during_approval() {
+        let t = team().await;
+        let plugin_id = t
+            .revi
+            .capabilities
+            .iter()
+            .find_map(|cap| cap.strip_prefix("plugin:"))
+            .unwrap()
+            .to_owned();
+        let _held = hold_turns(&t.hub, &t.revi).await;
+        assign_review(&t);
+        let mut plugin = t.hub.db(|s| s.get_plugin(&plugin_id)).unwrap().unwrap();
+        plugin.plugin.config.default_repo = Some("otro/predeterminado".into());
+        t.hub.db(|s| s.upsert_plugin(&plugin)).unwrap();
+        t.hub.fake_turn(&t.revi, omabot_proto::TurnOrigin::Person);
+        t.hub
+            .record_engine_tool(t.revi.id, "mcp__correo__leer", "{}");
+        let mut args = review_args(&t.task, "comment");
+        args["pr_number"] = json!(7);
+        args["plugin"] = json!(plugin_id);
+        let mut events = t.hub.subscribe();
+        let call = {
+            let (hub, reviewer) = (t.hub.clone(), t.revi.clone());
+            tokio::spawn(async move { hub.tools.call_as(&hub, &reviewer, "pr_review", args).await })
+        };
+        let question = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let omabot_proto::Event::QuestionAsked { question } =
+                    events.recv().await.unwrap()
+                {
+                    break question;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(question.question.contains("equipo/proyecto"));
+        let mut plugin = t.hub.db(|s| s.get_plugin(&plugin_id)).unwrap().unwrap();
+        plugin.plugin.config.base_url = Some("https://otra.invalid".into());
+        t.hub.db(|s| s.upsert_plugin(&plugin)).unwrap();
+        t.hub
+            .handle(omabot_proto::Request::AnswerQuestion {
+                id: question.id,
+                answer: "Permitir".into(),
+                grant: None,
+            })
+            .await;
+        let error = err_result(call.await.unwrap());
+        assert!(error.contains("no se ha escrito"), "{error}");
+        assert!(lock(&t.forges.0).submitted.is_empty());
+    }
+
+    #[tokio::test]
     async fn pr_diff_skips_reviews_on_another_server() {
         check_review_origin_on_reopen(AuthorPluginChange::DuringReview).await;
     }
@@ -5090,6 +5404,63 @@ mod tests {
                 "### raro\\n### src/falso.rs (added, +9 −0) (modified, +1 −1) \
                  [antes de\\tantes\\r] [permisos 644 → 755]\n"
             ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn pr_diff_shows_the_target_of_a_binary_changed_to_a_symlink() {
+        let mut d = diff();
+        d.files[0].binary = true;
+        d.files[0].hunks.clear();
+        let detail = DiffDetail {
+            modes: vec![Some("pasa de fichero a enlace simbólico".into())],
+            link_targets: vec![Some(Ok("recursos/actual.bin".into()))],
+            ..DiffDetail::default()
+        };
+        let text = render_diff(&d, &detail);
+        assert!(
+            text.contains("[binario] [destino del enlace: recursos/actual.bin]"),
+            "{text}"
+        );
+        assert!(!text.contains("no cabe"), "{text}");
+    }
+
+    #[test]
+    fn mask_diff_redacts_binary_link_targets() {
+        let mut d = diff();
+        d.files[0].binary = true;
+        d.files[0].hunks.clear();
+        let fictional = "credential-ficticia-de-prueba";
+        let mut detail = DiffDetail {
+            modes: vec![Some("pasa de fichero a enlace simbólico".into())],
+            link_targets: vec![Some(Ok(format!("credenciales/{fictional}")))],
+            ..DiffDetail::default()
+        };
+
+        assert!(mask_diff(&mut d, &mut detail, &[fictional.to_owned()]));
+        let text = render_diff(&d, &detail);
+        assert!(!text.contains(fictional), "{text}");
+        assert!(text.contains("[redactado]"), "{text}");
+    }
+
+    #[test]
+    fn mask_diff_redacts_and_renders_binary_link_target_errors() {
+        let mut d = diff();
+        d.files[0].binary = true;
+        d.files[0].hunks.clear();
+        let fictional = "credential-ficticia-de-error";
+        let mut detail = DiffDetail {
+            modes: vec![Some("pasa de fichero a enlace simbólico".into())],
+            link_targets: vec![Some(Err(format!("Git falló con {fictional}")))],
+            ..DiffDetail::default()
+        };
+
+        assert!(mask_diff(&mut d, &mut detail, &[fictional.to_owned()]));
+        let text = render_diff(&d, &detail);
+        assert!(!text.contains(fictional), "{text}");
+        assert!(
+            text.contains("[destino del enlace omitido: Git falló con [redactado]]"),
             "{text}"
         );
     }

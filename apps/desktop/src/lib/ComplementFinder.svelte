@@ -177,7 +177,7 @@
                     {/each}
                   {/each}
                   {#if entry.target.type === 'forge'}
-                    <span class="line hint">Es lo que permite omaBOT. El alcance real del token lo decide la forja y aquí no se puede leer.</span>
+                    <span class="line hint">Es lo que permite omaBOT. El alcance real del token lo decide el servicio de proyectos y aquí no se puede leer.</span>
                   {/if}
                 {/if}
               </dd></div>

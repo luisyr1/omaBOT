@@ -2,6 +2,7 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import type { DraftView } from './draft-keeper';
+  import type { AsideRead } from './draft-storage';
 
   let { view, history = true, older, vanished = false, onmine, ontheirs, onsave, onleave, onresume, onnew, ondiscard }: {
     view: DraftView;
@@ -30,28 +31,75 @@
   let sure = $state(false);
 
   // Lo que no se pudo leer y se apartó: copiarlo tal como está o descartarlo, con confirmación.
-  let asideSure = $state(false);
+  let asideSure = $state('');
   let asideSaid = $state('');
   /** Sin portapapeles, se enseña para copiarlo a mano. */
   let asideShown = $state('');
   let asideBox = $state<HTMLElement>();
+  let asideReadAttempt = $state(0);
+  const asideRows = $derived.by(() => {
+    void asideReadAttempt;
+    return view.aside?.items.map((item) => ({ ...item, result: item.read() })) ?? [];
+  });
   // Confirmar vale para lo que se estaba viendo: con otro borrador se empieza de nuevo.
   $effect(() => {
     void view.aside;
-    asideSure = false;
+    asideSure = '';
     asideShown = '';
   });
-  async function askDiscard(on: boolean) {
-    asideSure = on;
-    asideSaid = '';
-    // El botón pulsado desaparece: el foco va a lo que no borra nada.
+  async function focusAsideAction(action: 'data-ask' | 'data-keep', id: string) {
     await tick();
-    asideBox?.querySelector<HTMLElement>(on ? '[data-keep]' : '[data-ask]')?.focus();
+    [...(asideBox?.querySelectorAll<HTMLElement>(`[${action}]`) ?? [])]
+      .find((button) => button.getAttribute(action) === id)?.focus();
   }
-  async function copyAside() {
-    const text = view.aside?.text() ?? '';
+  async function askAsideDiscard(id: string) {
+    asideSure = id;
+    asideSaid = '';
     asideShown = '';
-    if (!text) { asideSaid = 'Ya no está: se ha descartado desde otra ventana.'; return; }
+    await focusAsideAction('data-keep', id);
+  }
+  async function cancelAsideDiscard(id: string) {
+    asideSure = '';
+    asideSaid = '';
+    await focusAsideAction('data-ask', id);
+  }
+  function asidePreview(result: AsideRead): string {
+    if (result.state === 'unavailable') return 'No se puede leer ahora';
+    if (result.state === 'missing') return 'Ya no está disponible';
+    return result.text === '' ? '(texto vacío)' : result.text.slice(0, 120);
+  }
+  function retryAside(item: { read: () => AsideRead }) {
+    const result = item.read();
+    asideSure = '';
+    asideReadAttempt++;
+    asideShown = '';
+    asideSaid = result.state === 'ok'
+      ? 'Ya se puede leer. Revísalo antes de copiarlo o descartarlo.'
+      : result.state === 'missing'
+        ? 'Este texto apartado no está disponible ahora. Puedes reintentar la lectura.'
+        : 'No se pudo leer este texto apartado. Comprueba el almacenamiento e inténtalo de nuevo.';
+  }
+  async function copyAside(item: { read: () => AsideRead; result: AsideRead }) {
+    asideSure = '';
+    asideSaid = '';
+    asideShown = '';
+    const result = item.read();
+    if (result.state === 'unavailable') {
+      asideSaid = 'No se pudo leer este texto apartado. Comprueba el almacenamiento e inténtalo de nuevo.';
+      asideReadAttempt++;
+      return;
+    }
+    if (result.state === 'missing') {
+      asideSaid = 'Este texto apartado ya no está disponible. Actualiza el aviso para comprobarlo.';
+      asideReadAttempt++;
+      return;
+    }
+    if (item.result.state !== 'ok' || item.result.huella !== result.huella) {
+      asideSaid = 'Este texto cambió en otra ventana. Revisa el contenido actualizado antes de copiarlo o descartarlo.';
+      asideReadAttempt++;
+      return;
+    }
+    const text = item.result.text;
     try {
       await navigator.clipboard.writeText(text);
       asideSaid = 'Copiado.';
@@ -61,9 +109,25 @@
     }
   }
   async function discardAside() {
-    asideSure = false;
+    const selected = asideSure;
+    asideSure = '';
     asideShown = '';
-    asideSaid = view.aside?.discard() ? 'Descartado.' : 'No se ha descartado todo: ha cambiado o no se ha podido borrar. Míralo antes de repetirlo.';
+    const shown = asideRows.find(({ id }) => id === selected);
+    const current = shown?.read();
+    if (shown?.result.state !== 'ok' || current?.state !== 'ok') {
+      asideSaid = current?.state === 'unavailable'
+        ? 'No se pudo comprobar el texto. Vuelve a leerlo antes de descartarlo.'
+        : current?.state === 'missing'
+          ? 'Este texto apartado ya no está disponible. Actualiza el aviso para comprobarlo.'
+          : 'No se ha descartado: vuelve a leer el texto antes de confirmarlo.';
+      asideReadAttempt++;
+    } else if (shown.result.huella !== current.huella) {
+      asideSaid = 'Este texto cambió en otra ventana. Revísalo antes de descartarlo.';
+      asideReadAttempt++;
+    } else {
+      asideSaid = view.aside?.items.find(({ id }) => id === selected)?.discard()
+        ? 'Descartado.' : 'No se ha descartado: ha cambiado o no se ha podido borrar. Míralo antes de repetirlo.';
+    }
     await tick();
     asideBox?.focus();
   }
@@ -114,14 +178,35 @@
   <div class="draft-notice older" role="group" aria-label="Texto apartado" tabindex="-1" bind:this={asideBox}>
     {#if view.aside}
       <p><strong>Hay algo de este borrador que no se pudo leer y está apartado.</strong>
-        {asideSure ? 'Si lo descartas, se borra de este equipo y no se puede recuperar.' : 'Puedes copiarlo tal como se guardó o descartarlo. Lo que ves aquí no cambia.'}</p>
-      {#if asideSure}
-        <button class="btn" type="button" data-keep onclick={() => void askDiscard(false)}>No, conservarlo</button>
-        <button class="btn danger" type="button" onclick={() => void discardAside()}>Sí, borrar lo apartado</button>
-      {:else}
-        <button class="btn" type="button" onclick={() => void copyAside()}>Copiar lo apartado</button>
-        <button class="btn" type="button" data-ask onclick={() => void askDiscard(true)}>Descartar lo apartado</button>
-      {/if}
+        Puedes copiar cada texto tal como se guardó o descartarlo por separado. Lo que ves aquí no cambia.</p>
+      {#each asideRows as item (item.id)}
+        {@const preview = asidePreview(item.result)}
+        <div class="aside-item" data-aside-row={item.id} aria-label={`Texto apartado: ${preview}`}>
+          {#if asideSure === item.id && item.result.state === 'ok'}
+            <span>¿Descartar «{preview}»? Se borra de este equipo y no se puede recuperar.</span>
+            <details open>
+              <summary>Texto completo que vas a descartar</summary>
+              <pre>{item.result.text}</pre>
+            </details>
+            <button class="btn" type="button" data-keep={item.id} onclick={() => void cancelAsideDiscard(item.id)}>Conservar</button>
+            <button class="btn danger" type="button" onclick={() => void discardAside()}>Sí, descartar</button>
+          {:else}
+            <span class="aside-preview">{preview}</span>
+            {#if item.result.state === 'ok'}
+              <details open={asideSure === item.id}>
+                <summary>Ver texto completo</summary>
+                <pre>{item.result.text}</pre>
+              </details>
+            {/if}
+            {#if item.result.state === 'ok'}
+              <button class="btn" type="button" onclick={() => void copyAside(item)}>Copiar el texto</button>
+              <button class="btn" type="button" data-ask={item.id} onclick={() => void askAsideDiscard(item.id)}>Descartar</button>
+            {:else}
+              <button class="btn" type="button" onclick={() => retryAside(item)}>Reintentar lectura</button>
+            {/if}
+          {/if}
+        </div>
+      {/each}
     {/if}
     <span role="status">{asideSaid}</span>
     {#if asideShown}<textarea class="aside-text" readonly rows="4" aria-label="Texto apartado" onfocus={(event) => event.currentTarget.select()}>{asideShown}</textarea>{/if}
@@ -163,5 +248,9 @@
   .older { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
   .older > span:empty { display: none; }
   .aside-text { flex: 1 1 100%; box-sizing: border-box; min-width: 0; padding: 8px 10px; border: 1px solid var(--control-line); border-radius: var(--r-2); background: var(--bg-dark); color: var(--text); font: 13px/1.5 var(--mono); }
+  .aside-item { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; width: 100%; }
+  .aside-preview { flex: 1 1 100%; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.5 var(--mono); }
+  .aside-item details { flex: 1 1 100%; min-width: 0; }
+  .aside-item details pre { max-height: 240px; overflow: auto; margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.5 var(--mono); }
   .older p { flex: 1 1 260px; margin: 0; }
 </style>

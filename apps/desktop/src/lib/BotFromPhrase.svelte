@@ -12,8 +12,10 @@
   import { api } from './api';
   import { cleanName, MAX_NAME, nameIdeas, nameProblem } from './bot-name';
   import { cannotPropose, costNote, draftChanges, EXAMPLES, failureText, MAX_PHRASE, nearestTemplates, permissionInfo, visibleNeeds } from './bot-draft';
-  import { botDraft, type DraftWork } from './bot-draft-session.svelte';
+  import type { BotDraftSession, DraftWork } from './bot-draft-session.svelte';
+  import { outsideText } from './bot-design';
   import { hasHidden } from './hidden-text';
+  import { nameOf } from './look';
   import Mascot from './Mascot.svelte';
   import { normalizeShape } from './mascot';
   import { surprise, type EditedLook } from './mascotEdit';
@@ -23,6 +25,8 @@
   import WordDiff from './WordDiff.svelte';
 
   interface Props {
+    /** Lo que se está pidiendo, o la propuesta que llega del chat con otro agente (#1771). */
+    session: BotDraftSession;
     /** Aspecto de partida, antes de saber nada. */
     blank: EditedLook;
     /** Por qué no se pudo crear. */
@@ -34,9 +38,11 @@
     onDetails: () => void;
     onTemplate: (template: BotTemplate) => void;
   }
-  let { blank, error, saving, onCreate, onDetails, onTemplate }: Props = $props();
+  let { session, blank, error, saving, onCreate, onDetails, onTemplate }: Props = $props();
 
-  const session = botDraft;
+  const design = $derived(session.design);
+  const designer = $derived(store.botById(design?.bot_id));
+  const designerName = $derived(designer ? nameOf(designer) : 'otro agente');
   const proposal = $derived(session.proposal);
   const working = $derived(session.working);
   const phraseLength = $derived([...session.phrase.trim()].length);
@@ -196,10 +202,31 @@
     nameError = '';
   }
 
-  function create() {
-    if (hasty() || !proposal || working || saving || !store.connected) return;
-    nameError = problem(proposal.draft.name);
-    if (nameError) return void tick().then(() => nameField?.focus());
+  // El agente puede aparecer en el equipo antes de que llegue la respuesta, o sin ella.
+  const created = $derived(!!design?.created_bot_id);
+  $effect(() => {
+    void store.bots.length;
+    if (store.connected) untrack(() => void session.designCreated().catch(() => {}));
+  });
+
+  let checking = false;
+  async function create() {
+    if (hasty() || !proposal || working || saving || checking || !store.connected) return;
+    nameError = '';
+    const invalid = problem(proposal.draft.name);
+    if (invalid) {
+      // Si ya se creó con esta propuesta, el nombre repetido es el suyo: se recupera, no se corrige.
+      checking = true;
+      const recovered = await session.designCreated().catch(() => false);
+      checking = false;
+      if (!recovered) {
+        nameError = invalid;
+        await tick();
+        nameField?.focus();
+        return;
+      }
+      if (saving) return;
+    }
     proposal.draft.name = cleanName(proposal.draft.name);
     onCreate();
   }
@@ -287,8 +314,13 @@
   {/if}
 {:else}
   <div class="asked">
-    <p><span>Me has pedido</span> «{session.phrase.trim()}»</p>
-    <button type="button" class="btn quiet" disabled={saving} onclick={startOver}>Empezar de nuevo</button>
+    {#if design}
+      <p>{designerName} <span>te propone este agente</span></p>
+      {#if designer}<button type="button" class="btn quiet" disabled={saving} onclick={() => void store.openBot(designer)}>Volver al chat</button>{/if}
+    {:else}
+      <p><span>Me has pedido</span> «{session.phrase.trim()}»</p>
+      <button type="button" class="btn quiet" disabled={saving} onclick={startOver}>Empezar de nuevo</button>
+    {/if}
   </div>
   <form class="proposal" onsubmit={(event) => { event.preventDefault(); create(); }} aria-busy={!!working}>
     <aside>
@@ -305,7 +337,13 @@
     </aside>
 
     <div class="sheet">
-      <h2 class="lead" tabindex="-1" bind:this={heading}>Así sería. Cambia lo que quieras antes de crearlo.</h2>
+      <h2 class="lead" tabindex="-1" bind:this={heading}>{created && !saving ? 'Ya lo has creado con esta propuesta.' : 'Así sería. Cambia lo que quieras antes de crearlo.'}</h2>
+      {#if design?.outside?.length}
+        <div class="failure" role="note">
+          <strong>Léelo con calma antes de crearlo</strong>
+          <p>Durante esa conversación, {designerName} había leído {outsideText(design.outside)}. Comprueba que la ficha dice lo que tú has pedido.</p>
+        </div>
+      {/if}
       {#if changes.length}
         <section class="changes" aria-label="Qué ha cambiado" tabindex="-1" bind:this={changesView}>
           <h3>Qué ha cambiado</h3>
@@ -324,7 +362,7 @@
         <button type="button" class="btn back" disabled={!!working || saving} onclick={() => { session.undo(); said = 'Has vuelto a la propuesta anterior.'; heading?.focus(); }}>Volver a la propuesta anterior</button>
       {/if}
       {#if proposal.discarded}
-        <p class="note">He quitado {proposal.discarded === 1 ? 'una cosa' : `${proposal.discarded} cosas`} que la IA proponía y no {proposal.discarded === 1 ? 'existe' : 'existen'} en tu omaBOT.</p>
+        <p class="note">He quitado {proposal.discarded === 1 ? 'una cosa' : `${proposal.discarded} cosas`} que {design ? designerName : 'la IA'} proponía y no {proposal.discarded === 1 ? 'existe' : 'existen'} en tu omaBOT.</p>
       {/if}
 
       <fieldset class="parts" disabled={!!working || saving}>
@@ -377,6 +415,17 @@
         {/if}
       </fieldset>
 
+      {#if design}
+        <section class="tests" aria-labelledby="draft-tests">
+          <h3 id="draft-tests">Cuando exista, pruébalo así</h3>
+          <ol>
+            {#each design.tests as test, i (i)}
+              <li><strong>«{test.ask}»</strong><span>{test.expect}</span></li>
+            {/each}
+          </ol>
+        </section>
+        <p class="note">¿Cambiarías algo más de fondo? Díselo a {designerName} en su chat y te preparará otra ficha, que sustituye a esta.</p>
+      {:else}
       <div class="tune">
         <label for="bot-change">¿Cambiarías algo?</label>
         <div class="row">
@@ -393,13 +442,14 @@
         <p id="bot-change-note" class="note">{#if working}Pensando… Lo que ves no cambia hasta que termine.{:else}{@render spending()}{/if}</p>
         {@render failed()}
       </div>
+      {/if}
 
       <div class="bar">
         {#if error}<p class="problem" role="alert">{error}</p>{/if}
         <div class="acts">
-          <span class="note">{missing && needs.length ? `Se creará sin ${missing === 1 ? 'el permiso' : `los ${missing} permisos`} que no has marcado.` : ''}</span>
-          <button type="button" class="btn" disabled={!!working || saving} onclick={onDetails}>Ajustar en detalle</button>
-          <button type="submit" class="btn primary" disabled={!!working || saving || !store.connected} aria-busy={saving}>{saving ? 'Creando…' : 'Crear agente'}</button>
+          <span class="note">{created && !saving ? 'Lo que cambies ahora aquí no se guarda: hazlo en su ficha.' : missing && needs.length ? `Se creará sin ${missing === 1 ? 'el permiso' : `los ${missing} permisos`} que no has marcado.` : ''}</span>
+          {#if !created || saving}<button type="button" class="btn" disabled={!!working || saving} onclick={onDetails}>Ajustar en detalle</button>{/if}
+          <button type="submit" class="btn primary" disabled={!!working || saving || !store.connected} aria-busy={saving}>{saving ? 'Creando…' : created ? 'Abrir su chat' : 'Crear agente'}</button>
         </div>
       </div>
     </div>
@@ -441,6 +491,14 @@
   .near button:active { transform: scale(0.98); }
   .near strong, .near small { display: block; }
   .near small { color: var(--muted); font-size: 12.5px; }
+
+  .tests { display: grid; gap: 10px; }
+  .tests h3 { color: var(--text-strong); font-size: 15px; }
+  .tests ol { display: grid; gap: 10px; margin: 0; padding-inline-start: 22px; }
+  .tests li { line-height: 1.5; overflow-wrap: anywhere; }
+  .tests :is(strong, span) { display: block; }
+  .tests strong { color: var(--text-strong); }
+  .tests span { color: var(--muted); font-size: 13.5px; }
 
   .asked { display: flex; align-items: center; justify-content: space-between; gap: 8px 16px; }
   .asked p { min-width: 0; color: var(--text-strong); font-size: 15.5px; line-height: 1.5; overflow-wrap: anywhere; }

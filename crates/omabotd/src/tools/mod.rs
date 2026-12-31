@@ -19,6 +19,7 @@ pub(crate) mod automatic_permissions;
 pub(crate) mod bots;
 pub(crate) mod browser;
 mod channels;
+mod designs;
 pub(crate) mod dev;
 mod dispatch;
 pub(crate) mod engine_approval;
@@ -43,6 +44,7 @@ pub(crate) mod tasks;
 mod tokens;
 mod vault;
 mod web;
+mod work_inbox;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -110,6 +112,8 @@ impl ToolHost {
         registry.register(files::tool());
         registry.register(channels::tool());
         registry.register(pages::tool());
+        registry.register(work_inbox::tool());
+        registry.register(designs::tool());
         registry.register(profile::tool());
         for tool in [
             bots::tools(),
@@ -477,6 +481,16 @@ impl ToolHost {
                 } else {
                     // Y, si el turno ha leído algo de fuera, la tabla de salidas (#1653).
                     match hub.check_omabot_tool_rules(&bot, &name, &args, round).await {
+                        // Estas herramientas resuelven su destino antes de preguntar, dentro
+                        // del manejador que conserva esa misma forja y repositorio.
+                        Ok(())
+                            if matches!(
+                                name.as_str(),
+                                "pr_create" | "pr_update" | "pr_review" | "task_commit_push"
+                            ) =>
+                        {
+                            Ok(())
+                        }
                         Ok(()) => hub.check_outflow(&bot, &name, &args, round).await,
                         denied => denied,
                     }
@@ -485,6 +499,7 @@ impl ToolHost {
                     bot: bot.clone(),
                     hub: hub.clone(),
                     authenticated_turn: self.tokens.turn(&token),
+                    round,
                 };
                 let (turn, task) = hub.turn_of(bot_id);
                 let receipt = crate::hub::receipts::ReceiptDraft::new("herramienta", "iniciada")
@@ -559,15 +574,13 @@ impl ToolHost {
                     // Un formulario puede contener datos privados. No se guarda el texto
                     // escrito ni el contenido del perfil en la línea de tiempo de llamadas.
                     let browser = browser::NAMES.contains(&name.as_str());
+                    let safe_args = timeline_args(&name, &call_args, browser);
+                    let safe_result = timeline_result(&name, text, *is_error, browser);
                     hub.record_omabot_tool(
                         bot_id,
                         &name,
-                        if browser { &Value::Null } else { &call_args },
-                        if browser && !*is_error {
-                            "Acción de navegador completada."
-                        } else {
-                            text
-                        },
+                        &safe_args,
+                        &safe_result,
                         *is_error,
                         started.elapsed(),
                     );
@@ -724,6 +737,75 @@ impl ToolSessions {
 /// protocolo más adelante.
 pub fn is_tool_request(req: &Request) -> bool {
     matches!(req, Request::ToolList { .. } | Request::ToolCall { .. })
+}
+
+fn timeline_args(name: &str, args: &Value, browser: bool) -> Value {
+    if name == "work_inbox_publish" {
+        serde_json::json!({"count": args["items"].as_array().map_or(0, Vec::len)})
+    } else if name == "design_propose" {
+        serde_json::json!({"name": args["name"]})
+    } else if browser {
+        Value::Null
+    } else {
+        args.clone()
+    }
+}
+
+fn timeline_result(name: &str, text: &str, is_error: bool, browser: bool) -> String {
+    if name == "work_inbox_publish" && is_error {
+        "No se pudo actualizar la bandeja.".to_owned()
+    } else if browser && !is_error {
+        "Acción de navegador completada.".to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod private_protocol_tests {
+    use super::*;
+
+    #[test]
+    fn work_inbox_timeline_keeps_only_count_and_revision() {
+        let args = serde_json::json!({"items": [{"id": "x", "title": "dato privado"}]});
+        let safe = timeline_args("work_inbox_publish", &args, false);
+        assert_eq!(safe, serde_json::json!({"count": 1}));
+        let result = timeline_result(
+            "work_inbox_publish",
+            "Bandeja actualizada: 1 tareas, revisión 2.",
+            false,
+            false,
+        );
+        assert_eq!(result, "Bandeja actualizada: 1 tareas, revisión 2.");
+        assert!(
+            !serde_json::json!({"safe": safe, "result": result})
+                .to_string()
+                .contains("dato privado")
+        );
+        assert_eq!(
+            timeline_result("work_inbox_publish", "error con datos", true, false),
+            "No se pudo actualizar la bandeja."
+        );
+    }
+
+    #[test]
+    fn work_inbox_requests_are_client_socket_only() {
+        assert!(!is_tool_request(&Request::WorkInboxList));
+        assert!(!is_tool_request(&Request::WorkInboxGet {
+            bot_id: BotId::nil()
+        }));
+        // Un bot no puede hacerse pasar por la persona para encargarle algo a otro.
+        assert!(!is_tool_request(&Request::WorkInboxAsk {
+            bot_id: BotId::nil(),
+            item_id: "x".into(),
+            action: omabot_proto::work_inbox::Action::Done,
+        }));
+        // Ni crear el bot que él mismo ha propuesto.
+        assert!(!is_tool_request(&Request::CreateDesignedBot {
+            design_id: BotId::nil(),
+            spec: Box::new(omabot_proto::BotSpec::new("x")),
+        }));
+    }
 }
 
 /// Atiende la petición aparte: una herramienta puede tardar (p. ej. esperar el turno de

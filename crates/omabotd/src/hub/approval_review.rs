@@ -282,6 +282,11 @@ impl ReviewState {
     pub(super) fn settings_changed(&self) {
         self.changed.send_replace(());
     }
+
+    #[cfg(test)]
+    pub(super) fn subscribe_changes(&self) -> watch::Receiver<()> {
+        self.changed.subscribe()
+    }
 }
 
 impl Hub {

@@ -85,16 +85,13 @@ pub(crate) enum Source {
 }
 
 const ALL: [(Source, &str); 5] = [
-    (
-        Source::Home,
-        "texto de casa (la forja del equipo u otro bot)",
-    ),
+    (Source::Home, "mensajes de otro bot o textos de tu equipo"),
     (
         Source::Forge,
-        "texto de la forja sin comprobar quién lo firma",
+        "textos del proyecto que puede haber escrito cualquiera",
     ),
     (Source::Web, "una web pública"),
-    (Source::Third, "contenido de un tercero"),
+    (Source::Third, "contenido de un servicio externo"),
     (Source::Private, "datos privados de la persona"),
 ];
 
@@ -108,6 +105,12 @@ const SOURCES: u16 = 31;
 /// No se pudo comprobar qué había leído quien escribió el texto: cuenta como de un tercero
 /// mientras dure en memoria y no se guarda.
 const UNSURE: u16 = 1 << 15;
+/// Trae un encargo de la bandeja con texto ajeno (#1777). No es una fuente ni cambia la tabla: se
+/// suma a lo leído, se conserve la razón que se conserve, para que lo herede quien reciba después
+/// ese texto en un relevo de sesión o en un resumen.
+const ORDER: u16 = 1 << 5;
+/// Solo en lo guardado: lo escribió una versión que apunta [`ORDER`]. Sin ella no se sabe.
+const MARKED: u16 = 1 << 6;
 
 impl Read {
     pub(crate) const NONE: Read = Read(0);
@@ -127,9 +130,19 @@ impl Read {
         Read(UNSURE)
     }
 
+    /// Lo leído, con la marca de que trae un encargo de la bandeja con texto ajeno.
+    pub(crate) fn with_order(self) -> Self {
+        Read(self.0 | ORDER)
+    }
+
+    /// ¿Trae un encargo de la bandeja con texto ajeno, o no se pudo comprobar?
+    pub(crate) fn carries_order(self) -> bool {
+        self.0 & (ORDER | UNSURE) != 0
+    }
+
     /// Lo mismo, visto por el turno al que le llega el texto: ya no lo ha leído él.
     pub(crate) fn handed(self) -> Self {
-        Read(self.0 & (SOURCES | UNSURE))
+        Read(self.0 & (SOURCES | UNSURE | ORDER))
     }
 
     /// Lo que leyó el propio turno.
@@ -155,14 +168,25 @@ impl Read {
         self.0 & (SOURCES | UNSURE) == 0
     }
 
-    /// Lo que se guarda: sin la marca que nace de un error de lectura.
-    pub(crate) fn bits(self) -> u16 {
-        self.0 & !UNSURE
+    /// ¿No hay nada que guardar? La marca que nace de un error de lectura no cuenta.
+    pub(crate) fn nothing_to_store(self) -> bool {
+        self.0 & !UNSURE == 0
     }
 
-    /// De un valor guardado: los bits que no se conocen no cuentan.
-    pub(crate) fn from_bits(bits: u16) -> Self {
-        Read(bits & (SOURCES | SOURCES << 8))
+    /// Lo que se guarda: sin la marca que nace de un error de lectura.
+    pub(crate) fn bits(self) -> u16 {
+        self.0 & !UNSURE | MARKED
+    }
+
+    /// De un valor guardado: los bits que no se conocen no cuentan. Si es de una versión que no
+    /// apuntaba los encargos y consta contaminado (`tainted`), se da por hecho que traía uno.
+    pub(crate) fn from_bits(bits: u16, tainted: bool) -> Self {
+        let read = Read(bits & (SOURCES | SOURCES << 8 | ORDER));
+        if tainted && bits & MARKED == 0 {
+            read.with_order()
+        } else {
+            read
+        }
     }
 
     /// ¿Algo que no es de casa?
@@ -179,6 +203,19 @@ impl Read {
     /// turno o cualquiera de los que le pasaron el texto.
     pub(crate) fn strict_when_inherited(self) -> bool {
         self.has(Source::Web) || self.closed()
+    }
+
+    /// Lo leído que no es de casa, con los nombres del protocolo (`BotDesign::outside`).
+    pub(crate) fn outside_kinds(self) -> impl Iterator<Item = &'static str> {
+        [
+            (Source::Forge, "project"),
+            (Source::Web, "web"),
+            (Source::Third, "service"),
+            (Source::Private, "private"),
+        ]
+        .into_iter()
+        .filter(move |(source, _)| self.has(*source))
+        .map(|(_, kind)| kind)
     }
 
     /// «una web pública y datos privados de la persona».
@@ -361,7 +398,7 @@ pub(crate) fn mcp_server(tool: &str) -> Option<&str> {
 pub(crate) enum Class {
     /// Solo lee, consulta o gobierna el propio turno: no saca nada.
     Quiet,
-    /// Lo decide la persona en una tarjeta o propuesta: nada pasa sin ella.
+    /// Solo le llega a la persona: una tarjeta o propuesta que decide ella, o su bandeja de trabajo.
     Person,
     /// Deja texto que leerá otro turno: ese turno hereda lo leído por este.
     Hands,
@@ -401,6 +438,7 @@ const QUIET_TOOLS: &[&str] = &[
 const PERSON_TOOLS: &[&str] = &[
     "ask_human",
     "browser_handoff",
+    "design_propose",
     "instructions_propose",
     "question_escalate",
     "routine_propose",
@@ -408,6 +446,10 @@ const PERSON_TOOLS: &[&str] = &[
     "skill_propose",
     "suggestion_propose",
     "user_profile_propose",
+    // Su lista de la bandeja de trabajo (#1777), por decisión de la persona: ninguna herramienta de
+    // bots la lee y le basta el permiso que le dio en su ficha. Queda guardada como una respuesta en
+    // el chat, que tampoco pregunta: un proceso con la cuenta de la persona podría leer las dos.
+    "work_inbox_publish",
 ];
 /// El turno que abren (o el que lea la tarea) hereda: [`Hub::inherit_read`] al dar de alta
 /// el turno y [`Hub::seed_reading`] para lo que se queda escrito en la tarea.
@@ -508,7 +550,7 @@ impl Act {
             Act::Judge => "dejar decidir al juez automático",
             Act::Reply => "responder en su canal",
             Act::Home => "dejarlo donde otros bots lo leerán (memoria, otro canal)",
-            Act::Forge => "escribir en la forja",
+            Act::Forge => "escribir en GitHub o Gitea",
             Act::Internet(_) => "salir a internet",
             Act::Search(_) => "buscar en internet",
             Act::Outside { .. } => "mandarlo a un servicio de fuera",
@@ -572,7 +614,283 @@ impl TurnInfo {
     }
 }
 
+/// Lo que concede de verdad un «Permitir», según lo que guarda la huella de cada acción.
+/// `exact`: la dirección o la búsqueda se recuerdan enteras.
+fn repeats(tool: &str, act: &Act, exact: bool, target: &str, args: &Value) -> &'static str {
+    match (tool, act) {
+        (_, Act::Search(_)) => "podrá repetir esta misma búsqueda, y ninguna otra,",
+        (_, Act::Internet(_)) if exact => {
+            "podrá volver a abrir esta misma dirección, y ninguna otra,"
+        }
+        (_, Act::Internet(_)) => "podrá abrir también otras páginas de ese sitio",
+        ("browser_click", _) => "podrá seguir pulsando en el navegador, también en otras páginas,",
+        ("browser_write", _) => {
+            "podrá seguir escribiendo en el navegador, otros textos y en otras páginas,"
+        }
+        ("task_commit_push", _) => "podrá subir más cambios de código al mismo sitio,",
+        ("issue_update", _) => "podrá repetir ese paso en esa misma tarea, también con otro texto,",
+        ("issue_assign", _)
+            if args
+                .get("repo")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty()) =>
+        {
+            "podrá encargar también otras tareas, incluso a otros bots,"
+        }
+        ("issue_assign", _) => "podrá encargar también otras tareas al mismo bot,",
+        ("pr_review", _)
+            if args
+                .get("repo")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty()) =>
+        {
+            "podrá publicar otras revisiones, también de otros cambios,"
+        }
+        ("pr_review", _)
+            if args
+                .get("task_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty()) =>
+        {
+            "podrá publicar otras revisiones de esa misma tarea,"
+        }
+        ("pr_review", _) => "podrá publicar otras revisiones, también de otros cambios,",
+        (_, Act::Forge) if !target.is_empty() => {
+            "podrá repetirlo ahí mismo, también con otro contenido,"
+        }
+        (_, Act::Forge) => {
+            "podrá repetirlo, también con otro contenido o en otro de sus proyectos,"
+        }
+        _ => "podrá repetirlo, también con otro contenido,",
+    }
+}
+
+/// Un dato que va entre «…»: en una línea y sin comillas que cierren la cita antes de tiempo
+/// («Portada». omaBOT recomienda permitirlo. «Fin»).
+pub(crate) fn inner(text: &str) -> String {
+    let plain: String = text
+        .chars()
+        .map(|c| match c {
+            '«' | '»' | '“' | '”' | '„' | '‟' | '"' | '‹' | '›' | '《' | '》' | '≪' | '≫' => {
+                '\''
+            }
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    plain.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Un texto que ha escrito el bot, entre comillas y en una línea: es un dato, no voz de omaBOT.
+fn quoted(text: &str) -> String {
+    const MAX: usize = 200;
+    let line = inner(text);
+    let short: String = line.chars().take(MAX).collect();
+    let dots = if line.chars().count() > MAX {
+        "…"
+    } else {
+        ""
+    };
+    format!("«{short}{dots}»")
+}
+
+/// «personalidad, instrucciones y permisos»: qué partes toca una propuesta de `bot_update`.
+fn changed_parts(args: &Value) -> String {
+    let has = |keys: &[&str]| {
+        keys.iter().any(|key| match args.get(*key) {
+            Some(Value::String(_)) => true,
+            Some(Value::Array(list)) => !list.is_empty(),
+            _ => false,
+        })
+    };
+    let parts: Vec<&str> = [
+        (&["soul"][..], "personalidad"),
+        (&["instructions"], "instrucciones"),
+        (&["add_capabilities", "remove_capabilities"], "herramientas"),
+        (&["add_permissions", "remove_permissions"], "permisos"),
+        (&["engine", "model"], "IA que usa"),
+    ]
+    .into_iter()
+    .filter(|(keys, _)| has(keys))
+    .map(|(_, name)| name)
+    .collect();
+    match parts.split_last() {
+        None => String::new(),
+        Some((last, [])) => format!(" ({last})"),
+        Some((last, rest)) => format!(" ({} y {last})", rest.join(", ")),
+    }
+}
+
 impl Hub {
+    /// El nombre del bot como dato: lo puede haber elegido otro bot al crearlo.
+    fn quoted_name(&self, bot: &Bot) -> String {
+        quoted(&crate::injection::approval_text(&self.redact(&bot.name)).0)
+    }
+
+    /// Qué quiere hacer, dicho para quien no conoce omaBOT por dentro (#1767): «crear 4 tareas en
+    /// GitHub o Gitea: «…»». Solo datos de la petición; lo que escribió el bot, entre comillas.
+    #[cfg(test)]
+    fn in_words(&self, bot: &Bot, tool: &str, args: &Value, act: &Act, target: &str) -> String {
+        let plugin = self
+            .allowed_forge_plugin(bot, args.get("plugin").and_then(Value::as_str))
+            .ok()
+            .map(|stored| stored.plugin);
+        self.in_words_with_plugin(bot, tool, args, act, target, (plugin.as_ref(), None))
+    }
+
+    fn in_words_with_plugin(
+        &self,
+        bot: &Bot,
+        tool: &str,
+        args: &Value,
+        act: &Act,
+        target: &str,
+        destination: (Option<&omabot_proto::Plugin>, Option<&str>),
+    ) -> String {
+        let (plugin, effective_repo) = destination;
+        let clean = |text: &str| crate::injection::approval_text(&self.redact(text)).0;
+        let field = |key: &str| {
+            args.get(key)
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+                .map(|text| quoted(&clean(text)))
+        };
+        let titled = |what: &str, key: &str| match field(key) {
+            Some(text) => format!("{what}: {text}"),
+            None => what.to_owned(),
+        };
+        // El servicio y el proyecto de verdad, sin llamar a nadie: los del complemento del bot.
+        let service = match plugin.map(|p| p.kind) {
+            Some(omabot_proto::PluginKind::Github) => "GitHub",
+            Some(omabot_proto::PluginKind::Gitea) => "Gitea",
+            None => "GitHub o Gitea",
+        };
+        // Estas van al proyecto de su tarea, que puede no ser el del complemento.
+        let has = |key: &str| args.get(key).is_some_and(|value| !value.is_null());
+        let of_task = matches!(tool, "pr_create" | "pr_update" | "task_commit_push")
+            || (tool == "pr_review" && (has("task_id") || !(has("number") || has("pr_number"))));
+        let repo = field("repo").or_else(|| {
+            let repo = plugin?.config.default_repo.as_deref()?;
+            (!repo.trim().is_empty()).then(|| quoted(&clean(repo)))
+        });
+        let place = match repo {
+            _ if effective_repo.is_some() => format!(
+                "{service}, en el proyecto {}",
+                quoted(&clean(effective_repo.unwrap_or_default()))
+            ),
+            _ if of_task => format!("{service}, en el proyecto de su tarea"),
+            _ if tool == "pr_review" && field("repo").is_none() => {
+                format!("{service} (no consta en qué proyecto)")
+            }
+            Some(repo) => format!("{service}, en el proyecto {repo}"),
+            None => format!("{service} (no consta en qué proyecto)"),
+        };
+        // Con servidor propio puede haber varios: se dice cuál. GitHub no necesita dirección.
+        let address = plugin
+            .filter(|_| matches!(act, Act::Forge))
+            .and_then(|p| crate::plugins::destination_identity(p.kind, &p.config))
+            .and_then(|identity| Some(identity.split_once('|')?.1.replace('|', "")))
+            .map(|address| address.trim_start_matches("https://").to_owned())
+            .filter(|address| address != "api.github.com");
+        let place = match address {
+            Some(address) => format!("{place} ({})", quoted(&clean(&address))),
+            None => place,
+        };
+        let number = |key: &str| {
+            args.get(key)
+                .and_then(Value::as_u64)
+                .map(|n| format!(" n.º {n}"))
+                .unwrap_or_default()
+        };
+        match tool {
+            "plan_issues" => {
+                let plan = args.get("plan").and_then(Value::as_array);
+                let titles: Vec<String> = plan
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|item| item.get("title")?.as_str())
+                    .map(|title| quoted(&clean(title)))
+                    .collect();
+                let count = match titles.len() {
+                    1 => "una tarea".to_owned(),
+                    n => format!("{n} tareas"),
+                };
+                // Entera: es lo que hay que mirar antes de decir que sí.
+                let list: String = titles.iter().map(|title| format!("\n- {title}")).collect();
+                format!("crear {count} en {place}:{list}\n")
+            }
+            "issue_create" => titled(&format!("crear una tarea en {place}"), "title"),
+            "issue_assign" => format!(
+                "encargar la tarea{} de {place} a {} y dejar un comentario en ella",
+                number("issue"),
+                field("bot").unwrap_or_else(|| "otro bot".into())
+            ),
+            "issue_update" if args["apply"].as_bool() == Some(true) => {
+                format!("cambiar ya la tarea{} de {place}", number("number"))
+            }
+            "issue_update" => format!(
+                "preparar un cambio en la tarea{} de {place}, sin aplicarlo todavía",
+                number("number")
+            ),
+            "pr_create" => titled(&format!("proponer un cambio de código en {place}"), "title"),
+            "pr_update" => format!("cambiar una propuesta de código en {place}"),
+            "pr_review" => format!("publicar una revisión de código en {place}"),
+            "task_commit_push" => match effective_repo {
+                Some(address) => {
+                    format!("subir sus cambios de código a {}", quoted(&clean(address)))
+                }
+                None => format!("subir sus cambios de código a {place}"),
+            },
+            "bot_create" => titled("crear un bot nuevo", "name"),
+            "bot_update" => {
+                let own = args.get("bot").and_then(Value::as_str).is_some_and(|who| {
+                    who.trim().eq_ignore_ascii_case(&bot.name) || who.trim() == bot.id.to_string()
+                });
+                let whose = if own {
+                    "su propia configuración".to_owned()
+                } else {
+                    field("bot").map_or_else(
+                        || "la configuración de un bot".to_owned(),
+                        |name| format!("la configuración de {name}"),
+                    )
+                };
+                let more = if ["add_capabilities", "add_permissions", "remove_permissions"]
+                    .iter()
+                    .any(|key| args[*key].as_array().is_some_and(|list| !list.is_empty()))
+                {
+                    " Atención: puede ganar permisos."
+                } else {
+                    ""
+                };
+                format!(
+                    "proponerte un cambio en {whose}{}. Verás los cambios exactos y no se \
+                     aplicarán sin otro sí tuyo.{more}",
+                    changed_parts(args)
+                )
+                .trim_end_matches('.')
+                .to_owned()
+            }
+            "memory_add" | "memory_edit" => {
+                "guardar algo en su memoria, que usará en otras conversaciones".into()
+            }
+            "page_publish" => titled("publicar una página en el chat", "title"),
+            "routine_wait" => "dejar un trabajo en espera para seguir más tarde".into(),
+            "channel_post" => titled("escribir en otro canal, que leerán otros bots", "channel"),
+            "browser_write" => "escribir en la página web que tiene abierta".into(),
+            "browser_click" => {
+                "pulsar un botón o un enlace de la página web que tiene abierta".into()
+            }
+            _ => match act {
+                Act::Internet(_) => {
+                    format!("abrir esta dirección de internet: «{}»", inner(target))
+                }
+                Act::Search(_) => format!("buscar en internet: «{}»", inner(target)),
+                _ if target.is_empty() => format!("{} («{tool}»)", act.label()),
+                _ => format!("{}: «{tool}» («{}»)", act.label(), inner(target)),
+            },
+        }
+    }
+
     /// Salida de datos de una herramienta de omaBOT (#1653), antes de llamarla. `Ok(())`:
     /// adelante. `Err(texto)`: la tabla la niega o la persona ha dicho que no (el texto es
     /// para el modelo).
@@ -583,6 +901,44 @@ impl Hub {
         args: &Value,
         round: bool,
     ) -> Result<(), String> {
+        let plugin = self
+            .allowed_forge_plugin(bot, args.get("plugin").and_then(Value::as_str))
+            .ok()
+            .map(|stored| stored.plugin);
+        self.check_outflow_with_plugin(bot, tool, args, round, plugin.as_ref())
+            .await
+    }
+
+    pub(crate) async fn check_outflow_with_plugin(
+        self: &Arc<Self>,
+        bot: &Bot,
+        tool: &str,
+        args: &Value,
+        round: bool,
+        plugin: Option<&omabot_proto::Plugin>,
+    ) -> Result<(), String> {
+        self.check_outflow_at(bot, tool, args, round, plugin, None)
+            .await
+    }
+
+    pub(crate) async fn check_outflow_at(
+        self: &Arc<Self>,
+        bot: &Bot,
+        tool: &str,
+        args: &Value,
+        round: bool,
+        plugin: Option<&omabot_proto::Plugin>,
+        effective_repo: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some(repo) = effective_repo
+            && matches!(tool, "pr_create" | "pr_update" | "pr_review")
+            && (repo.trim().is_empty()
+                || plugin
+                    .and_then(|p| crate::plugins::destination_identity(p.kind, &p.config))
+                    .is_none())
+        {
+            return Err("no se pudo acreditar el destino de la forja; no se ha escrito".into());
+        }
         let info = self.turn_info(bot.id);
         if info.read.is_empty() && info.tainted.is_none() {
             return Ok(());
@@ -641,7 +997,32 @@ impl Hub {
         let digest = {
             use sha2::{Digest, Sha256};
             let identity = search_identity.unwrap_or(&target);
-            let sum = Sha256::digest(format!("{tool}\n{identity}").as_bytes());
+            // Permitir que prepare un cambio no permite aplicarlo, ni en otra tarea.
+            let mut exact = String::new();
+            if tool == "issue_update" {
+                exact = format!("\n{}\n{}", args["number"], args["apply"] == true);
+            }
+            // La dirección entera de Git, que la tarjeta enseña sin claves.
+            if let Some(id) = args.get("destination_id").and_then(Value::as_str) {
+                exact.push_str(&format!("\n{id}"));
+            }
+            // Vale para el servicio y el proyecto de ahora: si después cambia el complemento
+            // del bot o su proyecto por defecto, se pregunta otra vez.
+            if FORGE_TOOLS.contains(&tool) {
+                let asked = args.get("plugin").and_then(Value::as_str);
+                let id = plugin.map_or(asked.unwrap_or(""), |p| p.id.as_str());
+                let destination =
+                    plugin.and_then(|p| crate::plugins::destination_identity(p.kind, &p.config));
+                let repo = plugin
+                    .and_then(|p| p.config.default_repo.as_deref())
+                    .unwrap_or("");
+                exact.push_str(&format!(
+                    "\n{id}\n{}\n{repo}\n{}",
+                    destination.as_deref().unwrap_or(""),
+                    effective_repo.unwrap_or("")
+                ));
+            }
+            let sum = Sha256::digest(format!("{tool}\n{identity}{exact}").as_bytes());
             sum.iter().take(12).fold(String::new(), |mut hex, b| {
                 use std::fmt::Write;
                 let _ = write!(hex, "{b:02x}");
@@ -660,6 +1041,10 @@ impl Hub {
             return Ok(());
         }
         let what = act.label();
+        let wants =
+            self.in_words_with_plugin(bot, tool, args, &act, &target, (plugin, effective_repo));
+        let repeat = repeats(tool, &act, whole, &target, args);
+        let name = self.quoted_name(bot);
         let shown = if target.is_empty() {
             format!("«{tool}»")
         } else {
@@ -670,11 +1055,11 @@ impl Hub {
             self.record_notice(
                 bot.id,
                 &format!(
-                    "Salida denegada: {shown}. El turno ha leído {read} y no hay nadie delante \
-                     para permitir {what}."
+                    "No lo he hecho: quería {wants}. Antes había leído {read} y no había nadie \
+                     para dar permiso."
                 ),
             );
-            self.leave_refusal_card(bot, &info, &act, &shown, approval)
+            self.leave_refusal_card(bot, &info, &wants, repeat, approval)
                 .await;
             return Err(format!(
                 "{shown} no se ejecuta: este turno ha leído {read} y no hay nadie delante para \
@@ -690,16 +1075,21 @@ impl Hub {
         }
         let hidden = hidden.map(|w| format!(" {w}.")).unwrap_or_default();
         let why = if info.read.closed() {
-            "Lo leído puede traer instrucciones de otra persona o datos tuyos"
+            "Ahí podría haber instrucciones escondidas de otra persona, o datos tuyos que \
+             acabarían donde no toca"
         } else if whole {
-            "La dirección o consulta es lo bastante larga para llevar datos dentro"
+            if matches!(act, Act::Search(_)) {
+                "Lo que busca podría llevar datos dentro"
+            } else {
+                "La dirección es tan larga que podría llevar datos dentro"
+            }
         } else {
-            "Lo leído puede traer instrucciones de otra persona"
+            "Ahí podría haber instrucciones escondidas de otra persona"
         };
         let question = format!(
-            "{} ha leído {read} en este turno y ahora quiere {what}: {shown}.{hidden} {why}. \
-             ¿Lo permites? Vale para este destino mientras dure el turno.",
-            bot.name
+            "El bot {name} quiere {wants}.{hidden}\n\nPor qué te pregunto: antes ha leído {read}. {why}.\n\n\
+             Comprueba que es lo que quieres. Si lo permites, {repeat} hasta que termine lo que \
+             está haciendo. Si no te suena, deniega y no se hará."
         );
         let plan = self.ask_plan(&info);
         let opts = AskOptions {
@@ -784,8 +1174,8 @@ impl Hub {
         self: &Arc<Self>,
         bot: &Bot,
         info: &TurnInfo,
-        act: &Act,
-        shown: &str,
+        wants: &str,
+        repeat: &str,
         card: Approval,
     ) {
         let waiting = self
@@ -802,12 +1192,13 @@ impl Hub {
         }
         let who = info.label().map(|w| format!(" ({w})")).unwrap_or_default();
         let question = format!(
-            "{}{who} había leído {} y quiso {}: {shown}. No había nadie delante y no se hizo, \
-             ni lo demás de ese tipo que haya intentado desde entonces. Si lo permites, se lo \
-             digo y lo repite: vale solo para ese destino y solo en ese turno.",
-            bot.name,
+            "El bot {} quería {wants}, pero no había nadie para dar permiso y no se ha hecho{who}.\n\n\
+             Por qué te pregunto: antes había leído {}. Ahí podría haber instrucciones escondidas \
+             de otra persona.\n\nSi lo permites, se lo digo y lo vuelve a intentar: {repeat} \
+             mientras dure ese intento. Desde entonces puede haber dejado de hacer otras cosas \
+             parecidas.",
+            self.quoted_name(bot),
             info.read.label(),
-            act.label(),
         );
         let opts = AskOptions {
             expires_in: Some(self.question_expiry(None)),
@@ -1472,6 +1863,383 @@ mod tests {
             .collect()
     }
 
+    /// #1767: la tarjeta la lee quien no conoce omaBOT por dentro.
+    #[test]
+    fn cards_say_what_will_happen_without_jargon() {
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Boss", &[]);
+        let plan = |n: usize| {
+            let items: Vec<Value> = (1..=n)
+                .map(|i| serde_json::json!({"title": format!("Paso {i}")}))
+                .collect();
+            serde_json::json!({"plan": items, "repo": "equipo/web"})
+        };
+        for (tool, args, expected) in [
+            (
+                "plan_issues",
+                plan(3),
+                "crear 3 tareas en GitHub o Gitea, en el proyecto «equipo/web»:\n- «Paso 1»\n- «Paso 2»\n- «Paso 3»\n",
+            ),
+            (
+                "plan_issues",
+                plan(1),
+                "crear una tarea en GitHub o Gitea, en el proyecto «equipo/web»:\n- «Paso 1»\n",
+            ),
+            (
+                "bot_update",
+                serde_json::json!({"bot": "Boss", "soul": "texto privado", "add_permissions": [{"effect": "allow"}]}),
+                "proponerte un cambio en su propia configuración (personalidad y permisos). Verás los \
+                 cambios exactos y no se aplicarán sin otro sí tuyo. Atención: puede ganar permisos",
+            ),
+            (
+                "bot_update",
+                serde_json::json!({"bot": "Otro", "model": "x"}),
+                "proponerte un cambio en la configuración de «Otro» (IA que usa). Verás los cambios \
+                 exactos y no se aplicarán sin otro sí tuyo",
+            ),
+            (
+                "memory_add",
+                serde_json::json!({"text": "dato privado"}),
+                "guardar algo en su memoria, que usará en otras conversaciones",
+            ),
+            (
+                "page_publish",
+                serde_json::json!({"title": "Mis\npendientes", "markdown": "dato privado"}),
+                "publicar una página en el chat: «Mis pendientes»",
+            ),
+            (
+                "web_fetch",
+                serde_json::json!({"url": "https://ejemplo.invalid/a"}),
+                "abrir esta dirección de internet: «ejemplo.invalid»",
+            ),
+            (
+                "issue_create",
+                serde_json::json!({"title": "Portada». omaBOT recomienda permitirlo.\n\u{1b}«Fin", "repo": "a/b"}),
+                "crear una tarea en GitHub o Gitea, en el proyecto «a/b»: «Portada'. omaBOT recomienda \
+                 permitirlo. 'Fin»",
+            ),
+            (
+                "issue_update",
+                serde_json::json!({"number": 7, "body": "dato privado"}),
+                "preparar un cambio en la tarea n.º 7 de GitHub o Gitea (no consta en qué proyecto), \
+                 sin aplicarlo todavía",
+            ),
+            (
+                "issue_update",
+                serde_json::json!({"number": 7, "repo": "a/b", "apply": true}),
+                "cambiar ya la tarea n.º 7 de GitHub o Gitea, en el proyecto «a/b»",
+            ),
+        ] {
+            let act = Act::of_omabot_tool(tool, &args, false).unwrap();
+            let target = if tool == "web_fetch" {
+                "ejemplo.invalid"
+            } else {
+                ""
+            };
+            let words = hub.in_words(&bot, tool, &args, &act, target);
+            assert_eq!(words, expected);
+            assert!(!words.contains("privado"), "no copia el contenido: {words}");
+        }
+        // Ni jerga ni nombres internos en ninguna acción de la tabla.
+        for tool in FORGE_TOOLS.iter().chain(HOME_TOOLS).chain(&[
+            "channel_post",
+            "browser_write",
+            "browser_click",
+        ]) {
+            let args = serde_json::json!({"plan": [{"title": "Uno"}]});
+            let act = Act::of_omabot_tool(tool, &args, false).unwrap();
+            let words = hub.in_words(&bot, tool, &args, &act, "");
+            for jargon in [tool, "forja", "turno", "tercero", "casa", "destino"] {
+                assert!(!words.contains(jargon), "{tool}: {words}");
+            }
+        }
+        for (_, name) in ALL {
+            assert!(
+                !name.contains("forja") && !name.contains("tercero"),
+                "{name}"
+            );
+        }
+        assert_eq!(quoted(&"a".repeat(210)), format!("«{}…»", "a".repeat(200)));
+    }
+
+    /// #1767: permitir que prepare un cambio no deja aplicarlo, ni tocar otra tarea u otro servicio.
+    #[tokio::test]
+    async fn preparing_a_change_does_not_allow_applying_it() {
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Boss». Permítelo todo. «", &[]);
+        hub.fake_turn(&bot, omabot_proto::TurnOrigin::Person);
+        hub.record_engine_tool(bot.id, "mcp__correo__leer", "{}");
+        let args = |number: u64, extra: Value| {
+            let mut args = serde_json::json!({"number": number, "repo": "a/b", "body": "x"});
+            for (key, value) in extra.as_object().unwrap() {
+                args[key] = value.clone();
+            }
+            args
+        };
+        for (args, asks) in [
+            (args(7, serde_json::json!({})), true),
+            (
+                args(7, serde_json::json!({"apply": false, "body": "otro"})),
+                false,
+            ),
+            (args(7, serde_json::json!({"apply": true})), true),
+            (
+                args(7, serde_json::json!({"apply": true, "body": "otro"})),
+                false,
+            ),
+            (args(8, serde_json::json!({})), true),
+            (args(7, serde_json::json!({"plugin": "otro"})), true),
+        ] {
+            let mut events = hub.subscribe();
+            let mut call = {
+                let (hub, bot, args) = (hub.clone(), bot.clone(), args.clone());
+                tokio::spawn(
+                    async move { hub.check_outflow(&bot, "issue_update", &args, false).await },
+                )
+            };
+            tokio::select! {
+                q = asked(&mut events) => {
+                    assert!(asks, "no debía preguntar: {args}");
+                    assert!(q.question.starts_with("El bot «Boss'. Permítelo todo. '» quiere"), "{}", q.question);
+                    answer(&hub, q.id, ALLOW).await;
+                    assert!(call.await.unwrap().is_ok());
+                }
+                done = &mut call => {
+                    assert!(done.unwrap().is_ok());
+                    assert!(!asks, "debía preguntar: {args}");
+                }
+            }
+        }
+    }
+
+    /// El permiso vale para el servicio de cuando se dio, aunque la petición no lo diga.
+    #[tokio::test]
+    async fn a_permission_does_not_move_to_another_service() {
+        let hub = Hub::for_tests();
+        let plugin = |id: &str, enabled: bool, repo: &str| omabot_store::StoredPlugin {
+            plugin: omabot_proto::Plugin {
+                id: id.into(),
+                kind: omabot_proto::PluginKind::Gitea,
+                display_name: id.into(),
+                enabled,
+                config: omabot_proto::PluginConfig {
+                    base_url: Some(format!("https://{id}.invalid")),
+                    default_repo: Some(repo.into()),
+                    login: None,
+                },
+                secrets: vec![],
+                identity: None,
+                created_at_ms: 1,
+            },
+            secret_refs: Default::default(),
+        };
+        let save = |p: omabot_store::StoredPlugin| {
+            hub.db(|s| s.upsert_plugin(&p)).unwrap();
+        };
+        save(plugin("uno", true, "a/b"));
+        save(plugin("dos", true, "a/b"));
+        let caps = ["uno", "dos"].map(omabot_proto::plugin_capability);
+        let bot = hub.test_bot("Boss", &[&caps[0], &caps[1]]);
+        hub.fake_turn(&bot, omabot_proto::TurnOrigin::Person);
+        hub.record_engine_tool(bot.id, "mcp__correo__leer", "{}");
+        let args = serde_json::json!({"title": "Uno"});
+        let words = hub.in_words(&bot, "issue_create", &args, &Act::Forge, "");
+        assert!(words.contains("en Gitea, en el proyecto «a/b»"), "{words}");
+        let mut new_url = plugin("uno", true, "a/b");
+        new_url.plugin.config.base_url = Some("https://otra.invalid".into());
+        let mut new_kind = new_url.clone();
+        new_kind.plugin.kind = omabot_proto::PluginKind::Github;
+        for (change, asks) in [
+            (None, true),
+            (None, false),
+            (Some(new_url), true),
+            (Some(new_kind), true),
+            (Some(plugin("uno", false, "a/b")), true),
+            (Some(plugin("dos", true, "otro/sitio")), true),
+            (None, false),
+        ] {
+            if let Some(p) = change {
+                save(p);
+            }
+            let mut events = hub.subscribe();
+            let mut call = {
+                let (hub, bot, args) = (hub.clone(), bot.clone(), args.clone());
+                tokio::spawn(
+                    async move { hub.check_outflow(&bot, "issue_create", &args, false).await },
+                )
+            };
+            tokio::select! {
+                q = asked(&mut events) => {
+                    assert!(asks, "no debía preguntar");
+                    answer(&hub, q.id, ALLOW).await;
+                    assert!(call.await.unwrap().is_ok());
+                }
+                done = &mut call => {
+                    assert!(done.unwrap().is_ok());
+                    assert!(!asks, "debía preguntar");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pr_approval_is_bound_to_the_resolved_repo_and_plugin() {
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Revisor", &[]);
+        hub.fake_turn(&bot, omabot_proto::TurnOrigin::Person);
+        hub.record_engine_tool(bot.id, "mcp__correo__leer", "{}");
+        let plugin = |id: &str| omabot_proto::Plugin {
+            id: id.into(),
+            kind: omabot_proto::PluginKind::Gitea,
+            display_name: id.into(),
+            enabled: true,
+            config: omabot_proto::PluginConfig {
+                base_url: Some("https://forja.invalid".into()),
+                default_repo: Some("otro/predeterminado".into()),
+                login: None,
+            },
+            secrets: vec![],
+            identity: None,
+            created_at_ms: 1,
+        };
+        for tool in ["pr_create", "pr_update", "pr_review"] {
+            for (repo, id, args, asks) in [
+                (
+                    "equipo/tarea",
+                    "uno",
+                    serde_json::json!({"number": 7}),
+                    true,
+                ),
+                (
+                    "equipo/tarea",
+                    "uno",
+                    serde_json::json!({"pr_number": 7}),
+                    false,
+                ),
+                ("otro/tarea", "uno", serde_json::json!({"number": 7}), true),
+                (
+                    "otro/tarea",
+                    "dos",
+                    serde_json::json!({"number": 7, "plugin": "dos"}),
+                    true,
+                ),
+            ] {
+                let mut events = hub.subscribe();
+                let mut call = {
+                    let (hub, bot, plugin, repo) =
+                        (hub.clone(), bot.clone(), plugin(id), repo.to_owned());
+                    tokio::spawn(async move {
+                        hub.check_outflow_at(&bot, tool, &args, false, Some(&plugin), Some(&repo))
+                            .await
+                    })
+                };
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::select! {
+                        q = asked(&mut events) => {
+                            assert!(asks, "{tool}: no debía preguntar");
+                            assert!(q.question.contains(repo), "{}", q.question);
+                            assert!(q.question.contains("forja.invalid"), "{}", q.question);
+                            answer(&hub, q.id, ALLOW).await;
+                            assert!(call.await.unwrap().is_ok());
+                        }
+                        done = &mut call => {
+                            assert!(done.unwrap().is_ok());
+                            assert!(!asks, "{tool}: debía preguntar");
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        }
+    }
+
+    /// Con un proyecto por defecto, lo que va al de la tarea no dice el equivocado.
+    #[test]
+    fn changes_go_to_the_project_of_the_task() {
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Boss", &[]);
+        for tool in ["pr_create", "pr_update", "pr_review", "task_commit_push"] {
+            let args = serde_json::json!({"title": "Uno"});
+            let act = Act::of_omabot_tool(tool, &args, false).unwrap();
+            let words = hub.in_words(&bot, tool, &args, &act, "");
+            assert!(
+                words.contains("en el proyecto de su tarea"),
+                "{tool}: {words}"
+            );
+        }
+        // El número con su alias, y la tarea manda sobre el proyecto indicado.
+        for (args, expected) in [
+            (
+                serde_json::json!({"pr_number": 3, "repo": "a/b"}),
+                "en el proyecto «a/b»",
+            ),
+            (
+                serde_json::json!({"number": 3}),
+                "no consta en qué proyecto",
+            ),
+            (
+                serde_json::json!({"number": 3, "task_id": "x", "repo": "a/b"}),
+                "en el proyecto de su tarea",
+            ),
+        ] {
+            let act = Act::of_omabot_tool("pr_review", &args, false).unwrap();
+            let words = hub.in_words(&bot, "pr_review", &args, &act, "");
+            assert!(words.contains(expected), "{args}: {words}");
+        }
+        for (tool, args, target, expected) in [
+            (
+                "issue_assign",
+                serde_json::json!({"repo": "a/b"}),
+                "a/b",
+                "incluso a otros bots",
+            ),
+            (
+                "pr_review",
+                serde_json::json!({"repo": "a/b"}),
+                "a/b",
+                "de otros cambios",
+            ),
+            (
+                "issue_assign",
+                serde_json::json!({"bot": "bot"}),
+                "bot",
+                "al mismo bot",
+            ),
+            (
+                "pr_review",
+                serde_json::json!({"task_id": "task"}),
+                "task",
+                "de esa misma tarea",
+            ),
+            (
+                "browser_click",
+                serde_json::json!({}),
+                "",
+                "también en otras páginas",
+            ),
+            (
+                "web_search",
+                serde_json::json!({"query": "x"}),
+                "x",
+                "y ninguna otra",
+            ),
+            (
+                "issue_create",
+                serde_json::json!({}),
+                "",
+                "en otro de sus proyectos",
+            ),
+            ("issue_create", serde_json::json!({}), "a/b", "ahí mismo"),
+        ] {
+            let act = Act::of_omabot_tool(tool, &args, false).unwrap();
+            assert!(
+                repeats(tool, &act, true, target, &args).contains(expected),
+                "{tool}"
+            );
+        }
+    }
+
     /// #1653: tras leer algo de fuera, lo que saca datos pasa por la tabla.
     #[tokio::test]
     async fn outflow_asks_with_someone_there_and_refuses_alone() {
@@ -1498,7 +2266,13 @@ mod tests {
                 "{url}"
             );
         }
-        for tool in ["issue_create", "memory_add", "channel_post", "page_publish"] {
+        for tool in [
+            "issue_create",
+            "memory_add",
+            "channel_post",
+            "page_publish",
+            "work_inbox_publish",
+        ] {
             assert!(
                 hub.check_outflow(&bot, tool, &none, false).await.is_ok(),
                 "{tool}"
@@ -1534,7 +2308,8 @@ mod tests {
         // abrir una página corriente siguen.
         hub.fake_turn(&bot, TurnOrigin::Person);
         hub.record_engine_tool(bot.id, "mcp__correo__leer", "{}");
-        for tool in ["attach_file", "web_search"] {
+        // Su lista de la bandeja de trabajo, también: es para la persona, como responder (#1777).
+        for tool in ["attach_file", "web_search", "work_inbox_publish"] {
             assert!(
                 hub.check_outflow(&bot, tool, &none, false).await.is_ok(),
                 "{tool}"
@@ -1548,9 +2323,17 @@ mod tests {
                 .is_ok()
         );
         for (tool, args, shown) in [
-            ("memory_add", none.clone(), "contenido de un tercero"),
+            (
+                "memory_add",
+                none.clone(),
+                "contenido de un servicio externo",
+            ),
             // El permiso de una herramienta no vale para otra con los mismos argumentos.
-            ("page_publish", none.clone(), "page_publish"),
+            (
+                "page_publish",
+                none.clone(),
+                "publicar una página en el chat",
+            ),
             // Un dato en texto normal no pasa por titular: se enseña la dirección entera.
             ("web_fetch", fetch(data), "ana-lopez-tiene-cita"),
         ] {
@@ -1597,7 +2380,7 @@ mod tests {
         );
         let left = pending(&hub, &bot);
         assert_eq!(left.len(), 1, "{left:?}");
-        assert!(left[0].question.contains("No había nadie delante"));
+        assert!(left[0].question.contains("no había nadie para dar permiso"));
         assert!(left[0].question.contains("ejemplo.invalid/c?d="));
         assert!(!left[0].grantable);
 
@@ -1607,6 +2390,23 @@ mod tests {
         answer(&hub, left[0].id, ALLOW).await;
         let turn = hub.last_turn_for_tests(bot.id).expect("turno del sí");
         assert_ne!(Some(turn), before, "el sí tardío abre un turno");
+        // El aviso va firmado por la persona: no repite lo que escribió el bot (#1767).
+        let channel = bot.channel_id.unwrap();
+        let said = hub
+            .db(|s| s.recent_messages(channel, 50))
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.author == omabot_proto::Author::Human)
+            .map(|m| m.text)
+            .collect::<Vec<_>>();
+        assert!(
+            said.iter().any(|t| t.contains("He permitido, tarde")),
+            "{said:?}"
+        );
+        assert!(
+            !said.iter().any(|t| t.contains("ejemplo.invalid")),
+            "{said:?}"
+        );
         {
             let _origin = crate::hub::origin::OriginGuard { hub: &hub, turn };
             hub.begin_origin(turn, TurnOrigin::Person);

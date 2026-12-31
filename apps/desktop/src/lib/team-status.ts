@@ -51,6 +51,7 @@ export function inheritedPermissions(globalMode: PermissionMode): string {
 export function botPermissions(status: PermissionModeStatus | null | undefined): string {
   if (status === undefined) return 'Comprobando sus permisos…';
   if (status === null) return 'Permisos sin confirmar: no se pudieron leer. Revísalos en su ficha.';
+  if (status.pause_reason) return `Automático en pausa: ${status.pause_reason}. Ahora te pregunta; puedes reactivarlo en su ficha.`;
   if (!status.override_mode) return inheritedPermissions(status.effective);
   const what = status.effective === 'auto'
     ? 'hace solo lo que se puede comprobar como seguro y te pregunta lo demás'

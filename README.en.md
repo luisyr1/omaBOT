@@ -4,8 +4,6 @@ omaBOT is a team of bots for Omarchy. You talk to a main bot, **Coordi**, which 
 
 > **Status: alpha.** It can break and change without notice. Bots run as your user and can read and change your files; see [SECURITY.md](SECURITY.md). omaBOT is an independent project, not affiliated with Omarchy. You build it from source. The documentation is written in Spanish; this page is a short English overview. Read this page in Spanish: [README.md](README.md).
 >
-> **Known issue (27 December 2026):** the `zbus` 6.6.0 library has a medium-severity security advisory, [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724.html). Another program on your own computer can cut omaBOT off from the keyring and notifications until you restart it; it does not expose your data. The fixed version will land from 2 January, once it meets our seven-day wait for any new dependency.
->
 > **Known issue (28 December 2026):** the author of `field-offset` has withdrawn version 0.3.6, used by the Linux window, without giving a reason. The part we know to be affected is for window templates, which omaBOT does not use. We will move to 0.3.8 from 3 January, after the same seven-day wait.
 
 ## What works today
@@ -24,6 +22,8 @@ Everything below is described in the repository's documentation and can be check
 - **CI use.** `omabot run --wait` and `omabot team apply` can be used from scripts. See [docs/cli-ci.md](docs/cli-ci.md).
 
 ## Requirements
+
+Prebuilt package (alpha): download [0.1.0-alpha.2](https://github.com/luisyr1/omaBOT/releases/tag/v0.1.0-alpha.2) and follow its steps. The service has been tested on Ubuntu 24.04; the package, without the service, on Arch, Debian 12 and Fedora. The rest of this section builds from source.
 
 - Linux on x86_64. Omarchy, Debian, Ubuntu and Fedora are recognized; see [docs/requisitos-linux.md](docs/requisitos-linux.md).
 - A graphical user session with systemd, for the service and the app.

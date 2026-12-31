@@ -6,8 +6,8 @@ use std::{
 };
 
 use omabot_proto::{
-    BOT_FILE_AGENTS, BOT_FILE_SOUL, Bot, BotSpec, DEFAULT_CHANNEL, ErrorCode, Event,
-    MAX_BOT_SKILLS, PLUGIN_CAPABILITY_PREFIX, PackRemovalFailure, PackRemovalPreviewItem,
+    BOT_FILE_AGENTS, BOT_FILE_SOUL, Bot, BotSpec, CAP_BOT_DESIGN, DEFAULT_CHANNEL, ErrorCode,
+    Event, MAX_BOT_SKILLS, PLUGIN_CAPABILITY_PREFIX, PackRemovalFailure, PackRemovalPreviewItem,
     PackRetention, Reply, TOOL_CAPABILITIES, now_ms,
     routines::{
         MAX_ROUTINES_PER_BOT, MIN_ROUTINE_INTERVAL_MS, Routine, RoutineSpec, RoutineTrigger,
@@ -159,6 +159,20 @@ fn encode(document: &ShareDocument) -> Result<String, Failure> {
         ));
     }
     Ok(out)
+}
+
+/// Quita de un equipo compartido lo que solo concede la persona en la ficha, para que ni se
+/// exporte ni se pueda confirmar al importarlo.
+fn drop_person_only(b: &mut SharedBot, warnings: &mut Vec<String>) {
+    let before = b.capabilities.len();
+    b.capabilities.retain(|c| c.trim() != CAP_BOT_DESIGN);
+    if b.capabilities.len() != before {
+        warnings.push(format!(
+            "«{}» va sin permiso para proponer agentes nuevos: actívalo en su ficha después de \
+             importarlo.",
+            b.name
+        ));
+    }
 }
 
 fn bot_spec(b: &SharedBot) -> BotSpec {
@@ -632,7 +646,9 @@ impl Hub {
                         .into_iter()
                         .map(|(_, r)| r),
                 );
-                document.bots.push(self.share_bot(bot, &mut warnings)?);
+                let mut shared = self.share_bot(bot, &mut warnings)?;
+                drop_person_only(&mut shared, &mut warnings);
+                document.bots.push(shared);
             }
             for reference in secret_refs {
                 if let Some(value) = self.read_secret(Some(reference)).await? {
@@ -805,6 +821,7 @@ impl Hub {
         let now = now_ms();
         let mut names = BTreeSet::new();
         for b in &mut document.bots {
+            drop_person_only(b, warnings);
             let spec = self.validate_spec(bot_spec(b))?;
             b.name = spec.name;
             b.engine = spec.engine.unwrap_or_default();
@@ -994,6 +1011,9 @@ impl Hub {
                 ));
             }
             specs[i].capabilities.push(grant.capability.clone());
+        }
+        for spec in &specs {
+            super::only_person_grants(&spec.capabilities, &[])?;
         }
         let now = now_ms();
         let staged = specs

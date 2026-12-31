@@ -37,6 +37,10 @@ export const CAP_SECRETS = 'secrets';
 export const CAP_VAULT = 'vault';
 /** Leer bloques de la bóveda local configurada (`notes_read`). */
 export const CAP_LOCAL_NOTES = 'local_notes';
+/** Publicar la lista completa de la bandeja de trabajo propia. */
+export const CAP_WORK_INBOX = 'work_inbox_v1';
+/** Proponer agentes nuevos (`design_propose`): solo los crea la persona. */
+export const CAP_BOT_DESIGN = 'bot_design';
 
 export interface VaultCommand {
   program: string;
@@ -1032,7 +1036,7 @@ export const TURN_ORIGIN_LABELS: Record<TurnOrigin, string> = {
   bot: 'Otro bot',
   routine: 'Rutina',
   round: 'Ronda',
-  event: 'Forja',
+  event: 'Servicio de proyectos',
   api: 'API local',
   resume: 'Reanudación',
   system: 'Daemon',
@@ -1353,6 +1357,8 @@ export interface PermissionModeStatus {
   global: PermissionMode;
   override_mode?: PermissionMode;
   effective: PermissionMode;
+  pause_reason?: string;
+  pause_id?: string;
 }
 
 export interface ApprovalReviewStatus {
@@ -1465,6 +1471,39 @@ export interface TimelinePage {
   next_before?: number;
 }
 
+/** Metadatos de una bandeja publicada; no incluye tareas. */
+export interface WorkInboxSource {
+  bot_id: string;
+  revision: number;
+  updated_at_ms: number;
+  count: number;
+}
+
+/** Una tarea publicada por un bot en su bandeja de trabajo. */
+export interface PublishedWorkInboxItem {
+  id: string;
+  title: string;
+  state: 'pending' | 'in_progress' | 'waiting' | 'resolved';
+  priority: 'low' | 'normal' | 'high';
+  group?: string | null;
+  detail?: string | null;
+  url?: string | null;
+  date?: string | null;
+}
+
+/** Lo que la persona ha pedido al bot sobre una tarea. Sin `failure`, sigue pedido. */
+export interface PublishedWorkRequest {
+  item_id: string;
+  action: 'done' | 'waiting';
+  requested_at_ms: number;
+  failure?: 'unfinished' | 'unchanged' | 'failed' | 'stopped' | 'interrupted' | null;
+}
+
+export interface PublishedWorkInbox extends Omit<WorkInboxSource, 'count'> {
+  items: PublishedWorkInboxItem[];
+  requests?: PublishedWorkRequest[];
+}
+
 export type DaemonEvent =
   | { type: 'message_created'; message: Message }
   | { type: 'message_delta'; message_id: string; channel_id: string; bot_id: string; delta: string; attempt_id?: string; engine?: string; model?: string }
@@ -1488,6 +1527,7 @@ export type DaemonEvent =
   | { type: 'bot_deleted'; bot_id: string }
   | { type: 'channel_created'; channel: Channel }
   | { type: 'channel_updated'; channel: Channel }
+  | { type: 'work_inbox_updated'; bot_id: string; revision: number; count: number }
   | { type: 'task_created'; task: Task }
   | { type: 'task_updated'; task: Task }
   /** Un intento de una tarea se abre, se recuerda o se cierra. */
@@ -1824,6 +1864,8 @@ export interface RoutineRun {
   id: string;
   routine_id: string;
   bot_id: string;
+  /** `schedule`, `catch_up`, `event`, `manual`… */
+  reason?: string;
   status: string;
   started_at_ms: number;
   note?: string;
@@ -2004,6 +2046,24 @@ export interface BotDraft {
   engine: string;
   skills: string[];
   permissions: BotDraftPermission[];
+}
+
+/** Un agente diseñado en un chat (#1771). Es una propuesta hasta que la persona lo crea. */
+export interface BotDesign {
+  id: string;
+  /** Quién lo propone. */
+  bot_id: string;
+  channel_id: string;
+  /** Respuesta en la que lo propuso. */
+  message_id?: string;
+  draft: BotDraft;
+  tests: { ask: string; expect: string }[];
+  discarded?: number;
+  /** Contenido de fuera que se había leído en esa conversación. */
+  outside?: string[];
+  created_at_ms: number;
+  /** El agente que ya se creó con él. */
+  created_bot_id?: string;
 }
 
 /** Los pone la app: `lost`, la respuesta no llegó; `rejected`, el daemon no admitió la petición. */

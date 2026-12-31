@@ -191,6 +191,8 @@ apps/desktop/
 │   ├── lib/quick.ts          chat rápido y enlaces: con quién se habla, su canal y buscar bots y tareas por id o nombre
 │   ├── lib/RightPanel.svelte panel plegable del bot activo, «Te necesita» y actividad reciente
 │   ├── lib/AgentEditor.svelte «Nuevo agente» (una frase, plantilla o en blanco) / «Editar»: todo editable
+│   ├── lib/DesignerInvite.svelte «Diséñalo con …» (#1771): añadir al que diseña agentes y abrir su chat
+│   ├── lib/BotDesignCard.svelte la propuesta de agente que queda en el chat (#1771)
 │   ├── lib/BotFromPhrase.svelte «¿Qué quieres que haga?» (#1605): pedir, leer, retocar y crear la propuesta
 │   ├── lib/bot-draft.ts      su parte sin interfaz: gasto, fallos, permisos en llano, plantillas parecidas y cambios
 │   ├── lib/bot-draft-session.svelte.ts lo que se está pidiendo; sobrevive a salir de la vista, solo en memoria
@@ -446,6 +448,14 @@ si el agente acaba de generar algo. La ventana indica si el catálogo alcanzó s
   corte o al cancelar, lo dice, conserva la frase y ofrece las plantillas más parecidas. La frase y la
   propuesta sobreviven a cambiar de vista, no a cerrar la app. Con un omabotd que no anuncia `bot_draft`
   solo hay plantillas.
+- **Diseñarlo conversando** (#1771): debajo de la frase, «Diséñalo con …» lleva al chat del agente de la
+  plantilla `dr-cascaron` (su nombre sale de ahí, o del equipo si se le cambió). Si no está en el equipo, o no
+  puede proponer, se explica qué podrá hacer y se confirma antes. El chat se abre con la primera frase
+  escrita, sin enviarla ni pisar un borrador. Cuando propone un agente, su tarjeta queda en el chat
+  (`BotDesignCard.svelte`) y «Revisar y crear» abre la misma ficha, con los permisos sin marcar, tres pruebas
+  y un aviso si había leído algo de fuera. Se puede cerrar y volver a abrir, también tras reiniciar; lo
+  retocado en la ficha dura mientras la app esté abierta. Con un omabotd que no anuncia `bot_designs` la
+  opción no aparece.
 - **Nuevo agente desde plantilla**: en Ajustes → Bots y permisos, abre «Nuevo agente».
   Debajo de la frase se elige en una galería una plantilla, con su
   mascota y una línea de descripción, o «En blanco» (siempre disponible). El catálogo lo sirve
@@ -775,6 +785,11 @@ dice y no deja seguir con la versión antigua. Si no puede volver a leer las rut
   (aprobaciones, preguntas, PR listos, errores de bots, tareas fallidas, borradores, propuestas, sugerencias) en «Avisos»
   de la bandeja; los ajustes son de este equipo (`localStorage`). Por defecto, todo salvo
   propuestas y sugerencias.
+  Una rutina con horario que publica un mensaje también avisa («Mensajes programados»), con lo
+  que ha escrito el bot, aunque la ventana esté enfocada en otro sitio; no avisa si ya se está
+  mirando ese chat, si responde sin novedades o si la lanzó un suceso o «Ejecutar ahora». Se
+  vuelve a mirar al salir de la cola de 15 s. La app de escritorio tiene que estar abierta: la
+  versión web no manda avisos.
 - Código: `InboxView.svelte`, `inbox.ts` (avisos, limitador y respuestas de los atajos; sus
   pruebas en `tests/inbox.test.ts`, `npm run test:unit`) y `src-tauri/src/notify.rs`.
 - **Peticiones de secreto (#340)**: la pregunta de `secret_request` sale en el chat

@@ -6,10 +6,17 @@ mod agents;
 mod applink;
 mod bridge;
 mod close;
+#[cfg(any(target_os = "macos", test))]
+mod daemon;
 mod files;
+#[cfg(target_os = "linux")]
+#[path = "agents/folder.rs"]
+mod folder;
 mod google;
 mod hypr;
 mod library;
+#[cfg(target_os = "linux")]
+mod logseq;
 mod manager;
 mod notify;
 mod omarchy;
@@ -341,6 +348,12 @@ pub fn run(launched: Instant) -> Result<(), String> {
     let mut context = tauri::generate_context!();
     preferences::configure(context.config_mut(), &socket);
     tracing::info!(socket = %socket.display(), "arrancando omabot-desktop");
+    #[cfg(target_os = "macos")]
+    let daemon = daemon::Bundled::default();
+    #[cfg(target_os = "macos")]
+    if let Ok(app) = std::env::current_exe() {
+        daemon.start(&app, &socket);
+    }
     let manager = manager::Manager::new(socket.clone());
     let google = google::Google::new(socket.clone());
     let bridge = Bridge::new(socket);
@@ -426,6 +439,10 @@ pub fn run(launched: Instant) -> Result<(), String> {
             #[cfg(target_os = "linux")]
             agents::agents_detect,
             #[cfg(target_os = "linux")]
+            logseq::logseq_tasks,
+            #[cfg(target_os = "linux")]
+            logseq::logseq_choose_folder,
+            #[cfg(target_os = "linux")]
             agents::agents_read,
             #[cfg(target_os = "linux")]
             agents::agents_cancel,
@@ -453,7 +470,11 @@ pub fn run(launched: Instant) -> Result<(), String> {
         ])
         .build(context)
         .expect("error al arrancar la app de omaBOT")
-        .run(|_, _event| {
+        .run(move |_, _event| {
+            #[cfg(target_os = "macos")]
+            if matches!(_event, tauri::RunEvent::Exit) {
+                daemon.stop();
+            }
             #[cfg(target_os = "linux")]
             if matches!(_event, tauri::RunEvent::Exit) {
                 omarchy::stop(None);

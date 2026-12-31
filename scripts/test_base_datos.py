@@ -1,3 +1,4 @@
+import errno
 import importlib.util
 import io
 import json
@@ -43,6 +44,35 @@ class PruebasBaseDatos(unittest.TestCase):
 
     def copy(self, name="copia segura"):
         return base.guardar(self.data, self.root / name)
+
+    def test_aislamiento_no_cuenta_dos_veces_un_directorio_montado(self):
+        self.data.chmod(0o700)
+        fichero = self.data / "prueba"
+        fichero.write_bytes(b"datos")
+        exterior = self.root / "exterior"
+        os.link(fichero, exterior)
+        original = os.walk
+
+        def duplicado(*args, **kwargs):
+            for raiz, carpetas, ficheros in original(*args, **kwargs):
+                yield raiz, carpetas, ficheros
+                yield raiz, list(carpetas), list(ficheros)
+
+        with mock.patch.object(base.os, "walk", side_effect=duplicado):
+            self.assertFalse(base.datos_aislados(self.data))
+            exterior.unlink()
+            os.link(fichero, self.data / "interno")
+            self.assertTrue(base.datos_aislados(self.data))
+
+    def test_aislamiento_rechaza_bind_de_fichero(self):
+        self.data.chmod(0o700)
+        fichero = self.data / "montado"
+        fichero.write_bytes(b"datos")
+        fila = f"1 0 0:1 / {fichero} rw - ext4 /dev/falso rw\n".encode()
+        # mountinfo escapa los espacios de la ruta.
+        fila = fila.replace(os.fsencode(fichero), os.fsencode(fichero).replace(b" ", b"\\040"))
+        with mock.patch.object(Path, "read_bytes", return_value=fila):
+            self.assertFalse(base.datos_aislados(self.data))
 
     def test_guardar_wal_y_recuperar_sin_mezclar_auxiliares(self):
         copia = self.copy()
@@ -434,6 +464,89 @@ class PruebasBaseDatos(unittest.TestCase):
         (daemon / "cmdline").write_bytes(b"/opt/omabotd\0")
         with mock.patch.object(base, "PROC_ROOT", proc), self.assertRaisesRegex(base.ErrorCopia, "omabotd de tu usuario"):
             base.comprobar_procesos(self.data)
+
+    def test_el_omabotd_de_otra_cuenta_no_estorba(self):
+        proc = self.root / "proc-cuentas"
+        daemon = proc / "4321"
+        (daemon / "fd").mkdir(parents=True)
+        (daemon / "comm").write_text("omabotd\n")
+        (daemon / "cmdline").write_bytes(b"/opt/omabotd\0")
+        yo, otra = os.geteuid(), os.geteuid() + 1
+
+        def comprobar(uids, nombre="omabotd"):
+            (daemon / "status").write_bytes(f"Name:\t{nombre}\nUid:\t{uids}\nGid:\t1\t1\t1\t1\n".encode())
+            with mock.patch.object(base, "PROC_ROOT", proc):
+                base.comprobar_procesos(self.data)
+
+        ajeno = f"{otra}\t{otra}\t{otra}\t{otra}"
+        root = "0\t0\t0\t0"
+        self.data.chmod(0o700)
+        comprobar(ajeno)
+        montado = self.data / "montaje externo"
+        montado.mkdir(mode=0o755)
+        punto = os.fsencode(montado).replace(b" ", b"\\040")
+        fila = b"1 0 0:1 /compartida " + punto + b" rw - ext4 /dev/falso rw\n"
+        original_read = Path.read_bytes
+        with (
+            mock.patch.object(Path, "read_bytes", autospec=True, side_effect=lambda path: fila if path == Path("/proc/self/mountinfo") else original_read(path)),
+            mock.patch.object(base.os, "scandir", side_effect=self.sin_descriptores(daemon)),
+            self.assertRaisesRegex(base.ErrorCopia, "omabotd de tu usuario"),
+        ):
+            comprobar(ajeno)
+        for caso, uids, nombre in [
+            ("mío", f"{yo}\t{yo}\t{yo}\t{yo}", "omabotd"),
+            ("en parte mío", f"{otra}\t{yo}\t{otra}\t{otra}", "omabotd"),
+            ("de root", root, "omabotd"),
+            ("sin dato", "", "omabotd"),
+            ("ilegible", "x", "omabotd"),
+            ("incompleto", f"{otra}", "omabotd"),
+            ("nombre con retorno de carro", root, f"a\rUid:\t{ajeno}"),
+            ("nombre con otro separador", root, f"a\x0bUid:\t{ajeno}"),
+            ("dos filas", root, f"a\nUid:\t{ajeno}"),
+        ]:
+            with self.subTest(caso), self.assertRaisesRegex(base.ErrorCopia, "omabotd de tu usuario"):
+                comprobar(uids, nombre)
+        # Solo si nadie más puede tener abiertos estos datos.
+        for modo in (0o750, 0o705, 0o770):
+            self.data.chmod(modo)
+            with self.subTest(oct(modo)), self.assertRaisesRegex(base.ErrorCopia, "omabotd de tu usuario"):
+                comprobar(ajeno)
+        self.data.chmod(0o700)
+        enlace = self.root / "otro-nombre.sqlite"
+        os.link(self.data / "omabot.sqlite", enlace)
+        with self.assertRaisesRegex(base.ErrorCopia, "omabotd de tu usuario"):
+            comprobar(ajeno)
+        enlace.unlink()
+        copias = self.data / "backups" / "diarias"
+        copias.mkdir(parents=True)
+        (copias / "una.sqlite").write_bytes(b"x")
+        os.link(copias / "una.sqlite", copias / "dentro.sqlite")
+        comprobar(ajeno)
+        os.link(copias / "una.sqlite", enlace)
+        with (
+            mock.patch.object(base.os, "scandir", side_effect=self.sin_descriptores(daemon)),
+            self.assertRaisesRegex(base.ErrorCopia, "omabotd de tu usuario"),
+        ):
+            comprobar(ajeno)
+        enlace.unlink()
+        # Con descriptores que no se dejan leer, basta con que los datos sean privados.
+        with mock.patch.object(base.os, "scandir", side_effect=self.sin_descriptores(daemon)):
+            comprobar(ajeno)
+        # Y nunca con algo de esta carpeta abierto.
+        (daemon / "fd" / "7").symlink_to(self.data / "omabot.sqlite")
+        with self.assertRaisesRegex(base.ErrorCopia, "ficheros de la carpeta de datos"):
+            comprobar(ajeno)
+
+    @staticmethod
+    def sin_descriptores(daemon):
+        original = os.scandir
+
+        def scandir(ruta="."):
+            if Path(ruta) == daemon / "fd":
+                raise PermissionError(errno.EACCES, "sin permiso")
+            return original(ruta)
+
+        return scandir
 
     def test_sqlite_abierto_bloquea_consolidacion(self):
         self.conn.close()

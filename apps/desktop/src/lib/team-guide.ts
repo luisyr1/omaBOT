@@ -1,7 +1,7 @@
 import type { Bot, BotSpec, BotTemplate } from './types';
 
 export const FIRST_TEAM_TEMPLATE_IDS = ['assistant', 'writer', 'researcher'] as const;
-export const OPTIONAL_TEAM_TEMPLATE_IDS = ['developer'] as const;
+export const OPTIONAL_TEAM_TEMPLATE_IDS = ['developer', 'dr-cascaron'] as const;
 
 export function firstTeamTemplates(templates: readonly BotTemplate[]) {
   return FIRST_TEAM_TEMPLATE_IDS.flatMap((id) => templates.filter((template) => template.id === id));

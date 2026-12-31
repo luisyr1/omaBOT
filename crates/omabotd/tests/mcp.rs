@@ -8,8 +8,8 @@ use std::time::Duration;
 use omabot_engines::McpServer;
 use omabot_proto::{
     Bot, BotId, BotSpec, BotState, CAP_ATTACH_FILE, CAP_BROWSER, CAP_COORDINATION, CAP_OMABOT_PING,
-    CAP_PAGE_PUBLISH, CAP_WEB, ClientMessage, Event, MessageId, PROTOCOL_VERSION, QuestionState,
-    Reply, Request, ServerMessage, to_line,
+    CAP_PAGE_PUBLISH, CAP_WEB, CAP_WORK_INBOX, ClientMessage, Event, MessageId, PROTOCOL_VERSION,
+    QuestionState, Reply, Request, ServerMessage, to_line,
 };
 use omabotd::{Config, Daemon, SecretsBackend, ToolSessions};
 use serde_json::{Value, json};
@@ -1055,6 +1055,75 @@ fn uuid_after(text: &str, marker: &str) -> uuid::Uuid {
         .unwrap_or_else(|e| panic!("uuid tras «{marker}»: {e}: {text}"))
 }
 
+/// #1771: motor falso → MCP → SQLite. La propuesta queda en el chat, sobrevive a un reinicio y,
+/// aunque la persona repita la petición, sale un solo bot, con los permisos que ella marcó.
+#[tokio::test]
+async fn a_designed_bot_waits_in_the_chat_and_is_created_once() {
+    let d = Running::start();
+    let mut c = Client::connect(&d.cfg).await;
+    c.request(Request::Subscribe { after_seq: None }).await;
+    let author = c.create_bot("Autor", &[omabot_proto::CAP_BOT_DESIGN]).await;
+    let other = c
+        .create_bot("Vecino", &[omabot_proto::CAP_COORDINATION])
+        .await;
+    let channel_id = author.channel_id.unwrap();
+    let call = format!(
+        "/tool design_propose {}",
+        json!({
+            "name": "Recetario",
+            "look": {"shape": "hoja", "color": "verde"},
+            "personality": "Eres práctico.",
+            "instructions": "- Propones menús.",
+            "permissions": [{"capability": "memory", "reason": "Para recordar gustos."}],
+            "tests": [
+                {"ask": "Un menú", "expect": "Siete cenas."},
+                {"ask": "Con lo que hay", "expect": "Pregunta qué hay."},
+                {"ask": "Compra tú", "expect": "Dice que no compra."},
+            ],
+        })
+    );
+    let text = c.say_in(&channel_id.to_string(), &call).await;
+    assert!(text.contains("Herramientas: [design_propose]"), "{text}");
+    assert!(text.contains("Ficha de «Recetario» lista"), "{text}");
+    let denied = c
+        .say_in(&other.channel_id.unwrap().to_string(), &call)
+        .await;
+    assert!(denied.contains("Permiso denegado"), "{denied}");
+
+    let d = d.restart().await;
+    let mut c = Client::connect(&d.cfg).await;
+    let Reply::BotDesigns { designs } = c.request(Request::ListBotDesigns { channel_id }).await
+    else {
+        panic!("sin propuestas")
+    };
+    let [design] = designs.as_slice() else {
+        panic!("{designs:?}")
+    };
+    assert!(design.message_id.is_some() && design.created_bot_id.is_none());
+    let create = || Request::CreateDesignedBot {
+        design_id: design.id,
+        spec: Box::new(BotSpec {
+            soul: Some(design.draft.soul.clone()),
+            ..BotSpec::new(design.draft.name.clone())
+        }),
+    };
+    let mut second = Client::connect(&d.cfg).await;
+    let (one, two) = tokio::join!(c.request(create()), second.request(create()));
+    let (Reply::Bot { bot: one }, Reply::Bot { bot: two }) = (one, two) else {
+        panic!("no se ha creado")
+    };
+    assert_eq!(one.id, two.id);
+    assert!(one.capabilities.is_empty(), "proponer no concede");
+    let Reply::Bots { bots } = c.request(Request::ListBots).await else {
+        panic!("sin bots")
+    };
+    assert_eq!(bots.iter().filter(|b| b.name == "Recetario").count(), 1);
+    // Los bots tienen su propio socket, y ahí no se crea nada.
+    let mut tools = Client::connect_tools(&d.cfg).await;
+    assert!(matches!(tools.request(create()).await, Reply::Error { .. }));
+    d.stop().await;
+}
+
 /// #213: motor falso → MCP → SQLite; el socket solo expone la última revisión.
 #[tokio::test]
 async fn bot_publishes_and_revises_a_channel_page() {
@@ -1174,6 +1243,189 @@ async fn bot_publishes_and_revises_a_channel_page() {
             ..
         }
     ));
+    d.stop().await;
+}
+
+/// #1777: MCP publica listas propias; los eventos no difunden títulos y la lectura queda denegada.
+#[tokio::test]
+async fn work_inbox_is_opt_in_idempotent_and_private_to_each_bot() {
+    let d = Running::start();
+    let mut c = Client::connect(&d.cfg).await;
+    c.request(Request::Subscribe { after_seq: None }).await;
+    let first = c.create_bot("Lista Uno", &[CAP_WORK_INBOX]).await;
+    let second = c.create_bot("Lista Dos", &[CAP_WORK_INBOX]).await;
+    let without_cap = c.create_bot("Sin lista", &[]).await;
+    let denied = d.tools.open(&without_cap).unwrap();
+    assert!(
+        !denied
+            .server()
+            .tools
+            .iter()
+            .any(|name| name == "work_inbox_publish")
+    );
+    let first_session = d.tools.open(&first).unwrap();
+    assert!(
+        first_session
+            .server()
+            .tools
+            .iter()
+            .any(|name| name == "work_inbox_publish")
+    );
+    let mut mcp = Mcp::spawn(first_session.server());
+    mcp.initialize().await;
+
+    let items: Vec<Value> = (0..63)
+        .map(|i| {
+            json!({
+                "id": format!("job-{i:02}"), "title": format!("Pendiente {i}"),
+                "state": "pending", "priority": "normal", "detail": "Texto ficticio"
+            })
+        })
+        .collect();
+    let published = mcp
+        .rpc(
+            "tools/call",
+            json!({
+                "name": "work_inbox_publish", "arguments": {"items": items.clone()}
+            }),
+        )
+        .await;
+    assert_eq!(published["result"]["isError"], false, "{published}");
+    assert!(
+        published["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("63 tareas, revisión 1")
+    );
+    let Reply::WorkInboxList { sources } = c.request(Request::WorkInboxList).await else {
+        panic!("la app debe poder listar las bandejas");
+    };
+    assert_eq!(sources.len(), 1);
+    assert_eq!((sources[0].bot_id, sources[0].count), (first.id, 63));
+    let Reply::WorkInbox { inbox: Some(inbox) } =
+        c.request(Request::WorkInboxGet { bot_id: first.id }).await
+    else {
+        panic!("la app debe poder leer la bandeja");
+    };
+    assert_eq!(inbox.items.len(), 63);
+    assert!(matches!(
+        c.request(Request::WorkInboxGet { bot_id: second.id }).await,
+        Reply::WorkInbox { inbox: None }
+    ));
+
+    let repeated = mcp
+        .rpc(
+            "tools/call",
+            json!({
+                "name": "work_inbox_publish", "arguments": {"items": items.clone()}
+            }),
+        )
+        .await;
+    assert_eq!(repeated["result"]["isError"], false, "{repeated}");
+    assert!(
+        repeated["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("revisión 1")
+    );
+    let too_many: Vec<Value> = (0..251)
+        .map(|i| json!({"id": format!("x{i}"), "title": "Tarea", "state": "pending"}))
+        .collect();
+    let limited = mcp
+        .rpc(
+            "tools/call",
+            json!({
+                "name": "work_inbox_publish", "arguments": {"items": too_many}
+            }),
+        )
+        .await;
+    assert_eq!(limited["result"]["isError"], true, "{limited}");
+    let too_large: Vec<Value> = (0..70)
+        .map(|i| {
+            json!({
+                "id": format!("large-{i}"), "title": "Tarea", "state": "pending",
+                "detail": "x".repeat(omabot_proto::work_inbox::MAX_DETAIL_BYTES)
+            })
+        })
+        .collect();
+    let limited_bytes = mcp
+        .rpc(
+            "tools/call",
+            json!({"name": "work_inbox_publish", "arguments": {"items": too_large}}),
+        )
+        .await;
+    assert_eq!(limited_bytes["result"]["isError"], true, "{limited_bytes}");
+    for url in [
+        "file:///tmp/x",
+        "https://persona:clave@ejemplo.invalid/",
+        "https:persona@ejemplo.invalid/",
+        "https://ejemplo.invalid/\n",
+    ] {
+        let bad_url = mcp
+            .rpc(
+                "tools/call",
+                json!({
+                    "name": "work_inbox_publish", "arguments": {"items": [{
+                        "id": "bad-url", "title": "Tarea", "state": "pending", "url": url
+                    }]}
+                }),
+            )
+            .await;
+        assert_eq!(bad_url["result"]["isError"], true, "{bad_url}");
+    }
+    // Lo rechazado no sustituye lo que ya había.
+    let Reply::WorkInbox { inbox: Some(kept) } =
+        c.request(Request::WorkInboxGet { bot_id: first.id }).await
+    else {
+        panic!("falta la bandeja");
+    };
+    assert_eq!((kept.revision, kept.items.len()), (1, 63));
+
+    let second_session = d.tools.open(&second).unwrap();
+    let mut other_mcp = Mcp::spawn(second_session.server());
+    other_mcp.initialize().await;
+    let other = other_mcp
+        .rpc(
+            "tools/call",
+            json!({
+                "name": "work_inbox_publish", "arguments": {"items": [{
+                    "id": "solo", "title": "Solo dos", "state": "waiting"
+                }]}
+            }),
+        )
+        .await;
+    assert_eq!(other["result"]["isError"], false, "{other}");
+    // Cada bot tiene la suya: publicar la segunda no toca la primera.
+    for (bot, count) in [(second.id, 1), (first.id, 63)] {
+        let Reply::WorkInbox { inbox: Some(inbox) } =
+            c.request(Request::WorkInboxGet { bot_id: bot }).await
+        else {
+            panic!("falta la bandeja");
+        };
+        assert_eq!(inbox.items.len(), count);
+    }
+
+    let mut tools_socket = Client::connect_tools(&d.cfg).await;
+    assert!(matches!(
+        tools_socket
+            .request(Request::WorkInboxGet { bot_id: first.id })
+            .await,
+        Reply::Error {
+            code: omabot_proto::ErrorCode::Forbidden,
+            ..
+        }
+    ));
+    let event = c
+        .events
+        .iter()
+        .find(
+            |event| matches!(event, Event::WorkInboxUpdated { bot_id, .. } if *bot_id == first.id),
+        )
+        .unwrap();
+    let event = serde_json::to_value(event).unwrap();
+    assert_eq!(event["type"], "work_inbox_updated");
+    assert_eq!(event.as_object().unwrap().len(), 4);
+    assert!(!event.to_string().contains("Pendiente"));
     d.stop().await;
 }
 
@@ -3608,7 +3860,8 @@ async fn automatic_permission_uses_the_bridge_receipts_and_an_exact_ask_rule() {
         Reply::PermissionMode {
             global: PermissionMode::Auto,
             override_mode: None,
-            effective: PermissionMode::Auto
+            effective: PermissionMode::Auto,
+            ..
         }
     ));
     let dir = tempfile::tempdir().unwrap();
@@ -3714,7 +3967,7 @@ async fn automatic_permission_uses_the_bridge_receipts_and_an_exact_ask_rule() {
     ] {
         assert!(matches!(
             c.request(Request::SetPermissionMode { bot_id: None, mode }).await,
-            Reply::PermissionMode { global, override_mode: None, effective }
+            Reply::PermissionMode { global, override_mode: None, effective, .. }
                 if global == expected && effective == expected
         ));
     }

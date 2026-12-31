@@ -921,6 +921,7 @@ impl Hub {
             ));
         }
         // Al motor, con a qué responde (#382); al historial, tal cual.
+        self.inherit_quoted_order(in_reply_to, slot.turn);
         let steered = self.redact(&self.with_reply_context(bot.id, in_reply_to, text));
         let message = || Message {
             id: omabot_store::new_id(),
@@ -1365,6 +1366,9 @@ impl Hub {
         self.begin_origin(id, TurnOrigin::Person);
         // Escribir en el canal del propio turno es responder (#1653), también desde la cola.
         self.set_turn_channel(id, prompt.channel_id);
+        for it in &batch {
+            self.inherit_quoted_order(it.in_reply_to, id);
+        }
         // Con varios mensajes juntos, el juez solo vería el último: que pregunte a la persona.
         if batch.len() == 1 {
             self.set_approval_request_message(id, prompt.id);

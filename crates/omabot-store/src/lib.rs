@@ -8,6 +8,7 @@
 //! detrás de un `Mutex` con secciones críticas muy cortas.
 
 pub mod approval_stats;
+pub mod bot_designs;
 mod bot_footprint;
 mod briefs;
 mod chat;
@@ -31,6 +32,7 @@ mod secrets;
 mod skills;
 mod tidy;
 mod usage;
+pub mod work_inbox;
 
 pub use ids::{follow, new_id};
 pub use migrations::latest as latest_schema_version;
@@ -427,7 +429,10 @@ impl Store {
 
     /// Siembra el coordinador y marca la guía solo si la base se acaba de crear.
     pub fn seed_coordinator(&self, spec: &BotSpec, channel: ChannelId) -> Result<Bot> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         let fresh: bool =
             tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM bots)", [], |r| r.get(0))?;
         let bot = self.insert_bot_row(spec, Some(channel))?;
@@ -1080,7 +1085,7 @@ impl Store {
         expected: Option<&Bot>,
         previous: Option<&BotConfig>,
     ) -> Result<Option<Bot>> {
-        let tx = if expected.is_some() {
+        let tx = if expected.is_some() || previous.is_some() {
             rusqlite::Transaction::new_unchecked(
                 &self.conn,
                 rusqlite::TransactionBehavior::Immediate,
@@ -1251,7 +1256,10 @@ impl Store {
     /// Da al bot un canal directo propio (`dm-<id>`) y lo apunta como su conversación. Se usa
     /// cuando un principal que hablaba en `#general` deja de serlo.
     pub fn give_direct_channel(&self, id: BotId) -> Result<Channel> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         let name = format!("dm-{}", id.simple());
         let channel = match self.find_channel(&name)? {
             Some(c) if c.bot_id == Some(id) => c,
@@ -2378,7 +2386,10 @@ impl Store {
         setting_key: &str,
         setting: Option<&str>,
     ) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         match session {
             Some((engine, Some(id))) => {
                 self.set_engine_session(bot, message.channel_id, engine, id)?
@@ -2957,7 +2968,10 @@ impl Store {
     /// Reactiva una tarea fallida y borra sus rondas de CI en la misma transacción.
     /// No pisa una edición o reactivación concurrente tras comprobar la forja.
     pub fn resume_failed_task(&self, previous: &Task, task: &Task) -> Result<bool> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         if self.get_task(previous.id)?.as_ref() != Some(previous) {
             return Ok(false);
         }
@@ -3141,7 +3155,10 @@ impl Store {
         message: &Message,
         question: &Question,
     ) -> Result<bool> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         if self.get_setting(key)?.is_some() || self.get_bot(question.bot_id)?.is_none() {
             return Ok(false);
         }
@@ -3386,7 +3403,10 @@ impl Store {
         resume: bool,
         replacement_summary: &str,
     ) -> Result<DispatchOpening> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         if self.get_task(dispatch.task_id)?.as_ref() != Some(previous) {
             return Err(StoreError::Conflict(
                 "una versión más reciente de la tarea".into(),
@@ -4481,7 +4501,10 @@ impl Store {
     /// Al arrancar: las ejecuciones que seguían en marcha se dan por interrumpidas. Devuelve
     /// cuáles, ya cerradas.
     pub fn interrupt_routine_runs(&self, now_ms: i64) -> Result<Vec<RoutineRun>> {
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         let ids: Vec<String> = {
             let mut st = tx.prepare("SELECT id FROM routine_runs WHERE status = 'running'")?;
             let rows = st.query_map([], |r| r.get::<_, String>(0))?;

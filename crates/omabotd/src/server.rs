@@ -79,17 +79,23 @@ pub fn reserve_installation_profile(dir: &Path, id: uuid::Uuid) -> anyhow::Resul
     use omabot_proto::ownership::{MARKER_FILE, create_for_installation};
     use rustix::fs::{CWD, RenameFlags, renameat_with};
     use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
     let parent = dir
         .parent()
         .context("el perfil de instalación no tiene carpeta contenedora")?;
-    std::fs::create_dir_all(parent).context("no se pudo crear la carpeta contenedora")?;
+    // Sin depender de la umask: con 002 el grupo podría escribir y el perfil no sería privado.
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)
+        .context("no se pudo crear la carpeta contenedora")?;
     // La marca guarda el inodo, que no cambia al renombrar la carpeta.
     let staging = parent.join(format!(".omabot-reserve-{}", uuid::Uuid::now_v7()));
     anyhow::ensure!(
         create_for_installation(&staging, id)?,
-        "la carpeta contenedora del perfil no es privada"
+        "la carpeta contenedora del perfil no es privada: {}. Debe ser tuya y sin escritura para otros",
+        parent.display()
     );
     let receipt = staging.join(INSTALLATION_CHECK);
     let publish = || -> anyhow::Result<()> {
@@ -550,6 +556,8 @@ impl Daemon {
         self.hub.announce_recovery();
         // Los mensajes de la persona que esperaban en cola al apagarse (#357).
         self.hub.resume_queue();
+        // Lo pedido desde la bandeja de trabajo que aún no había empezado (#1777).
+        self.hub.resume_inbox_requests();
         tokio::pin!(shutdown);
         // Plazo de gracia del apagado, cuando empieza (#25). Mientras dura se siguen atendiendo
         // conexiones: las herramientas de los turnos que terminan hablan por el socket.
@@ -1814,6 +1822,26 @@ mod tests {
         assert!(!receipt.exists());
         assert!(config.data_dir.join(omabot_store::DB_FILE).is_file());
         drop(daemon);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reserving_a_profile_creates_private_parents_and_explains_a_shared_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("local/share");
+        reserve_installation_profile(&parent.join("omabot"), uuid::Uuid::now_v7()).unwrap();
+        for path in [parent.as_path(), parent.parent().unwrap()] {
+            assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o700);
+        }
+
+        let shared = dir.path().join("compartida");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let error = reserve_installation_profile(&shared.join("omabot"), uuid::Uuid::now_v7())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("sin escritura para otros"), "{error}");
+        assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 0);
     }
 
     #[cfg(target_os = "linux")]

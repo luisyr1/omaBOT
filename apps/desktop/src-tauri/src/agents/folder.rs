@@ -72,6 +72,24 @@ impl Allowance {
     }
 }
 
+fn read_limited(mut source: File, allowance: &Allowance, max: usize) -> Result<Vec<u8>, Skip> {
+    let left = allowance.bytes.get();
+    if allowance.cancelled() || left == 0 {
+        return Err(Skip::TooBig);
+    }
+    let limit = left.min(max.saturating_add(1));
+    let mut bytes = Vec::new();
+    let result = (&mut source).take(limit as u64).read_to_end(&mut bytes);
+    allowance.take(bytes.len())?;
+    result.map_err(Skip::from)?;
+    if bytes.len() > max
+        || (bytes.len() == limit && limit <= max && source.metadata()?.len() != bytes.len() as u64)
+    {
+        return Err(Skip::TooBig);
+    }
+    Ok(bytes)
+}
+
 pub(super) struct Dir {
     handle: File,
     device: u64,
@@ -92,6 +110,11 @@ fn open(path: &Path, flags: i32) -> io::Result<File> {
 }
 
 impl Dir {
+    pub(super) fn identity(&self) -> Result<(u64, u64), Skip> {
+        let metadata = self.handle.metadata()?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+
     pub(super) fn root(path: &Path, allowance: Allowance) -> Result<Self, Skip> {
         let handle = open(&path.canonicalize()?, libc::O_DIRECTORY)?;
         let device = handle.metadata()?.dev();
@@ -168,12 +191,7 @@ impl Dir {
         if meta.len() > max as u64 {
             return Err(Skip::TooBig);
         }
-        self.allowance.take(meta.len() as usize)?;
-        let mut bytes = Vec::new();
-        file.take(max as u64 + 1).read_to_end(&mut bytes)?;
-        if bytes.len() > max {
-            return Err(Skip::TooBig);
-        }
+        let bytes = read_limited(file, &self.allowance, max)?;
         decode(&bytes).ok_or(Skip::NotText)
     }
 
@@ -286,6 +304,41 @@ mod tests {
         assert_eq!(dir.entries().len(), 2);
         cancel.store(true, Ordering::Relaxed);
         assert!(dir.entries().is_empty() && dir.text("nota", 100).is_err());
+    }
+
+    #[test]
+    fn growing_input_is_limited_and_charged_by_bytes_actually_read() {
+        use std::io::Write;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("note");
+        std::fs::write(&path, b"12").unwrap();
+        let file = File::open(&path).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 2);
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"345678")
+            .unwrap();
+        let allowance = Allowance::new(Arc::default(), 5);
+        assert_eq!(
+            read_limited(file, &allowance, 10).unwrap_err(),
+            Skip::TooBig
+        );
+        assert_eq!(allowance.bytes.get(), 0);
+    }
+
+    #[test]
+    fn a_file_filling_the_remaining_allowance_is_not_truncated() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("note");
+        std::fs::write(&path, b"12345").unwrap();
+        let allowance = Allowance::new(Arc::default(), 5);
+        assert_eq!(
+            read_limited(File::open(path).unwrap(), &allowance, 10).unwrap(),
+            b"12345"
+        );
+        assert_eq!(allowance.bytes.get(), 0);
     }
 
     #[test]

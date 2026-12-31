@@ -18,6 +18,8 @@
   import ContactsLeft from './lib/ContactsLeft.svelte';
   import { draftPlace, unsavedText, watchUnsaved, type DraftPlace, type UnsavedCause } from './lib/draft-keeper';
   import { store } from './lib/store.svelte';
+  import { version as appVersion } from '../package.json';
+  import { versionWarning } from './lib/version-warning';
   import type { Bot } from './lib/types';
 
   // El aviso vive en App para conservar la operación mientras se reinicia el daemon.
@@ -32,6 +34,9 @@
     split: 'Hay otra copia, escrita con otra versión de la aplicación: ábrelo para elegir con cuál te quedas.',
   };
   const causes = $derived([...new Set(unsaved.map(({ cause }) => cause))].map((cause) => CAUSES[cause]).join(' '));
+  const serviceVersionWarning = $derived(store.connection.state === 'connected'
+    ? versionWarning(appVersion, store.connection.daemon_version ?? store.status?.daemon_version)
+    : null);
   /** Lo último que se pidió copiar. Sin portapapeles, el texto se enseña para copiarlo a mano. */
   let copied = $state.raw<{ key: string; text?: string }>();
   async function copyDraft(key: string) {
@@ -281,6 +286,9 @@
   </div>
   <div class="main-content" inert={compact && navigationOpen}>
   <div>
+    {#if serviceVersionWarning}
+      <aside class="unsaved" role="status">{serviceVersionWarning}</aside>
+    {/if}
     {#if updates}<UpdateNotice notice={updates} />{/if}
     <ContactsLeft />
     {#if unsaved.length}
@@ -352,8 +360,8 @@
       <p role="alert">No se pudo cargar «Te necesita».</p>
     {/await}
   {:else if store.view.kind === 'work-inbox'}
-    {#await import('./lib/WorkInboxView.svelte') then { default: WorkInboxView }}
-      <WorkInboxView />
+    {#await import('./lib/PublishedWorkSources.svelte') then { default: PublishedWorkSources }}
+      <PublishedWorkSources />
     {:catch}
       <p role="alert">No se pudo cargar la bandeja de trabajo.</p>
     {/await}

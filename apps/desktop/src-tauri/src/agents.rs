@@ -24,11 +24,10 @@ use omabot_proto::agent_import::{
 };
 use serde::Serialize;
 
+use crate::folder::{self, Allowance, Dir, Skip};
 use crate::manager::{Failure, Session};
-use folder::{Allowance, Dir, Skip};
 
 mod config;
-mod folder;
 mod notes;
 mod originals;
 use originals::{Notice, Protected};

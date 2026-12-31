@@ -11,6 +11,7 @@ import App from '../src/App.svelte';
 import { store } from '../src/lib/store.svelte';
 import { createGalleryConnection } from './team-gallery-connection';
 import { openGalleryBots } from './team-gallery-bots';
+import { version as appVersion } from '../package.json';
 
 const query = new URLSearchParams(location.search);
 /** `bots`: Ajustes → Bots y permisos; `team`: la guía del equipo dentro de Ajustes. */
@@ -52,9 +53,12 @@ const templates = [
   ['writer', 'Redactor', 'Escribe y revisa textos, correos y documentos.', ['memory']],
   ['researcher', 'Investigador', 'Busca, compara fuentes y resume lo que encuentra.', ['memory']],
   ['developer', 'Programador', 'Trabaja en el código y propone cambios para revisión.', ['dev']],
+  ['dr-cascaron', 'Dr. Cascarón', 'Diseña y mejora asistentes a partir de casos concretos', []],
 ].map(([id, name, blurb, capabilities], i) => ({
-  id, name, blurb, group: 'assistant', soul: '', instructions: '', capabilities,
-  mascot: mascot(['#7dcfff', '#9ece6a', '#bb9af7', '#e0af68'][i]),
+  id, name, blurb, group: id === 'dr-cascaron' ? 'team' : 'assistant', soul: '', instructions: '', capabilities,
+  mascot: id === 'dr-cascaron'
+    ? { kind: 'alubia', material: 'mixto', eyes: 'rendija', gaze: 'lado', color: '#FFCE63' }
+    : mascot(['#7dcfff', '#9ece6a', '#bb9af7', '#e0af68'][i]),
 }));
 const created: string[] = [];
 const connectionEvents: string[] = [];
@@ -157,7 +161,7 @@ mockIPC((command, args) => {
   if (command === 'status') {
     if (state === 'cargando') return new Promise(() => {});
     return {
-      type: 'status', daemon_version: 'fixture', protocol_version: 1, uptime_ms: 60_000,
+      type: 'status', daemon_version: appVersion, protocol_version: 1, uptime_ms: 60_000,
       bots: bots.length, channels: 1, default_engine: 'claude',
     };
   }

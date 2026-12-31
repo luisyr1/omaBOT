@@ -790,9 +790,9 @@ pub(crate) async fn service_checks(scripts: Vec<std::path::PathBuf>) -> Vec<Doct
         }
         if crate::service_view::is_service() {
             let environment = crate::service_view::graphical_environment().await;
-            checks.push(display_check(crate::service_view::has_display(
-                &environment,
-            )));
+            checks.push(display_check(
+                crate::service_view::has_display(&environment).await,
+            ));
         }
     }
     checks

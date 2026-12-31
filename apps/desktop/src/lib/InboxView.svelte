@@ -45,6 +45,8 @@
     partialApprovalNotice,
     permissionDecision,
     permissionGuide,
+    lastsOnce,
+    citeName,
     permissionOutcome,
     respondToApprovalSelection,
     UNSUPPORTED_CLEAR,
@@ -54,6 +56,7 @@
   } from './inbox';
   import { decisionGuard, decisionIgnored, guardDecisions } from './decision-guard';
   import { lookFor, nameOf } from './look';
+  import { language, t } from './i18n';
   import { renderMarkdown } from './markdown';
   import { handoffSite } from './browser-handoff';
   import HandoffText from './HandoffText.svelte';
@@ -71,7 +74,9 @@
   import './work-views.css';
   import { TURN_ORIGIN_LABELS, type AttentionItem, type Draft, type MergeReadiness, type TaskDiff } from './types';
 
-  let { selectedKey = null, compact = false }: { selectedKey?: string | null; compact?: boolean } = $props();
+  let { selectedKey = null, compact = false, scopedKeys = null }: {
+    selectedKey?: string | null; compact?: boolean; scopedKeys?: string[] | null;
+  } = $props();
   const keyboardHelpId = `inbox-keyboard-help-${++nextInboxInstanceId}`;
 
   let cursor = $state(0);
@@ -90,7 +95,7 @@
   let replies = $state<Record<string, string>>({});
   let replyInput = $state<HTMLInputElement | null>(null);
   let list = $state<HTMLElement | null>(null);
-  let summary: HTMLParagraphElement;
+  let summary = $state<HTMLParagraphElement | null>(null);
   let heading = $state<HTMLElement | null>(null);
   let showSettings = $state(false);
   /** Claves que «Limpiar avisos» acaba de quitar: «Deshacer» las devuelve (`restore_attention`). */
@@ -101,7 +106,8 @@
 
   // Lo respondido que la bandeja aún no ha quitado no se ofrece otra vez. Vive en el store: sigue
   // valiendo al cambiar de pestaña o volver a abrir el panel.
-  const visible = $derived(withoutAnswered(store.attention, new Set(store.answeredKeys)));
+  const visible = $derived(withoutAnswered(store.attention, new Set(store.answeredKeys))
+    .filter((item) => scopedKeys === null || scopedKeys.includes(item.key)));
   /** Aprobaciones iguales juntas (#345): se enseña la primera y se responden todas a la vez. */
   const groups = $derived(groupApprovals(visible, question));
   /** «Posponer» (#537): al final de la bandeja mientras dure esta ventana; sigue pendiente. */
@@ -288,7 +294,10 @@
     const active = document.activeElement;
     if (!list?.contains(active)) return;
     const focusedKey = active?.closest<HTMLElement>('[data-attention-key]')?.dataset.attentionKey;
-    if (!items.length) summary.focus();
+    if (!items.length) {
+      if (scopedKeys !== null) section?.closest('details')?.querySelector('summary')?.focus();
+      else summary?.focus();
+    }
     else if (focusedKey && !items.some(item => item.key === focusedKey)) {
       list.focus();
       if (kept < 0 && follow >= 0) void tick().then(() => {
@@ -774,7 +783,7 @@
   <!-- El de una petición va junto a sus botones; aquí, lo que ya no tiene tarjeta donde decirse. Se queda
        a la vista aunque el panel esté desplazado y no ocupa sitio. -->
   <div class="loose">{#if !errorOnCard}<DecisionFailure text={actionError} down onclose={closeError} />{/if}</div>
-  <header>
+  {#if scopedKeys === null}<header>
     <div>
       <h2 tabindex="-1" bind:this={heading}>Te necesita</h2>
       <p class="sub" role="status" tabindex="-1" bind:this={summary}>
@@ -785,7 +794,7 @@
         <p class="sub error" title={store.attentionLoad.message}>
           {items.length ? 'Lo que ves puede no estar al día.' : 'Puede haber peticiones sin ver.'}
           <button class="btn" type="button" onclick={() => {
-            summary.focus();
+            summary?.focus();
             void store.loadAttention();
           }}>Reintentar</button>
         </p>
@@ -800,9 +809,9 @@
       {/if}
       <button class="btn quiet" onclick={() => (showSettings = !showSettings)} aria-expanded={showSettings}>Avisos</button>
     </div>
-  </header>
+  </header>{/if}
 
-  {#if tally.length > 1}
+  {#if scopedKeys === null && tally.length > 1}
     <ul class="tally" aria-label="Resumen">
       {#each tally as [tone, n, text] (tone)}<li class={tone}><b>{n}</b> {text}</li>{/each}
     </ul>
@@ -915,7 +924,7 @@
           {@render who(item, bot)}
           <span class="kind">{isBrowserHandoff(item) ? 'Te pasa el navegador' : isStalledTask(item) ? 'Tarea parada' : item.source === 'task_stopped' ? 'Parado' : KIND_LABEL[item.kind] ?? KIND_LABEL.other}{item.source === 'engine' ? ' · motor' : item.source === 'worktree_setup' ? ' · setup' : item.source === 'stuck_turn' ? ' · sin respuesta' : item.source === 'secret_request' ? ' · secreto' : ''}{#if item.urgency === 'high' && !isBrowserHandoff(item)}{' · '}<span class="urgent">Urgente</span>{/if}</span>
           <span class="title" class:explained={!!q?.explain}
-            >{bot && !isBrowserHandoff(item) ? `${nameOf(bot)}: ` : ''}{lead?.text ?? (item.kind === 'task_failed' ? failedTaskTitle(item.title) : isBrowserHandoff(item) && q ? `${nameOf(bot)} te necesita en ${handoffSite(q)}` : item.title)}{#if lead?.caption}<small class="ai-caption">{lead.caption}</small>{/if}{#if rest.length}<span class="count" title="Peticiones iguales pendientes (mismo permiso y alcance)"> ×{rest.length + 1}</span>{/if}</span
+            >{bot && !isBrowserHandoff(item) ? `${citeName(nameOf(bot))}: ` : ''}{lead?.text ?? (item.kind === 'task_failed' ? failedTaskTitle(item.title) : isBrowserHandoff(item) && q ? `${nameOf(bot)} te necesita en ${handoffSite(q)}` : item.title)}{#if lead?.caption}<small class="ai-caption">{lead.caption}</small>{/if}{#if rest.length}<span class="count" title="Peticiones iguales pendientes (mismo permiso y alcance)"> ×{rest.length + 1}</span>{/if}</span
           >
           <span class="when">{ago(item.created_at_ms)}</span>
         </button>
@@ -941,7 +950,7 @@
               <ApprovalExplain explain={q.explain} showSummary={false} />
             {:else if draft}
               <p class="meta">
-                {draft.kind === 'review' ? 'Revisión' : 'Issue'} para {draft.target}{draft.origin ? ` · turno de origen: ${TURN_ORIGIN_LABELS[draft.origin] ?? draft.origin}` : ''}. No se ha publicado nada: se envía exactamente lo que dejes aquí.
+                {draft.kind === 'review' ? 'Revisión' : 'Issue'} para {draft.target}{draft.origin ? ` · turno de origen: ${draft.origin === 'event' ? t('activity.origin.event', {}, $language) : TURN_ORIGIN_LABELS[draft.origin] ?? draft.origin}` : ''}. No se ha publicado nada: se envía exactamente lo que dejes aquí.
               </p>
               {#if draft.state === 'failed' && draft.result}
                 <p class="meta error">No se pudo enviar: {draft.result}</p>
@@ -1034,7 +1043,7 @@
                     data-keyboard-decision={!rest.length && approveAnswer(item, q) === o ? 'approve' : !rest.length && denyAnswer(item, q) === o ? 'deny' : undefined}
                     onclick={(event) => answer(item, o, false, selectionFromElement(event.currentTarget, item))}
                   >
-                    <kbd>{n + 1}</kbd> {o}{guide && o === approveAnswer(item, q) ? ' una vez' : ''}
+                    <kbd>{n + 1}</kbd> {o}{guide && o === approveAnswer(item, q) && lastsOnce(q) ? ' una vez' : ''}
                   </button>
                 {/each}
                 {#if rest.length}
@@ -1142,8 +1151,9 @@
               >
             </div>
             </div>
-            {#if isAnswerable(item) && !isBrowserHandoff(item)}
-              <!-- El texto va con la clave de esta petición, nunca con la elegida en otro momento. -->
+            {#if isAnswerable(item) && !isBrowserHandoff(item) && !permissionGuide(item, question(item), '')}
+              <!-- Un permiso solo se da o se niega con sus botones: una casilla que rechaza lo escrito confunde (#1767).
+                   El texto va con la clave de esta petición, nunca con la elegida en otro momento. -->
               <form
                 data-reply-for={item.key}
                 onsubmit={(e) => {
@@ -1172,9 +1182,9 @@
     {/each}
   </ul>
   {/if}
-  {#if waiting}
+  {#if scopedKeys === null && waiting}
     <div class="skeleton" aria-hidden="true"><span></span><span></span><span></span></div>
-  {:else if empty}
+  {:else if scopedKeys === null && empty}
     <div class="calm">
       <Mascot {...lookFor(store.front)} state="idle" size={compact ? 64 : 104} pad={compact ? 6 : 12} />
       <!-- En el panel basta la mascota: el vacío ya lo dice la cabecera. -->

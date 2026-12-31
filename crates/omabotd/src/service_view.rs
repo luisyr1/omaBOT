@@ -169,26 +169,120 @@ fn read_write_line(path: &Path) -> Option<String> {
     })
 }
 
-/// [`GRAPHICAL`] para abrir una ventana ahora. Si el daemon es un servicio manda lo que diga el
-/// gestor de usuario en este momento; lo que no diga, y todo lo demás, sale de su entorno.
+/// [`GRAPHICAL`] para abrir una ventana ahora. El gestor de usuario puede conocer un escritorio
+/// más reciente que el entorno heredado al lanzar el daemon desde una terminal.
 pub(crate) async fn graphical_environment() -> Vec<(&'static str, std::ffi::OsString)> {
     #[cfg(target_os = "linux")]
-    let manager = if is_service() {
-        manager_environment().await.unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let manager = manager_environment().await.unwrap_or_default();
     #[cfg(not(target_os = "linux"))]
     let manager: Vec<String> = Vec::new();
-    GRAPHICAL
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    graphical_values(&manager, |key| std::env::var_os(key), runtime.as_deref()).await
+}
+
+async fn graphical_values(
+    manager: &[String],
+    process: impl Fn(&str) -> Option<std::ffi::OsString>,
+    runtime: Option<&Path>,
+) -> Vec<(&'static str, std::ffi::OsString)> {
+    graphical_values_with(manager, process, runtime, wayland_socket_usable).await
+}
+
+async fn graphical_values_with<F, Fut>(
+    manager: &[String],
+    process: impl Fn(&str) -> Option<std::ffi::OsString>,
+    runtime: Option<&Path>,
+    wayland_usable: F,
+) -> Vec<(&'static str, std::ffi::OsString)>
+where
+    F: Fn(PathBuf) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    if !manager_has_screen(manager, runtime, wayland_usable).await {
+        return GRAPHICAL
+            .iter()
+            .filter_map(|key| {
+                process(key)
+                    .filter(|value| !value.is_empty())
+                    .map(|value| (*key, value))
+            })
+            .collect();
+    }
+
+    let mut selected: Vec<_> = GRAPHICAL
         .iter()
         .filter_map(|key| {
-            let value = variable(&manager, key)
-                .map(Into::into)
-                .or_else(|| std::env::var_os(key))?;
-            (!value.is_empty()).then_some((*key, value))
+            variable(manager, key)
+                .filter(|value| !value.is_empty())
+                .map(|value| (*key, value.into()))
         })
-        .collect()
+        .collect();
+
+    // A terminal can carry a custom X authority omitted by the manager. Reuse it only when
+    // both environments identify the same X server.
+    if let Some(display) = variable(manager, "DISPLAY").filter(|value| !value.is_empty())
+        && !selected.iter().any(|(key, _)| *key == "XAUTHORITY")
+        && process("DISPLAY")
+            .and_then(|value| value.into_string().ok())
+            .as_deref()
+            == Some(display)
+        && let Some(authority) = process("XAUTHORITY").filter(|value| !value.is_empty())
+    {
+        selected.push(("XAUTHORITY", authority));
+    }
+    selected
+}
+
+async fn manager_has_screen<F, Fut>(
+    environment: &[String],
+    runtime: Option<&Path>,
+    wayland_usable: F,
+) -> bool
+where
+    F: Fn(PathBuf) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    if variable(environment, "DISPLAY").is_some_and(|value| !value.is_empty()) {
+        return true;
+    }
+    let Some(wayland) = variable(environment, "WAYLAND_DISPLAY").filter(|value| !value.is_empty())
+    else {
+        return false;
+    };
+    wayland_usable(runtime.unwrap_or(Path::new("/")).join(wayland)).await
+}
+
+/// Comprueba que Wayland apunta a un socket local con un servidor que acepta conexiones.
+pub(crate) async fn wayland_socket_usable(path: PathBuf) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+
+        const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
+        // Tokio ejecuta metadata en su pool bloqueante: el plazo cancela la espera del
+        // executor, aunque una consulta del sistema de ficheros ya iniciada aún puede continuar.
+        let Ok(Ok(metadata)) =
+            tokio::time::timeout(PROBE_TIMEOUT, tokio::fs::metadata(&path)).await
+        else {
+            return false;
+        };
+        if !metadata.file_type().is_socket() {
+            return false;
+        }
+        wayland_connect_with_timeout(tokio::net::UnixStream::connect(path), PROBE_TIMEOUT).await
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+async fn wayland_connect_with_timeout<T>(
+    connect: impl std::future::Future<Output = std::io::Result<T>>,
+    timeout: std::time::Duration,
+) -> bool {
+    matches!(tokio::time::timeout(timeout, connect).await, Ok(Ok(_)))
 }
 
 fn variable<'a>(environment: &'a [String], key: &str) -> Option<&'a str> {
@@ -228,17 +322,22 @@ async fn manager_environment() -> Option<Vec<String>> {
         .flatten()
 }
 
-/// ¿Existe el socket de Wayland o hay un `DISPLAY` de X11?
+/// ¿Hay un socket Wayland usable o un `DISPLAY` de X11?
 #[cfg(target_os = "linux")]
-pub(crate) fn has_display(environment: &[(&str, std::ffi::OsString)]) -> bool {
-    environment.iter().any(|(key, value)| match *key {
-        "WAYLAND_DISPLAY" => {
-            let runtime = std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_default();
-            Path::new(&runtime).join(value).exists()
+pub(crate) async fn has_display(environment: &[(&str, std::ffi::OsString)]) -> bool {
+    for (key, value) in environment {
+        match *key {
+            "WAYLAND_DISPLAY" => {
+                let runtime = std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_default();
+                if wayland_socket_usable(Path::new(&runtime).join(value)).await {
+                    return true;
+                }
+            }
+            "DISPLAY" => return true,
+            _ => {}
         }
-        "DISPLAY" => true,
-        _ => false,
-    })
+    }
+    false
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -318,6 +417,222 @@ mod tests {
         assert_eq!(variable(&environment, "DISPLAY"), Some(":0=1"));
         assert_eq!(variable(&environment, "WAYLAND_DISPLAY"), Some("wayland-1"));
         assert_eq!(variable(&environment, "XAUTHORITY"), None);
+    }
+
+    #[tokio::test]
+    async fn current_desktop_values_do_not_mix_with_a_terminal_environment() {
+        let process = |key: &str| match key {
+            "DISPLAY" => Some(":old".into()),
+            "WAYLAND_DISPLAY" => Some("old-session-wayland".into()),
+            "XAUTHORITY" => Some("/old/authority".into()),
+            _ => None,
+        };
+        assert_eq!(
+            graphical_values(&["DISPLAY=:current".into()], process, None).await,
+            vec![("DISPLAY", ":current".into()),]
+        );
+    }
+
+    #[tokio::test]
+    async fn current_desktop_display_and_wayland_are_kept_without_old_authority() {
+        let process = |key: &str| match key {
+            "DISPLAY" => Some(":old".into()),
+            "WAYLAND_DISPLAY" => Some("wayland-old".into()),
+            "XAUTHORITY" => Some("/old/authority".into()),
+            _ => None,
+        };
+        assert_eq!(
+            graphical_values_with(
+                &[
+                    "DISPLAY=:current".into(),
+                    "WAYLAND_DISPLAY=wayland-current".into()
+                ],
+                process,
+                None,
+                |_| async { true },
+            )
+            .await,
+            vec![
+                ("DISPLAY", ":current".into()),
+                ("WAYLAND_DISPLAY", "wayland-current".into()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_manager_display_falls_back_to_the_terminal_session() {
+        let process = |key: &str| match key {
+            "DISPLAY" => Some(":current".into()),
+            "XAUTHORITY" => Some("/current/authority".into()),
+            _ => None,
+        };
+        assert_eq!(
+            graphical_values(&["DISPLAY=".into()], process, None).await,
+            vec![
+                ("DISPLAY", ":current".into()),
+                ("XAUTHORITY", "/current/authority".into()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_manager_uses_the_terminal_environment_as_a_whole() {
+        let process = |key: &str| match key {
+            "DISPLAY" => Some(":current".into()),
+            "WAYLAND_DISPLAY" => Some("wayland-1".into()),
+            "XAUTHORITY" => Some("/current/authority".into()),
+            _ => None,
+        };
+        assert_eq!(
+            graphical_values(&[], process, None).await,
+            vec![
+                ("DISPLAY", ":current".into()),
+                ("WAYLAND_DISPLAY", "wayland-1".into()),
+                ("XAUTHORITY", "/current/authority".into()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_manager_wayland_does_not_hide_terminal_x11() {
+        let runtime = tempfile::tempdir().unwrap();
+        let process = |key: &str| match key {
+            "DISPLAY" => Some(":current".into()),
+            "XAUTHORITY" => Some("/current/authority".into()),
+            _ => None,
+        };
+        assert_eq!(
+            graphical_values(
+                &["WAYLAND_DISPLAY=wayland-old".into()],
+                process,
+                Some(runtime.path()),
+            )
+            .await,
+            vec![
+                ("DISPLAY", ":current".into()),
+                ("XAUTHORITY", "/current/authority".into()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_or_non_socket_manager_wayland_does_not_hide_terminal_x11() {
+        let runtime = tempfile::tempdir().unwrap();
+        let process = |key: &str| match key {
+            "DISPLAY" => Some(":current".into()),
+            "XAUTHORITY" => Some("/current/authority".into()),
+            _ => None,
+        };
+        std::fs::write(runtime.path().join("ordinary-file"), "not a socket").unwrap();
+
+        for wayland in ["missing-socket", "ordinary-file"] {
+            assert_eq!(
+                graphical_values(
+                    &[format!("WAYLAND_DISPLAY={wayland}")],
+                    process,
+                    Some(runtime.path()),
+                )
+                .await,
+                vec![
+                    ("DISPLAY", ":current".into()),
+                    ("XAUTHORITY", "/current/authority".into()),
+                ],
+                "manager Wayland path {wayland:?} must not hide terminal X11"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requiere bind de socket Unix; se ejecuta explícitamente en CI de Rust"]
+    async fn a_wayland_socket_without_a_server_does_not_hide_terminal_x11() {
+        use std::os::unix::net::UnixListener;
+
+        let runtime = tempfile::tempdir().unwrap();
+        let socket = runtime.path().join("abandoned-socket");
+        let listener =
+            UnixListener::bind(&socket).expect("socket fixture requires bind permission");
+        drop(listener);
+
+        let process = |key: &str| match key {
+            "DISPLAY" => Some(":current".into()),
+            _ => None,
+        };
+        assert_eq!(
+            graphical_values(
+                &["WAYLAND_DISPLAY=abandoned-socket".into()],
+                process,
+                Some(runtime.path()),
+            )
+            .await,
+            vec![("DISPLAY", ":current".into())]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_timeout_is_treated_as_an_unavailable_wayland_session() {
+        let never_connects = std::future::pending::<std::io::Result<()>>();
+        assert!(
+            !wayland_connect_with_timeout(never_connects, std::time::Duration::from_secs(30)).await
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_timed_out_wayland_probe_falls_back_to_terminal_x11() {
+        let process = |key: &str| match key {
+            "DISPLAY" => Some(":terminal".into()),
+            _ => None,
+        };
+        assert_eq!(
+            graphical_values_with(
+                &["WAYLAND_DISPLAY=queued-wayland".into()],
+                process,
+                None,
+                |_| async {
+                    let never_connects = std::future::pending::<std::io::Result<()>>();
+                    wayland_connect_with_timeout(never_connects, std::time::Duration::from_secs(1))
+                        .await
+                },
+            )
+            .await,
+            vec![("DISPLAY", ":terminal".into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_permission_error_is_not_treated_as_a_real_wayland_socket() {
+        let denied =
+            async { Err::<(), _>(std::io::Error::from(std::io::ErrorKind::PermissionDenied)) };
+        assert!(!wayland_connect_with_timeout(denied, std::time::Duration::from_secs(1)).await);
+        let process = |key: &str| match key {
+            "DISPLAY" => Some(":terminal".into()),
+            _ => None,
+        };
+        assert_eq!(
+            graphical_values_with(
+                &["WAYLAND_DISPLAY=denied-wayland".into()],
+                process,
+                None,
+                |_| async { false },
+            )
+            .await,
+            vec![("DISPLAY", ":terminal".into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_custom_authority_is_kept_for_the_same_x11_display() {
+        let process = |key: &str| match key {
+            "DISPLAY" => Some(":current".into()),
+            "XAUTHORITY" => Some("/current/custom-authority".into()),
+            _ => None,
+        };
+        assert_eq!(
+            graphical_values(&["DISPLAY=:current".into()], process, None).await,
+            vec![
+                ("DISPLAY", ":current".into()),
+                ("XAUTHORITY", "/current/custom-authority".into()),
+            ]
+        );
     }
 
     /// Una variable inventada en el gestor de usuario tocaría la sesión de la persona: se comprueba
