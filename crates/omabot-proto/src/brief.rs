@@ -158,6 +158,9 @@ impl BriefRoutineRuns {
 pub struct AutomaticApprovals {
     pub rules: u64,
     pub judge: u64,
+    /// Órdenes encerradas del modo Autónomo.
+    #[serde(default)]
+    pub alone: u64,
     /// Lecturas, listados y búsquedas de ficheros.
     #[serde(default)]
     pub reads: u64,

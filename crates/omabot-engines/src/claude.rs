@@ -889,13 +889,14 @@ impl ClaudeStreamParser {
                     .cloned()
                     .unwrap_or_default();
                 for b in blocks.iter().filter(|b| str_at(b, "type") == "tool_result") {
-                    let Some(tool) = b["tool_use_id"]
+                    let Some((id, tool)) = b["tool_use_id"]
                         .as_str()
-                        .and_then(|id| self.tool_names.remove(id))
+                        .and_then(|id| Some((id, self.tool_names.remove(id)?)))
                     else {
                         continue;
                     };
                     out.push(EngineEvent::ToolResult {
+                        id: Some(id.to_owned()),
                         tool,
                         output: crate::clip_tool_output(&tool_result_text(&b["content"])),
                         is_error: b["is_error"].as_bool().unwrap_or(false),
@@ -1157,6 +1158,7 @@ mod tests {
             detail: "ls -la".into()
         }));
         assert!(evs.contains(&EngineEvent::ToolResult {
+            id: Some("t1".into()),
             tool: "Bash".into(),
             output: "...".into(),
             is_error: false
@@ -1171,6 +1173,7 @@ mod tests {
         assert_eq!(
             more.last(),
             Some(&EngineEvent::ToolResult {
+                id: Some("t9".into()),
                 tool: "Read".into(),
                 output: "no existe".into(),
                 is_error: true

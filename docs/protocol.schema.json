@@ -559,6 +559,13 @@
     "AutomaticApprovals": {
       "description": "Aprobaciones del modo automático (#448), por tipo.",
       "properties": {
+        "alone": {
+          "default": 0,
+          "description": "Órdenes encerradas del modo Autónomo.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
         "commands": {
           "default": 0,
           "description": "Órdenes de shell.",

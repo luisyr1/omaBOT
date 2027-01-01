@@ -101,6 +101,7 @@ async fn without_bridge_permissions_are_rejected_and_unsupported_methods_answere
                     .into(),
             },
             EngineEvent::ToolResult {
+                id: None,
                 tool: "Bash".into(),
                 output: String::new(),
                 is_error: true,
@@ -129,6 +130,7 @@ async fn permission_goes_through_the_omabot_approval_tool() {
         let events = collect(&engine, turn).await;
         assert_eq!(events.last(), Some(&done(expected)), "{decision}");
         assert!(events.contains(&EngineEvent::ToolResult {
+            id: None,
             tool: "Bash".into(),
             output: output.into(),
             is_error: failed,

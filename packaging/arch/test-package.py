@@ -91,6 +91,7 @@ with tempfile.TemporaryDirectory(prefix="omabot-arch-") as directory:
         resource(name, f"share/licenses/omabot-git/{name}")
     desktop = "share/applications/omabot.desktop"
     resource("packaging/desktop/omabot.desktop", desktop)
+    resource("packaging/polkit/es.omabot.policy", "share/polkit-1/actions/es.omabot.policy")
     unit = "lib/systemd/user/omabotd.service"
     resource("packaging/systemd/omabotd.service", unit)
     expected[unit] = expected[unit].replace(b"ExecStart=%h/.local/bin/", b"ExecStart=/usr/bin/")

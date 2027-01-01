@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use omabot_proto::{Event, Task, TaskId, TaskState};
+use omabot_proto::{BotId, Event, Task, TaskId, TaskState};
 #[cfg(test)]
 use tokio::sync::broadcast;
 use tokio::sync::{Semaphore, SemaphorePermit, watch};
@@ -95,7 +95,7 @@ impl CheckQueue {
         self.capacity as usize
     }
 
-    fn worktree_lock(&self, path: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    pub(super) fn worktree_lock(&self, path: &Path) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = lock(&self.worktree_locks);
         locks.retain(|_, value| value.strong_count() > 0);
         if let Some(value) = locks.get(path).and_then(Weak::upgrade) {
@@ -179,7 +179,7 @@ impl Drop for Waiting<'_> {
 }
 
 impl Hub {
-    async fn lock_worktree_for_check(
+    pub(super) async fn lock_worktree_for_check(
         &self,
         task: &Task,
         path: &Path,
@@ -207,6 +207,23 @@ impl Hub {
         };
         drop(waiting);
         Some(guard)
+    }
+
+    /// Mientras se entrega o se reintegra lo hecho sin preguntar, nadie más toca la carpeta: ni
+    /// controles, ni órdenes encerradas, ni otra entrega. En las demás tareas, nada nuevo.
+    pub(crate) async fn hold_folder(
+        &self,
+        bot: BotId,
+        task: &Task,
+        path: &Path,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, String> {
+        if !self.orders_are_confined(bot, Some(task.id)) {
+            return Ok(None);
+        }
+        self.lock_worktree_for_check(task, path, self.turn_of(bot).0)
+            .await
+            .map(Some)
+            .ok_or_else(|| "el turno se ha cancelado".into())
     }
 
     fn change_check_wait(&self, id: TaskId, add: bool) {
@@ -237,6 +254,7 @@ impl Hub {
 
     pub(super) fn check_still_current(&self, task: &Task, path: &Path) -> bool {
         !self.is_draining()
+            && !self.unrestored(path)
             && self
                 .db(|s| s.get_task(task.id))
                 .ok()
@@ -338,6 +356,8 @@ impl Hub {
     ) -> Option<Result<CheckRun, String>> {
         let _guard = self.lock_worktree_for_check(task, path, turn).await?;
         if let Some(fingerprint) = fingerprint.as_ref()
+            && let Ok(alone) = self.worked_alone(task.id)
+            && let fingerprint = &dev::sealed(fingerprint, alone)
             && let Some(run) = lock(&self.check_queue.results)
                 .get(path)
                 .and_then(|cached| cached.reuse(fingerprint, Instant::now()))
@@ -349,7 +369,8 @@ impl Hub {
             .await?;
         if let (Ok(run), Some(fingerprint)) = (&result, fingerprint) {
             let cached = CachedCheck {
-                fingerprint,
+                // Según cómo ha corrido, no según cómo esté marcada la tarea al acabar.
+                fingerprint: dev::sealed(&fingerprint, run.confined),
                 run: run.clone(),
                 at: Instant::now(),
             };
@@ -371,6 +392,40 @@ impl Hub {
             .await
     }
 
+    /// Los controles ejecutan lo que el bot ha dejado en la carpeta. Si ha trabajado ahí sin
+    /// preguntar, corren encerrados; si no se puede, no corren.
+    fn check_place<'a>(
+        &self,
+        task: &Task,
+        worktree: &'a Path,
+    ) -> Result<dev::CheckPlace<'a>, String> {
+        if !self.worked_alone(task.id)? {
+            return Ok(dev::CheckPlace {
+                worktree,
+                #[cfg(target_os = "linux")]
+                confined: None,
+            });
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let git = self
+                .task_git_dir(task.id)
+                .ok_or("no comprobado: no se sabe de qué repositorio es la carpeta de la tarea")?;
+            let program = std::env::current_exe()
+                .map_err(|e| format!("no comprobado: no se encuentra omaBOT: {e}"))?;
+            Ok(dev::CheckPlace {
+                worktree,
+                confined: Some(dev::ConfinedCheck {
+                    program,
+                    tickets: crate::confine::tickets::root(&self.config.data_dir),
+                    git,
+                }),
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        Err("no comprobado: los controles encerrados solo funcionan en Linux".into())
+    }
+
     async fn run_task_checks_inner(
         &self,
         task: &Task,
@@ -386,8 +441,12 @@ impl Hub {
             Some(turn) => format!("control-tarea-{}-turno-{turn}", task.id),
             None => format!("control-tarea-{}", task.id),
         };
+        let place = match self.check_place(task, path) {
+            Ok(place) => place,
+            Err(e) => return Some(Err(e)),
+        };
         let run = dev::run_checks_with_timeout_observed(
-            path,
+            place,
             jobs,
             low_priority,
             Some(&execution_id),
@@ -418,7 +477,19 @@ impl Hub {
         {
             return None;
         }
-        result
+        // Todas las vías pasan por aquí. Se mira al final: si la tarea se marcó mientras corría,
+        // lo que haya salido sin encerrar no se entrega, ni en verde ni en rojo.
+        result.map(|result| {
+            let run = result?;
+            if !run.confined && self.worked_alone(task.id)? {
+                return Err(
+                    "no comprobado: el bot empezó a trabajar sin preguntar mientras corrían los \
+                     controles. Hay que repetirlos encerrados"
+                        .into(),
+                );
+            }
+            Ok(run)
+        })
     }
 }
 
@@ -430,6 +501,7 @@ mod tests {
         CachedCheck {
             fingerprint: "head-a".into(),
             run: CheckRun {
+                confined: false,
                 ok,
                 rust_deferred: false,
                 code: Some(i32::from(!ok)),

@@ -43,6 +43,7 @@ def verify_inventory(package, run=subprocess.run):
     files.update({f"usr/share/licenses/omabot-git/{name}": "-rw-r--r--" for name in ("LICENSE", "NOTICE")})
     files.update({name: "-rw-r--r--" for name in (
         "usr/share/applications/omabot.desktop", "usr/lib/systemd/user/omabotd.service",
+        "usr/share/polkit-1/actions/es.omabot.policy",
         "usr/share/icons/hicolor/scalable/apps/omabot.svg", ".BUILDINFO", ".MTREE", ".PKGINFO")})
     files.update({f"usr/share/icons/hicolor/{size}/apps/omabot.png": "-rw-r--r--"
                   for size in ("32x32", "64x64", "128x128", "256x256", "512x512")})

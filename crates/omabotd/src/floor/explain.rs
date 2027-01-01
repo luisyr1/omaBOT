@@ -123,6 +123,21 @@ pub(crate) struct CommandExplanation {
 }
 
 impl CommandExplanation {
+    /// ¿Puede ir encerrada sin preguntar (#1765)? No hace falta saber qué hace, porque no puede
+    /// salir de la carpeta. Sí que se lea entera, que no esconda lo que ejecuta, que no traiga un
+    /// peligro reconocido (borrar, publicar, privilegios…) y que no pida descargar.
+    pub(crate) fn confinable(&self) -> bool {
+        self.parsed
+            && self.opaque.is_empty()
+            && self.risk < ApprovalRisk::High
+            && !self.parts.is_empty()
+            && self.parts.iter().all(|part| {
+                part.plainly_wrapped()
+                    && !part.words.first().is_some_and(|w| is_downloader(w))
+                    && !runs_for_each_file(&part.words)
+            })
+    }
+
     /// Si no se puede ver qué se ejecuta, conserva la guarda conservadora anterior.
     pub(crate) fn forbidden(&self, original: &str) -> Option<&'static str> {
         self.forbidden.or_else(|| {
@@ -247,6 +262,26 @@ pub(crate) fn explain_in_project(
         }
     }
     out
+}
+
+/// `find -exec`, `fd -x` y parecidas ejecutan por cada fichero algo que aquí no se analiza: puede
+/// ser un borrado.
+fn runs_for_each_file(words: &[String]) -> bool {
+    let Some((program, args)) = words.split_first() else {
+        return false;
+    };
+    let program = program.rsplit('/').next().unwrap_or(program);
+    let has = |options: &[&str]| args.iter().any(|arg| options.contains(&arg.as_str()));
+    match program {
+        "find" | "gfind" | "bfs" => has(&["-exec", "-execdir", "-ok", "-okdir", "-delete"]),
+        "fd" | "fdfind" => args.iter().any(|arg| {
+            arg.starts_with("--exec")
+                // También agrupadas: `-Hx`.
+                || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains(['x', 'X']))
+        }),
+        "parallel" | "rush" | "entr" => true,
+        _ => false,
+    }
 }
 
 fn walk(

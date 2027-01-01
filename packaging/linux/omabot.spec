@@ -21,6 +21,7 @@ cp -a "%{_sourcedir}/payload/usr" "%{buildroot}/usr"
 /usr/bin/omabot-desktop
 /usr/lib/systemd/user/omabotd.service
 /usr/share/applications/omabot.desktop
+/usr/share/polkit-1/actions/es.omabot.policy
 /usr/share/doc/omabot/LICENSE
 /usr/share/doc/omabot/NOTICE
 /usr/share/icons/hicolor/32x32/apps/omabot.png

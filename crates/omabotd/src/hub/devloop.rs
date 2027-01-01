@@ -122,10 +122,12 @@ impl Hub {
         &self,
         task: TaskId,
         fingerprint: String,
+        confined: bool,
         ok: bool,
         rust_deferred: bool,
         output: &str,
     ) {
+        let fingerprint = devtools::sealed(&fingerprint, confined);
         let prev = self.dev_loop.record(task);
         let failures = if ok {
             0
@@ -151,6 +153,10 @@ impl Hub {
 
     /// ¿Han pasado los controles sobre este mismo contenido?
     pub(crate) fn checks_green(&self, task: TaskId, fingerprint: &str) -> bool {
+        let Ok(alone) = self.worked_alone(task) else {
+            return false;
+        };
+        let fingerprint = devtools::sealed(fingerprint, alone);
         self.dev_loop
             .record(task)
             .is_some_and(|r| r.ok && r.fingerprint == fingerprint)
@@ -392,13 +398,13 @@ impl Hub {
             return Some(AfterTurn::Unchanged);
         }
         let fingerprint = devtools::check_fingerprint(fingerprint, ci);
+        let alone = self.worked_alone(task.id).ok()?;
+        let wanted = devtools::sealed(&fingerprint, alone);
         let prev = self.dev_loop.record(task.id);
         // Los rojos se vuelven a ejecutar aunque el contenido no haya cambiado: una
         // falla transitoria no debe sumar otro intento por reutilizar el resultado anterior.
-        let same = prev
-            .as_ref()
-            .filter(|r| r.fingerprint == fingerprint && r.ok);
-        let (ok, output, rust_deferred) = match same {
+        let same = prev.as_ref().filter(|r| r.fingerprint == wanted && r.ok);
+        let (ok, output, rust_deferred, confined) = match same {
             Some(r)
                 if r.ok
                     && ((r.ready && !self.needs_full_check(&task))
@@ -418,7 +424,7 @@ impl Hub {
                 }
                 return Some(AfterTurn::Unchanged);
             }
-            Some(r) => (r.ok, r.output.clone(), r.rust_deferred),
+            Some(r) => (r.ok, r.output.clone(), r.rust_deferred, alone),
             None => {
                 if let Some(reason) = mode.notice() {
                     let key = format!("ci-previa:{mode:?}");
@@ -430,7 +436,7 @@ impl Hub {
                     }
                 }
                 match self.run_task_checks(&task, &path, None, ci).await? {
-                    Ok(run) => (run.ok, run.output, run.rust_deferred),
+                    Ok(run) => (run.ok, run.output, run.rust_deferred, run.confined),
                     Err(e) if e.starts_with("no comprobado:") => {
                         let detail = e.trim_start_matches("no comprobado:").trim();
                         let text = format!(
@@ -451,11 +457,12 @@ impl Hub {
                         }
                         return Some(AfterTurn::NotChecked);
                     }
-                    Err(e) => (false, e, false),
+                    Err(e) => (false, e, false, alone),
                 }
             }
         };
 
+        let fingerprint = devtools::sealed(&fingerprint, confined);
         if !self.check_still_current(&task, &path) {
             return None;
         }
@@ -726,6 +733,151 @@ mod tests {
             })
             .unwrap();
         (bot, task, wt.path)
+    }
+
+    /// Tras trabajar sin preguntar (#1765), los controles ya no corren sin encerrar: ni si no se
+    /// sabe de qué repositorio es la carpeta ni si el lanzador no hace su trabajo, como aquí, que
+    /// es el programa de pruebas. El encierro de verdad se prueba en `tests/confined_run.rs`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn checks_never_run_unconfined_after_working_alone() {
+        let hub = Hub::for_tests_with(|cfg| cfg.checks.parallel = 1);
+        let repo = Repo::new();
+        let (_, task, path) = dev_task(&hub, &repo);
+        std::fs::write(path.join(CHECK_SCRIPT), "touch ejecutado\n").unwrap();
+        let check = || async {
+            let limit = std::time::Duration::from_secs(60);
+            hub.run_task_checks_with_timeout(&task, &path, None, true, limit)
+                .await
+                .expect("el control debía decidirse")
+        };
+        assert!(check().await.unwrap().ok);
+        std::fs::remove_file(path.join("ejecutado")).unwrap();
+
+        hub.mark_worked_alone(task.id).unwrap();
+        let why = check().await.err().unwrap();
+        assert!(why.contains("de qué repositorio"), "{why}");
+        let origin = repo.path().to_string_lossy();
+        hub.db(|s| s.put_setting(&Hub::task_checkout_key(task.id), &origin))
+            .unwrap();
+        let why = check().await.err().unwrap();
+        assert!(why.starts_with("no comprobado"), "{why}");
+        assert!(!path.join("ejecutado").exists());
+        let tickets = crate::confine::tickets::root(&hub.config.data_dir);
+        assert_eq!(std::fs::read_dir(tickets).unwrap().count(), 0);
+        // Las demás tareas, como siempre.
+        assert!(!hub.worked_alone(uuid::Uuid::now_v7()).unwrap());
+    }
+
+    /// Un verde de antes de trabajar sin preguntar no vale después, con el mismo contenido: ni en
+    /// la caché, ni en `task_check`, ni al acabar el turno.
+    #[tokio::test]
+    async fn an_unconfined_green_is_not_reused_after_working_alone() {
+        let hub = Hub::for_tests_with(|cfg| cfg.checks.parallel = 1);
+        let repo = Repo::new();
+        let (bot, task, wt) = dev_task(&hub, &repo);
+        std::fs::write(
+            wt.join(CHECK_SCRIPT),
+            "echo x >> \"$(git rev-parse --git-dir)/veces\"\n",
+        )
+        .unwrap();
+        let times = || {
+            let git = std::fs::read_to_string(wt.join(".git")).unwrap();
+            let dir = git.trim().strip_prefix("gitdir: ").unwrap().to_owned();
+            std::fs::read_to_string(std::path::Path::new(&dir).join("veces"))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        let fp = devgit::content_fingerprint(&wt).unwrap();
+        let cached = || async {
+            hub.run_task_checks_deduplicated(&task, &wt, None, false, Some(fp.clone()))
+                .await
+                .unwrap()
+        };
+        assert!(cached().await.unwrap().ok);
+        assert!(cached().await.unwrap().ok);
+        assert_eq!(times(), 1, "la caché debía servir");
+        assert!(matches!(
+            hub.check_after_turn(bot.id).await,
+            Some(AfterTurn::Passed { .. })
+        ));
+        assert_eq!(
+            hub.check_after_turn(bot.id).await,
+            Some(AfterTurn::Unchanged)
+        );
+        assert!(hub.checks_green(task.id, &fp));
+        let before = times();
+
+        // Sin repositorio apuntado no se puede encerrar: ninguna vía da nada por bueno.
+        hub.mark_worked_alone(task.id).unwrap();
+        assert!(!hub.checks_green(task.id, &fp));
+        assert!(cached().await.is_err());
+        assert_eq!(
+            hub.check_after_turn(bot.id).await,
+            Some(AfterTurn::NotChecked)
+        );
+        let reply = hub
+            .tools
+            .call_as(&hub, &bot, "task_check", serde_json::json!({}))
+            .await;
+        assert!(format!("{reply:?}").contains("no comprobado"), "{reply:?}");
+        assert_eq!(times(), before);
+        assert_eq!(devgit::content_fingerprint(&wt).unwrap(), fp);
+    }
+
+    /// La tarea se marca con un control sin encerrar en marcha, que luego acaba bien: ninguna vía
+    /// entrega ese verde ni lo guarda.
+    #[tokio::test]
+    async fn a_green_that_ends_after_working_alone_is_not_delivered() {
+        for way in ["cola", "task_check", "turno"] {
+            let hub = Hub::for_tests_with(|cfg| cfg.checks.parallel = 1);
+            let repo = Repo::new();
+            let (bot, task, wt) = dev_task(&hub, &repo);
+            let signs = tempfile::tempdir().unwrap();
+            let (started, go) = (signs.path().join("empezado"), signs.path().join("sigue"));
+            std::fs::write(
+                wt.join(CHECK_SCRIPT),
+                format!(
+                    "touch '{}'\nwhile [ ! -e '{}' ]; do sleep 0.02; done\n",
+                    started.display(),
+                    go.display()
+                ),
+            )
+            .unwrap();
+            let fp = devgit::content_fingerprint(&wt).unwrap();
+            let run = async {
+                match way {
+                    "cola" => {
+                        let fp = Some(fp.clone());
+                        let run = hub.run_task_checks_deduplicated(&task, &wt, None, false, fp);
+                        let why = run.await.unwrap().err().unwrap();
+                        assert!(why.starts_with("no comprobado"), "{why}");
+                    }
+                    "task_check" => {
+                        let args = serde_json::json!({});
+                        let reply = hub.tools.call_as(&hub, &bot, "task_check", args).await;
+                        let reply = format!("{reply:?}");
+                        assert!(reply.contains("is_error: true"), "{reply}");
+                        assert!(reply.contains("no comprobado"), "{reply}");
+                    }
+                    _ => assert_eq!(
+                        hub.check_after_turn(bot.id).await,
+                        Some(AfterTurn::NotChecked)
+                    ),
+                }
+            };
+            let mark = async {
+                while !started.exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                hub.mark_worked_alone(task.id).unwrap();
+                std::fs::write(&go, "").unwrap();
+            };
+            tokio::join!(run, mark);
+            assert!(!hub.checks_green(task.id, &fp), "{way}");
+            assert!(hub.dev_loop.record(task.id).is_none(), "{way}");
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1540,11 +1692,25 @@ mod tests {
     fn task_check_failures_do_not_count_but_greens_reset() {
         let hub = Hub::for_tests();
         let id = TaskId::now_v7();
-        hub.note_check(id, "a".into(), false, false, "x");
+        hub.note_check(id, "a".into(), false, false, false, "x");
         assert_eq!(hub.dev_loop.failures(id), 0);
         assert!(!hub.checks_green(id, "a"));
-        hub.note_check(id, "a".into(), true, false, "ok");
+        hub.note_check(id, "a".into(), false, true, false, "ok");
         assert!(hub.checks_green(id, "a"));
         assert!(!hub.checks_green(id, "b"));
+        // Al marcar la tarea, ese verde deja de valer; uno encerrado, no.
+        hub.mark_worked_alone(id).unwrap();
+        assert!(!hub.checks_green(id, "a"));
+        hub.note_check(
+            id,
+            "a".into(),
+            false,
+            true,
+            false,
+            "acabó después de marcarla",
+        );
+        assert!(!hub.checks_green(id, "a"));
+        hub.note_check(id, "a".into(), true, true, false, "ok");
+        assert!(hub.checks_green(id, "a"));
     }
 }

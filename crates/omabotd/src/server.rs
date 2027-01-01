@@ -426,6 +426,15 @@ impl Daemon {
         let writer_lock = Some(Arc::clone(&profile_lock));
         #[cfg(not(target_os = "linux"))]
         let writer_lock = None;
+        // Antes de atender a nadie: una orden encerrada pudo quedar a medias (#1765).
+        #[cfg(target_os = "linux")]
+        for (dir, reason) in
+            crate::confine::tickets::settle_all(&crate::confine::tickets::root(&config.data_dir))
+        {
+            tracing::error!(permiso = %dir.display(), "una orden encerrada quedó sin reponer y no se trabajará en su carpeta: {reason}");
+        }
+        #[cfg(target_os = "linux")]
+        crate::confine::probe::clean(&config.data_dir);
         let hub = Hub::new_with_profile_lock(config, store, memory_secrets, writer_lock)?;
 
         // El de herramientas, primero: cuando aparece el principal, ya están los dos.
@@ -1024,6 +1033,13 @@ struct GoogleMessage {
     req: omabot_proto::google::GoogleRequest,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AutonomyMessage {
+    id: u64,
+    req: omabot_proto::autonomy::AutonomyRequest,
+}
+
 struct PrivateClient<'a, R> {
     hub: &'a Hub,
     id: u64,
@@ -1053,6 +1069,47 @@ impl<R: ProcessReader> PrivateClient<'_, R> {
         // Mismo conjunto de binarios, también para instalaciones locales del usuario.
         peer.image.exe == daemon.with_file_name("omabot-desktop")
             && authorize_update(self.hub, self.id, seen).is_ok()
+    }
+
+    /// El modo Autónomo (#1765): verlo y apagarlo, cualquier cliente presentado; encenderlo, la
+    /// aplicación instalada, que se vuelve a comprobar tras el diálogo del sistema.
+    async fn autonomy(&self, msg: AutonomyMessage) -> String
+    where
+        R: Sync,
+    {
+        let id = msg.id;
+        let presented = self.hub.client_info(self.id);
+        if presented.is_none_or(|c| c.client.is_empty()) {
+            return error_line(
+                id,
+                ErrorCode::Forbidden,
+                "se requiere un cliente presentado",
+            );
+        }
+        let seen = self.hub.observe_client(self.id, self.reader).await;
+        let app = self
+            .desktop(&seen)
+            .then(|| self.hub.client_process(self.id));
+        let app = app.and_then(Result::ok).map(|p| crate::human_act::Subject {
+            pid: p.pid(),
+            start_ticks: p.image.start_ticks,
+            uid: rustix::process::geteuid().as_raw(),
+        });
+        let still_app = || async {
+            let seen = self.hub.observe_client(self.id, self.reader).await;
+            self.desktop(&seen)
+        };
+        let polkit = crate::human_act::Polkit::system();
+        let checks = crate::hub::autonomy::Checks {
+            app,
+            still_app,
+            confined: || self.hub.probe_confinement(),
+            polkit: &polkit,
+        };
+        match self.hub.autonomy(msg.req, checks).await {
+            Ok(reply) => to_line(&serde_json::json!({"kind":"reply","id":id,"reply":reply})),
+            Err((code, message)) => error_line(id, code, &message),
+        }
     }
 }
 
@@ -1134,6 +1191,14 @@ async fn read_message<R: ProcessReader + Sync>(
                         )
                     };
                     if out.send(line).await.is_err() {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                if let Some(client) = private.as_deref()
+                    && let Ok(msg) = serde_json::from_str::<AutonomyMessage>(text)
+                {
+                    if out.send(client.autonomy(msg).await).await.is_err() {
                         return Ok(None);
                     }
                     continue;
@@ -1354,6 +1419,9 @@ async fn handle_conn(
                     capabilities.push(omabot_proto::vault::MANAGER_CAPABILITY.into());
                     capabilities.push(omabot_proto::agent_import::AGENT_IMPORT_CAPABILITY.into());
                     capabilities.push(omabot_proto::google::GOOGLE_CAPABILITY.into());
+                    if hub.autonomy_available() {
+                        capabilities.push(omabot_proto::autonomy::AUTONOMY_CAPABILITY.into());
+                    }
                 }
             }
         }
@@ -1696,6 +1764,44 @@ mod tests {
             Daemon::bind_with_installation(config.clone(), Some(uuid::Uuid::now_v7())).is_err()
         );
         assert!(!config.data_dir.exists());
+    }
+
+    /// Un permiso de antes del reinicio no sirve después (#1765).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn starting_withdraws_confined_run_tickets() {
+        use crate::confine::tickets::{self, Order};
+        let dir = tempfile::Builder::new()
+            .prefix("ob-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let mut config = Config::from_env().unwrap();
+        config.secrets = crate::SecretsBackend::Memory;
+        config.socket_path = dir.path().join("run/omabotd.sock");
+        config.data_dir = dir.path().join("data");
+        std::fs::create_dir_all(config.socket_path.parent().unwrap()).unwrap();
+        let order = Order {
+            worktree: dir.path().into(),
+            git: None,
+            order: "true".into(),
+            explain: false,
+        };
+        let root = tickets::root(&config.data_dir);
+        let ticket = tickets::issue(&root, order.clone()).unwrap();
+        assert!(ticket.join("order.json").exists());
+        // De otra carpeta, a medias y con la copia estropeada: no se puede reponer.
+        let tree = dir.path().join("tarea");
+        std::fs::create_dir(&tree).unwrap();
+        let worktree = tree.clone();
+        let broken = tickets::issue(&root, Order { worktree, ..order }).unwrap();
+        std::fs::rename(broken.join("order.json"), broken.join("taken.json")).unwrap();
+        std::fs::write(broken.join("before"), "estropeada").unwrap();
+
+        let daemon = Daemon::bind(config).unwrap();
+        assert!(!ticket.exists());
+        assert!(broken.exists());
+        assert!(daemon.hub.unrestored(&tree));
+        assert!(!daemon.hub.unrestored(dir.path()));
     }
 
     #[tokio::test]
@@ -2245,6 +2351,116 @@ mod tests {
             serde_json::json!({"kind":"reply","id":7,"reply":{"state":"links","links":[]}})
         );
         writer.shutdown().await.unwrap();
+        serving.await.unwrap().unwrap();
+    }
+
+    /// Modo Autónomo (#1765): cualquier cliente presentado lo ve y lo apaga, aunque no se pueda
+    /// leer su proceso. Encenderlo, solo la aplicación instalada. Sin presentarse, nada.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn only_the_installed_app_may_ask_for_autonomy() {
+        for (client, exe, presented) in [
+            ("omabot-cli", Some("omabot"), true),
+            // Presentarse como la aplicación no basta.
+            ("omabot-desktop", Some("omabot"), true),
+            ("omabot-desktop", None, true),
+            (crate::hub::merge::MCP_CLIENT, Some("omabot-desktop"), true),
+            ("", Some("omabot-desktop"), false),
+        ] {
+            let store = omabot_store::Store::open_in_memory().unwrap();
+            let hub = Hub::for_tests_owned_with(store, |config| config.autonomy_preview = true);
+            let mut reader = crate::peer_process::fixture::FakeProcess::app();
+            match exe {
+                Some(exe) => {
+                    reader.image.as_mut().unwrap().exe =
+                        std::env::current_exe().unwrap().with_file_name(exe);
+                }
+                None => reader.image = None,
+            }
+            let conn = hub.connect_client(Some(41), PeerProcess::capture_fake(41, &reader));
+            if presented {
+                hub.identify_client(conn.conn_id, client, None);
+            }
+            let private = PrivateClient {
+                hub: &hub,
+                id: conn.conn_id,
+                reader: &reader,
+                selector: Default::default(),
+            };
+            let bot = hub.test_front().id;
+            let ask = async |kind: &str| {
+                let raw = format!(r#"{{"id":7,"req":{kind}}}"#);
+                assert!(serde_json::from_str::<ClientMessage>(&raw).is_err());
+                let line = private.autonomy(serde_json::from_str(&raw).unwrap()).await;
+                serde_json::from_str::<serde_json::Value>(&line).unwrap()
+            };
+            let on = ask(&format!(
+                r#"{{"type":"set_autonomy","bot_id":"{bot}","on":true}}"#
+            ))
+            .await;
+            let off = ask(&format!(
+                r#"{{"type":"set_autonomy","bot_id":"{bot}","on":false}}"#
+            ))
+            .await;
+            if presented {
+                assert_eq!(on["reply"]["state"], "refused", "{client}: {on}");
+                let message = on["reply"]["message"].as_str().unwrap();
+                assert!(message.contains("desde la aplicación"), "{message}");
+                assert_eq!(off["reply"]["state"], "off");
+            } else {
+                assert!(on.to_string().contains("forbidden"), "{on}");
+                assert!(off.to_string().contains("forbidden"), "{off}");
+            }
+            assert_eq!(hub.autonomy_until(bot), None);
+        }
+    }
+
+    /// Por la conexión de verdad: la aplicación apaga lo que estaba encendido, y el socket de
+    /// herramientas de los bots no admite ninguna de estas peticiones.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn autonomy_goes_through_the_client_socket_and_not_the_tools_one() {
+        let store = omabot_store::Store::open_in_memory().unwrap();
+        let hub = Hub::for_tests_owned_with(store, |config| {
+            config.autonomy_preview = true;
+            config.default_engine = omabot_engines::ENGINE_CLAUDE.into();
+        });
+        let bot = hub.test_front().id;
+        hub.grant_autonomy_for_tests(bot);
+        let set = |on: bool| {
+            format!(
+                "{{\"id\":7,\"req\":{{\"type\":\"set_autonomy\",\"bot_id\":\"{bot}\",\"on\":{on}}}}}\n"
+            )
+        };
+
+        let (ours, theirs) = Stream::pair().unwrap();
+        let peer = Peer {
+            uid: 1000,
+            pid: Some(41),
+            process: None,
+        };
+        let reader = crate::peer_process::fixture::FakeProcess::app();
+        let process = PeerProcess::capture_fake(41, &reader).into();
+        let tools = tokio::spawn(handle_tools_conn(hub.clone(), theirs, peer, process));
+        let (input, mut writer) = ours.into_split();
+        let mut input = BufReader::new(input);
+        for on in [true, false] {
+            writer.write_all(set(on).as_bytes()).await.unwrap();
+            let mut line = String::new();
+            input.read_line(&mut line).await.unwrap();
+            assert!(line.contains("bad_request"), "{line}");
+        }
+        assert!(hub.autonomy_until(bot).is_some());
+        drop((input, writer));
+        tools.await.unwrap().unwrap();
+
+        let (mut input, mut writer, serving) = manager_socket(&hub).await;
+        writer.write_all(set(false).as_bytes()).await.unwrap();
+        let mut line = String::new();
+        input.read_line(&mut line).await.unwrap();
+        assert!(line.contains(r#""state":"off""#), "{line}");
+        assert_eq!(hub.autonomy_until(bot), None);
+        drop((input, writer));
         serving.await.unwrap().unwrap();
     }
 

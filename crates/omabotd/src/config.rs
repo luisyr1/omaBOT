@@ -131,7 +131,13 @@ pub struct Config {
     pub utility_engine: Option<String>,
     /// Saludo y formulario automáticos al dar de alta a un bot (#367).
     pub welcome_enabled: bool,
+    /// Deja encender el modo Autónomo (`OMABOT_AUTONOMY_PREVIEW=1`, #1765). Apagado: aún no
+    /// cambia ninguna decisión de permisos.
+    pub autonomy_preview: bool,
 }
+
+/// `1`: deja encender el modo Autónomo, todavía en obras.
+pub const ENV_AUTONOMY_PREVIEW: &str = "OMABOT_AUTONOMY_PREVIEW";
 
 /// `off`: no se inicia la presentación al crear un bot.
 pub const ENV_WELCOME: &str = "OMABOT_WELCOME";
@@ -745,6 +751,7 @@ impl Config {
             gateways: GatewaySettings::from_env(),
             utility_engine: utility_engine_from(std::env::var(ENV_UTILITY_ENGINE).ok().as_deref())?,
             welcome_enabled: welcome_enabled_from(std::env::var(ENV_WELCOME).ok().as_deref()),
+            autonomy_preview: std::env::var(ENV_AUTONOMY_PREVIEW).is_ok_and(|v| v.trim() == "1"),
             dev_check_attempts,
             turn_limits: settings.turn_limits,
             checks: CheckConfig::from_env()?,

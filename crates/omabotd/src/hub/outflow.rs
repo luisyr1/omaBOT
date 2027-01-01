@@ -45,7 +45,7 @@ use serde_json::Value;
 
 use super::approvals::is_affirmative;
 use super::origin::TurnInfo;
-use super::{AskOptions, AskOutcome, Hub, TurnId};
+use super::{AskOptions, AskOutcome, Hub, TurnId, lock};
 use crate::tools::engine_approval::{ALLOW, DENY};
 
 /// Prefijo de las aprobaciones de salida.
@@ -514,6 +514,30 @@ pub(crate) fn class_of(tool: &str) -> Option<Class> {
     }
 }
 
+/// Una entrega permitida: ese contenido, con su historia, a esos sitios y en ese turno.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Delivery {
+    turn: TurnId,
+    task: omabot_proto::TaskId,
+    /// Todo lo que decide adónde va, para comparar.
+    place: String,
+    /// El sitio del código, visto una sola vez: lo que dice la tarjeta es de este.
+    destination: crate::devgit::PushDestination,
+    /// Dónde queda la propuesta, para leerlo.
+    proposal_at: String,
+    /// Lo que el turno había leído: con algo nuevo, el texto de la propuesta podría llevarlo.
+    read: String,
+    content: crate::devgit::Approved,
+}
+
+/// Por qué pregunta algo en modo Autónomo.
+#[derive(Clone, Copy)]
+enum Alone {
+    /// Parte de la entrega de esta tarea.
+    Delivery(omabot_proto::TaskId),
+    Other,
+}
+
 impl Act {
     /// Lo que saca fuera una herramienta de omaBOT; `None` si no pasa por la tabla
     /// ([`class_of`]). `own_channel`: `channel_post` escribe en el canal del propio turno.
@@ -921,6 +945,303 @@ impl Hub {
             .await
     }
 
+    /// Lo que pregunta siempre donde se trabaja sin preguntar (#1765), aunque el turno no haya leído
+    /// nada: publicar, dejar algo donde lo leerán otros y salir a internet. Vale con el modo
+    /// encendido y, en una tarea hecha así, también después y para cualquier bot: la persona aún no
+    /// ha dicho que sí a nada de lo que lleva.
+    fn alone_outflow(&self, bot: omabot_proto::BotId, tool: &str) -> Option<Alone> {
+        let task = self
+            .turn_of(bot)
+            .1
+            .or_else(|| self.task_for_dev_tool(bot).map(|task| task.id));
+        if !self.orders_are_confined(bot, task) {
+            return None;
+        }
+        match (tool, task) {
+            ("task_commit_push" | "pr_create" | "pr_update", Some(task)) => {
+                Some(Alone::Delivery(task))
+            }
+            _ if class_of(tool).is_none_or(|class| class == Class::Acts) => Some(Alone::Other),
+            _ => None,
+        }
+    }
+
+    /// Todo lo que identifica una entrega. Los sitios los pone omaBOT, no el bot.
+    async fn delivery_now(&self, bot: &Bot, task: omabot_proto::TaskId) -> Option<Delivery> {
+        let turn = self.current_turn(bot.id)?;
+        let info = self.turn_info(bot.id);
+        let read = format!("{:?}\n{}", info.read, info.closed_reads);
+        let task = self.db(|s| s.get_task(task)).ok()??;
+        let path = self.valid_task_worktree(&task)?;
+        let plugin = self.allowed_forge_plugin(bot, None).ok().map(|p| p.plugin);
+        let identity = plugin
+            .as_ref()
+            .and_then(|p| crate::plugins::destination_identity(p.kind, &p.config));
+        let repo = task.repo.clone().or_else(|| {
+            let plugin = plugin.as_ref()?;
+            plugin.config.default_repo.clone()
+        });
+        let found = tokio::task::spawn_blocking(move || {
+            use crate::devgit::{Approved, PushDestination};
+            Ok::<_, String>((Approved::now(&path)?, PushDestination::of(&path)?))
+        });
+        let (content, destination) = found.await.ok()?.ok()?;
+        let clean = |text: &str| crate::injection::approval_text(&self.redact(text)).0;
+        let proposal_at = match (&plugin, &repo) {
+            (Some(plugin), Some(repo)) => {
+                let service = match plugin.kind {
+                    omabot_proto::PluginKind::Github => "GitHub",
+                    omabot_proto::PluginKind::Gitea => "Gitea",
+                };
+                let address = identity
+                    .as_deref()
+                    .and_then(|identity| identity.split_once('|'))
+                    .map(|(_, address)| address.replace('|', ""))
+                    .filter(|address| !address.contains("api.github.com"))
+                    .map(|address| format!(" ({})", clean(&address)))
+                    .unwrap_or_default();
+                format!("{service}{address}, proyecto «{}»", clean(repo))
+            }
+            _ => "sin conectar: no podrá abrirla".to_owned(),
+        };
+        Some(Delivery {
+            turn,
+            task: task.id,
+            place: format!(
+                "{}\n{:?}\n{identity:?}\n{repo:?}\n{:?}",
+                destination.identity(),
+                plugin.map(|p| p.id),
+                task.branch
+            ),
+            destination,
+            proposal_at,
+            read,
+            content,
+        })
+    }
+
+    /// Lo que la persona ha permitido enviar, si esta tarea lo necesita. Sin un sí apuntado, algo
+    /// que no coincide con nada.
+    pub(crate) fn approved_content(&self, bot: &Bot) -> Option<crate::devgit::Approved> {
+        self.alone_outflow(bot.id, "task_commit_push")?;
+        let deliveries = lock(&self.deliveries);
+        Some(
+            deliveries
+                .get(&bot.id)
+                .map_or_else(Default::default, |delivery| delivery.content.clone()),
+        )
+    }
+
+    /// Lo permitido ya está en ese commit: la propuesta es parte de la misma entrega.
+    pub(crate) async fn note_delivery_pushed(&self, bot: &Bot, head: &str) {
+        let Some(task) = lock(&self.deliveries).get(&bot.id).map(|d| d.task) else {
+            return;
+        };
+        // Solo si lo que hay ahora es justo lo enviado: si no, la propuesta pregunta otra vez.
+        let now = self.delivery_now(bot, task).await;
+        if let Some(delivery) = lock(&self.deliveries).get_mut(&bot.id)
+            && let Some(now) = now
+            && now.content.head == head
+            && now.content.tree == delivery.content.tree
+        {
+            delivery.content = now.content;
+        }
+    }
+
+    /// Un sí vale para toda la entrega: subir el código y proponer el cambio, por decisión de la
+    /// persona (ADR 0010). Es de ese contenido, esa historia y esos sitios: si algo cambia, es
+    /// otra. Lo demás, cada cosa con su sí.
+    #[allow(clippy::too_many_arguments)]
+    async fn ask_alone(
+        self: &Arc<Self>,
+        bot: &Bot,
+        tool: &str,
+        args: &Value,
+        act: &Act,
+        info: &TurnInfo,
+        round: bool,
+        wants: &str,
+        alone: Alone,
+    ) -> Result<(), String> {
+        use sha2::{Digest, Sha256};
+        if round {
+            return Err(format!("{tool} no se usa en una ronda"));
+        }
+        const UNKNOWN: &str = "no se ha podido comprobar qué se va a publicar; no se ha hecho";
+        let delivery = match alone {
+            Alone::Delivery(task) => Some(self.delivery_now(bot, task).await.ok_or(UNKNOWN)?),
+            Alone::Other => None,
+        };
+        if delivery.is_some() && lock(&self.deliveries).get(&bot.id) == delivery.as_ref() {
+            return Ok(());
+        }
+        let identity = match &delivery {
+            Some(delivery) => format!("{delivery:?}"),
+            None => format!("{tool}\n{args}"),
+        };
+        let digest = Sha256::digest(&identity)
+            .iter()
+            .take(12)
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let approval = Approval {
+            action: if delivery.is_some() {
+                "salida:entrega".into()
+            } else {
+                act.action().into()
+            },
+            scope: format!("{tool} sin preguntar #{digest}"),
+        };
+        let approval = super::approvals::normalize_approval(approval.clone()).unwrap_or(approval);
+        if self.denied_in_turn(bot.id, &approval) {
+            return Err(format!(
+                "Ya se te ha denegado «{tool}» en este turno: no lo vuelvas a pedir ni lo intentes \
+                 de otra forma."
+            ));
+        }
+        let name = self.quoted_name(bot);
+        let why = match alone {
+            Alone::Delivery(_) => {
+                let delivery = delivery.as_ref().ok_or(UNKNOWN)?;
+                self.delivery_card(bot, delivery, info)
+                    .await
+                    .ok_or(UNKNOWN)?
+            }
+            Alone::Other => "ha trabajado sin preguntarte, y esto saldría de su carpeta. Si lo \
+                             permites, se hará solo esto. Si no te suena, deniega y no se hará."
+                .to_owned(),
+        };
+        let question = format!("El bot {name} quiere {wants}.\n\nPor qué te pregunto: {why}");
+        let plan = self.ask_plan(info);
+        let opts = AskOptions {
+            expires_in: Some(plan.expires_in),
+            on_expiry: Some(DENY.into()),
+            approval: Some(approval.clone()),
+            no_grant: true,
+            ..Default::default()
+        };
+        let options = vec![ALLOW.into(), DENY.into()];
+        let asked = self
+            .ask_human(bot, question, options, Urgency::High, plan.wait, opts)
+            .await;
+        match asked {
+            Ok((_, AskOutcome::Answered(answer))) if is_affirmative(&answer) => {
+                let (Alone::Delivery(task), Some(before)) = (alone, delivery) else {
+                    // Para esta vez: otra igual podría ir a otro sitio si cambia un ajuste.
+                    return Ok(());
+                };
+                // El sí era para lo que había al preguntar.
+                if self.delivery_now(bot, task).await.as_ref() != Some(&before) {
+                    return Err(
+                        "ha cambiado algo mientras se pedía permiso; no se ha enviado. Vuelve a \
+                         pedirlo cuando hayas acabado"
+                            .into(),
+                    );
+                }
+                lock(&self.deliveries).insert(bot.id, before);
+                Ok(())
+            }
+            Ok((_, AskOutcome::Answered(_))) => {
+                self.remember_denial(bot.id, &approval);
+                Err(format!(
+                    "La persona no ha permitido «{tool}». Sigue sin ello y no lo intentes de otra \
+                     forma."
+                ))
+            }
+            Ok(_) => Err(format!(
+                "Nadie ha permitido «{tool}» todavía. No lo intentes de otra forma; cuéntalo en tu \
+                 mensaje."
+            )),
+            Err((_, e)) => Err(format!("no se pudo preguntar el permiso: {e}")),
+        }
+    }
+
+    /// Qué lleva la entrega, adónde va y qué permite exactamente el sí.
+    async fn delivery_card(
+        &self,
+        bot: &Bot,
+        delivery: &Delivery,
+        info: &TurnInfo,
+    ) -> Option<String> {
+        let task = self.db(|s| s.get_task(delivery.task)).ok()??;
+        let path = self.valid_task_worktree(&task)?;
+        let title = super::approval_description::plain_text(self, &task.title);
+        let diff = self.task_diff(task.id).await.ok()?;
+        let credential = crate::tools::dev::credential_for(self, bot).await;
+        let destination = delivery.destination.clone();
+        let sent = tokio::task::spawn_blocking(move || {
+            crate::devgit::outgoing(&path, credential.as_ref(), &destination)
+        });
+        // Alguien espera la tarjeta: si tarda, no se sabe y se dice.
+        let sent = match tokio::time::timeout(Duration::from_secs(20), sent).await {
+            Ok(sent) => sent.ok()?.ok()?,
+            Err(_) => None,
+        };
+        let known = sent.is_some();
+        let (commits, touched) = sent.unwrap_or_default();
+        // También los que un commit añade y otro quita: se envían igual.
+        let files: std::collections::BTreeSet<String> = diff
+            .files
+            .into_iter()
+            .map(|file| file.path)
+            .chain(touched)
+            .collect();
+        let list = |items: Vec<String>| {
+            const SHOWN: usize = 15;
+            let more = items.len().saturating_sub(SHOWN);
+            let mut text: String = items
+                .iter()
+                .take(SHOWN)
+                .map(|item| {
+                    format!(
+                        "\n- {}",
+                        crate::injection::approval_text(&self.redact(item)).0
+                    )
+                })
+                .collect();
+            if more > 0 {
+                text.push_str(&format!("\n- y {more} más"));
+            }
+            text
+        };
+        let count = |n: usize, one: &str, many: &str| match n {
+            1 => format!("1 {one}"),
+            n => format!("{n} {many}"),
+        };
+        let history = match commits.len() {
+            // Nunca callar que no se sabe.
+            _ if !known => "\n\nNo se puede saber qué tiene ya ese sitio: podría recibir también \
+                            toda la historia anterior del proyecto."
+                .to_owned(),
+            0 => String::new(),
+            n => format!(
+                "\n\nLleva {} de antes:{}",
+                count(n, "cambio guardado", "cambios guardados"),
+                list(commits)
+            ),
+        };
+        let read = if info.read.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n\nAdemás, antes ha leído {}: comprueba que no lleve nada tuyo ni algo que no \
+                 has pedido.",
+                info.read.label()
+            )
+        };
+        Some(format!(
+            "ha trabajado en «{title}» sin preguntarte, y esto saldría de tu ordenador.\n\nToca \
+             {}:{}{history}\n\nCódigo: {}\nPropuesta: {}{read}\n\nPuedes ver los cambios completos \
+             en la tarea. Si lo permites, podrá subir justo esto y abrir o cambiar su propuesta, \
+             con el título y la descripción que escriba el bot. Si después cambia el código, \
+             volverá a preguntar. Si no te suena, deniega y no se hará.",
+            count(files.len(), "archivo", "archivos"),
+            list(files.into_iter().collect()),
+            crate::injection::approval_text(&self.redact(&delivery.destination.shown())).0,
+            delivery.proposal_at,
+        ))
+    }
+
     pub(crate) async fn check_outflow_at(
         self: &Arc<Self>,
         bot: &Bot,
@@ -940,7 +1261,8 @@ impl Hub {
             return Err("no se pudo acreditar el destino de la forja; no se ha escrito".into());
         }
         let info = self.turn_info(bot.id);
-        if info.read.is_empty() && info.tainted.is_none() {
+        let alone = self.alone_outflow(bot.id, tool);
+        if info.read.is_empty() && info.tainted.is_none() && alone.is_none() {
             return Ok(());
         }
         let own_channel = tool == "channel_post"
@@ -954,16 +1276,41 @@ impl Hub {
         let Some(act) = Act::of_omabot_tool(tool, args, own_channel) else {
             return Ok(());
         };
-        let read = info.read.label();
         // Un secreto conocido no viaja en una dirección, lo permita quien lo permita.
         if let Act::Internet(text) | Act::Search(text) = &act
             && self.redact(text) != *text
         {
+            let after = if info.read.is_empty() {
+                String::new()
+            } else {
+                format!(" y este turno ha leído {}", info.read.label())
+            };
             return Err(format!(
-                "{tool} no se ejecuta: la dirección o consulta lleva un secreto y este turno ha leído \
-                 {read}. No lo intentes de otra forma."
+                "{tool} no se ejecuta: la dirección o consulta lleva un secreto{after}. No lo \
+                 intentes de otra forma."
             ));
         }
+        // Una entrega pregunta siempre por lo que lleva, también si el turno ha leído algo: esa
+        // tarjeta lo añade. En lo demás, si ya hay que preguntar por lo leído, basta esa.
+        let read_says = info.verdict(&act);
+        if let Some(alone) = alone
+            && !matches!(act, Act::Reply)
+            && (read_says == Verdict::Continue
+                || (matches!(alone, Alone::Delivery(_)) && read_says != Verdict::Refuse))
+        {
+            let wants = self.in_words_with_plugin(
+                bot,
+                tool,
+                args,
+                &act,
+                &self.redact(&super::permissions::omabot_scope(args)),
+                (plugin, effective_repo),
+            );
+            return self
+                .ask_alone(bot, tool, args, &act, &info, round, &wants, alone)
+                .await;
+        }
+        let read = info.read.label();
         let verdict = info.verdict(&act);
         if verdict == Verdict::Continue {
             return Ok(());
@@ -2241,6 +2588,238 @@ mod tests {
     }
 
     /// #1653: tras leer algo de fuera, lo que saca datos pasa por la tabla.
+    /// En modo Autónomo, publicar pregunta aunque no haya leído nada; un sí vale para una entrega.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn publishing_always_asks_after_working_alone() {
+        let hub = Hub::for_tests_with(|config| {
+            config.autonomy_preview = true;
+            config.default_engine = omabot_engines::ENGINE_CLAUDE.into();
+        });
+        let bot = hub.test_bot("Programador", &[omabot_proto::CAP_DEV]);
+        hub.fake_turn(&bot, omabot_proto::TurnOrigin::Person);
+        let (_repo, task, root) = hub.test_task_folder(&bot, "Pantalla de inicio");
+        crate::worktrees::tests::git_in(&root, &["remote", "add", "origin", "/un/sitio"]);
+        std::fs::write(root.join("pantalla.txt"), "contenido").unwrap();
+        let push = serde_json::json!({"message": "x", "destination_id": "y"});
+        let none = serde_json::json!({});
+        let at = |tool: &'static str, args: &Value| {
+            let (hub, bot, args) = (hub.clone(), bot.clone(), args.clone());
+            tokio::spawn(async move {
+                // Con el complemento de verdad, estas llevan además su proyecto.
+                let place = (tool == "task_commit_push").then_some("ejemplo.invalid/a");
+                hub.check_outflow_at(&bot, tool, &args, false, None, place)
+                    .await
+            })
+        };
+        // Una tarea normal, como siempre.
+        assert!(at("task_commit_push", &push).await.unwrap().is_ok());
+        assert!(at("page_publish", &none).await.unwrap().is_ok());
+
+        hub.permission_mode_settings(Some(bot.id), Some(Some(omabot_proto::PermissionMode::Auto)))
+            .unwrap();
+        hub.grant_autonomy_for_tests(bot.id);
+        let mut events = hub.subscribe();
+        let first = at("task_commit_push", &push);
+        let q = asked(&mut events).await;
+        for text in [
+            "Pantalla de inicio",
+            "subir sus cambios de código",
+            "sin preguntarte",
+            "\n- pantalla.txt",
+            "No se puede saber qué tiene ya ese sitio",
+            "Código: ",
+            "Propuesta: ",
+        ] {
+            assert!(q.question.contains(text), "{}", q.question);
+        }
+        assert!(!q.grantable);
+        answer(&hub, q.id, ALLOW).await;
+        assert!(first.await.unwrap().is_ok());
+        // La misma entrega.
+        assert!(at("task_commit_push", &push).await.unwrap().is_ok());
+        assert!(at("pr_create", &none).await.unwrap().is_ok());
+        // Los mismos archivos con otra historia, o hacia otro sitio: otra entrega.
+        for change in [
+            &["commit", "-q", "--allow-empty", "-m", "historia"][..],
+            &["remote", "set-url", "origin", "/otro/sitio"],
+        ] {
+            crate::worktrees::tests::git_in(&root, change);
+            let call = at("pr_create", &none);
+            let q = asked(&mut events).await;
+            answer(&hub, q.id, ALLOW).await;
+            assert!(call.await.unwrap().is_ok(), "{change:?}");
+        }
+        // Con el modo apagado, en esta tarea todo lo que sale pregunta igual.
+        hub.mark_worked_alone(task).unwrap();
+        hub.end_autonomy(bot.id).unwrap();
+        let page = at("page_publish", &none);
+        let q = asked(&mut events).await;
+        answer(&hub, q.id, ALLOW).await;
+        assert!(page.await.unwrap().is_ok());
+        std::fs::write(root.join("nuevo.txt"), "otra cosa").unwrap();
+        let second = at("task_commit_push", &push);
+        let q = asked(&mut events).await;
+        // Cambia mientras se decide: el sí no era para esto.
+        std::fs::write(root.join("nuevo.txt"), "cambiado").unwrap();
+        answer(&hub, q.id, ALLOW).await;
+        assert!(second.await.unwrap().unwrap_err().contains("ha cambiado"));
+        let third = at("task_commit_push", &push);
+        let q = asked(&mut events).await;
+        answer(&hub, q.id, DENY).await;
+        assert!(third.await.unwrap().is_err());
+        assert!(at("task_commit_push", &push).await.unwrap().is_err());
+        assert!(pending(&hub, &bot).is_empty());
+    }
+
+    /// Haber leído algo privado no cambia la tarjeta de la entrega por una más floja: dice las dos
+    /// cosas y sigue atada al contenido. Lo demás no se reutiliza, y un secreto no sale nunca.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn reading_private_data_adds_to_the_delivery_card() {
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Programador", &[omabot_proto::CAP_DEV]);
+        hub.fake_turn(&bot, omabot_proto::TurnOrigin::Person);
+        let (_repo, id, root) = hub.test_task_folder(&bot, "Pantalla de inicio");
+        crate::worktrees::tests::git_in(&root, &["remote", "add", "origin", "/un/sitio"]);
+        hub.mark_worked_alone(id).unwrap();
+        let mut events = hub.subscribe();
+        let call = |tool: &'static str, args: Value| {
+            let (hub, bot) = (hub.clone(), bot.clone());
+            tokio::spawn(async move { hub.check_outflow(&bot, tool, &args, false).await })
+        };
+        let none = || serde_json::json!({});
+        // La misma página dos veces: dos preguntas.
+        for _ in 0..2 {
+            let page = call("page_publish", none());
+            let q = asked(&mut events).await;
+            answer(&hub, q.id, ALLOW).await;
+            assert!(page.await.unwrap().is_ok());
+        }
+        let known = "valor-del-llavero-de-prueba";
+        hub.timeline.remember_secret(known);
+        for (tool, key) in [("web_fetch", "url"), ("web_search", "query")] {
+            let text = format!("https://ejemplo.invalid/{known}");
+            let refused = call(tool, serde_json::json!({key: text})).await.unwrap();
+            assert!(refused.unwrap_err().contains("lleva un secreto"), "{tool}");
+        }
+
+        hub.record_engine_tool(bot.id, "mcp__correo__leer", "{}");
+        std::fs::write(root.join("uno.txt"), "uno").unwrap();
+        for text in ["uno", "dos"] {
+            std::fs::write(root.join("uno.txt"), text).unwrap();
+            let push = call("pr_create", none());
+            let q = asked(&mut events).await;
+            for said in ["Además, antes ha leído", "sin preguntarte", "- uno.txt"] {
+                assert!(q.question.contains(said), "{}", q.question);
+            }
+            answer(&hub, q.id, ALLOW).await;
+            assert!(push.await.unwrap().is_ok());
+            let approved = hub.approved_content(&bot).unwrap();
+            assert_eq!(approved, crate::devgit::Approved::now(&root).unwrap());
+            // Lo mismo, sin volver a preguntar.
+            assert!(call("pr_update", none()).await.unwrap().is_ok());
+        }
+        // Lee algo más después del sí: el texto de la propuesta podría llevarlo.
+        hub.record_engine_tool(bot.id, "mcp__correo__leer", "{}");
+        let update = call("pr_update", serde_json::json!({"body": "lo leído"}));
+        let q = asked(&mut events).await;
+        answer(&hub, q.id, DENY).await;
+        assert!(update.await.unwrap().is_err());
+        assert!(pending(&hub, &bot).is_empty());
+    }
+
+    /// Entre la pregunta y el envío nadie más toca la carpeta, sea de este turno o de otro bot. Y no
+    /// hay órdenes en segundo plano, que correrían fuera del encierro.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_folder_worked_alone_is_held_while_it_is_delivered() {
+        let hub = Hub::for_tests();
+        let caps = [omabot_proto::CAP_DEV, omabot_proto::CAP_BACKGROUND];
+        let bot = hub.test_bot("Programador", &caps);
+        hub.fake_turn(&bot, omabot_proto::TurnOrigin::Person);
+        let (_repo, id, root) = hub.test_task_folder(&bot, "Pantalla de inicio");
+        let task = hub.db(|s| s.get_task(id)).unwrap().unwrap();
+        let other = hub.test_bot("Otro", &[omabot_proto::CAP_DEV]);
+        // Una tarea normal no se aparta para nadie.
+        assert!(
+            hub.hold_folder(bot.id, &task, &root)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        hub.mark_worked_alone(id).unwrap();
+        let held = hub.hold_folder(bot.id, &task, &root).await.unwrap();
+        assert!(held.is_some());
+        let mut second = Box::pin(hub.hold_folder(other.id, &task, &root));
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut second).await;
+        assert!(early.is_err());
+        drop(held);
+        assert!(second.await.unwrap().is_some());
+
+        let args = serde_json::json!({"cmd": "touch fuera"});
+        let reply = hub
+            .tools
+            .call_as(&hub, &bot, "command_background", args)
+            .await;
+        assert!(format!("{reply:?}").contains("van encerradas"), "{reply:?}");
+    }
+
+    /// Todo lo que publica o deja algo para otros, sin haber leído nada.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn every_outflow_asks_in_autonomous_mode() {
+        let hub = Hub::for_tests_with(|config| {
+            config.autonomy_preview = true;
+            config.default_engine = omabot_engines::ENGINE_CLAUDE.into();
+        });
+        let bot = hub.test_bot("Programador", &[omabot_proto::CAP_DEV]);
+        hub.fake_turn(&bot, omabot_proto::TurnOrigin::Person);
+        hub.permission_mode_settings(Some(bot.id), Some(Some(omabot_proto::PermissionMode::Auto)))
+            .unwrap();
+        hub.grant_autonomy_for_tests(bot.id);
+        let mut events = hub.subscribe();
+        const OTHERS: &[&str] = &[
+            "web_fetch",
+            "web_search",
+            "channel_post",
+            "browser_open",
+            "browser_click",
+            "browser_write",
+            "nueva_sin_clasificar",
+        ];
+        for tool in FORGE_TOOLS.iter().chain(HOME_TOOLS).chain(OTHERS) {
+            if matches!(*tool, "task_commit_push" | "pr_create" | "pr_update") {
+                continue;
+            }
+            let call = {
+                let (hub, bot) = (hub.clone(), bot.clone());
+                tokio::spawn(async move {
+                    hub.check_outflow(&bot, tool, &serde_json::json!({}), false)
+                        .await
+                })
+            };
+            let q = tokio::time::timeout(std::time::Duration::from_secs(5), asked(&mut events))
+                .await
+                .unwrap_or_else(|_| panic!("{tool} no pregunta"));
+            assert!(
+                q.question.contains("sin preguntarte"),
+                "{tool}: {}",
+                q.question
+            );
+            answer(&hub, q.id, DENY).await;
+            assert!(call.await.unwrap().is_err(), "{tool}");
+        }
+        // Contestar en su canal y mirar, no.
+        for tool in ["attach_file", "issue_read", "ask_human", "task_note"] {
+            let done = hub
+                .check_outflow(&bot, tool, &serde_json::json!({}), false)
+                .await;
+            assert!(done.is_ok(), "{tool}: {done:?}");
+        }
+    }
+
     #[tokio::test]
     async fn outflow_asks_with_someone_there_and_refuses_alone() {
         use omabot_proto::TurnOrigin;

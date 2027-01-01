@@ -4,8 +4,11 @@
 #[cfg(target_os = "linux")]
 mod agents;
 mod applink;
+mod autonomy;
 mod bridge;
 mod close;
+#[cfg(any(target_os = "macos", test))]
+mod daemon;
 mod files;
 #[cfg(target_os = "linux")]
 #[path = "agents/folder.rs"]
@@ -343,11 +346,33 @@ pub fn run(launched: Instant) -> Result<(), String> {
         omabot_proto::links::Forward::Done(Err(e)) => return Err(e),
     }
     let socket = omabot_proto::paths::socket_path();
+    // Se conserva hasta salir: mientras tanto no se abre otra (ver `daemon`).
+    #[cfg(target_os = "macos")]
+    let Some(_instance) = daemon::sole_instance(
+        &daemon::instance_lock(&socket),
+        daemon::INSTANCE_WAIT,
+        || match omabot_proto::links::forward_to_app(&app_socket, &url) {
+            omabot_proto::links::Forward::NoApp => None,
+            omabot_proto::links::Forward::Done(done) => Some(done),
+        },
+    )?
+    else {
+        return Ok(());
+    };
+    #[cfg(target_os = "macos")]
+    let listening = app_socket.clone();
     let mut context = tauri::generate_context!();
     preferences::configure(context.config_mut(), &socket);
     tracing::info!(socket = %socket.display(), "arrancando omabot-desktop");
+    #[cfg(target_os = "macos")]
+    let daemon = daemon::Bundled::default();
+    #[cfg(target_os = "macos")]
+    if let Ok(app) = std::env::current_exe() {
+        daemon.start(&app, &socket);
+    }
     let manager = manager::Manager::new(socket.clone());
     let google = google::Google::new(socket.clone());
+    let autonomy = autonomy::Autonomy::new(socket.clone());
     let bridge = Bridge::new(socket);
     let vis = Arc::new(hypr::Visibility::new());
     let pending = Arc::new(quick::Pending::default());
@@ -358,6 +383,7 @@ pub fn run(launched: Instant) -> Result<(), String> {
         .manage(bridge)
         .manage(manager)
         .manage(google)
+        .manage(autonomy)
         .manage(Startup {
             launched,
             bridge_started: AtomicBool::new(false),
@@ -443,6 +469,7 @@ pub fn run(launched: Instant) -> Result<(), String> {
             #[cfg(target_os = "linux")]
             agents::agents_undo,
             google::google_account,
+            autonomy::bot_autonomy,
             sharing::save_template,
             sharing::save_external_draft,
             open_url,
@@ -462,7 +489,13 @@ pub fn run(launched: Instant) -> Result<(), String> {
         ])
         .build(context)
         .expect("error al arrancar la app de omaBOT")
-        .run(|_, _event| {
+        .run(move |_, _event| {
+            #[cfg(target_os = "macos")]
+            if matches!(_event, tauri::RunEvent::Exit) {
+                // Quien abra omaBOT ahora espera en vez de pasarle el enlace a una app que se va.
+                let _ = std::fs::remove_file(&listening);
+                daemon.stop();
+            }
             #[cfg(target_os = "linux")]
             if matches!(_event, tauri::RunEvent::Exit) {
                 omarchy::stop(None);

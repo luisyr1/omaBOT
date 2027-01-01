@@ -29,6 +29,15 @@ fn main() -> std::process::ExitCode {
         let args: Vec<_> = std::env::args_os().skip(2).collect();
         return omabotd::serve_outside_run(&args);
     }
+    // `omabotd confined-run`: ejecuta una orden sin red y sin salir de un worktree.
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "confined-run")
+    {
+        let args: Vec<_> = std::env::args_os().skip(2).collect();
+        return omabotd::serve_confined_run(&args);
+    }
     // `omabotd mcp --bot <id>`: servidor MCP por stdio que lanzan los motores. Síncrono y sin
     // runtime de tokio, para que arranque al instante. Su log va solo a stderr (lo recoge el
     // motor), también redactado.

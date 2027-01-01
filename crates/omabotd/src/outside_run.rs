@@ -264,7 +264,7 @@ async fn exchange(
     })
 }
 
-fn start_ticks(pid: i32) -> io::Result<u64> {
+pub(crate) fn start_ticks(pid: i32) -> io::Result<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
     // El nombre va entre paréntesis y puede llevar espacios. El arranque es el campo 22.
     stat.rsplit_once(')')

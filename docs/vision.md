@@ -68,6 +68,7 @@ Para cambiar una decisión aceptada, documenta su sustitución en un nuevo ADR.
 | [0005](adr/0005-merge-humano-ligado-a-sha.md) | Integrar es humano (o de un agente con delegación explícita), con aprobación ligada al SHA. |
 | [0006](adr/0006-secretos-en-llavero.md) | Secretos persistentes de omaBOT solo en el llavero del sistema. |
 | [0007](adr/0007-autorizacion-humana-no-es-uid.md) | La autorización humana exige atar el proceso y un acto con polkit, no basta el UID. |
+| [0010](adr/0010-encender-el-modo-autonomo.md) | El modo Autónomo se enciende con la contraseña del equipo y un texto fijo, y caduca a las 8 horas. |
 
 Usa la [plantilla ADR](adr/0000-plantilla.md) para propuestas nuevas.
 

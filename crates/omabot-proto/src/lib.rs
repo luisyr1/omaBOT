@@ -23,6 +23,7 @@ pub use task_bots::{TaskBot, TaskBotPlace};
 pub mod approval_stats;
 pub mod attachments;
 pub mod attention;
+pub mod autonomy;
 pub mod awake;
 pub mod bot_draft;
 pub mod botversions;
@@ -1059,8 +1060,9 @@ pub struct InitialTeamBot {
 }
 
 /// Grupos de la galería de plantillas, en orden: (id, nombre).
-pub const TEMPLATE_GROUPS: [(&str, &str); 4] = [
+pub const TEMPLATE_GROUPS: [(&str, &str); 5] = [
     ("office", "Oficina"),
+    ("marketing", "Marketing"),
     ("personal", "Personal"),
     ("dev", "Desarrollo"),
     ("team", "Equipo"),

@@ -68,6 +68,7 @@ fn config(dir: &TempDir) -> Config {
         unattended: Default::default(),
         utility_engine: None,
         welcome_enabled: true,
+        autonomy_preview: false,
         gateways: Default::default(),
     }
 }

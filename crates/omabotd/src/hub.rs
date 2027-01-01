@@ -7,6 +7,9 @@ pub(crate) mod approval_review;
 pub(crate) mod approval_writer;
 pub(crate) mod approvals;
 pub(crate) mod attention;
+pub(crate) mod autonomy;
+#[cfg(target_os = "linux")]
+pub(crate) mod autonomy_run;
 mod backup;
 pub(crate) mod bot_draft;
 mod botsecrets;
@@ -462,6 +465,10 @@ pub fn engine_landlock_enabled() -> bool {
     std::env::var_os("OMABOT_ENGINE_LANDLOCK").is_some_and(|value| value == "1")
 }
 
+/// Una carpeta de tarea en la que no se trabaja (#1765).
+const UNRESTORED: &str = "en la carpeta de esta tarea hay ficheros protegidos que omaBOT no ha \
+     podido dejar como estaban. Reinicia omaBOT para que lo vuelva a intentar";
+
 #[cfg(target_os = "linux")]
 fn accredit_landlock_root(
     root: omabot_engines::LandlockPath,
@@ -526,6 +533,11 @@ pub struct Hub {
     google: google::Runtime,
     webhooks: webhooks::Runtime,
     approval_review: approval_review::ReviewState,
+    autonomy_dialog: autonomy::Dialog,
+    /// La última entrega que la persona ha permitido a cada bot (#1765).
+    deliveries: Mutex<HashMap<BotId, outflow::Delivery>>,
+    #[cfg(target_os = "linux")]
+    autonomy_turns: autonomy_run::Turns,
     bot_drafts: bot_draft::Active,
     bot_edits: Mutex<HashMap<Uuid, bot_draft::EditBase>>,
     #[cfg(test)]
@@ -869,6 +881,10 @@ impl Hub {
             google: google::Runtime::default(),
             webhooks: webhooks::Runtime::default(),
             approval_review: Default::default(),
+            autonomy_dialog: Default::default(),
+            deliveries: Default::default(),
+            #[cfg(target_os = "linux")]
+            autonomy_turns: Default::default(),
             bot_drafts: Default::default(),
             bot_edits: Default::default(),
             #[cfg(test)]
@@ -2236,6 +2252,10 @@ impl Hub {
             true => self.dbx(|s| s.front_bot())?,
             false => None,
         };
+        if spec.engine.as_deref().unwrap_or(ENGINE_DEFAULT) != current.engine {
+            // Volver luego al motor de antes no lo enciende otra vez.
+            self.forget_autonomy(id)?;
+        }
         let bot = self
             .dbx(|s| s.update_bot_checked(id, &spec, expected, previous))?
             .ok_or_else(|| not_found(format!("no existe el bot {id}")))?;
@@ -5445,6 +5465,15 @@ impl Hub {
             && task_worktree.is_some()
             && goal.is_none()
             && crate::prompts::Role::of(bot) == crate::prompts::Role::Developer;
+        // Donde se ha trabajado sin preguntar (#1765), nada se compila ni se edita sin pasar por
+        // el puente, tampoco en los turnos que no usan las reglas de programador.
+        let write_access = write_access
+            && (managed_developer_permissions
+                || match write_task.map(|task| self.worked_alone(task.id)) {
+                    None | Some(Ok(false)) => true,
+                    Some(_) => engine.name() != omabot_engines::ENGINE_CLAUDE,
+                });
+        let from_rules = write_access || write_task.is_none();
         // El git que lance el motor en el worktree, tampoco con hooks ni filtros (#339).
         let mut env = match (&cwd, write_task.is_some() || managed_developer_permissions) {
             (Some(dir), true) => {
@@ -5483,7 +5512,7 @@ impl Hub {
             origin,
             reply_id,
             bridge,
-            from_api || managed_developer_permissions,
+            from_api || managed_developer_permissions || !from_rules,
         );
         // Las rutas protegidas (#343) llegan siempre al puente, aunque `acceptEdits` o un
         // `allow` las dejaran pasar.
@@ -5605,6 +5634,8 @@ impl Hub {
         let _files = TurnFiles {
             hub: self,
             bot: bot.id,
+            #[cfg(target_os = "linux")]
+            turn: reply_id,
         };
         // Herramientas de omaBOT por MCP; el token se revoca al soltar `_tools` (fin del turno).
         // Con Claude Code, lo que el motor no tiene permitido se pregunta (#70).
@@ -5936,11 +5967,18 @@ impl Hub {
                     });
                 }
                 EngineEvent::ToolResult {
+                    id,
                     tool,
                     output,
                     is_error,
                 } => {
                     effects = true;
+                    #[cfg(target_os = "linux")]
+                    if let Some(id) = &id {
+                        self.tool_ended(reply_id, id);
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = id;
                     self.audit_vault_engine_output(bot.id, &output, &mut vault_audited);
                     self.receipt_engine_tool(bot.id, &tool, None, receipts::outcome(!is_error));
                     self.record_engine_result(bot.id, &tool, &output, is_error);
@@ -7353,12 +7391,25 @@ impl Hub {
             .filter(|task| self.valid_task_worktree(task).is_some())
     }
 
-    fn valid_task_worktree(&self, task: &Task) -> Option<PathBuf> {
+    /// Una orden encerrada dejó ahí algo protegido sin reponer (#1765): no se trabaja en ella.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn unrestored(&self, worktree: &Path) -> bool {
+        use crate::confine::tickets;
+        tickets::blocked(&tickets::root(&self.config.data_dir), worktree)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn unrestored(&self, _: &Path) -> bool {
+        false
+    }
+
+    pub(crate) fn valid_task_worktree(&self, task: &Task) -> Option<PathBuf> {
         let root = self.worktrees_root();
         let expected = root.join(task.id.to_string());
         (Path::new(task.worktree_path.as_deref()?) == expected
             && std::fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir())
-            && std::fs::symlink_metadata(&expected).is_ok_and(|m| m.is_dir()))
+            && std::fs::symlink_metadata(&expected).is_ok_and(|m| m.is_dir())
+            && !self.unrestored(&expected))
         .then_some(expected)
     }
 
@@ -8833,11 +8884,15 @@ struct TurnFileSlot {
 struct TurnFiles<'a> {
     hub: &'a Hub,
     bot: BotId,
+    #[cfg(target_os = "linux")]
+    turn: TurnId,
 }
 
 impl Drop for TurnFiles<'_> {
     fn drop(&mut self) {
         lock(&self.hub.turn_files).remove(&self.bot);
+        #[cfg(target_os = "linux")]
+        self.hub.end_alone_turn(self.turn);
     }
 }
 
@@ -9122,6 +9177,7 @@ impl Hub {
             unattended: Default::default(),
             utility_engine: None,
             welcome_enabled: true,
+            autonomy_preview: false,
             gateways: crate::config::GatewaySettings {
                 poll_timeout_s: 0,
                 ..Default::default()
@@ -10059,7 +10115,7 @@ mod tests {
         else {
             panic!("esperaba Templates")
         };
-        assert!(templates.len() >= 10 && groups.len() == 4);
+        assert!(templates.len() >= 10 && groups.len() == omabot_proto::TEMPLATE_GROUPS.len());
         assert!(review_rules.iter().any(|r| r.id == "seguridad"));
         let t = templates.iter().find(|t| t.id == "companion").unwrap();
         let Reply::Bot { bot } = ask(

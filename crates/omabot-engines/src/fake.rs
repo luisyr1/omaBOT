@@ -542,6 +542,7 @@ impl Engine for FakeEngine {
                                 detail: "touch hecho".into(),
                             });
                             events.push(EngineEvent::ToolResult {
+                                id: None,
                                 tool: "fake_bash".into(),
                                 output: "$ touch hecho".into(),
                                 is_error: false,
@@ -706,6 +707,7 @@ impl Engine for FakeEngine {
                             detail: cmd.trim().to_owned(),
                         });
                         events.push(EngineEvent::ToolResult {
+                            id: None,
                             tool: "fake_bash".into(),
                             output: format!("$ {}\nhecho", cmd.trim()),
                             is_error: false,
@@ -722,6 +724,7 @@ impl Engine for FakeEngine {
                                 detail: cmd.trim().to_owned(),
                             });
                             events.push(EngineEvent::ToolResult {
+                                id: None,
                                 tool: "fake_bash".into(),
                                 output: format!("$ {}\nerror: no existe", cmd.trim()),
                                 is_error: true,

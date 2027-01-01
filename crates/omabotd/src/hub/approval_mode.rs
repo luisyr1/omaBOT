@@ -339,6 +339,7 @@ impl Hub {
                 match result.split_once(" · ").map(|(kind, _)| kind) {
                     Some(RULE) => totals.rules += 1,
                     Some(JUDGE) => totals.judge += 1,
+                    Some("autonomo") => totals.alone += 1,
                     _ => continue,
                 }
                 // `args` es el patrón exacto que guarda `record_automatic`: `Read(ruta)`.
@@ -861,6 +862,7 @@ mod tests {
         assert_eq!(
             hub.automatic_yesterday(now),
             Some(AutomaticApprovals {
+                alone: 0,
                 rules: 5,
                 judge: 1,
                 reads: 3,

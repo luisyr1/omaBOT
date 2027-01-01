@@ -300,11 +300,11 @@ impl EditScope {
 
 /// Vínculo observado al recibir un permiso acotado. No autoriza por sí solo.
 pub(crate) struct WorktreeApproval {
-    bot: BotId,
-    turn: TurnId,
-    task: omabot_proto::TaskId,
+    pub(super) bot: BotId,
+    pub(super) turn: TurnId,
+    pub(super) task: omabot_proto::TaskId,
     origin: omabot_proto::TurnOrigin,
-    root: std::path::PathBuf,
+    pub(super) root: std::path::PathBuf,
     identity: (u64, u64),
     dispatch: Option<omabot_proto::DispatchId>,
 }

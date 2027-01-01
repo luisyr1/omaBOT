@@ -194,9 +194,32 @@ async fn restores_worktree_contents_without_touching_git_or_external_files() {
         b"edici\xc3\xb3n posterior\n"
     );
     fs::remove_dir_all(wt.join("ejecutable")).unwrap();
-    let Reply::CheckpointPreview { token, .. } = c.request(preview).await else {
+    let Reply::CheckpointPreview { token, .. } = c.request(preview.clone()).await else {
         panic!("falta vista previa")
     };
+    // Con algo protegido sin reponer de una orden encerrada (#1765), ni se mira ni se restaura.
+    #[cfg(target_os = "linux")]
+    {
+        use omabotd::confined_tickets::{self as tickets, Order};
+        let order = Order {
+            worktree: wt.clone(),
+            git: None,
+            order: "true".into(),
+            explain: false,
+        };
+        let ticket = tickets::issue(&tickets::root(&daemon.cfg.data_dir), order).unwrap();
+        fs::rename(ticket.join("order.json"), ticket.join("taken.json")).unwrap();
+        fs::write(ticket.join("before"), "estropeada").unwrap();
+        for request in [preview.clone(), restore(token.clone())] {
+            let reply = c.request(request).await;
+            assert!(
+                matches!(&reply, Reply::Error { message, .. } if message.contains("protegidos")),
+                "{reply:?}"
+            );
+        }
+        assert!(wt.join("nuevo").exists());
+        fs::remove_dir_all(ticket).unwrap();
+    }
     fs::write(wt.join("ignorado"), "editado tras la vista previa").unwrap();
     assert!(matches!(
         c.request(restore(token)).await,

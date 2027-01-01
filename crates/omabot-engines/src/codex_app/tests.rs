@@ -309,6 +309,7 @@ async fn command_approval_goes_through_the_bridge_and_is_respected() {
             detail: "cargo test".into(),
         }));
         assert!(events.contains(&EngineEvent::ToolResult {
+            id: None,
             tool: "command_execution".into(),
             output: "ok\n".into(),
             is_error: false,

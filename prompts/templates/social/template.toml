@@ -1,0 +1,12 @@
+# Plantilla «Redes sociales».
+name = "Redes sociales"
+short = "Redes"
+group = "marketing"
+blurb = "Ideas, textos y calendario de publicaciones"
+capabilities = ["memory", "worker"]
+mascot = "rombo"
+material = "solido"
+color = "#f5a9c8"
+eyes = "puntos"
+gaze = "lado"
+accessory = "none"

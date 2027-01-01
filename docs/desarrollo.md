@@ -204,6 +204,9 @@ rustup), las herramientas de línea de órdenes de Xcode, Node.js y un bash
 moderno: el de macOS es la 3.2 y los guiones usan sintaxis de bash 4.2 o
 posterior (`brew install bash`, y que vaya antes en el `PATH`).
 
+Al pasar desde el instalador de prueba del 31 de diciembre de 2026, cierra
+omaBOT antes de sustituirlo; esa versión usaba otro nombre de cerrojo.
+
 Para incrustar la interfaz web en la CLI, ejecuta `npm run build:web` en
 `apps/desktop` antes de compilar `omabot-cli`. Con `OMABOT_REQUIRE_WEB=1`,
 Cargo falla si falta `dist-web/index.html`; sin esa variable la CLI compila
@@ -243,6 +246,9 @@ Qué cambia por plataforma:
   `wtsetup` (ficheros incluidos y `.omabot/worktree.toml`), la biblioteca,
   los adjuntos de los bots y las skills, que ya no tienen ramas sin anclar
   fuera de Linux.
+- **Arranque.** No hay servicio: `omaBOT.app` arranca el `omabotd` que lleva dentro si nadie
+  escucha en el socket, y lo para al salir (`src-tauri/src/daemon.rs`). Al cerrar la app, los
+  bots dejan de trabajar. Fuera de un paquete `.app` no arranca nada.
 - **Disco.** Fuera de Linux, `df -P -k` en lugar de `df --output -B1`.
 - **Fallan de forma explícita, sin imitación:** `omabot actualizar` (necesita
   `memfd` sellado), `omabot service` (systemd), la identidad del proceso par

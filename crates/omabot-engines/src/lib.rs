@@ -272,6 +272,8 @@ pub enum EngineEvent {
     /// llega recortado a [`MAX_TOOL_OUTPUT`] (salvo en ACP, entero) y **sin redactar**: el
     /// daemon lo redacta y lo recorta después.
     ToolResult {
+        /// Identificador de la llamada en el motor, si lo da: el mismo con el que pide permiso.
+        id: Option<String>,
         tool: String,
         output: String,
         is_error: bool,

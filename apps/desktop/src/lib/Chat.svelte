@@ -1,4 +1,5 @@
 <script module lang="ts">
+  import Autonomy from './Autonomy.svelte';
   import { SvelteMap } from 'svelte/reactivity';
 
   let nextChatInstanceId = 0;
@@ -1463,6 +1464,9 @@
   {/if}
   {#if isCoordView && coord && permissionError}
     <p role="alert">{permissionError}</p>
+  {/if}
+  {#if isCoordView && coord}
+    <Autonomy strip botId={coord.id} botName={nameOf(coord)} changes={permissionMode} />
   {/if}
 
   {#if showingPages && store.channel}

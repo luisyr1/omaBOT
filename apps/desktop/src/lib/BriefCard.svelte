@@ -114,9 +114,10 @@
     </section>
   {/if}
 
-  {#if c.approvals_yesterday && c.approvals_yesterday.rules + c.approvals_yesterday.judge > 0}
+  {#if c.approvals_yesterday && c.approvals_yesterday.rules + c.approvals_yesterday.judge + (c.approvals_yesterday.alone ?? 0) > 0}
     {@const a = c.approvals_yesterday}
-    <p>Ayer, el equipo permitió automáticamente {a.rules + a.judge} {a.rules + a.judge === 1 ? 'acción' : 'acciones'}.</p>
+    {@const all = a.rules + a.judge + (a.alone ?? 0)}
+    <p>Ayer, el equipo permitió automáticamente {all} {all === 1 ? 'acción' : 'acciones'}.</p>
   {/if}
   {#if c.usage_yesterday}
     {@const u = c.usage_yesterday}

@@ -208,10 +208,14 @@ pub fn render(
     }
     if let Some(a) = &content.approvals_yesterday {
         out.push_str(&format!(
-            "\n\n**Permisos automáticos de ayer**: {} ({} por regla, {} por juez).",
-            a.rules + a.judge,
+            "\n\n**Permisos automáticos de ayer**: {} ({} por regla, {} por juez{}).",
+            a.rules + a.judge + a.alone,
             a.rules,
             a.judge,
+            match a.alone {
+                0 => String::new(),
+                n => format!(", {n} en modo Autónomo"),
+            },
         ));
         let kinds: Vec<String> = [
             (a.reads, "lectura", "lecturas"),
@@ -438,6 +442,7 @@ mod tests {
             routine_trouble: items(1, "La rutina «x» está fallando"),
             awake_ms: Some(80 * 60_000),
             approvals_yesterday: Some(omabot_proto::brief::AutomaticApprovals {
+                alone: 0,
                 rules: 3,
                 judge: 1,
                 reads: 2,

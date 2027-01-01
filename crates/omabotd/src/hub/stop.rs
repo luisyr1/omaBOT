@@ -152,8 +152,11 @@ impl Hub {
             }
             (None, false) => return Err(bad("indica bot_id o all")),
         };
+        // Antes de esperar a nadie. Si falla, se para igual y se dice al final.
+        let ended = self.end_autonomy_on_stop(bot_id.filter(|_| !all));
         let summary = self.stop(&target);
         self.wait_finished(&summary.turn_ids, CANCEL_WAIT).await;
+        ended?;
         Ok(summary)
     }
 
@@ -486,6 +489,9 @@ impl Hub {
                 "no se puede retomar: la ruta no es el worktree enlazado de la tarea",
             ));
         }
+        if self.unrestored(path) {
+            return Err(bad(super::UNRESTORED));
+        }
         let bot_id = task
             .assigned_bot_id
             .ok_or_else(|| bad("la tarea fallida no tiene bot asignado"))?;
@@ -710,6 +716,24 @@ mod tests {
             .await
             .unwrap()
             .1
+    }
+
+    /// #1765: con un turno que tarda en morir, el modo Autónomo ya está apagado, y anulado el
+    /// diálogo que hubiera abierto, mientras «Parar» aún espera.
+    #[tokio::test]
+    async fn stopping_ends_autonomy_before_waiting() {
+        let hub = Hub::for_tests();
+        let bot = hub.test_front();
+        for all in [false, true] {
+            long_turn(&hub, &bot).await;
+            let before = hub.autonomy_ends(bot.id);
+            let mut stop = Box::pin(hub.stop_and_wait((!all).then_some(bot.id), all));
+            assert!(futures_util::poll!(stop.as_mut()).is_pending());
+            assert!(hub.autonomy_ends(bot.id) > before, "{all}");
+            stop.await.unwrap();
+            hub.resume_scheduler();
+            until("turno parado", || !hub.bot_has_running_turn(bot.id)).await;
+        }
     }
 
     /// Bot en un turno largo del motor falso, ya en marcha. Devuelve su turno.

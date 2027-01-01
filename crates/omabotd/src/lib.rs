@@ -30,6 +30,8 @@ mod check_target;
 mod checkpoints;
 pub mod clickup;
 pub mod config;
+#[cfg(target_os = "linux")]
+mod confine;
 pub mod crash;
 mod devgit;
 mod diffnotes;
@@ -43,6 +45,7 @@ pub mod freshdesk;
 pub mod gateway;
 pub mod google_calendar;
 mod hub;
+mod human_act;
 mod identity;
 mod injection;
 pub mod intercom;
@@ -106,6 +109,9 @@ pub mod zoom;
 pub use awake::KeepAwakeConfig;
 pub use checkpoints::CheckpointPolicy;
 pub use config::{Config, DEFAULT_REPLAY_LIMIT, InterruptedTasks, NoticeTurns, SecretsBackend};
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use confine::{probe as confined_probe, serve_confined_run, tickets as confined_tickets};
 pub use hub::DAEMON_VERSION;
 #[cfg(target_os = "linux")]
 pub use hub::engine_landlock_enabled;
@@ -121,4 +127,7 @@ pub use secrets::MemoryStore;
 #[cfg(target_os = "linux")]
 pub use server::reserve_installation_profile;
 pub use server::{Daemon, StartupReload};
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use tools::dev::run_confined_check;
 pub use tools::{ToolSession, ToolSessions};

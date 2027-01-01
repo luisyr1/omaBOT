@@ -1,0 +1,12 @@
+# Plantilla «Creador de campañas».
+name = "Creador de campañas"
+short = "Campañas"
+group = "marketing"
+blurb = "De una idea a un plan con piezas, fechas y presupuesto"
+capabilities = ["memory", "worker"]
+mascot = "triangulo"
+material = "solido"
+color = "#ff9e64"
+eyes = "pastillas"
+gaze = "frente"
+accessory = "none"

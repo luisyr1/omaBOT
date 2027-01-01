@@ -550,6 +550,7 @@ fn tool_result(item: &Value) -> Option<EngineEvent> {
             let failed = item["exit_code"].as_i64().is_some_and(|c| c != 0)
                 || text_at(item, "status") == "failed";
             Some(EngineEvent::ToolResult {
+                id: None,
                 tool: "command_execution".into(),
                 output: crate::clip_tool_output(output),
                 is_error: failed,
@@ -1005,6 +1006,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{}}'
                     detail: "pwd".into()
                 },
                 EngineEvent::ToolResult {
+                    id: None,
                     tool: "command_execution".into(),
                     output: "workspace\n".into(),
                     is_error: false

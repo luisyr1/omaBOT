@@ -75,6 +75,8 @@ struct TurnCtx {
     tainted: Option<String>,
     /// De dónde viene lo que ha leído, él o quien le hizo el encargo.
     read: Read,
+    /// Cuántas veces ha leído algo privado o de un tercero.
+    closed_reads: u32,
     /// Lo que la persona (o el Coordinador) ha denegado en este turno (#345): si se vuelve a
     /// pedir igual, se deniega solo, sin preguntar.
     denied: Vec<omabot_proto::Approval>,
@@ -98,6 +100,7 @@ impl TurnCtx {
             native_permission_inputs: false,
             tainted,
             read,
+            closed_reads: 0,
             denied: Vec::new(),
             allowed: Vec::new(),
             channel: None,
@@ -113,6 +116,7 @@ impl TurnCtx {
             native_permission_inputs: self.native_permission_inputs,
             tainted: self.tainted.clone(),
             read: self.read,
+            closed_reads: self.closed_reads,
             unknown: false,
             channel: self.channel,
             sole: self.sole.clone(),
@@ -158,6 +162,8 @@ pub(crate) struct TurnInfo {
     pub tainted: Option<String>,
     /// De dónde viene lo leído (ver [`super::outflow`]).
     pub read: Read,
+    /// Cuántas veces ha leído algo privado o de un tercero: sube aunque ya hubiera leído de ahí.
+    pub closed_reads: u32,
     /// Hay turno, pero no se apuntó quién lo lanzó: se trata como contaminado.
     pub unknown: bool,
     /// Canal en el que responde el turno.
@@ -566,6 +572,7 @@ impl Hub {
             native_permission_inputs: false,
             tainted: Some(UNKNOWN_ORIGIN.into()),
             read: Read::direct(Source::Third),
+            closed_reads: 0,
             unknown: true,
             channel: None,
             sole: None,
@@ -690,6 +697,7 @@ impl Hub {
                     let was_closed = t.read.closed();
                     t.read = t.read.union(Read::direct(source));
                     if Read::of(source).closed() {
+                        t.closed_reads = t.closed_reads.saturating_add(1);
                         t.sole = match (was_closed, server) {
                             (false, Some(s)) => Some(s.to_owned()),
                             (true, Some(s)) if t.sole.as_deref() == Some(s) => t.sole.take(),

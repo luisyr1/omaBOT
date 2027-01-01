@@ -65,6 +65,21 @@ Ninguna necesita un proveedor real ni el daemon de la persona.
   motor. El permiso sigue refiriéndose a un nombre, no a un descriptor ni a un
   inode fijado. No se hace una comprobación posterior: no revierte una escritura
   y no detectaría una sustitución deshecha antes del muestreo.
+- **Encierro de órdenes (#1765).** `confined-run` protege de la orden que ejecuta, no de
+  otros programas de la misma cuenta sin encerrar. Uno de ellos podría mover una carpeta
+  fuera del worktree justo mientras se repone lo protegido, y el cambio se haría en su sitio
+  nuevo. Ese programa ya podía escribir y borrar ahí por sí mismo. Todos los procesos
+  del encierro han terminado antes de empezar a reponer. Si muere el lanzador, repone el daemon:
+  mata al primer proceso del encierro, identificado por número y arranque, y espera a que el
+  kernel lo dé por acabado, que es cuando ya no queda ninguno. La copia de lo protegido está en
+  los datos del daemon, fuera del encierro.
+  Los permisos (`encierros`) y las comprobaciones (`encierros-prueba`) están en esos datos y el
+  daemon se fía de que nadie más los cambia a la vez. Un enlace puesto ahí se rechaza, pero un
+  programa sin encerrar de la misma cuenta que los sustituyera justo mientras se usan podría
+  llevar al daemon a los de otro perfil. Si tiene acceso completo a los dos, ya podía escribir en
+  ellos, borrarlos y parar sus procesos por sí mismo, y no gana nada. Uno al que otra restricción
+  solo le dejara tocar el primero sí ganaría; omaBOT no lanza ninguno así. Una orden encerrada no ve
+  ninguna de las dos carpetas.
 - **Lecturas del proyecto sin tarea (#656).** El daemon comprueba la ruta, sus descendientes
   y que la raíz sea la del inicio del turno, y entrega al motor la ruta resuelta. Es una
   muestra, no una frontera: otro proceso con escritura en esa carpeta puede sustituir un

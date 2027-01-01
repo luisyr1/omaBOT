@@ -15,7 +15,8 @@ spec.loader.exec_module(validator)
 NAMES = [".BUILDINFO", ".MTREE", ".PKGINFO", "usr/bin/omabot", "usr/bin/omabotd",
          "usr/bin/omabot-desktop", "usr/share/licenses/omabot-git/LICENSE",
          "usr/share/licenses/omabot-git/NOTICE", "usr/share/applications/omabot.desktop",
-         "usr/lib/systemd/user/omabotd.service", "usr/share/icons/hicolor/scalable/apps/omabot.svg",
+         "usr/lib/systemd/user/omabotd.service",
+         "usr/share/polkit-1/actions/es.omabot.policy", "usr/share/icons/hicolor/scalable/apps/omabot.svg",
          *[f"usr/share/icons/hicolor/{size}/apps/omabot.png"
            for size in ("32x32", "64x64", "128x128", "256x256", "512x512")]]
 

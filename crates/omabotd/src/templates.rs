@@ -52,12 +52,15 @@ macro_rules! catalog {
 }
 
 /// Plantillas embebidas. Dentro de cada grupo, la galería respeta este orden.
-static CATALOG: [RawTemplate; 13] = catalog!(
+static CATALOG: [RawTemplate; 16] = catalog!(
     "assistant",
     "organizer",
     "writer",
     "researcher",
     "analyst",
+    "campaigns",
+    "mailing",
+    "social",
     "companion",
     "home",
     "tutor",
@@ -383,6 +386,9 @@ mod tests {
             "tutor",
             "home",
             "companion",
+            "campaigns",
+            "mailing",
+            "social",
         ] {
             let caps = &by_id(id).unwrap().capabilities;
             assert!(crate::tools::allows(caps, "task_report"), "{id}");

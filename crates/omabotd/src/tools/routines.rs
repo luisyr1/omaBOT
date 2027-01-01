@@ -748,6 +748,19 @@ fn command_background() -> Tool {
                     omabot_proto::MAX_BACKGROUND_MINUTES
                 ));
             }
+            // Correría fuera del encierro lo que el bot ha dejado sin preguntar (#1765).
+            let task = ctx
+                .hub
+                .turn_of(ctx.bot.id)
+                .1
+                .or_else(|| ctx.hub.task_for_dev_tool(ctx.bot.id).map(|task| task.id));
+            if ctx.hub.orders_are_confined(ctx.bot.id, task) {
+                return Err(
+                    "en esta tarea se trabaja sin preguntar y las órdenes van encerradas, así que \
+                     no puede haberlas en segundo plano. Lánzala en tu terminal"
+                        .into(),
+                );
+            }
             let job = uuid::Uuid::now_v7();
             let timeout = std::time::Duration::from_secs(u64::from(minutes) * 60);
             let (dir, arm) = ctx

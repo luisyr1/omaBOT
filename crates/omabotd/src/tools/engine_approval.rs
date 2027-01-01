@@ -100,6 +100,10 @@ pub fn tools() -> Vec<Tool> {
 #[derive(Deserialize)]
 struct PromptArgs {
     tool_name: String,
+    /// Con el que el motor dirá después que ha acabado.
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    tool_use_id: Option<String>,
     #[serde(default)]
     input: Value,
     #[serde(default)]
@@ -463,6 +467,22 @@ fn decision(v: Value) -> ToolOutput {
     ToolOutput::text(v.to_string()).with_data(v)
 }
 
+/// La regla `ask` que revocaría exactamente esta petición. Sin ella no se permite nada solo: no
+/// se podría pedir que vuelva a preguntar.
+fn exact_ask_rule(hub: &crate::hub::Hub, tool: &str, raw_scope: &str) -> Option<PermissionRule> {
+    if hub.redact(raw_scope) != raw_scope || hub.check_bot_publication(raw_scope).is_err() {
+        return None;
+    }
+    let mut rule = omabot_proto::permissions::rule_for_request(tool, raw_scope)?;
+    rule.effect = omabot_proto::PermissionEffect::Ask;
+    (rule.is_exact()
+        && PermissionRule::parse(rule.effect, &rule.pattern())
+            .ok()
+            .as_ref()
+            == Some(&rule))
+    .then_some(rule)
+}
+
 fn approval_prompt() -> Tool {
     Tool::new(
         APPROVAL_PROMPT_TOOL,
@@ -562,6 +582,21 @@ fn approval_prompt() -> Tool {
                 return Ok(decision(deny(msg)));
             }
 
+            // Una orden encerrada en marcha podría cambiar por un enlace la ruta que se va a
+            // editar (#1765): se espera a que acabe antes de mirar nada: ruta, suelo y reglas, y no empieza otra hasta que
+            // el motor diga que la edición está hecha.
+            let is_edit = omabot_proto::permissions::EDIT_TOOLS.contains(&tool.as_str());
+            #[cfg(target_os = "linux")]
+            let (mut opened, edit_free) = if is_edit {
+                match hub.open_tool(turn, a.tool_use_id.as_deref()).await {
+                    Ok(opened) => (opened, true),
+                    Err(_) => (None, false),
+                }
+            } else {
+                (None, true)
+            };
+            #[cfg(not(target_os = "linux"))]
+            let edit_free = true;
             let action: String = format!("{ACTION_PREFIX}{tool}")
                 .chars()
                 .take(MAX_ACTION)
@@ -756,6 +791,49 @@ fn approval_prompt() -> Tool {
                 _ => None,
             };
             let mut worktree_needs_person = false;
+            // Antes de cada permiso sin encerrar para editar o ejecutar.
+            macro_rules! open_unconfined {
+                () => {
+                    #[cfg(target_os = "linux")]
+                    if is_edit || tool_kind(&tool) == ToolKind::Command {
+                        if opened.is_none() {
+                            // Sigue viva cuando el motor la da por acabada: no se sabrá el final.
+                            let background =
+                                a.input.get("run_in_background") == Some(&Value::Bool(true));
+                            let id = a.tool_use_id.as_deref().filter(|_| !background);
+                            let late = match hub.open_tool(turn, id).await {
+                                Err(why) => Some(why),
+                                // La orden que había pudo cambiar la ruta ya mirada.
+                                Ok(_)
+                                    if is_edit
+                                        && !edit_free
+                                        && (check_request(&tool, &a.input, &floor_ctx)
+                                            != floor
+                                            || scoped_edit_path(&a.input).is_some_and(
+                                                |path| worktree_edit(path, &floor_ctx),
+                                            ) != inside_task_edit) =>
+                                {
+                                    Some("la ruta ha cambiado mientras se decidía")
+                                }
+                                Ok(tool) => {
+                                    opened = tool;
+                                    None
+                                }
+                            };
+                            if let Some(why) = late {
+                                done(&format!("denegado: {why}"), false);
+                                return Ok(decision(deny(format!(
+                                    "omaBOT no ha dejado pasar {shown}: {why}. Vuelve a pedirlo \
+                                     cuando acabe."
+                                ))));
+                            }
+                        }
+                        if let Some(opened) = opened.take() {
+                            opened.keep();
+                        }
+                    }
+                };
+            }
             match &verdict {
                 RuleVerdict::Deny(..) => {
                     let msg = format!(
@@ -766,42 +844,93 @@ fn approval_prompt() -> Tool {
                     done(&format!("denegado por {}", verdict.rule_text()), false);
                     return Ok(decision(deny(msg)));
                 }
-                RuleVerdict::Allow(_, rule) if tainted_allow.is_none() && !person_only => {
-                    let scoped = rule.worktree_only();
-                    let safe = !scoped
-                        || binding.as_ref().is_some_and(|binding| {
-                            hub.worktree_approval_still_safe(
+                #[cfg(target_os = "linux")]
+                RuleVerdict::Allow(..)
+                    if tainted_allow.is_none()
+                        && !person_only
+                        && command.is_some()
+                        && hub.orders_are_confined(bot.id, task) =>
+                {
+                    // Una regla como «cargo test» ejecuta lo que el bot ha dejado en la carpeta.
+                    let still = || check_request(&tool, &a.input, &floor_ctx) == Floor::Pass;
+                    let plain = tool == "Bash"
+                        && a.input.as_object().is_some_and(|fields| {
+                            super::automatic_permissions::valid_bash_input(fields, u64::MAX)
+                        });
+                    let confined = match (&binding, command) {
+                        (Some(binding), Some(command)) if plain => {
+                            hub.confine_order(
                                 binding,
                                 &approval,
                                 &current_rules,
-                                tool != "Bash",
-                                || {
-                                    if tool == "Bash" {
-                                        scoped_command.as_ref().is_some_and(|expected| {
-                                            command
-                                                .and_then(|c| {
-                                                    crate::floor::developer_command(c, &floor_ctx)
-                                                })
-                                                .as_ref()
-                                                == Some(expected)
-                                                && crate::floor::check_command(
-                                                    &expected.1,
-                                                    &floor_ctx,
-                                                ) == Floor::Pass
-                                        })
-                                    } else {
-                                        direct
-                                            && hidden.is_none()
-                                            && scoped_edit_path(&a.input)
-                                                .is_some_and(|path| worktree_edit(path, &floor_ctx))
-                                            && check_request(&tool, &a.input, &floor_ctx)
-                                                == Floor::Pass
-                                    }
-                                },
+                                None,
+                                command,
+                                still,
                             )
-                        });
+                            .await
+                        }
+                        _ => Err("no se puede encerrar esta petición"),
+                    };
+                    match confined {
+                        Ok(line) => {
+                            let mut input = a.input;
+                            input["command"] = Value::String(line);
+                            done(
+                                &format!("permitido por {}, encerrado", verdict.rule_text()),
+                                true,
+                            );
+                            return Ok(decision(allow(input)));
+                        }
+                        Err(why) => {
+                            worktree_needs_person = true;
+                            hardened = Some(format!(
+                                "el bot ha trabajado aquí sin preguntar, y esta orden ejecutaría \
+                                 fuera del encierro lo que haya dejado: {why}"
+                            ));
+                        }
+                    }
+                }
+                RuleVerdict::Allow(_, rule) if tainted_allow.is_none() && !person_only => {
+                    let scoped = rule.worktree_only();
+                    let safe = edit_free
+                        && (!scoped
+                            || binding.as_ref().is_some_and(|binding| {
+                                hub.worktree_approval_still_safe(
+                                    binding,
+                                    &approval,
+                                    &current_rules,
+                                    tool != "Bash",
+                                    || {
+                                        if tool == "Bash" {
+                                            scoped_command.as_ref().is_some_and(|expected| {
+                                                command
+                                                    .and_then(|c| {
+                                                        crate::floor::developer_command(
+                                                            c, &floor_ctx,
+                                                        )
+                                                    })
+                                                    .as_ref()
+                                                    == Some(expected)
+                                                    && crate::floor::check_command(
+                                                        &expected.1,
+                                                        &floor_ctx,
+                                                    ) == Floor::Pass
+                                            })
+                                        } else {
+                                            direct
+                                                && hidden.is_none()
+                                                && scoped_edit_path(&a.input).is_some_and(|path| {
+                                                    worktree_edit(path, &floor_ctx)
+                                                })
+                                                && check_request(&tool, &a.input, &floor_ctx)
+                                                    == Floor::Pass
+                                        }
+                                    },
+                                )
+                            }));
                     if safe {
                         let pinned = scoped_command.map(|(_, pinned)| pinned);
+                        open_unconfined!();
                         let mut input = a.input;
                         if scoped && let Some(pinned) = pinned {
                             input["command"] = Value::String(pinned);
@@ -1062,21 +1191,7 @@ fn approval_prompt() -> Tool {
                 } else {
                     None
                 };
-                let exact_rule = || {
-                    if hub.redact(&raw_scope) != raw_scope
-                        || hub.check_bot_publication(&raw_scope).is_err()
-                    {
-                        return None;
-                    }
-                    let mut rule = omabot_proto::permissions::rule_for_request(&tool, &raw_scope)?;
-                    rule.effect = omabot_proto::PermissionEffect::Ask;
-                    (rule.is_exact()
-                        && PermissionRule::parse(rule.effect, &rule.pattern())
-                            .ok()
-                            .as_ref()
-                            == Some(&rule))
-                    .then_some(rule)
-                };
+                let exact_rule = || exact_ask_rule(hub, &tool, &raw_scope);
                 if let Some(mut action) = candidate
                     && let Some(rule) = exact_rule()
                 {
@@ -1122,6 +1237,79 @@ fn approval_prompt() -> Tool {
             } else {
                 None
             };
+            // Modo Autónomo (#1765): una orden que no es de solo lectura puede ir sola, encerrada
+            // en la carpeta de su tarea. Las que el Automático ya reconoce siguen su camino.
+            #[cfg(target_os = "linux")]
+            if auto.is_some() && !review && automatic_action.is_none() && tool == "Bash" {
+                let fields = a.input.as_object();
+                let may = direct
+                    && floor == Floor::Pass
+                    && matches!(verdict, RuleVerdict::NoRule)
+                    && hidden.is_none()
+                    && hardened.is_none()
+                    && info.tainted.is_none()
+                    && explain.risk < ApprovalRisk::High
+                    && !explain.warnings.iter().any(|w| w == TRUNCATED)
+                    && expl.as_ref().is_some_and(|e| e.confinable())
+                    && fields.is_some_and(|fields| {
+                        super::automatic_permissions::valid_bash_input(fields, 600_000)
+                    });
+                if let (Some(command), Some(binding)) = (command, &binding)
+                    && hub.autonomy_until(bot.id).is_some()
+                {
+                    let still = || check_request(&tool, &a.input, &floor_ctx) == Floor::Pass;
+                    let confined = match exact_ask_rule(hub, &tool, &raw_scope) {
+                        _ if !may => Err("el modo Autónomo no cubre esta orden"),
+                        None => Err("la orden es demasiado larga o lleva datos ocultos"),
+                        Some(rule) => {
+                            hub.confine_order(
+                                binding,
+                                &approval,
+                                &current_rules,
+                                Some(&rule),
+                                command,
+                                still,
+                            )
+                            .await
+                        }
+                    };
+                    match confined {
+                        Ok(line) => {
+                            let reason = "aprobado en modo Autónomo: orden encerrada en la \
+                                          carpeta de la tarea";
+                            hub.receipt(
+                                receipt
+                                    .clone()
+                                    .actor(omabot_proto::ReceiptActor::Daemon)
+                                    .with_outcome("automatica")
+                                    .operation("motor_autonomo"),
+                            );
+                            open.decided.store(true, Ordering::Relaxed);
+                            hub.record_permission_decision(
+                                bot.id,
+                                entry,
+                                &shown,
+                                reason,
+                                true,
+                                started.elapsed(),
+                            );
+                            super::stage_approval_sample(super::Sample {
+                                opening: measurement.clone(),
+                                allowed: true,
+                                resolved_at: omabot_proto::now_ms(),
+                            });
+                            let mut input = a.input;
+                            input["command"] = Value::String(line);
+                            return Ok(decision(allow(input)));
+                        }
+                        Err(why) => fallback = Some(why),
+                    }
+                }
+            }
+            if automatic_action.is_some() && !edit_free {
+                automatic_action = None;
+                fallback = Some("hay una orden en marcha en la carpeta de la tarea");
+            }
             let judgment = if let Some(action) = review_action {
                 hub.judge_approval(bot, action, &approval, &current_rules, entry)
                     .await
@@ -1136,6 +1324,7 @@ fn approval_prompt() -> Tool {
                 let reason = match judgment {
                     ReviewOutcome::Approved => {
                         if let Some((mode, action, rule)) = automatic_action {
+                            open_unconfined!();
                             if hub.record_automatic(
                                 bot.id,
                                 mode,
@@ -1178,6 +1367,7 @@ fn approval_prompt() -> Tool {
                             }
                             "no se pudo verificar el encargo, el turno, la ruta, el scope, el modo o las reglas, o no se pudo guardar la decisión"
                         } else if auto.is_none() {
+                            open_unconfined!();
                             done(
                                 "permitido una vez por auto-revisión (véase su registro)",
                                 true,
@@ -1338,6 +1528,7 @@ fn approval_prompt() -> Tool {
                 AskOutcome::Answered(answer) | AskOutcome::Granted { answer, .. }
                     if is_affirmative(&answer) =>
                 {
+                    open_unconfined!();
                     let how = if task_granted {
                         "permitido por una concesión de esta tarea".to_owned()
                     } else if q.granted_by.is_some() {
@@ -1917,7 +2108,7 @@ mod tests {
 
     /// Lo que haría Claude Code: llama a `approval_prompt` con un token del puente.
     async fn prompt(hub: Arc<Hub>, bot: Bot, tool: &str, input: Value) -> Value {
-        let args = json!({"tool_name": tool, "input": input, "tool_use_id": "t1"});
+        let args = json!({"tool_name": tool, "input": input, "tool_use_id": TOOL_ID});
         prompt_with(hub, bot, args).await
     }
 
@@ -3841,7 +4032,20 @@ mod tests {
         omabot_proto::TaskId,
         std::path::PathBuf,
     ) {
-        let hub = Hub::for_tests();
+        scoped_person_turn_in(Hub::for_tests())
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn scoped_person_turn_in(
+        hub: Arc<Hub>,
+    ) -> (
+        Arc<Hub>,
+        Bot,
+        crate::worktrees::tests::Repo,
+        TurnId,
+        omabot_proto::TaskId,
+        std::path::PathBuf,
+    ) {
         let bot = hub.test_bot("Programador", &[omabot_proto::CAP_DEV]);
         set_person_request(&hub, &bot);
         let turn = hub.turn_of(bot.id).0.unwrap();
@@ -3861,6 +4065,446 @@ mod tests {
         );
         let root = hub.turn_cwd(bot.id).unwrap();
         (hub, bot, repo, turn, task, root)
+    }
+
+    /// Identificador de las llamadas de prueba.
+    const TOOL_ID: &str = "t1";
+
+    /// Un turno de la persona con tarea, motor Claude y el modo Autónomo encendido.
+    #[cfg(target_os = "linux")]
+    async fn autonomous_turn() -> (
+        Arc<Hub>,
+        Bot,
+        crate::worktrees::tests::Repo,
+        TurnId,
+        omabot_proto::TaskId,
+        std::path::PathBuf,
+    ) {
+        let (hub, bot, repo, turn, task, root) = scoped_person_turn_in(Hub::for_tests_with(|c| {
+            c.autonomy_preview = true;
+            c.default_engine = omabot_engines::ENGINE_CLAUDE.into();
+        }));
+        set_auto(&hub, &bot).await;
+        hub.grant_autonomy_for_tests(bot.id);
+        hub.test_task_checkout(task, repo.path());
+        hub.alone_turn_for_tests(bot.id);
+        (hub, bot, repo, turn, task, root)
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn asks_why(hub: &Arc<Hub>, bot: &Bot, tool: &'static str, input: Value) -> String {
+        let mut events = hub.subscribe();
+        let mut call = spawn_prompt(hub, bot, tool, input.clone());
+        let q = tokio::select! {
+            q = next_question(&mut events) => q,
+            result = &mut call => panic!("{input}: se esperaba una pregunta, no {result:?}"),
+        };
+        // Se permite: denegar tres veces seguidas apagaría el modo.
+        answer(hub, &q, ALLOW, None).await;
+        assert_eq!(call.await.unwrap(), allow(input));
+        // El motor la hace.
+        hub.tool_ended_for_tests(hub.turn_of(bot.id).0.unwrap(), TOOL_ID);
+        q.explain.unwrap().why
+    }
+
+    #[cfg(target_os = "linux")]
+    fn issued_orders(hub: &Hub) -> Vec<Value> {
+        let root = hub.tickets_root();
+        let Ok(dirs) = std::fs::read_dir(root) else {
+            return Vec::new();
+        };
+        dirs.filter_map(|dir| std::fs::read(dir.unwrap().path().join("order.json")).ok())
+            .map(|order| serde_json::from_slice(&order).unwrap())
+            .collect()
+    }
+
+    /// Lo que se entrega al motor es el lanzador con un permiso, nunca la orden que pidió.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn autonomous_orders_go_alone_only_inside_a_ticket() {
+        let (hub, bot, _repo, _, task, root) = autonomous_turn().await;
+        let input = json!({"command": "touch nuevo.txt", "description": "Pruebas"});
+        let v = prompt(hub.clone(), bot.clone(), "Bash", input).await;
+        assert_eq!(v["behavior"], "allow", "{v}");
+        assert_eq!(v["updatedInput"]["description"], "Pruebas");
+        let line = v["updatedInput"]["command"].as_str().unwrap();
+        assert!(line.contains("' confined-run --ticket '"), "{line}");
+        assert!(!line.contains("touch"), "{line}");
+        let orders = issued_orders(&hub);
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0]["order"], "touch nuevo.txt");
+        assert_eq!(orders[0]["worktree"], root.to_str().unwrap());
+        assert!(hub.worked_alone(task).unwrap());
+        assert!(hub.db(|s| s.list_questions(true)).unwrap().is_empty());
+        assert!(
+            permission_entries(&hub, &bot)
+                .iter()
+                .any(|(_, result, _)| result.as_deref().is_some_and(|r| r.contains("Autónomo")))
+        );
+        let audit = hub
+            .db(|s| s.timeline_tool_since(crate::hub::approval_mode::AUTO_AUDIT, 0))
+            .unwrap();
+        assert_eq!(audit.len(), 1);
+        assert!(format!("{:?}", audit[0].item).contains("Bash(touch nuevo.txt)"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn autonomous_mode_still_asks_for_everything_else() {
+        let (hub, bot, _repo, turn, task, root) = autonomous_turn().await;
+        let long = format!("touch {}", "x".repeat(400));
+        for command in [
+            "rm -rf target",
+            "git clean -fdx",
+            "git push origin rama",
+            "bash -c \"$ORDEN\"",
+            "$(cat orden.txt)",
+            "curl -X POST -d @datos.json https://ejemplo.org/api",
+            "curl -sLO https://ejemplo.org/x.tgz",
+            "find . -type f -exec rm {} +",
+            "/usr/bin/find src -name '*.rs' -execdir shred {} \\;",
+            "fd -Hx rm",
+            "ls | parallel rm",
+            "sudo make install",
+            &long,
+        ] {
+            asks_why(&hub, &bot, "Bash", json!({"command": command})).await;
+        }
+        for extra in ["run_in_background", "dangerouslyDisableSandbox"] {
+            asks_why(
+                &hub,
+                &bot,
+                "Bash",
+                json!({"command": "touch nuevo.txt", extra: true}),
+            )
+            .await;
+        }
+        assert!(issued_orders(&hub).is_empty());
+        // Lo que sigue en segundo plano no se sabe cuándo acaba: en el resto de este turno no hay
+        // órdenes encerradas. Otro turno.
+        hub.end_alone_turn(turn);
+        hub.alone_turn_for_tests(bot.id);
+        assert!(!hub.worked_alone(task).unwrap());
+
+        // Una regla de la persona manda más que el modo.
+        let touch = json!({"command": "touch otro.txt"});
+        let rule =
+            PermissionRule::parse(omabot_proto::PermissionEffect::Ask, "Bash(touch otro.txt)");
+        hub.add_approval_rule(bot.id, rule.unwrap()).unwrap();
+        asks_why(&hub, &bot, "Bash", touch).await;
+        // Con los controles en marcha, también.
+        let build = json!({"command": "touch nuevo.txt"});
+        let checks = hub.lock_checks_for_tests(&root);
+        let why = asks_why(&hub, &bot, "Bash", build.clone()).await;
+        assert!(why.contains("controles"), "{why}");
+        drop(checks);
+        // Sin copia previa a la que volver.
+        hub.end_alone_turn(turn);
+        let why = asks_why(&hub, &bot, "Bash", build.clone()).await;
+        assert!(why.contains("copia previa"), "{why}");
+        hub.alone_turn_for_tests(bot.id);
+        // Lo que ha leído de fuera puede estar pidiéndolo.
+        hub.taint_turn(bot.id, "contenido externo de prueba");
+        asks_why(&hub, &bot, "Bash", build).await;
+        assert!(issued_orders(&hub).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn turning_autonomy_off_or_ending_the_turn_withdraws_the_order() {
+        for end in ["apagar", "turno"] {
+            let (hub, bot, _repo, turn, _, _) = autonomous_turn().await;
+            let input = json!({"command": "touch nuevo.txt"});
+            let v = prompt(hub.clone(), bot.clone(), "Bash", input.clone()).await;
+            assert_ne!(v["updatedInput"], input);
+            assert_eq!(issued_orders(&hub).len(), 1);
+            // La limpieza no puede avanzar: tiene cogido el cerrojo otro.
+            let ticket = std::fs::read_dir(hub.tickets_root())
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let held = std::fs::File::open(ticket.join("lock")).unwrap();
+            rustix::fs::flock(&held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+            if end == "apagar" {
+                hub.end_autonomy(bot.id).unwrap();
+            } else {
+                hub.end_alone_turn(turn);
+            }
+            // Y aun así, al volver, ya no hay nada que un lanzador pueda coger.
+            assert!(ticket.exists() && !ticket.join("order.json").exists());
+            drop(held);
+            for _ in 0..200 {
+                if issued_orders(&hub).is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(issued_orders(&hub).is_empty(), "{end}");
+            if end == "apagar" {
+                asks_why(&hub, &bot, "Bash", input).await;
+            }
+        }
+    }
+
+    /// El motor coge el permiso: la orden está en marcha hasta que se suelte lo que devuelve.
+    #[cfg(target_os = "linux")]
+    fn launch(hub: &Hub) -> std::fs::File {
+        take_ticket(hub).0
+    }
+
+    /// Y además, la carpeta del permiso.
+    #[cfg(target_os = "linux")]
+    fn take_ticket(hub: &Hub) -> (std::fs::File, std::path::PathBuf) {
+        let dirs = std::fs::read_dir(hub.tickets_root()).unwrap();
+        let ticket = dirs
+            .map(|dir| dir.unwrap().path())
+            .find(|dir| dir.join("order.json").exists())
+            .unwrap();
+        let lock = std::fs::File::open(ticket.join("lock")).unwrap();
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        std::fs::rename(ticket.join("order.json"), ticket.join("taken.json")).unwrap();
+        (lock, ticket)
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn still_waiting<T: std::fmt::Debug>(call: &mut (impl Future<Output = T> + Unpin)) {
+        let early = tokio::time::timeout(std::time::Duration::from_millis(400), call).await;
+        assert!(early.is_err(), "{early:?}");
+    }
+
+    /// Lo explica la primera orden que de verdad se encierra, aunque el modo se encienda con el turno
+    /// ya empezado o el primer lanzador falle antes de ejecutarla.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_first_confined_order_of_a_turn_explains_itself() {
+        let (hub, bot, _repo, turn, _, _) = autonomous_turn().await;
+        let input = json!({"command": "touch nuevo.txt"});
+        hub.end_autonomy(bot.id).unwrap();
+        asks_why(&hub, &bot, "Bash", input.clone()).await;
+        hub.grant_autonomy_for_tests(bot.id);
+        // `None`: no llegó a encerrarla. 125: lo intentó y no pudo.
+        for (code, explain) in [
+            (None, true),
+            (Some("125"), true),
+            (Some("1"), true),
+            (Some("0"), false),
+            (None, false),
+        ] {
+            prompt(hub.clone(), bot.clone(), "Bash", input.clone()).await;
+            assert_eq!(issued_orders(&hub)[0]["explain"], explain, "{code:?}");
+            let (running, ticket) = take_ticket(&hub);
+            if let Some(code) = code {
+                std::fs::write(ticket.join("code"), code).unwrap();
+            }
+            drop(running);
+        }
+        hub.end_alone_turn(turn);
+        hub.alone_turn_for_tests(bot.id);
+        prompt(hub.clone(), bot.clone(), "Bash", input).await;
+        assert_eq!(issued_orders(&hub)[0]["explain"], true);
+    }
+
+    /// Con una orden en marcha no empieza una edición, ni otra orden, ni unos controles.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn nothing_else_starts_while_an_order_runs() {
+        let (hub, bot, _repo, turn, task, root) = autonomous_turn().await;
+        hub.fake_edit_scope(turn, false);
+        let order = json!({"command": "cargo test"});
+        assert_eq!(
+            prompt(hub.clone(), bot.clone(), "Bash", order.clone()).await["behavior"],
+            "allow"
+        );
+        let running = launch(&hub);
+        let edit = edit_input(&root.join("nuevo.rs"));
+        let mut editing = spawn_prompt(&hub, &bot, "Edit", edit.clone());
+        let task = hub.db(|s| s.get_task(task)).unwrap().unwrap();
+        let mut checks = Box::pin(hub.wait_checks_for_tests(&task, &root));
+        still_waiting(&mut editing).await;
+        still_waiting(&mut checks).await;
+        // La orden acaba.
+        drop(running);
+        assert_eq!(editing.await.unwrap(), allow(edit));
+        drop(checks.await);
+
+        // Y al revés: la orden espera a que el motor diga que la edición está hecha.
+        let mut next = spawn_prompt(&hub, &bot, "Bash", order);
+        still_waiting(&mut next).await;
+        hub.tool_ended_for_tests(turn, TOOL_ID);
+        let v = next.await.unwrap();
+        assert!(
+            v["updatedInput"]["command"]
+                .as_str()
+                .unwrap()
+                .contains("--ticket"),
+            "{v}"
+        );
+    }
+
+    /// La orden cambia por un enlace la ruta de una edición que está esperando: se mira después, y
+    /// ni una regla amplia la deja pasar.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_path_changed_while_waiting_is_checked_again() {
+        let (hub, bot, _repo, turn, _, root) = autonomous_turn().await;
+        hub.fake_edit_scope(turn, false);
+        let any = PermissionRule::parse(omabot_proto::PermissionEffect::Allow, "Edit");
+        hub.add_approval_rule(bot.id, any.unwrap()).unwrap();
+        std::fs::create_dir(root.join("notas")).unwrap();
+        std::fs::create_dir(root.join(".claude")).unwrap();
+        let order = json!({"command": "touch nuevo.txt"});
+        prompt(hub.clone(), bot.clone(), "Bash", order).await;
+        let running = launch(&hub);
+        let edit = edit_input(&root.join("notas/settings.json"));
+        let mut events = hub.subscribe();
+        let mut editing = spawn_prompt(&hub, &bot, "Edit", edit);
+        still_waiting(&mut editing).await;
+        std::fs::remove_dir(root.join("notas")).unwrap();
+        std::os::unix::fs::symlink(root.join(".claude"), root.join("notas")).unwrap();
+        drop(running);
+        let q = tokio::select! {
+            q = next_question(&mut events) => q,
+            done = &mut editing => panic!("no se ha vuelto a mirar la ruta: {done:?}"),
+        };
+        assert!(q.question.contains(FLOOR_MARK), "{q:?}");
+        answer(&hub, &q, DENY, None).await;
+        assert_eq!(editing.await.unwrap()["behavior"], "deny");
+    }
+
+    /// Apagar el modo no deja libre la carpeta hasta que la orden haya muerto, ni para el turno
+    /// siguiente.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_folder_stays_busy_until_a_cut_order_is_dead() {
+        let (hub, bot, _repo, turn, _, root) = autonomous_turn().await;
+        hub.fake_edit_scope(turn, false);
+        let order = json!({"command": "touch nuevo.txt"});
+        prompt(hub.clone(), bot.clone(), "Bash", order).await;
+        let running = launch(&hub);
+        hub.end_autonomy(bot.id).unwrap();
+        let edit = edit_input(&root.join("nuevo.rs"));
+        let mut editing = spawn_prompt(&hub, &bot, "Edit", edit.clone());
+        still_waiting(&mut editing).await;
+        hub.end_alone_turn(turn);
+        let mut quiet = Box::pin(hub.quiet_for_tests(&root));
+        still_waiting(&mut quiet).await;
+        drop(running);
+        assert!(quiet.await);
+        editing.abort();
+    }
+
+    /// Si el permiso no se puede anular, no se dice que está cortado y la carpeta sigue ocupada.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_ticket_that_cannot_be_withdrawn_is_reported() {
+        for turn_ends in [false, true] {
+            cannot_be_withdrawn(turn_ends).await;
+        }
+    }
+
+    /// Con `turn_ends`, el turno acaba tras el primer intento de apagar.
+    #[cfg(target_os = "linux")]
+    async fn cannot_be_withdrawn(turn_ends: bool) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (hub, bot, _repo, turn, _, root) = autonomous_turn().await;
+        hub.fake_edit_scope(turn, false);
+        let order = json!({"command": "touch nuevo.txt"});
+        prompt(hub.clone(), bot.clone(), "Bash", order).await;
+        let ticket = std::fs::read_dir(hub.tickets_root())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let mode = |mode| std::fs::set_permissions(&ticket, std::fs::Permissions::from_mode(mode));
+        // La limpieza no puede avanzar, y el permiso sigue ahí para quien lo coja.
+        let held = std::fs::File::open(ticket.join("lock")).unwrap();
+        rustix::fs::flock(&held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        mode(0o500).unwrap();
+        for _ in 0..3 {
+            let (_, why) = hub.end_autonomy(bot.id).unwrap_err();
+            assert!(why.contains("Para al bot"), "{why}");
+            assert!(ticket.join("order.json").exists());
+            if turn_ends {
+                hub.end_alone_turn(turn);
+            }
+        }
+        assert!(hub.autonomy_until(bot.id).is_none());
+        if turn_ends {
+            let mut quiet = Box::pin(hub.quiet_for_tests(&root));
+            still_waiting(&mut quiet).await;
+            mode(0o700).unwrap();
+            hub.end_autonomy(bot.id).unwrap();
+            assert!(!ticket.join("order.json").exists());
+            drop(held);
+            assert!(quiet.await);
+            return;
+        }
+        let mut editing = spawn_prompt(&hub, &bot, "Edit", edit_input(&root.join("nuevo.rs")));
+        still_waiting(&mut editing).await;
+        // En cuanto se puede, pedirlo otra vez lo anula.
+        mode(0o700).unwrap();
+        hub.end_autonomy(bot.id).unwrap();
+        assert!(!ticket.join("order.json").exists());
+        drop(held);
+        assert_eq!(editing.await.unwrap()["behavior"], "allow");
+    }
+
+    /// Lo que la persona permite sin encerrar también cuenta, y una edición denegada no.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_order_waits_for_what_the_person_allowed_outside() {
+        let (hub, bot, _repo, turn, _, root) = autonomous_turn().await;
+        hub.fake_edit_scope(turn, false);
+        let mut events = hub.subscribe();
+        let denied = spawn_prompt(&hub, &bot, "Edit", edit_input(&root.join("AGENTS.md")));
+        let q = next_question(&mut events).await;
+        answer(&hub, &q, DENY, None).await;
+        assert_eq!(denied.await.unwrap()["behavior"], "deny");
+        let remove = json!({"command": "rm viejo.txt"});
+        let allowed = spawn_prompt(&hub, &bot, "Bash", remove.clone());
+        let q = next_question(&mut events).await;
+        answer(&hub, &q, ALLOW, None).await;
+        assert_eq!(allowed.await.unwrap(), allow(remove));
+        let mut order = spawn_prompt(&hub, &bot, "Bash", json!({"command": "touch nuevo.txt"}));
+        still_waiting(&mut order).await;
+        hub.tool_ended_for_tests(turn, TOOL_ID);
+        assert_eq!(order.await.unwrap()["behavior"], "allow");
+        assert_eq!(issued_orders(&hub).len(), 1);
+    }
+
+    /// Las reglas de serie permiten compilar y probar. En una tarea donde se ha trabajado sin
+    /// preguntar eso ejecuta lo que dejó el bot: va encerrado, también con el modo ya apagado, y si
+    /// no se puede, se pregunta.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn rules_that_run_project_code_are_confined_after_working_alone() {
+        let (hub, bot, _repo, turn, task, _) = autonomous_turn().await;
+        let input = json!({"command": "cargo test --all"});
+        let ask = || prompt(hub.clone(), bot.clone(), "Bash", input.clone());
+        let confined = |v: &Value| {
+            let line = v["updatedInput"]["command"].as_str().unwrap_or_default();
+            assert!(line.contains("' confined-run --ticket '"), "{v}");
+        };
+        confined(&ask().await);
+        assert_eq!(issued_orders(&hub)[0]["order"], "cargo test --all");
+        assert!(hub.worked_alone(task).unwrap());
+
+        hub.end_autonomy(bot.id).unwrap();
+        confined(&ask().await);
+        // Sin poder encerrarla.
+        hub.end_alone_turn(turn);
+        let why = asks_why(&hub, &bot, "Bash", input.clone()).await;
+        assert!(why.contains("fuera del encierro"), "{why}");
+
+        // En una tarea normal, como siempre.
+        let (hub, bot, _repo, ..) = scoped_person_turn();
+        set_auto(&hub, &bot).await;
+        let v = prompt(hub.clone(), bot.clone(), "Bash", input).await;
+        let line = v["updatedInput"]["command"].as_str().unwrap();
+        assert!(line.ends_with("&& cargo test --all"), "{v}");
     }
 
     #[cfg(target_os = "linux")]

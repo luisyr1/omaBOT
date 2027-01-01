@@ -31,13 +31,16 @@ export function replaceSuggestionText(
 const BY_TEMPLATE: Record<string, readonly string[]> = {
   analyst: ['¿Qué puedes sacar de una hoja de cálculo?', 'Explícame cómo comparar dos meses de ventas', '¿Qué datos necesitas para empezar?'],
   assistant: ['Ayúdame a ordenar lo que tengo pendiente', 'Prepara una lista para mañana', '¿En qué me puedes quitar trabajo?'],
+  campaigns: ['Prepara una campaña pequeña para mi negocio', '¿Qué necesitas saber para empezar?', 'Ayúdame a entender si una campaña funcionó'],
   companion: ['Quiero crear un hábito pequeño', 'Quiero que me avises cada día a una hora', 'Llevo unos días sin cumplir lo que me propuse'],
   developer: ['Preséntate en una frase', '¿Qué necesitas para arreglar un fallo?', '¿Cómo compruebas que un cambio funciona?'],
   home: ['Propón un menú sencillo para la semana', 'Hazme una lista de la compra básica', 'Reparte las tareas de casa'],
+  mailing: ['Escribe un correo de bienvenida para clientes nuevos', 'Prepara una secuencia de tres correos', '¿Qué hace que un correo se abra?'],
   organizer: ['Ayúdame a planificar la semana', 'Redacta un correo para mover una reunión', '¿Cómo ordeno una bandeja de entrada llena?'],
   planner: ['Divide un proyecto grande en pasos', '¿Qué preguntas haces antes de planificar?', 'Prepara un plan para una semana'],
   researcher: ['Investiga cómo elegir una silla de trabajo', '¿Cómo compruebas una fuente?', 'Resume un tema en cinco ideas'],
   reviewer: ['¿En qué te fijas al revisar?', 'Dame una lista para repasar un informe', '¿Cuáles son tus reglas de trabajo?'],
+  social: ['Dame cinco ideas para publicar esta semana', 'Ayúdame a contestar un comentario malo', 'Prepara un calendario que pueda mantener'],
   tutor: ['Explícame un tema desde cero', 'Hazme tres preguntas para saber mi nivel', 'Prepara un plan de estudio corto'],
   writer: ['Redacta un correo breve y amable', 'Dame tres títulos para un informe', '¿Qué necesitas saber antes de escribir?'],
 };

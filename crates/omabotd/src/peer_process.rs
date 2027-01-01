@@ -357,6 +357,10 @@ impl PeerProcess {
         })
     }
 
+    pub(crate) fn pid(&self) -> i32 {
+        self.pid
+    }
+
     pub(crate) fn verify(&self, reader: &impl ProcessReader) -> Result<(), Denial> {
         self.verify_anchor()?;
         let image = reader.image(self.pid).map_err(unreadable)?;

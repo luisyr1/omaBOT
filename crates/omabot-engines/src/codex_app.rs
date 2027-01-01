@@ -909,6 +909,7 @@ impl State {
             let output = item["aggregatedOutput"].as_str().unwrap_or_default();
             if !output.is_empty() || status != "completed" {
                 events.push(EngineEvent::ToolResult {
+                    id: None,
                     tool,
                     output: crate::clip_tool_output(output),
                     is_error: status != "completed"

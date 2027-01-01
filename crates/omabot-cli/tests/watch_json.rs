@@ -48,6 +48,7 @@ fn start(root: &Path) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
         unattended: Default::default(),
         utility_engine: None,
         welcome_enabled: false,
+        autonomy_preview: false,
         gateways: Default::default(),
     })
     .unwrap();

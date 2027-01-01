@@ -29,6 +29,10 @@ impl Hub {
         bot: BotId,
         path: PathBuf,
     ) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        if !self.folder_is_quiet(&path).await {
+            return Err(format!("No se inició el turno: {}.", super::UNRESTORED));
+        }
         let hub = self.clone();
         let started = Instant::now();
         let result = blocking(move || {
@@ -57,6 +61,9 @@ impl Hub {
             {
                 return Err(bad("el worktree de la tarea cambió"));
             }
+            if hub.unrestored(&path) {
+                return Err(bad(super::UNRESTORED));
+            }
             if guard.is_none() {
                 let reason = checkpoints::TIME_LIMIT.to_owned();
                 return if policy.required {
@@ -79,6 +86,10 @@ impl Hub {
         let warning = result.map_err(|(_, e)| {
             format!("No se inició el turno porque no se pudo guardar su punto de control: {e}")
         })?;
+        #[cfg(target_os = "linux")]
+        if warning.is_none() {
+            self.note_checkpoint(bot);
+        }
         if let Some(reason) = warning {
             self.record(
                 Some(bot),
@@ -147,6 +158,9 @@ impl Hub {
                 .ok_or_else(|| bad("la tarea no tiene worktree"))?;
             let path =
                 checkpoints::worktree(&root, task_id, std::path::Path::new(path)).map_err(bad)?;
+            if hub.unrestored(&path) {
+                return Err((ErrorCode::Conflict, super::UNRESTORED.into()));
+            }
             if lock(&hub.turn_files)
                 .values()
                 .any(|slot| slot.cwd.as_ref().is_some_and(|cwd| cwd == &path))

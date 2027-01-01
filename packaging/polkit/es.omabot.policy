@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- Solo pide la contraseña de quien está delante. No da permisos de administración. -->
+<policyconfig>
+  <vendor>omaBOT</vendor>
+  <action id="es.omabot.autonomy">
+    <description>Let an omaBOT bot work without asking</description>
+    <description xml:lang="es">Permitir que un bot de omaBOT trabaje sin preguntar</description>
+    <message>Enter your password to let an omaBOT bot work without asking for 8 hours</message>
+    <message xml:lang="es">Escribe tu contraseña para que un bot de omaBOT trabaje sin preguntar durante 8 horas</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

@@ -18,6 +18,7 @@ import build_linux_packages
 
 FILES = {'/usr/bin/omabot', '/usr/bin/omabotd', '/usr/bin/omabot-desktop',
          '/usr/lib/systemd/user/omabotd.service', '/usr/share/applications/omabot.desktop',
+         '/usr/share/polkit-1/actions/es.omabot.policy',
          '/usr/share/doc/omabot/LICENSE', '/usr/share/doc/omabot/NOTICE',
          *(f'/usr/share/icons/hicolor/{size}/apps/omabot.{ext}' for size, ext in
            [('32x32', 'png'), ('64x64', 'png'), ('128x128', 'png'), ('256x256', 'png'),
@@ -67,6 +68,7 @@ def check_entries(entries):
         expected_file = {
             '/usr/lib/systemd/user/omabotd.service': ROOT / 'packaging/systemd/omabotd-package.service',
             '/usr/share/applications/omabot.desktop': ROOT / 'packaging/desktop/omabot-package.desktop',
+            '/usr/share/polkit-1/actions/es.omabot.policy': ROOT / 'packaging/polkit/es.omabot.policy',
         }.get(path)
         if expected_file is not None and data != expected_file.read_bytes():
             raise ValueError(f'Contenido inesperado: {path}')

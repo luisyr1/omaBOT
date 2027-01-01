@@ -52,6 +52,7 @@ yanked = "deny"
 ignore = [
     { id = "RUSTSEC-2024-0429", reason = "glib 0.18 (gtk-rs GTK3) solo entra por Tauri/wry en Linux; el arreglo está en glib 0.20, que Tauri 2 aún no usa. omaBOT no usa VariantStrIter. Retirar cuando Tauri pase a gtk-rs >= 0.20." },
     { crate = "field-offset@0.3.6", reason = "El autor retiró las versiones 0.3.2 a 0.3.7 el 2026-12-27; la 0.3.8 aún no cumple la edad mínima de 7 días. Entra por gtk 0.18 (Tauri en Linux) y solo se usa en plantillas de widgets (TemplateChild), que ni omaBOT ni tao, wry o muda emplean. Aceptado por la persona solo hasta el 2027-01-03: retirar al subir a 0.3.8 (#1758)." },
+    { id = "RUSTSEC-2026-0752", reason = "zbus 6.10.0: un servicio D-Bus puede bloquearse si registra o retira objetos mientras contesta. omaBOT solo usa zbus como cliente; los únicos objetos que sirve están en pruebas. El arreglo, 6.12.0, no cumple la edad mínima de 7 días hasta el 2027-01-07. Aceptado por la persona solo hasta ese día: retirar al subir a 6.12.0 (#1833)." },
     { id = "RUSTSEC-2024-0370", reason = "proc-macro-error es una macro de compilación de glib-macros 0.18 (Tauri en Linux); no se ejecuta en tiempo de ejecución. Retirar con la misma subida de gtk-rs." },
 ]
 

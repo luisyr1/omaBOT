@@ -9,6 +9,8 @@ omaBOT es un proyecto independiente: no es un producto oficial de Omarchy ni est
 > **Versión alfa.** Sirve para probar, no para trabajo importante: puede fallar y cambiar sin aviso. Los bots se ejecutan con tu usuario y pueden leer y cambiar tus ficheros. Lee antes los [límites de seguridad](SECURITY.md#lo-que-omabot-no-garantiza). Es un proyecto independiente, sin relación oficial con Omarchy.
 >
 > **Fallo conocido (28 de diciembre de 2026):** el autor de `field-offset` ha retirado la versión 0.3.6, que usa la ventana en Linux, sin explicar el motivo. La parte que sabemos afectada sirve para plantillas de ventana que omaBOT no usa. Pasaremos a la 0.3.8 a partir del 3 de enero, al cumplir los mismos siete días de espera.
+>
+> **Fallo conocido (1 de enero de 2027):** `zbus` 6.10.0 tiene un aviso de seguridad, RUSTSEC-2026-0752: un servicio puede quedarse bloqueado si cambia lo que ofrece mientras contesta. omaBOT solo usa esa pieza para consultar otros servicios, y no hemos encontrado ninguna parte afectada fuera de las pruebas. Pasaremos a la 6.12.0 el 7 de enero, cuando cumpla nuestra espera de siete días para versiones nuevas.
 
 Funciona en Linux x86_64 con escritorio y systemd. Necesitas al menos una IA, por ejemplo Claude Code o Codex con la sesión iniciada. Puedes instalar el paquete ya hecho o compilarlo en tu equipo.
 

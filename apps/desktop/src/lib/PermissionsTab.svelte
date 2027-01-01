@@ -12,6 +12,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { api, onDaemonEvent } from './api';
+  import Autonomy from './Autonomy.svelte';
   import SectionHead from './SectionHead.svelte';
   import { store } from './store.svelte';
   import { codexMcpHint, judgeHelp, judgeLabel, noteAfterChoice, parsePermissionRule as parse, ruleText, severalMcpServers, undeclaredAccepted, undeclaredWarning } from './permissionrules';
@@ -268,6 +269,8 @@
   {#if modeError}<p role="alert">{modeError}</p>{/if}
   {#if modeWriteError}<p role="alert">{modeWriteError}</p>{/if}
 </section>
+
+<Autonomy {botId} {botName} able={developer && engine === 'claude'} asks={mode?.effective === 'ask'} changes={mode} />
 
 <section class="card">
   <SectionHead title="Qué puede hacer {botName} sin preguntarte">

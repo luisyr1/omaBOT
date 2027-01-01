@@ -327,6 +327,21 @@ impl Execution {
         command: std::process::Command,
         label: &str,
     ) -> std::io::Result<std::process::Output> {
+        let seconds = std::env::var("OMABOT_HEAVY_GIT_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| (1..=86_400).contains(v))
+            .unwrap_or(3600);
+        Self::output_blocking_within(command, label, Duration::from_secs(seconds))
+    }
+
+    /// Como [`Execution::output_blocking`], con su propio plazo: al vencer se mata el proceso con
+    /// todo su grupo. Fuera de Linux no hay plazo.
+    pub fn output_blocking_within(
+        command: std::process::Command,
+        label: &str,
+        limit: Duration,
+    ) -> std::io::Result<std::process::Output> {
         #[cfg(target_os = "linux")]
         {
             let label = label.to_owned();
@@ -339,17 +354,8 @@ impl Execution {
                     runtime.block_on(async move {
                         let (command, execution) =
                             Self::prepare(Command::from(command), Some(&label), false).await;
-                        let seconds = std::env::var("OMABOT_HEAVY_GIT_TIMEOUT_SECS")
-                            .ok()
-                            .and_then(|v| v.parse::<u64>().ok())
-                            .filter(|v| (1..=86_400).contains(v))
-                            .unwrap_or(3600);
                         execution
-                            .output_limited(
-                                command,
-                                Duration::from_secs(seconds),
-                                Duration::from_secs(5),
-                            )
+                            .output_limited(command, limit, Duration::from_secs(5))
                             .await
                     })
                 })?
@@ -358,7 +364,7 @@ impl Execution {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = label;
+            let _ = (label, limit);
             let mut command = command;
             command.output()
         }

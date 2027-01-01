@@ -1408,11 +1408,12 @@ app las pide con `list_templates`: **una sola fuente** para la app y el daemon.
 |---|---|
 | `SOUL.md` | Alma. Cabecera `<!-- omabot-prompt: <id>.soul vN -->`. |
 | `AGENTS.md` | Instrucciones. Cabecera `<!-- omabot-prompt: <id>.instructions vN -->`. |
-| `template.toml` | `name`, `short` (opcional), `group` (`office`, `personal`, `dev` o `team`), `blurb`, `capabilities` y mascota (`mascot`, `material`, `color` y, opcionales, `eyes`, `gaze` y `accessory`; los valores de #117 se traducen al cargar). Subconjunto mínimo de TOML sin dependencias: comentarios con `#` y claves de una línea con una cadena o una lista de cadenas; una clave desconocida es un error. |
+| `template.toml` | `name`, `short` (opcional), `group` (`office`, `marketing`, `personal`, `dev` o `team`), `blurb`, `capabilities` y mascota (`mascot`, `material`, `color` y, opcionales, `eyes`, `gaze` y `accessory`; los valores de #117 se traducen al cargar). Subconjunto mínimo de TOML sin dependencias: comentarios con `#` y claves de una línea con una cadena o una lista de cadenas; una clave desconocida es un error. |
 
 | Grupo | Plantillas (id) |
 |---|---|
 | Oficina | Asistente personal (`assistant`), Asistente de agenda y correo (`organizer`), Redactor (`writer`), Investigador (`researcher`), Analista de datos (`analyst`) |
+| Marketing | Creador de campañas (`campaigns`), Mailing (`mailing`), Redes sociales (`social`) |
 | Personal | Compañero personal: hábitos y recordatorios (`companion`), Organizador del hogar (`home`), Tutor (`tutor`) |
 | Desarrollo | Programador (`developer`), Revisor (`reviewer`), Planificador (`planner`) |
 | Equipo | Coordinador (`coordinator`) |
@@ -4269,6 +4270,89 @@ la entrada **Auto-revisión** referencia el número de la petición y muestra la
 normalizado. No se guarda la respuesta libre del juez. Si el daemon se interrumpe puede
 quedar un registro iniciado, que no autoriza nada. Se aplica la retención de la actividad.
 
+#### Encender el modo Autónomo (#1765)
+
+Está en obras: no se puede encender salvo con `OMABOT_AUTONOMY_PREVIEW=1`. La decisión está en el
+[ADR 0010](adr/0010-encender-el-modo-autonomo.md).
+
+- Va por un canal privado, fuera de `Request` y de MCP: `get_autonomy {bot_id}` y
+  `set_autonomy {bot_id, on, pass}`, con la capacidad `autonomous_mode_v1`. No hay valor global ni herencia.
+- **Un «apagado» contestado es definitivo** frente a lo pedido antes. «Apagado» trae un `pass`, y
+  encender exige el que se
+  veía al pedirlo: vale una vez, y deja de valer en cuanto algo enciende o
+  apaga ese bot o se reinicia el daemon. Así, un
+  «encender» que se quedó por el camino y llega después se rechaza sin pedir la contraseña.
+- **Encender** se atiende solo a la aplicación instalada y pide la contraseña con `pkcheck`. Antes
+  se comprueba que el sistema la va a pedir de verdad: si lo diera por bueno solo, se niega. Hay un
+  diálogo a la vez y medio minuto de espera tras uno sin confirmar. Exige un bot con Claude Code
+  en «Automático».
+- Antes de pedir la contraseña se **comprueba el encierro en este equipo** (`confine/probe.rs`): una
+  orden, con el lanzador y los permisos de verdad, intenta escribir y leer fuera, cambiar un fichero
+  protegido y los datos de Git, conectarse a la red y ver sockets, la sesión y los datos de omaBOT
+  desde un proyecto ficticio. Antes, la misma orden sin encerrar tiene que conseguirlo todo; si no,
+  la comprobación no vale. Si encerrada consigue algo, o no puede trabajar en su carpeta, no se
+  enciende y se dice por qué; el detalle, que puede llevar rutas, solo va al log.
+- En la aplicación está en la pestaña «Permisos» de la ficha, y mientras dura hay una franja en el chat
+  del bot con la hora a la que acaba y «Apagar». Si el daemon no anuncia la capacidad, no se enseña
+  nada; si no se sabe cómo está, se dice, y nunca que esté apagado.
+- **Apagar** se atiende a cualquier cliente presentado en el socket normal, sin contraseña. El socket
+  de herramientas de los bots no admite ninguna de estas órdenes. También lo apagan elegir
+  cualquier modo de permisos (en el bot, o el global si lo hereda), la pausa por tres negativas,
+  `/permisos preguntar` en un chat, cambiar de motor y «Parar».
+- Caduca a las 8 horas. Cuenta la hora y también el tiempo desde el arranque del equipo, así que
+  atrasar el reloj no lo alarga. Lo caducado se borra al verlo: corregir la hora no lo enciende otra vez.
+  Al reiniciar el equipo queda apagado.
+- La política (`packaging/polkit/es.omabot.policy`) viene en los paquetes de Arch, deb y rpm. En una
+  instalación en la carpeta personal falta, y encender se niega explicándolo. Para añadirla:
+  `sudo install -Dm644 packaging/polkit/es.omabot.policy /usr/share/polkit-1/actions/es.omabot.policy`.
+
+#### Qué va sin preguntar en modo Autónomo (#1765)
+
+Una orden de `Bash` que hoy abriría tarjeta va sola si se cumple todo esto; si no, se pregunta y la
+tarjeta dice por qué:
+
+- turno directo de la persona, sin nada leído de fuera, con tarea abierta, carpeta propia y punto de
+  control guardado al empezar; bot programador con Claude Code;
+- el suelo la deja pasar, no hay regla del bot que mande preguntar o denegar, se lee entera, no
+  esconde lo que ejecuta ni trae un peligro reconocido (borrar, publicar, privilegios, enviar o
+  descargar), y cabe en una regla exacta que permita revocarla;
+- el encierro pasa la comprobación en ese turno, y no hay controles en marcha en la carpeta;
+- menos de 200 órdenes y de una hora en el turno.
+
+El motor recibe el lanzador con un permiso de un solo uso, nunca la orden que pidió. En la carpeta
+hay un turno: mientras vive una orden encerrada no empieza otra, ni una edición, ni una orden sin
+encerrar, ni unos controles; y ella espera a que el motor dé por acabado lo permitido antes. Si no
+se sabe cuándo acaba algo (sigue en segundo plano), en ese turno ya no hay órdenes encerradas. Al
+apagar el modo, parar al bot o acabar el turno, el permiso sin usar deja de valer en ese momento y
+la orden en marcha se corta; el lanzador se lo dice al bot, para que no lo tome por un fallo. Queda
+en el registro como `autonomo`. Al pie de la primera orden encerrada de cada turno le
+dice también que van aisladas y qué pasa con lo que escriban fuera de la carpeta.
+
+**Las reglas que ya permitían algo también se encierran.** Un bot programador trae permitidas
+`cargo test` y otras que ejecutan código del proyecto. Con el modo encendido, y después en esa misma
+tarea aunque se apague, esas órdenes van encerradas; si no se puede, se pregunta. En esa tarea nada
+llega al motor como permitido de antemano.
+
+Límites: dentro de la carpeta, un programa del proyecto puede borrar ficheros sin que la orden lo
+diga; para eso está el punto de control.
+
+**Lo que sale pregunta siempre.** Con el modo encendido, y en una tarea hecha así también después y
+para cualquier bot, escribir en la forja, en la memoria o en otro canal, publicar páginas, buscar o
+abrir algo de internet y tocar webs piden tarjeta aunque el turno no haya leído nada de fuera.
+
+La entrega es una sola pregunta: subir el código y abrir o cambiar su propuesta. La tarjeta enseña los
+archivos que se tocan (también los que un commit añade y otro quita), los commits que aún no están
+fuera y los dos sitios adonde va, y añade lo que el turno haya leído. El sí vale en ese turno para ese
+contenido, con esa historia y hacia esos sitios; si algo cambia, o el turno lee después algo privado
+o de otra persona, es otra entrega. Solo se envía un
+commit con ese contenido encima de esa historia, o nada. El título y la descripción de la propuesta
+los escribe el bot y no se preguntan aparte. Las demás salidas preguntan cada vez.
+Para saber qué le falta al destino, omaBOT se lo pregunta solo si es, por HTTPS, el servicio que la
+persona ha conectado a ese bot, o una carpeta de este equipo. A cualquier otro no le abre conexión antes del sí, y
+la tarjeta dice que no se sabe qué tiene. Lo mismo si tarda más de 15 segundos: se corta la conexión.
+Mientras se entrega o se reintegra, nadie más usa la carpeta. En esas tareas `command_background` no
+está disponible: correría fuera del encierro.
+
 #### Modo de permisos automático (#448)
 
 El valor global sin ajuste es **Automático**. Los bots sin excepción heredan el valor global. En **Permisos** del bot se puede elegir **Automático**,
@@ -4996,6 +5080,34 @@ responde y plegada al acabar; `omabot watch` la muestra también.
   validación con motores reales. Falta comprobar la conexión al socket de
   herramientas y el rechazo del principal con sockets reales, así como las
   señales y la parada del motor y sus descendientes en un scope real.
+- `omabotd confined-run --worktree DIR [--git DIR] -- ORDEN` ejecuta una orden de Bash
+  encerrada con bubblewrap (Linux). Es la base del modo Autónomo (#1765). Dentro solo están el sistema y unas herramientas de la carpeta personal, de
+  solo lectura, el worktree escribible y un `/tmp` propio. No hay red, bus, sockets ni
+  variables heredadas. `.git` y las rutas protegidas existentes se montan de solo lectura.
+  Si la orden crea una ruta protegida nueva o mueve la carpeta que la contiene, el lanzador
+  lo deshace al acabar y sale con 124. Si no puede encerrar la orden o reponer lo protegido,
+  sale con 125. Sin encierro no la ejecuta: falta bubblewrap, el
+  kernel no permite espacios de nombres, hay un socket o una tubería en el worktree, en Git o
+  en las herramientas, una ruta protegida es un enlace, un fichero tiene otro nombre (enlace
+  físico) fuera del worktree o protegido, o la configuración de Git guarda una clave. `--git` indica los metadatos
+  de un worktree enlazado; no se deducen de su fichero `.git`, que el bot puede cambiar.
+  Esa carpeta no puede contener el worktree ni estar dentro de él.
+  Límites: dentro se pueden leer los secretos que haya en el propio proyecto y borrar
+  ficheros no protegidos. Matar al lanzador mata la orden, pero impide ese último repaso.
+- `omabotd confined-run --ticket DIR` hace lo mismo con una orden que el daemon ha apuntado antes en
+  `DATOS/encierros/<id>` (`confine/tickets.rs`). El permiso vale para
+  esa orden exacta, una vez y durante 60 segundos. La orden empieza en la carpeta donde estuviera la
+  shell, si es del worktree; un `cd` de dentro no se conserva. No empieza hasta que lo protegido está
+  copiado en el permiso y se sabe cuál es el primer proceso del encierro. Con eso, el daemon puede
+  cortarla y, si murió el lanzador, reponer lo protegido él mismo. Al arrancar cierra los que
+  quedaran. Solo hay un permiso a la vez por carpeta. Si algo no se puede reponer, el permiso se
+  conserva, el motivo va al log y no se trabaja en esa carpeta: la tarea se queda sin worktree
+  válido hasta que un arranque consiga reponerlo.
+- **Controles encerrados.** Si en una tarea se ha trabajado sin preguntar, el daemon pasa
+  `scripts/check.sh` con ese mismo encierro y un permiso propio: ejecutar fuera lo que dejó el bot
+  anularía el encierro. La marca es de la tarea y no se quita. Dentro no hay red ni cachés de fuera
+  del registro de Cargo; un proyecto que las necesite saldrá en rojo o «no comprobado», y decide la
+  CI. Si no se pueden encerrar, no se ejecutan.
 - `OMABOT_BOTS_CPU_WEIGHT` fija el peso relativo de **todos** los bots juntos (de 1 a
   10000, por defecto 10, frente al peso habitual de systemd de 100). Ceden CPU cuando
   otros procesos la necesitan y pueden aprovecharla cuando sobra.
@@ -5910,6 +6022,7 @@ vive en memoria: reiniciar el daemon lo anula.
 | `OMABOT_WORKTREE_FAILED_DAYS` | `14` (días que se conservan los de tareas `failed`, los huérfanos y los cerrados con trabajo, para inspeccionarlos) |
 | `OMABOT_WORKTREE_PRUNE_HOURS` | `24` (cada cuánto se limpian los worktrees según la política; `0` lo apaga) |
 | `OMABOT_WELCOME` | activa por defecto (`off` omite el saludo y el formulario de los bots nuevos, sin llamar al motor) |
+| `OMABOT_AUTONOMY_PREVIEW` | apagada; con `1` se puede encender el modo Autónomo desde la aplicación (#1765), que aún no cambia ninguna decisión |
 | `OMABOT_UTILITY_ENGINE` | sin valor (si se define, fija el [motor utilitario](#motor-utilitario-373) para todos los usos y bloquea los selectores de Ajustes, p. ej. `ollama:qwen3`) |
 | `OMABOT_DISK_CHECK_MINUTES` | `10` (cada cuánto se mide el disco para el aviso de poco disco de la bandeja; `0` lo apaga) |
 | `OMABOT_SHUTDOWN_GRACE_SECS` | `30` (al apagar, lo que se espera a que terminen los turnos en marcha antes de cancelarlos; `0` los cancela enseguida) |

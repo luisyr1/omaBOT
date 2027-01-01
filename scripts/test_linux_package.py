@@ -18,6 +18,7 @@ import test_linux_package_install as install
 
 ROOT = Path(__file__).resolve().parent.parent
 FILES = sorted(check.FILES)
+POLICY = (check.ROOT / 'packaging/polkit/es.omabot.policy').read_bytes()
 
 
 class PackageTests(unittest.TestCase):
@@ -43,7 +44,8 @@ class PackageTests(unittest.TestCase):
         unit = (ROOT / 'packaging/systemd/omabotd-package.service').read_bytes()
         desktop = (ROOT / 'packaging/desktop/omabot-package.desktop').read_bytes()
         entries = [(name, 'file', 0o755 if name.startswith('/usr/bin/') else 0o644, 0, 0,
-                    unit if name.endswith('.service') else desktop if name.endswith('.desktop') else b'x')
+                    unit if name.endswith('.service') else desktop if name.endswith('.desktop') else
+                    POLICY if name.endswith('.policy') else b'x')
                    for name in FILES]
         check.check_entries(entries)
         for change in (
@@ -53,6 +55,7 @@ class PackageTests(unittest.TestCase):
             [(entry[0], entry[1], 0o644, *entry[3:]) if entry[0] == '/usr/bin/omabot' else entry for entry in entries],
             [(entry[0], entry[1], entry[2], 1000, *entry[4:]) if entry[0] == '/usr/bin/omabot' else entry for entry in entries],
             [(*entry[:5], b'otra unidad') if entry[0].endswith('.service') else entry for entry in entries],
+            [(*entry[:5], b'otra accion') if entry[0].endswith('.policy') else entry for entry in entries],
         ):
             with self.assertRaises(ValueError):
                 check.check_entries(change)
@@ -77,7 +80,8 @@ class PackageTests(unittest.TestCase):
     def test_rpm_header_and_requires_reject_altered_values(self):
         unit = (ROOT / 'packaging/systemd/omabotd-package.service').read_bytes()
         desktop = (ROOT / 'packaging/desktop/omabot-package.desktop').read_bytes()
-        contents = {name: unit if name.endswith('.service') else desktop if name.endswith('.desktop') else b'x'
+        contents = {name: unit if name.endswith('.service') else desktop if name.endswith('.desktop') else
+                    POLICY if name.endswith('.policy') else b'x'
                     for name in FILES}
         dump = '\n'.join(f'{name} 1 0 abc {"0100755" if name.startswith("/usr/bin/") else "0100644"} root root 0 0 0 X'
                          for name in FILES)

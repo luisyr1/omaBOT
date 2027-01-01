@@ -307,7 +307,7 @@ fn plugin_host(kind: PluginKind, base_url: Option<&str>) -> Option<String> {
 }
 
 /// Token del complemento de forja del bot, si tiene, para el push por HTTPS.
-async fn credential_for(hub: &Hub, bot: &Bot) -> Option<Credential> {
+pub(crate) async fn credential_for(hub: &Hub, bot: &Bot) -> Option<Credential> {
     let (plugin, token) = hub.plugin_token_for(bot, None).await.ok()?;
     let host = plugin_host(plugin.kind, plugin.config.base_url.as_deref())?;
     Some(Credential {
@@ -356,6 +356,7 @@ fn task_commit_push() -> Tool {
         |ctx: ToolCtx, args: Value| async move {
             let a: CommitArgs = parse_args(args)?;
             let (task, path, branch) = active_task(&ctx.hub, &ctx.bot)?;
+            let _held = ctx.hub.hold_folder(ctx.bot.id, &task, &path).await?;
             // El destino de Git manda, no el complemento del bot: es el que ve la persona.
             let dir = path.clone();
             let destination = blocking(move || devgit::PushDestination::of(&dir)).await?;
@@ -387,6 +388,7 @@ fn task_commit_push() -> Tool {
             );
             let issue = task.issue_number;
             let ci_since = omabot_proto::now_ms();
+            let approved = ctx.hub.approved_content(&ctx.bot);
             let push = blocking(move || {
                 devgit::commit_and_push_to(
                     &path,
@@ -399,6 +401,7 @@ fn task_commit_push() -> Tool {
                     },
                     credential.as_ref(),
                     &destination,
+                    approved.as_ref(),
                 )
             });
             let pushed = ctx
@@ -413,6 +416,9 @@ fn task_commit_push() -> Tool {
                 )
                 .await?;
             tracing::info!(task = %task.id, sha = %pushed.head_sha, "rama de tarea empujada");
+            ctx.hub
+                .note_delivery_pushed(&ctx.bot, &pushed.head_sha)
+                .await;
             let sha = pushed.head_sha.clone();
             if ci_push.is_some()
                 && let Err(e) = ctx.hub.note_ci_push(&task, &sha, ci_since)
@@ -461,6 +467,7 @@ fn task_sync_base() -> Tool {
         |ctx: ToolCtx, args: Value| async move {
             let _: SyncArgs = parse_args(args)?;
             let (task, path, branch) = active_task(&ctx.hub, &ctx.bot)?;
+            let _held = ctx.hub.hold_folder(ctx.bot.id, &task, &path).await?;
             let credential = credential_for(&ctx.hub, &ctx.bot).await;
             let (bot_name, engine) = (
                 ctx.bot.name.clone(),
@@ -1772,6 +1779,7 @@ fn task_check() -> Tool {
                 ctx.hub.note_check(
                     task.id,
                     check_fingerprint(fp, ci),
+                    run.confined,
                     run.ok,
                     run.rust_deferred,
                     &run.output,
@@ -1806,6 +1814,8 @@ fn task_check() -> Tool {
 /// Resultado de pasar los controles.
 #[derive(Clone)]
 pub(crate) struct CheckRun {
+    /// Si ha corrido encerrado (#1765). Un verde sin encerrar no vale por uno encerrado.
+    pub(crate) confined: bool,
     pub ok: bool,
     pub rust_deferred: bool,
     pub code: Option<i32>,
@@ -1969,8 +1979,101 @@ fn decide_check_result(exit_code: Option<i32>, file: &CheckResultFile) -> CheckR
 /// Pasa `OMABOT_CHECK_FAST=1`: el `check.sh` de omaBOT omite entonces los pasos de npm si el
 /// bot no ha tocado `apps/desktop` (Rust se comprueba siempre entero). Otros proyectos pueden
 /// ignorarla.
+/// Con qué se guarda un resultado y con qué se busca: los encerrados van aparte.
+pub(crate) fn sealed(fingerprint: &str, confined: bool) -> String {
+    if confined {
+        format!("encerrado:{fingerprint}")
+    } else {
+        fingerprint.to_owned()
+    }
+}
+
 pub(crate) fn check_fingerprint(content: String, ci: bool) -> String {
     if ci { format!("ci:{content}") } else { content }
+}
+
+/// Dónde se pasan los controles, y si van encerrados (#1765).
+pub(crate) struct CheckPlace<'a> {
+    pub(crate) worktree: &'a Path,
+    #[cfg(target_os = "linux")]
+    pub(crate) confined: Option<ConfinedCheck>,
+}
+
+/// Con qué se encierran: el código que ha dejado un bot sin preguntar no puede correr fuera.
+#[cfg(target_os = "linux")]
+pub(crate) struct ConfinedCheck {
+    pub(crate) program: PathBuf,
+    /// Carpeta de los permisos.
+    pub(crate) tickets: PathBuf,
+    /// Metadatos de Git del worktree, según el daemon.
+    pub(crate) git: PathBuf,
+}
+
+const CONFINED_NOTE: &str = "\n(omaBOT ha pasado estos controles encerrados: sin red, sin tu \
+    carpeta personal y sin poder cambiar ficheros protegidos. Si fallan por eso, no lo arregles \
+    en el código: explícaselo a la persona.)";
+
+#[cfg(target_os = "linux")]
+impl ConfinedCheck {
+    /// Permiso para esta ejecución y lo que hay que lanzar.
+    fn issue(&self, worktree: &Path, ci: bool, jobs: usize) -> Result<PathBuf, String> {
+        // Dentro no llega ninguna variable: las que hacen falta van en la orden.
+        let mut order = String::from("OMABOT_CHECK_FAST=1 OMABOT_CHECK_SCCACHE=off ");
+        if ci {
+            order.push_str("OMABOT_CHECK_LIGHT=1 ");
+        }
+        if jobs > 0 {
+            order.push_str(&format!("CARGO_BUILD_JOBS={jobs} "));
+        }
+        order.push_str(&format!("exec bash {CHECK_SCRIPT}"));
+        crate::confine::tickets::issue(
+            &self.tickets,
+            crate::confine::tickets::Order {
+                worktree: worktree.into(),
+                git: Some(self.git.clone()),
+                order,
+                explain: false,
+            },
+        )
+        .map_err(|e| format!("no comprobado: no se han podido encerrar los controles: {e}"))
+    }
+}
+
+/// Cierra el permiso pase lo que pase: también si se cancela o se agota el tiempo.
+#[cfg(target_os = "linux")]
+struct OpenTicket(Option<PathBuf>);
+
+#[cfg(target_os = "linux")]
+impl OpenTicket {
+    /// El código con el que acabó de verdad la orden permitida; `None` si no llegó a acabar.
+    async fn settle(mut self) -> Result<Option<i32>, String> {
+        use crate::confine::tickets::Settled;
+        let Some(ticket) = self.0.take() else {
+            return Ok(None);
+        };
+        tokio::task::spawn_blocking(move || crate::confine::tickets::settle(&ticket, true))
+            .await
+            .map_err(|e| e.to_string())?
+            .map(|settled| match settled {
+                Settled::Ended(code) => Some(code.into()),
+                _ => None,
+            })
+            .map_err(|e| format!("no comprobado: no se ha podido cerrar el encierro: {e}"))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for OpenTicket {
+    fn drop(&mut self) {
+        let Some(ticket) = self.0.take() else { return };
+        // Puede tardar segundos: no se hace en el hilo de quien cancela. Mientras tanto, la
+        // carpeta sigue cerrada; si no se consigue, se reintenta al arrancar.
+        std::thread::spawn(move || {
+            if let Err(e) = crate::confine::tickets::settle(&ticket, true) {
+                tracing::error!("no se pudo cerrar el encierro de unos controles: {e}");
+            }
+        });
+    }
 }
 
 #[cfg(test)]
@@ -1983,7 +2086,11 @@ pub(crate) async fn run_checks_with_timeout(
     timeout: Duration,
 ) -> Result<CheckRun, String> {
     run_checks_with_timeout_observed(
-        worktree,
+        CheckPlace {
+            worktree,
+            #[cfg(target_os = "linux")]
+            confined: None,
+        },
         jobs,
         low_priority,
         execution_id,
@@ -1995,7 +2102,7 @@ pub(crate) async fn run_checks_with_timeout(
 }
 
 pub(crate) async fn run_checks_with_timeout_observed(
-    worktree: &Path,
+    place: CheckPlace<'_>,
     jobs: usize,
     low_priority: bool,
     execution_id: Option<&str>,
@@ -2007,7 +2114,21 @@ pub(crate) async fn run_checks_with_timeout_observed(
     use tokio::io::AsyncReadExt;
 
     let started = std::time::Instant::now();
-    let result_dir = if ci {
+    let worktree = place.worktree;
+    #[cfg(target_os = "linux")]
+    let ticket = match &place.confined {
+        Some(confined) => {
+            let ticket = confined.issue(worktree, ci, jobs)?;
+            Some((confined.program.clone(), OpenTicket(Some(ticket))))
+        }
+        None => None,
+    };
+    #[cfg(target_os = "linux")]
+    let inside = ticket.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let inside = false;
+    // Encerrados no llegan a este fichero, que está fuera: se decide por el código de salida.
+    let result_dir = if ci && !inside {
         Some(
             tempfile::tempdir()
                 .map_err(|e| format!("no se pudo crear el resultado temporal: {e}"))?,
@@ -2023,15 +2144,23 @@ pub(crate) async fn run_checks_with_timeout_observed(
         .map(create_check_result)
         .transpose()
         .map_err(|e| format!("no se pudo preparar el resultado temporal: {e}"))?;
-    let mut command = if cfg!(target_os = "linux") && low_priority {
-        let mut command = tokio::process::Command::new("nice");
-        command.args(["-n", "19", "ionice", "-c", "3", "bash"]);
-        command
-    } else {
-        tokio::process::Command::new("bash")
-    };
+    let mut run: Vec<std::ffi::OsString> = vec!["bash".into(), CHECK_SCRIPT.into()];
+    #[cfg(target_os = "linux")]
+    if let Some((program, OpenTicket(Some(dir)))) = &ticket {
+        run = vec![
+            program.into(),
+            "confined-run".into(),
+            "--ticket".into(),
+            dir.into(),
+        ];
+    }
+    if cfg!(target_os = "linux") && low_priority {
+        let low = ["nice", "-n", "19", "ionice", "-c", "3"];
+        run.splice(0..0, low.map(std::ffi::OsString::from));
+    }
+    let mut command = tokio::process::Command::new(&run[0]);
     command
-        .arg(CHECK_SCRIPT)
+        .args(&run[1..])
         .env("OMABOT_CHECK_FAST", "1")
         .env(
             "OMABOT_CHECK_SCCACHE",
@@ -2096,10 +2225,21 @@ pub(crate) async fn run_checks_with_timeout_observed(
         Ok(Ok(status)) => status,
     };
     group.disarm();
+    // Manda lo apuntado en el permiso: que el programa acabe bien no dice que haya pasado algo.
+    #[cfg(target_os = "linux")]
+    let ended = match ticket {
+        Some((_, ticket)) => ticket.settle().await?,
+        None => None,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let ended = None;
     let stdout = String::from_utf8_lossy(&out).into_owned();
     let stderr = String::from_utf8_lossy(&err).into_owned();
     let mut output = stdout;
     output.push_str(&stderr);
+    if inside {
+        return confined_result(ended, output, ci, started.elapsed());
+    }
     let result_file = result_path
         .as_deref()
         .zip(result_handle.as_mut())
@@ -2123,6 +2263,7 @@ pub(crate) async fn run_checks_with_timeout_observed(
         }
     });
     Ok(CheckRun {
+        confined: false,
         ok: status.success() && !result_conflict,
         rust_deferred: ci && status.success() && declared_rust_deferred,
         code: if result_conflict && status.success() {
@@ -2132,6 +2273,59 @@ pub(crate) async fn run_checks_with_timeout_observed(
         },
         output: devgit::tail(output.trim(), CHECK_OUTPUT),
         secs: started.elapsed().as_secs(),
+    })
+}
+
+/// Para las pruebas de extremo a extremo, que necesitan el `omabotd` de verdad.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub async fn run_confined_check(
+    program: &Path,
+    tickets: &Path,
+    git: &Path,
+    worktree: &Path,
+    timeout: Duration,
+) -> Result<(bool, String), String> {
+    let place = CheckPlace {
+        worktree,
+        confined: Some(ConfinedCheck {
+            program: program.into(),
+            tickets: tickets.into(),
+            git: git.into(),
+        }),
+    };
+    run_checks_with_timeout_observed(place, 1, true, None, true, timeout, || {})
+        .await
+        .map(|run| (run.ok, run.output))
+}
+
+fn confined_result(
+    code: Option<i32>,
+    output: String,
+    ci: bool,
+    elapsed: Duration,
+) -> Result<CheckRun, String> {
+    /// Salida de `confined-run` cuando no ha podido encerrar o reponer.
+    const NOT_CONFINED: i32 = 125;
+    if matches!(code, None | Some(NOT_CONFINED | CHECK_UNVERIFIED_EXIT_CODE)) {
+        return Err(format!(
+            "no comprobado: {}",
+            devgit::tail(output.trim(), CHECK_OUTPUT)
+        ));
+    }
+    let ok = code == Some(0);
+    let mut output = devgit::tail(output.trim(), CHECK_OUTPUT);
+    if !ok {
+        output.push_str(CONFINED_NOTE);
+    }
+    Ok(CheckRun {
+        confined: true,
+        ok,
+        // No se sabe si se han dejado para la CI: en ese modo, se da por hecho.
+        rust_deferred: ci && ok,
+        code,
+        output,
+        secs: elapsed.as_secs(),
     })
 }
 

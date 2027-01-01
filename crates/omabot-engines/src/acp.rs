@@ -1021,6 +1021,7 @@ impl Transport {
                     (Some(s @ ("completed" | "failed")), known) => {
                         self.tools.remove(&call_id);
                         EngineEvent::ToolResult {
+                            id: None,
                             tool: known.unwrap_or(UNKNOWN_TOOL).into(),
                             // Entera: un mensaje no pasa de `MAX_FRAME`, y recortarla aquí
                             // podría partir un secreto antes de que el daemon lo redacte.

@@ -77,7 +77,7 @@ fn bot_create() -> Tool {
                 "name": {"type": "string", "description": "Nombre único (una línea, hasta 40 caracteres)."},
                 "soul": {"type": "string", "description": "Alma: voz, tono y forma de ser (Markdown)."},
                 "instructions": {"type": "string", "description": "Qué hace y sus reglas de trabajo (Markdown)."},
-                "template": {"type": "string", "description": "Plantilla del catálogo (assistant, organizer, writer, researcher, analyst, companion, home, tutor, developer, reviewer, planner, dr-cascaron): rellena el alma, las instrucciones y la mascota que no des. Las capacidades no: dalas aparte."},
+                "template": {"type": "string", "description": "Plantilla del catálogo (assistant, organizer, writer, researcher, analyst, campaigns, mailing, social, companion, home, tutor, developer, reviewer, planner, dr-cascaron): rellena el alma, las instrucciones y la mascota que no des. Las capacidades no: dalas aparte."},
                 "engine": {"type": "string", "description": "Motor: default, claude, codex, grok… (por defecto, default)."},
                 "model": {"type": "string", "description": "Modelo del motor (opcional)."},
                 "workdir": {"type": "string", "description": "Directorio de trabajo absoluto o con ~/ (tiene que existir)."},

@@ -567,12 +567,14 @@ mod tests {
                 });
                 assert_eq!(watch.tools_running, 1);
                 watch.progress(&EngineEvent::ToolResult {
+                    id: None,
                     tool: "command_execution".into(),
                     output: String::new(),
                     is_error: false,
                 });
             } else {
                 watch.progress(&EngineEvent::ToolResult {
+                    id: None,
                     tool: "command_execution".into(),
                     output: String::new(),
                     is_error: false,

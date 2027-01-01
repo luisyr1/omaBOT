@@ -40,6 +40,7 @@ pub fn bind_fake(dir: &Path, socket: PathBuf) -> Daemon {
         unattended: Default::default(),
         utility_engine: None,
         welcome_enabled: true,
+        autonomy_preview: false,
         gateways: Default::default(),
     })
     .expect("no se pudo abrir el daemon aislado")

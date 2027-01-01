@@ -18,6 +18,7 @@ use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use serde::Serialize;
 
@@ -82,17 +83,22 @@ fn run(mut c: Command) -> Result<String, String> {
 }
 
 fn run_heavy(c: Command, label: &str) -> Result<String, String> {
+    heavy(c, label, None)
+}
+
+/// Con `limit`, se mata al vencer; si no, vale el plazo general de Git pesado.
+fn heavy(c: Command, label: &str, limit: Option<Duration>) -> Result<String, String> {
     let token = c
         .get_envs()
         .find_map(|(key, value)| (key == ENV_PASS).then_some(value).flatten())
         .and_then(|value| value.to_str())
         .filter(|value| !value.is_empty())
         .map(str::to_owned);
-    git_output(
-        omabot_engines::Execution::output_blocking(c, label),
-        label,
-        token.as_deref(),
-    )
+    let out = match limit {
+        Some(limit) => omabot_engines::Execution::output_blocking_within(c, label, limit),
+        None => omabot_engines::Execution::output_blocking(c, label),
+    };
+    git_output(out, label, token.as_deref())
 }
 
 fn git_output(
@@ -502,9 +508,8 @@ fn remote_has_foreign_work(dir: &Path, branch: &str, url: &str, askpass: Option<
         &alias,
         &format!("refs/heads/{branch}"),
     ]);
-    c.env("GIT_CONFIG_COUNT", "1")
-        .env("GIT_CONFIG_KEY_0", format!("url.{url}.insteadOf"))
-        .env("GIT_CONFIG_VALUE_0", &alias);
+    // Es solo para explicar un fallo: tampoco aquí se va a otro sitio.
+    aim(&mut c, &alias, url, &["insteadOf"], true);
     if let Some(a) = askpass {
         a.apply(&mut c);
     }
@@ -784,11 +789,28 @@ pub struct PushDestination {
     url: String,
 }
 
+impl std::fmt::Debug for PushDestination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PushDestination({} #{})", self.shown(), self.identity())
+    }
+}
+
 impl PushDestination {
     pub fn of(dir: &Path) -> Result<Self, String> {
         let url = push_url(dir)?;
         validate_transport_url(&url)?;
         Ok(Self { url })
+    }
+
+    /// ¿Se le puede preguntar qué tiene sin otro permiso? Solo si está en este equipo o es, por
+    /// HTTPS y con el mismo puerto, el servicio que la persona ha conectado a este bot. A cualquier
+    /// otro no se le abre conexión ni se le presenta ninguna clave antes de que ella diga que sí.
+    /// Por SSH no se puede acreditar que sea ese servicio.
+    fn may_be_asked(&self, credential: Option<&Credential>) -> bool {
+        explicit_local_path(&self.url)
+            || https_host(&self.url)
+                .zip(credential)
+                .is_some_and(|(host, credential)| same_host(&host, &credential.host))
     }
 
     /// Para la persona: sin usuario, contraseña ni parámetros.
@@ -1010,17 +1032,26 @@ pub fn commit_and_push(
     info: &CommitInfo<'_>,
     credential: Option<&Credential>,
 ) -> Result<Pushed, String> {
-    commit_and_push_to(dir, branch, info, credential, &PushDestination::of(dir)?)
+    commit_and_push_to(
+        dir,
+        branch,
+        info,
+        credential,
+        &PushDestination::of(dir)?,
+        None,
+    )
 }
 
 /// `git add -A`, commit con trailers (si hay cambios) y push de la rama a `origin`, solo si
-/// sigue enviando a `allowed`.
+/// sigue enviando a `allowed`. Con `approved`, solo se envía lo que ha permitido la persona: ese
+/// contenido encima de esa historia.
 pub fn commit_and_push_to(
     dir: &Path,
     branch: &str,
     info: &CommitInfo<'_>,
     credential: Option<&Credential>,
     allowed: &PushDestination,
+    approved: Option<&Approved>,
 ) -> Result<Pushed, String> {
     let check_destination = || {
         if PushDestination::of(dir)? == *allowed {
@@ -1084,6 +1115,20 @@ pub fn commit_and_push_to(
     {
         return Err("la rama o el commit preparado han cambiado; no se ha enviado nada".into());
     }
+    // Se envía este commit y no la carpeta: lo que cambie después ya no va en él.
+    if let Some(approved) = approved
+        && !approved.is(
+            dir,
+            &head_sha,
+            commit.is_some().then_some((&full, info.bot)),
+        )?
+    {
+        return Err(
+            "ha cambiado algo desde que la persona lo permitió; no se ha enviado nada. Vuelve a \
+             pedirlo cuando hayas acabado"
+                .into(),
+        );
+    }
     check_destination()?;
     #[cfg(test)]
     tests::AFTER_CHECK.with(|hook| {
@@ -1107,15 +1152,10 @@ pub fn commit_and_push_to(
         &alias,
         &format!("{head_sha}:refs/heads/{branch}"),
     ]);
-    // Al enviar, Git mira antes `pushInsteadOf`: con el alias entero gana el nuestro.
-    c.env("GIT_CONFIG_COUNT", "2");
-    for (n, kind) in ["pushInsteadOf", "insteadOf"].iter().enumerate() {
-        c.env(
-            format!("GIT_CONFIG_KEY_{n}"),
-            format!("url.{}.{kind}", allowed.url),
-        )
-        .env(format!("GIT_CONFIG_VALUE_{n}"), &alias);
-    }
+    // Al enviar, Git mira antes `pushInsteadOf`: con el alias entero gana el nuestro. Si la persona
+    // ha dicho que sí a ese sitio, no es un sí a donde él mande.
+    let kinds = ["pushInsteadOf", "insteadOf"];
+    aim(&mut c, &alias, &allowed.url, &kinds, approved.is_some());
     if let Some(a) = &askpass {
         a.apply(&mut c);
     }
@@ -1152,16 +1192,38 @@ pub fn commit_and_push_to(
             && read_url(dir).ok().as_deref() == Some(read_destination.as_str())
     };
     if !same_destinations() {
+        if tracking_ref(dir, &remote_ref).as_deref() == Some(head_sha.as_str()) {
+            #[cfg(test)]
+            tests::AFTER_DESTINATION_TRACKING_REF_READ.with(|hook| {
+                if let Some(change) = hook.borrow_mut().take() {
+                    change();
+                }
+            });
+            let _ = update_tracking_ref(dir, &remote_ref, old_remote.as_deref(), &head_sha);
+        }
         return Err(sent_warning());
     }
     let absent = "0".repeat(head_sha.len());
-    update_tracking_ref(
-        dir,
-        &remote_ref,
-        Some(&head_sha),
-        old_remote.as_deref().unwrap_or(&absent),
-    )
-    .map_err(|_| sent_warning())?;
+    let tracked_after_push = tracking_ref(dir, &remote_ref);
+    #[cfg(test)]
+    tests::AFTER_TRACKING_REF_READ.with(|hook| {
+        if let Some(change) = hook.borrow_mut().take() {
+            change();
+        }
+    });
+    if tracked_after_push.as_deref() != Some(head_sha.as_str()) {
+        if tracked_after_push != old_remote {
+            // Un proceso concurrente movió la ref a otro valor; no lo sobrescribimos.
+            return Err(sent_warning());
+        }
+        update_tracking_ref(
+            dir,
+            &remote_ref,
+            Some(&head_sha),
+            old_remote.as_deref().unwrap_or(&absent),
+        )
+        .map_err(|_| sent_warning())?;
+    }
     if !same_destinations() {
         let _ = update_tracking_ref(dir, &remote_ref, old_remote.as_deref(), &head_sha);
         return Err(sent_warning());
@@ -1193,6 +1255,173 @@ pub fn commit_and_push_to(
         files,
         askpass: askpass.is_some(),
     })
+}
+
+/// Lo que saldría de la carpeta al entregarla ahora (#1765): su contenido y la historia que tiene
+/// debajo.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Approved {
+    pub(crate) tree: String,
+    pub(crate) head: String,
+    /// La fusión a medio confirmar, si la hay: su otro lado también se enviaría.
+    merging: Vec<String>,
+}
+
+impl Approved {
+    pub(crate) fn now(dir: &Path) -> Result<Self, String> {
+        let mut c = git(dir);
+        c.args(["rev-parse", "--git-path", "MERGE_HEAD"]);
+        let merging = match std::fs::read_to_string(dir.join(run(c)?)) {
+            Ok(heads) => heads.lines().map(str::to_owned).collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(format!("no se pudo leer la fusión pendiente: {e}")),
+        };
+        Ok(Self {
+            tree: content_fingerprint(dir)?,
+            head: rev_parse(dir, "HEAD")?,
+            merging,
+        })
+    }
+
+    /// `commit` es lo permitido: su cabecera tal cual o, si esta operación ha hecho uno (`ours`: su
+    /// mensaje y su bot), un solo commit encima con ese contenido. Se mira todo lo que un commit
+    /// puede decir, no quién lo puso ahí: uno cambiado a la vez por otro programa solo pasa si es
+    /// igual.
+    fn is(&self, dir: &Path, commit: &str, ours: Option<(&String, &str)>) -> Result<bool, String> {
+        if commit == self.head {
+            let mut c = git(dir);
+            c.args(["rev-parse", "--verify", &format!("{commit}^{{tree}}")]);
+            return Ok(run(c)? == self.tree);
+        }
+        let Some((message, bot)) = ours else {
+            return Ok(false);
+        };
+        let mut c = git(dir);
+        c.args(["cat-file", "commit", commit]);
+        let object = run(c)?;
+        let (head, said) = object.split_once("\n\n").unwrap_or((&object, ""));
+        let (name, email) = bot_identity(bot);
+        let who = format!("{name} <{email}> ");
+        let mut expected = vec![format!("tree {}", self.tree)];
+        expected.extend(
+            std::iter::once(&self.head)
+                .chain(&self.merging)
+                .map(|parent| format!("parent {parent}")),
+        );
+        let mut lines = head.lines();
+        // Ninguna cabecera de más: también se envían.
+        Ok(expected.iter().all(|line| lines.next() == Some(line))
+            && ["author ", "committer "].iter().all(|kind| {
+                let line = lines.next().and_then(|line| line.strip_prefix(kind));
+                line.is_some_and(|line| line.starts_with(&who))
+            })
+            && lines.next().is_none()
+            && same_message(said, message))
+    }
+}
+
+/// Git quita los espacios del final de cada línea y las líneas vacías repetidas o de los extremos.
+fn same_message(one: &str, other: &str) -> bool {
+    let clean = |text: &str| {
+        let mut lines: Vec<String> = Vec::new();
+        for line in text.lines().map(str::trim_end) {
+            if !(line.is_empty() && lines.last().is_none_or(String::is_empty)) {
+                lines.push(line.to_owned());
+            }
+        }
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        lines
+    };
+    clean(one) == clean(other)
+}
+
+/// Hace que `alias`, de un solo uso, sea `url` para Git y para nadie más: nada de la configuración
+/// puede desviarlo. Va por el entorno, no en los argumentos, porque puede llevar una clave. Con
+/// `stay`, tampoco se va a donde ese sitio mande: se prohíbe para esa dirección exacta, que gana a
+/// cualquier ajuste más general del repositorio o de la persona.
+fn aim(c: &mut Command, alias: &str, url: &str, kinds: &[&str], stay: bool) {
+    let mut settings: Vec<(String, &str)> = kinds
+        .iter()
+        .map(|kind| (format!("url.{url}.{kind}"), alias))
+        .collect();
+    if stay {
+        settings.push(("http.followRedirects".into(), "false"));
+        settings.push((format!("http.{url}.followRedirects"), "false"));
+    }
+    c.env("GIT_CONFIG_COUNT", settings.len().to_string());
+    for (n, (key, value)) in settings.iter().enumerate() {
+        c.env(format!("GIT_CONFIG_KEY_{n}"), key)
+            .env(format!("GIT_CONFIG_VALUE_{n}"), value);
+    }
+}
+
+type Outgoing = (Vec<String>, Vec<String>);
+
+/// Lo que se espera al destino. Menos que la tarjeta que lo enseña: cuando ella deja de esperar, ya
+/// no queda una conexión abierta con la clave.
+const ASKING: Duration = Duration::from_secs(15);
+
+/// Las ramas que anuncia `url`, y solo él: con un alias de un solo uso nada de la configuración
+/// puede desviarlo, y si responde que está en otro sitio, no se va allí.
+fn announced(
+    dir: &Path,
+    url: &str,
+    askpass: Option<&Askpass>,
+    limit: Duration,
+) -> Result<String, String> {
+    let alias = format!("omabot-{}:", uuid::Uuid::now_v7());
+    let mut c = git(dir);
+    // Alguien espera la tarjeta: si no contesta en unos segundos, no se sabe y ya está.
+    c.args(["-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=10"]);
+    c.args(["ls-remote", "--heads", &alias]);
+    aim(&mut c, &alias, url, &["insteadOf"], true);
+    if let Some(a) = askpass {
+        a.apply(&mut c);
+    }
+    heavy(c, "git-ls-remote", Some(limit))
+}
+
+/// Lo que le falta al destino: los títulos de los commits y todos los archivos que tocan, también
+/// los que uno añade y otro quita, y los de una fusión sin confirmar. Se le pregunta a él qué ramas
+/// tiene: las copias locales pueden ser de algo que ya borró. `None` si no contesta o si no se le
+/// puede preguntar todavía (ver [`PushDestination::may_be_asked`]).
+pub(crate) fn outgoing(
+    dir: &Path,
+    credential: Option<&Credential>,
+    destination: &PushDestination,
+) -> Result<Option<Outgoing>, String> {
+    if !destination.may_be_asked(credential) {
+        return Ok(None);
+    }
+    let url = &destination.url;
+    let askpass = askpass_for_url(url, credential)?;
+    let Ok(listed) = announced(dir, url, askpass.as_ref(), ASKING) else {
+        return Ok(None);
+    };
+    // De lo que tiene y aquí no está no se puede restar nada.
+    let has: Vec<String> = listed
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|sha| {
+            let mut c = git(dir);
+            c.args(["cat-file", "-e", &format!("{sha}^{{commit}}")]);
+            run(c).is_ok()
+        })
+        .map(str::to_owned)
+        .collect();
+    let merging = Approved::now(dir)?.merging;
+    let log = |args: &[&str]| {
+        let mut c = git(dir);
+        c.args(["-c", "core.quotePath=false", "log"]);
+        c.args(args).arg("HEAD").args(&merging);
+        c.arg("--not").args(&has);
+        let lines = run(c)?.lines().map(str::to_owned).collect::<Vec<_>>();
+        Ok::<_, String>(lines.into_iter().filter(|line| !line.is_empty()).collect())
+    };
+    let titles = log(&["--format=%s"])?;
+    Ok(Some((titles, log(&["--format=", "--name-only", "-m"])?)))
 }
 
 /// Para `pr_create`: el trabajo está confirmado y empujado. Devuelve el SHA de cabecera.
@@ -1376,6 +1605,12 @@ pub(crate) mod tests {
             const { std::cell::RefCell::new(None) };
         pub(super) static AFTER_PUSH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
+        /// Cambio concurrente entre leer la ref y restaurarla tras un cambio de destino.
+        pub(super) static AFTER_DESTINATION_TRACKING_REF_READ:
+            std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+        /// Cambio concurrente de la ref después de leerla y antes del compare-and-swap.
+        pub(super) static AFTER_TRACKING_REF_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
         pub(super) static AFTER_TRACKING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
         pub(super) static BEFORE_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -1507,7 +1742,7 @@ pub(crate) mod tests {
 
     #[test]
     fn authenticated_push_uses_temporary_askpass_only_for_its_https_host() {
-        use std::time::{Duration, Instant};
+        use std::time::Instant;
 
         if std::env::var_os(AUTH_TEST).is_none() {
             let home = tempfile::tempdir().unwrap();
@@ -1755,7 +1990,7 @@ pub(crate) mod tests {
             bot: "Pixel",
             engine: "fake",
         };
-        assert!(commit_and_push_to(wt, &s.wt.branch, &info, None, &allowed).is_err());
+        assert!(commit_and_push_to(wt, &s.wt.branch, &info, None, &allowed, None).is_err());
         let remote_branches = git_in(s.remote.path(), &["branch", "--list"]);
         assert!(!remote_branches.contains(&s.wt.branch));
     }
@@ -1783,7 +2018,7 @@ pub(crate) mod tests {
             bot: "Pixel",
             engine: "fake",
         };
-        assert!(commit_and_push_to(wt, &s.wt.branch, &info, None, &allowed).is_err());
+        assert!(commit_and_push_to(wt, &s.wt.branch, &info, None, &allowed, None).is_err());
         assert!(!git_in(s.remote.path(), &["branch", "--list"]).contains(&s.wt.branch));
     }
 
@@ -1817,13 +2052,259 @@ pub(crate) mod tests {
             bot: "Pixel",
             engine: "fake",
         };
-        let error = commit_and_push_to(wt, &s.wt.branch, &info, None, &allowed).unwrap_err();
+        let error = commit_and_push_to(wt, &s.wt.branch, &info, None, &allowed, None).unwrap_err();
         assert!(error.contains("ya se ha enviado"));
         let head_sha = git_in(wt, &["rev-parse", "HEAD"]);
         let head = |dir: &Path| git_in(dir, &["branch", "--list", "--format=%(objectname)"]);
         assert!(head(s.remote.path()).contains(&head_sha));
         assert!(!head(other.path()).contains(&head_sha));
         assert!(tracking_ref(wt, &format!("refs/remotes/origin/{}", s.wt.branch)).is_none());
+    }
+
+    /// Entre el commit y la lectura de su SHA, otro lo cambia por uno con el mismo contenido y los
+    /// mismos padres, pero otro mensaje, autor o cabecera.
+    #[test]
+    fn a_replaced_commit_must_say_the_same() {
+        let s = Setup::new();
+        let wt = s.wt.path.as_path();
+        std::fs::write(wt.join("uno.txt"), "uno").unwrap();
+        let approved = Approved::now(wt).unwrap();
+        let info = info("Uno");
+        let full = commit_message(&info).unwrap();
+        git_in(wt, &["add", "-A"]);
+        let (name, email) = bot_identity(info.bot);
+        let commit = |message: &str, author: &str| {
+            let (user, mail) = (format!("user.name={author}"), format!("user.email={email}"));
+            let tree = git_in(wt, &["write-tree"]);
+            let args = ["-c", &user, "-c", &mail, "commit-tree", tree.trim(), "-p"];
+            let mut args = args.to_vec();
+            args.extend([approved.head.as_str(), "-m", message]);
+            git_in(wt, &args).trim().to_owned()
+        };
+        let is = |sha: &str, ours| approved.is(wt, sha, ours).unwrap();
+        let ours = Some((&full, info.bot));
+        assert!(is(&commit(&full, &name), ours));
+        assert!(
+            !is(&commit(&full, &name), None),
+            "no lo ha hecho esta operación"
+        );
+        assert!(!is(&commit("algo que no se enseñó", &name), ours));
+        assert!(!is(&commit(&format!("{full}\nmás"), &name), ours));
+        assert!(!is(&commit(&full, "Otra persona"), ours));
+    }
+
+    /// Antes de que la persona diga que sí no se abre ninguna conexión a un sitio que ella no ha
+    /// conectado, ni con la clave de otro.
+    #[test]
+    fn an_unknown_destination_is_not_contacted_before_the_yes() {
+        let s = Setup::new();
+        let wt = s.wt.path.as_path();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let credential = |host: &str| Credential {
+            username: "bot".into(),
+            token: "ficticio".into(),
+            host: host.into(),
+        };
+        let forge = credential("forja.ejemplo");
+        // El mismo servidor, conectado en otro puerto, es otro servicio.
+        let same_machine = credential("127.0.0.1");
+        for url in [
+            format!("https://127.0.0.1:{port}/a/b.git"),
+            format!("ssh://git@127.0.0.1:{port}/a/b.git"),
+        ] {
+            let to = PushDestination { url };
+            for credential in [None, Some(&forge), Some(&same_machine)] {
+                assert_eq!(outgoing(wt, credential, &to).unwrap(), None);
+            }
+        }
+        assert!(server.accept().is_err(), "ha recibido una conexión");
+        for (url, asked) in [
+            ("https://forja.ejemplo/a/b.git", true),
+            ("https://forja.ejemplo:8443/a/b.git", false),
+            ("https://forja.ejemplo.otro/a/b.git", false),
+            ("http://forja.ejemplo/a/b.git", false),
+            ("ssh://git@forja.ejemplo/a/b.git", false),
+            ("ssh://git@forja.ejemplo:2222/a/b.git", false),
+            ("git@forja.ejemplo:a/b.git", false),
+            ("git@otra.ejemplo:forja.ejemplo/b.git", false),
+        ] {
+            let to = PushDestination { url: url.into() };
+            assert_eq!(to.may_be_asked(Some(&forge)), asked, "{url}");
+            assert!(!to.may_be_asked(None), "{url}");
+        }
+        // Dos direcciones que empiezan igual son dos servidores.
+        let six = credential("[2001:db8::1]");
+        for (url, asked) in [
+            ("https://[2001:db8::1]/a/b.git", true),
+            ("https://[2001:db8::2]/a/b.git", false),
+            ("https://[2001:db8::1]:8443/a/b.git", false),
+        ] {
+            let to = PushDestination { url: url.into() };
+            assert_eq!(to.may_be_asked(Some(&six)), asked, "{url}");
+        }
+    }
+
+    /// El servicio permitido responde que está en otro sitio: no se va, ni al preguntar ni al enviar.
+    #[test]
+    fn a_redirect_is_not_followed() {
+        use std::io::{Read, Write};
+        use std::net::{SocketAddr, TcpListener};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        /// Contesta siempre `reply` y cuenta las conexiones.
+        fn serve(reply: String) -> (SocketAddr, std::sync::Arc<AtomicUsize>) {
+            let server = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = server.local_addr().unwrap();
+            let count = std::sync::Arc::new(AtomicUsize::new(0));
+            let seen = count.clone();
+            std::thread::spawn(move || {
+                for mut stream in server.incoming().flatten() {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.read(&mut [0; 4096]);
+                    let _ = stream.write_all(reply.as_bytes());
+                }
+            });
+            (address, count)
+        }
+        let end = "Content-Length: 0\r\nConnection: close\r\n\r\n";
+        let (elsewhere, reached) = serve(format!("HTTP/1.1 404 No\r\n{end}"));
+        let (service, asked) = serve(format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{elsewhere}/a/b.git/info/refs\r\n{end}"
+        ));
+        let url = format!("http://{service}/a/b.git");
+        let times = |count: &AtomicUsize| count.load(Ordering::SeqCst);
+        let s = Setup::new();
+        let wt = s.wt.path.as_path();
+        // Un ajuste para ese servidor que las permite, en el repositorio.
+        let setting = format!("http.http://{service}/.followRedirects");
+        git_in(wt, &["config", &setting, "true"]);
+        assert!(announced(wt, &url, None, ASKING).is_err());
+        assert_eq!((times(&asked), times(&reached)), (1, 0), "al preguntar");
+
+        // Se lee y se envía al mismo sitio: tras fallar el envío, se le consulta otra vez.
+        git_in(wt, &["config", "remote.origin.url", &url]);
+        std::fs::write(wt.join("uno.txt"), "uno").unwrap();
+        let approved = Approved::now(wt).unwrap();
+        let to = PushDestination { url };
+        let info = info("Uno");
+        assert!(commit_and_push_to(wt, &s.wt.branch, &info, None, &to, Some(&approved)).is_err());
+        assert!(times(&asked) > 2, "faltan el envío o la consulta posterior");
+        assert_eq!(times(&reached), 0, "al enviar");
+    }
+
+    /// Un servicio que contesta con cuentagotas no es lento para Git, pero tampoco se le espera: al
+    /// vencer el plazo se corta la conexión, no solo la espera.
+    #[test]
+    fn asking_the_destination_is_cut_at_its_limit() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/a/b.git", server.local_addr().unwrap());
+        let (closed, seen) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n");
+            while stream.write_all(b"X-Espera: otro poco\r\n").is_ok() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = closed.send(());
+        });
+        let s = Setup::new();
+        let started = std::time::Instant::now();
+        assert!(announced(&s.wt.path, &url, None, Duration::from_secs(1)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(8));
+        seen.recv_timeout(Duration::from_secs(5))
+            .expect("la conexión sigue abierta");
+    }
+
+    /// Se cuenta lo que le falta al destino de verdad: no vale otro remoto, ni una copia local de
+    /// una rama que ya borró. También lo de una fusión sin confirmar. Si no contesta, no se sabe.
+    #[test]
+    fn the_history_shown_is_the_one_the_destination_lacks() {
+        let s = Setup::new();
+        let wt = s.wt.path.as_path();
+        let to = PushDestination::of(wt).unwrap();
+        let commit = |file: &str, title: &str| {
+            std::fs::write(wt.join(file), file).unwrap();
+            git_in(wt, &["add", "-A"]);
+            git_in(wt, &["commit", "-qm", title]);
+        };
+        assert_eq!(outgoing(wt, None, &to).unwrap(), Some(Default::default()));
+        git_in(wt, &["branch", "lateral"]);
+        commit("cero.txt", "Cero");
+        git_in(wt, &["push", "-q", "origin", "HEAD:refs/heads/borrada"]);
+        git_in(wt, &["fetch", "-q", "origin"]);
+        assert_eq!(outgoing(wt, None, &to).unwrap(), Some(Default::default()));
+        // La borran allí; aquí queda la copia.
+        git_in(s.remote.path(), &["update-ref", "-d", "refs/heads/borrada"]);
+        assert!(tracking_ref(wt, "refs/remotes/origin/borrada").is_some());
+        commit("uno.txt", "Uno");
+        git_in(wt, &["update-ref", "refs/remotes/otro/rama", "HEAD"]);
+        git_in(wt, &["switch", "-q", "lateral"]);
+        commit("dos.txt", "Dos");
+        git_in(wt, &["switch", "-q", &s.wt.branch]);
+        git_in(wt, &["merge", "-q", "--no-commit", "--no-ff", "lateral"]);
+        let (mut titles, files) = outgoing(wt, None, &to).unwrap().unwrap();
+        titles.sort();
+        assert_eq!(titles, ["Cero", "Dos", "Uno"]);
+        for file in ["cero.txt", "uno.txt", "dos.txt"] {
+            assert!(files.contains(&file.into()), "{files:?}");
+        }
+        git_in(wt, &["config", "remote.origin.pushurl", "/no/existe"]);
+        let gone = PushDestination::of(wt).unwrap();
+        assert_eq!(outgoing(wt, None, &gone).unwrap(), None);
+    }
+
+    /// #1765: se envía justo lo que permitió la persona, o nada.
+    #[test]
+    fn only_the_approved_content_and_history_are_pushed() {
+        let write = |wt: &Path, text: &str| std::fs::write(wt.join("uno.txt"), text).unwrap();
+        // Lo que hace otro programa entre el sí y el envío, sin tomar ningún cerrojo.
+        let changes: [&dyn Fn(&Path); 5] = [
+            &|wt| write(wt, "otra cosa\n"),
+            &|wt| {
+                git_in(
+                    wt,
+                    &["commit", "-q", "--allow-empty", "-m", "historia nueva"],
+                );
+            },
+            &|wt| {
+                // Aparece y desaparece: el contenido final es el mismo.
+                std::fs::write(wt.join("secreto.txt"), "x").unwrap();
+                git_in(wt, &["add", "secreto.txt"]);
+                git_in(wt, &["commit", "-qm", "con secreto"]);
+                git_in(wt, &["rm", "-q", "secreto.txt"]);
+                git_in(wt, &["commit", "-qm", "sin secreto"]);
+            },
+            &|wt| {
+                // Justo ese contenido, pero con el mensaje de otro.
+                git_in(wt, &["add", "-A"]);
+                git_in(wt, &["commit", "-qm", "algo que no se enseñó"]);
+            },
+            &|_| (),
+        ];
+        for (n, change) in changes.iter().enumerate() {
+            let s = Setup::new();
+            let wt = s.wt.path.as_path();
+            let allowed = PushDestination::of(wt).unwrap();
+            write(wt, "permitido\n");
+            let approved = Approved::now(wt).unwrap();
+            change(wt);
+            let info = info("Uno");
+            let pushed =
+                commit_and_push_to(wt, &s.wt.branch, &info, None, &allowed, Some(&approved));
+            let remote = format!("refs/remotes/origin/{}", s.wt.branch);
+            if n < 4 {
+                let error = pushed.unwrap_err();
+                assert!(error.contains("no se ha enviado nada"), "{n}: {error}");
+                assert!(tracking_ref(wt, &remote).is_none(), "{n}");
+                assert_ne!(Approved::default(), approved);
+            } else {
+                // Y ya enviado, otra vez lo mismo sigue siendo lo permitido.
+                assert_eq!(pushed.unwrap().branch, s.wt.branch);
+            }
+        }
     }
 
     #[test]
@@ -1850,7 +2331,7 @@ pub(crate) mod tests {
             bot: "Pixel",
             engine: "fake",
         };
-        let error = commit_and_push_to(wt, &s.wt.branch, &info, None, &allowed).unwrap_err();
+        let error = commit_and_push_to(wt, &s.wt.branch, &info, None, &allowed, None).unwrap_err();
         assert!(error.contains("ya se ha enviado"));
         assert_eq!(tracking_ref(wt, &reference).as_deref(), Some(old.as_str()));
         assert_eq!(
@@ -1883,9 +2364,67 @@ pub(crate) mod tests {
             bot: "Pixel",
             engine: "fake",
         };
-        let error = commit_and_push_to(wt, &s.wt.branch, &info, None, &allowed).unwrap_err();
+        let error = commit_and_push_to(wt, &s.wt.branch, &info, None, &allowed, None).unwrap_err();
         assert!(error.contains("ya se ha enviado"));
         assert_eq!(tracking_ref(wt, &reference).as_deref(), Some(old.as_str()));
+    }
+
+    #[test]
+    fn tracking_preserves_advance_between_read_and_update() {
+        let s = Setup::new();
+        let wt = &s.wt.path;
+        let allowed = PushDestination::of(wt).unwrap();
+        let old = git_in(wt, &["rev-parse", "HEAD"]);
+        let reference = format!("refs/remotes/origin/{}", s.wt.branch);
+        git_in(wt, &["update-ref", &reference, &old]);
+        std::fs::write(wt.join("hola.txt"), "hola\n").unwrap();
+        AFTER_PUSH.with(|hook| {
+            let (wt, reference, old) = (wt.clone(), reference.clone(), old.clone());
+            *hook.borrow_mut() = Some(Box::new(move || {
+                git_in(&wt, &["update-ref", &reference, &old]);
+            }));
+        });
+        AFTER_TRACKING_REF_READ.with(|hook| {
+            let (wt, reference) = (wt.clone(), reference.clone());
+            *hook.borrow_mut() = Some(Box::new(move || {
+                git_in(
+                    &wt,
+                    &["commit", "--allow-empty", "-qm", "Avance concurrente"],
+                );
+                let advanced = git_in(&wt, &["rev-parse", "HEAD"]);
+                git_in(&wt, &["update-ref", &reference, &advanced]);
+            }));
+        });
+        let error = commit_and_push_to(wt, &s.wt.branch, &info("Saluda"), None, &allowed, None)
+            .expect_err("un avance posterior a la lectura no se sobrescribe");
+        assert!(error.contains("ya se ha enviado"));
+        assert_eq!(
+            tracking_ref(wt, &reference),
+            Some(git_in(wt, &["rev-parse", "HEAD"]))
+        );
+    }
+
+    #[test]
+    fn push_updated_tracking_ref_is_accepted() {
+        let s = Setup::new();
+        let wt = &s.wt.path;
+        let allowed = PushDestination::of(wt).unwrap();
+        let reference = format!("refs/remotes/origin/{}", s.wt.branch);
+        assert!(tracking_ref(wt, &reference).is_none());
+        std::fs::write(wt.join("hola.txt"), "hola\n").unwrap();
+        AFTER_PUSH.with(|hook| {
+            let (wt, reference) = (wt.clone(), reference.clone());
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let pushed_head = git_in(&wt, &["rev-parse", "HEAD"]);
+                git_in(&wt, &["update-ref", &reference, &pushed_head]);
+            }));
+        });
+        let pushed = commit_and_push_to(wt, &s.wt.branch, &info("Saluda"), None, &allowed, None)
+            .expect("el push debe aceptar la ref de seguimiento que Git actualizó");
+        assert_eq!(
+            tracking_ref(wt, &reference).as_deref(),
+            Some(pushed.head_sha.as_str())
+        );
     }
 
     #[test]
@@ -1899,9 +2438,11 @@ pub(crate) mod tests {
         git_in(other.path(), &["init", "-q", "--bare", "-b", "main"]);
         std::fs::write(wt.join("hola.txt"), "hola\n").unwrap();
         AFTER_PUSH.with(|hook| {
-            let wt = wt.clone();
+            let (wt, reference) = (wt.clone(), format!("refs/remotes/origin/{}", s.wt.branch));
             let url = other.path().to_string_lossy().to_string();
             *hook.borrow_mut() = Some(Box::new(move || {
+                let pushed_head = git_in(&wt, &["rev-parse", "HEAD"]);
+                git_in(&wt, &["update-ref", &reference, &pushed_head]);
                 git_in(&wt, &["remote", "set-url", REMOTE, &url]);
             }));
         });
@@ -1911,10 +2452,81 @@ pub(crate) mod tests {
             bot: "Pixel",
             engine: "fake",
         };
-        let error = commit_and_push_to(wt, &s.wt.branch, &info, None, &allowed).unwrap_err();
+        let error = commit_and_push_to(wt, &s.wt.branch, &info, None, &allowed, None).unwrap_err();
         assert!(error.contains("ya se ha enviado"));
         assert!(tracking_ref(wt, &format!("refs/remotes/origin/{}", s.wt.branch)).is_none());
         assert_eq!(PushDestination::of(wt).unwrap().url, allowed.url);
+    }
+
+    #[test]
+    fn destination_restore_preserves_advance_after_ref_read() {
+        let s = Setup::new();
+        let wt = &s.wt.path;
+        let url = s.remote.path().to_string_lossy().to_string();
+        git_in(wt, &["config", "remote.origin.pushurl", &url]);
+        let allowed = PushDestination::of(wt).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        git_in(other.path(), &["init", "-q", "--bare", "-b", "main"]);
+        let reference = format!("refs/remotes/origin/{}", s.wt.branch);
+        std::fs::write(wt.join("hola.txt"), "hola\n").unwrap();
+        AFTER_PUSH.with(|hook| {
+            let (wt, reference) = (wt.clone(), reference.clone());
+            let other_url = other.path().to_string_lossy().to_string();
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let pushed_head = git_in(&wt, &["rev-parse", "HEAD"]);
+                git_in(&wt, &["update-ref", &reference, &pushed_head]);
+                git_in(&wt, &["remote", "set-url", REMOTE, &other_url]);
+            }));
+        });
+        AFTER_DESTINATION_TRACKING_REF_READ.with(|hook| {
+            let (wt, reference) = (wt.clone(), reference.clone());
+            *hook.borrow_mut() = Some(Box::new(move || {
+                git_in(
+                    &wt,
+                    &["commit", "--allow-empty", "-qm", "Avance concurrente"],
+                );
+                let advanced = git_in(&wt, &["rev-parse", "HEAD"]);
+                git_in(&wt, &["update-ref", &reference, &advanced]);
+            }));
+        });
+        let error = commit_and_push_to(wt, &s.wt.branch, &info("Saluda"), None, &allowed, None)
+            .expect_err("el cambio de destino tras el push debe avisar sin borrar el avance");
+        assert!(error.contains("ya se ha enviado"));
+        assert_eq!(
+            tracking_ref(wt, &reference),
+            Some(git_in(wt, &["rev-parse", "HEAD"]))
+        );
+    }
+
+    #[test]
+    fn destination_change_preserves_a_concurrent_tracking_advance() {
+        let s = Setup::new();
+        let wt = &s.wt.path;
+        let allowed = PushDestination::of(wt).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        git_in(other.path(), &["init", "-q", "--bare", "-b", "main"]);
+        let reference = format!("refs/remotes/origin/{}", s.wt.branch);
+        std::fs::write(wt.join("hola.txt"), "hola\n").unwrap();
+        AFTER_PUSH.with(|hook| {
+            let (wt, reference) = (wt.clone(), reference.clone());
+            let url = other.path().to_string_lossy().to_string();
+            *hook.borrow_mut() = Some(Box::new(move || {
+                git_in(
+                    &wt,
+                    &["commit", "--allow-empty", "-qm", "Avance concurrente"],
+                );
+                let advanced = git_in(&wt, &["rev-parse", "HEAD"]);
+                git_in(&wt, &["update-ref", &reference, &advanced]);
+                git_in(&wt, &["remote", "set-url", REMOTE, &url]);
+            }));
+        });
+        let error = commit_and_push_to(wt, &s.wt.branch, &info("Saluda"), None, &allowed, None)
+            .expect_err("un cambio de destino concurrente deja el envío en estado de aviso");
+        assert!(error.contains("ya se ha enviado"));
+        assert_eq!(
+            tracking_ref(wt, &reference),
+            Some(git_in(wt, &["rev-parse", "HEAD"]))
+        );
     }
 
     #[test]
@@ -1929,6 +2541,10 @@ pub(crate) mod tests {
         AFTER_PUSH.with(|hook| {
             let (wt, reference) = (wt.clone(), reference.clone());
             *hook.borrow_mut() = Some(Box::new(move || {
+                git_in(
+                    &wt,
+                    &["commit", "--allow-empty", "-qm", "Avance concurrente"],
+                );
                 let new = git_in(&wt, &["rev-parse", "HEAD"]);
                 git_in(&wt, &["update-ref", &reference, &new]);
             }));
@@ -1939,7 +2555,7 @@ pub(crate) mod tests {
             bot: "Pixel",
             engine: "fake",
         };
-        let error = commit_and_push_to(wt, &s.wt.branch, &info, None, &allowed).unwrap_err();
+        let error = commit_and_push_to(wt, &s.wt.branch, &info, None, &allowed, None).unwrap_err();
         assert!(error.contains("ya se ha enviado"));
         assert_eq!(
             tracking_ref(wt, &reference),
@@ -2727,8 +3343,8 @@ pub(crate) mod tests {
                 bot: "Pixel",
                 engine: "fake",
             };
-            let error =
-                commit_and_push_to(&s.wt.path, &s.wt.branch, &info, None, &allowed).unwrap_err();
+            let error = commit_and_push_to(&s.wt.path, &s.wt.branch, &info, None, &allowed, None)
+                .unwrap_err();
             assert!(!error.contains("clave-ficticia"));
         }
     }

@@ -10,6 +10,8 @@ makedepends=('rustup' 'nodejs' 'npm')
 optdepends=('claude-code: motor Claude Code'
             'openai-codex: motor Codex'
             'ollama: modelos locales'
+            'bubblewrap: encierro de órdenes del modo Autónomo'
+            'polkit: pedir tu contraseña para el modo Autónomo'
             'org.freedesktop.secrets: guardar credenciales en el llavero')
 provides=('omabot')
 conflicts=('omabot')
@@ -35,6 +37,8 @@ package() {
   install -Dm755 -t "$usr/bin" target/release/{omabot,omabotd,omabot-desktop}
   install -Dm644 -t "$usr/share/licenses/$pkgname" LICENSE NOTICE
   install -Dm644 -t "$usr/share/applications" packaging/desktop/omabot.desktop
+
+  install -Dm644 -t "$usr/share/polkit-1/actions" packaging/polkit/es.omabot.policy
 
   local unit="$usr/lib/systemd/user/omabotd.service"
   install -Dm644 packaging/systemd/omabotd.service "$unit"

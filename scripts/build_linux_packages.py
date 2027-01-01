@@ -39,6 +39,7 @@ def stage(archive_path, destination, version):
     for source, target in [
         ('packaging/systemd/omabotd-package.service', 'usr/lib/systemd/user/omabotd.service'),
         ('packaging/desktop/omabot-package.desktop', 'usr/share/applications/omabot.desktop'),
+        ('packaging/polkit/es.omabot.policy', 'usr/share/polkit-1/actions/es.omabot.policy'),
     ]:
         path = destination / target
         path.parent.mkdir(parents=True, exist_ok=True)

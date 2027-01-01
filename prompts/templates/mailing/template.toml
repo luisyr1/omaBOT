@@ -1,0 +1,11 @@
+# Plantilla «Mailing».
+name = "Mailing"
+group = "marketing"
+blurb = "Boletines y correos que se abren y se entienden"
+capabilities = ["memory", "worker"]
+mascot = "pastilla"
+material = "mixto"
+color = "#7dcfff"
+eyes = "contento"
+gaze = "lado"
+accessory = "none"

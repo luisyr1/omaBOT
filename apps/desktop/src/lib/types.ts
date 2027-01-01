@@ -1773,6 +1773,8 @@ export interface BriefContent {
   approvals_yesterday?: {
     rules: number;
     judge: number;
+    /** Órdenes encerradas del modo Autónomo. */
+    alone?: number;
     reads?: number;
     commands?: number;
     edits?: number;
