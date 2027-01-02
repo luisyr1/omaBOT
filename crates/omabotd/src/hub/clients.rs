@@ -62,7 +62,26 @@ fn clean(text: &str) -> String {
 }
 
 impl Hub {
-    /// Cancela una tarea sin bot solo desde un cliente humano presentado y ligado a su proceso.
+    /// La misma guarda de proceso que limita las acciones locales a `omabot-desktop`.
+    /// Los binarios escribibles se admiten para instalaciones de usuario; el resto de
+    /// denegaciones del ADR 0007 se mantiene.
+    fn is_desktop_process(&self, conn_id: u64, reader: &impl ProcessReader) -> bool {
+        let expected = std::env::current_exe()
+            .ok()
+            .map(|path| path.with_file_name("omabot-desktop"));
+        let Some(process) = self.client_process(conn_id).ok() else {
+            return false;
+        };
+        if Some(&process.image.exe) != expected.as_ref() {
+            return false;
+        }
+        match process.verify(reader) {
+            Ok(()) | Err(Denial::WritableExecutable) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Cancela una tarea sin bot solo desde la app de escritorio presentada y ligada a su proceso.
     pub(crate) fn cancel_unassigned_task_from(
         &self,
         conn_id: u64,
@@ -81,23 +100,43 @@ impl Hub {
             Some(c) if c.client == "omabot-desktop" => {}
             _ => return forbidden("cancelar tareas requiere la app de escritorio presentada"),
         }
-        let expected = std::env::current_exe()
-            .ok()
-            .map(|path| path.with_file_name("omabot-desktop"));
-        if self.client_process(conn_id).map_or(true, |process| {
-            Some(&process.image.exe) != expected.as_ref()
-        }) {
-            return forbidden("solo la app de escritorio instalada puede cancelar tareas");
-        }
-        let checked = self
-            .client_process(conn_id)
-            .and_then(|process| process.verify(reader));
-        if let Err(reason) = checked
-            && reason != Denial::WritableExecutable
-        {
-            return forbidden(reason.message());
+        if !self.is_desktop_process(conn_id, reader) {
+            return forbidden("solo la app de escritorio puede cancelar tareas");
         }
         self.cancel_unassigned_task(task_id)
+            .map(|task| Reply::Task { task })
+            .unwrap_or_else(|(code, message)| Reply::Error {
+                code,
+                message: self.redact(&message),
+                keyring_status: None,
+            })
+    }
+
+    /// Asigna una tarea pendiente con la misma guarda de proceso que la cancelación local.
+    pub(crate) fn assign_unassigned_task_from(
+        &self,
+        conn_id: u64,
+        task_id: omabot_proto::TaskId,
+        bot_id: BotId,
+        expected_updated_at_ms: i64,
+        reader: &impl ProcessReader,
+    ) -> Reply {
+        let forbidden = |message: &str| Reply::Error {
+            code: ErrorCode::Forbidden,
+            message: message.into(),
+            keyring_status: None,
+        };
+        match self.client_info(conn_id) {
+            Some(c) if c.client == super::merge::MCP_CLIENT => {
+                return forbidden("el puente MCP no puede asignar tareas desde la interfaz");
+            }
+            Some(c) if c.client == "omabot-desktop" => {}
+            _ => return forbidden("asignar tareas requiere la app de escritorio presentada"),
+        }
+        if !self.is_desktop_process(conn_id, reader) {
+            return forbidden("solo la app de escritorio puede asignar tareas");
+        }
+        self.assign_unassigned_task(task_id, bot_id, expected_updated_at_ms)
             .map(|task| Reply::Task { task })
             .unwrap_or_else(|(code, message)| Reply::Error {
                 code,
@@ -261,9 +300,10 @@ mod tests {
         let person_task = make_task("Tarea de la persona");
         let mcp_task = make_task("Tarea para proteger");
         let mut reader = FakeProcess::app();
-        reader.image.as_mut().unwrap().exe = std::env::current_exe()
+        let expected_exe = std::env::current_exe()
             .unwrap()
             .with_file_name("omabot-desktop");
+        reader.image.as_mut().unwrap().exe = expected_exe.clone();
         let person = hub.connect_client(Some(41), PeerProcess::capture_fake(41, &reader));
         hub.identify_client(person.conn_id, "omabot-desktop", None);
         assert!(matches!(
@@ -302,6 +342,164 @@ mod tests {
         ));
         assert_eq!(
             hub.get_task_for_tool(spoof_task.id).unwrap().state,
+            TaskState::Pending
+        );
+    }
+
+    #[test]
+    fn only_the_verified_desktop_can_assign_a_pending_task() {
+        use crate::peer_process::fixture::FakeProcess;
+        use omabot_proto::{CAP_DEV, Reply, Task, TaskId, TaskState};
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Desarrollador", &[CAP_DEV]);
+        let task = hub
+            .create_task(Task {
+                id: TaskId::nil(),
+                title: "Tarea para asignar".into(),
+                description: None,
+                state: TaskState::Pending,
+                repo: None,
+                issue_number: None,
+                assigned_bot_id: None,
+                worktree_path: None,
+                branch: None,
+                pr_number: None,
+                head_sha: None,
+                created_by_bot_id: None,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                waiting_for_check: None,
+                note: None,
+            })
+            .unwrap();
+        let expected = task.updated_at_ms;
+        let mut reader = FakeProcess::app();
+        let expected_exe = std::env::current_exe()
+            .unwrap()
+            .with_file_name("omabot-desktop");
+        reader.image.as_mut().unwrap().exe = expected_exe.clone();
+        let person = hub.connect_client(Some(41), PeerProcess::capture_fake(41, &reader));
+        hub.identify_client(person.conn_id, "omabot-desktop", None);
+        assert!(matches!(
+            hub.assign_unassigned_task_from(person.conn_id, task.id, bot.id, expected, &reader),
+            Reply::Task { task } if task.state == TaskState::Assigned && task.assigned_bot_id == Some(bot.id)
+        ));
+
+        let writable_bot = hub.test_bot("Desarrollador alternativo", &[CAP_DEV]);
+        let writable_task = hub
+            .create_task(Task {
+                id: TaskId::nil(),
+                title: "Tarea con ejecutable escribible".into(),
+                description: None,
+                state: TaskState::Pending,
+                repo: None,
+                issue_number: None,
+                assigned_bot_id: None,
+                worktree_path: None,
+                branch: None,
+                pr_number: None,
+                head_sha: None,
+                created_by_bot_id: None,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                waiting_for_check: None,
+                note: None,
+            })
+            .unwrap();
+        let mut writable_reader = FakeProcess::app();
+        writable_reader.image.as_mut().unwrap().exe = expected_exe;
+        writable_reader.writable = true;
+        let writable_client =
+            hub.connect_client(Some(44), PeerProcess::capture_fake(44, &writable_reader));
+        hub.identify_client(writable_client.conn_id, "omabot-desktop", None);
+        assert!(matches!(
+            hub.assign_unassigned_task_from(
+                writable_client.conn_id,
+                writable_task.id,
+                writable_bot.id,
+                writable_task.updated_at_ms,
+                &writable_reader
+            ),
+            Reply::Task { task } if task.state == TaskState::Assigned && task.assigned_bot_id == Some(writable_bot.id)
+        ));
+
+        let blocked_task = hub
+            .create_task(Task {
+                id: TaskId::nil(),
+                title: "Tarea protegida".into(),
+                description: None,
+                state: TaskState::Pending,
+                repo: None,
+                issue_number: None,
+                assigned_bot_id: None,
+                worktree_path: None,
+                branch: None,
+                pr_number: None,
+                head_sha: None,
+                created_by_bot_id: None,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                waiting_for_check: None,
+                note: None,
+            })
+            .unwrap();
+        let bot_client = hub.connect_client(Some(42), PeerProcess::capture_fake(42, &reader));
+        hub.identify_client(bot_client.conn_id, "omabot-bot", None);
+        assert!(matches!(
+            hub.assign_unassigned_task_from(
+                bot_client.conn_id,
+                blocked_task.id,
+                bot.id,
+                blocked_task.updated_at_ms,
+                &reader
+            ),
+            Reply::Error {
+                code: ErrorCode::Forbidden,
+                ..
+            }
+        ));
+        let mcp = hub.connect_client(Some(42), PeerProcess::capture_fake(42, &reader));
+        hub.identify_client(mcp.conn_id, super::super::merge::MCP_CLIENT, None);
+        assert!(matches!(
+            hub.assign_unassigned_task_from(
+                mcp.conn_id,
+                blocked_task.id,
+                bot.id,
+                blocked_task.updated_at_ms,
+                &reader
+            ),
+            Reply::Error {
+                code: ErrorCode::Forbidden,
+                ..
+            }
+        ));
+        assert_eq!(
+            hub.get_task_for_tool(blocked_task.id).unwrap().state,
+            TaskState::Pending
+        );
+
+        let mut impostor_reader = FakeProcess::app();
+        let image = impostor_reader.image.as_mut().unwrap();
+        image.exe = "/usr/bin/python3".into();
+        (image.device, image.inode) = (7, 8);
+        let impostor =
+            hub.connect_client(Some(43), PeerProcess::capture_fake(43, &impostor_reader));
+        hub.identify_client(impostor.conn_id, "omabot-desktop", None);
+        assert!(matches!(
+            hub.assign_unassigned_task_from(
+                impostor.conn_id,
+                blocked_task.id,
+                bot.id,
+                blocked_task.updated_at_ms,
+                &impostor_reader
+            ),
+            Reply::Error {
+                code: ErrorCode::Forbidden,
+                ..
+            }
+        ));
+        assert_eq!(
+            hub.get_task_for_tool(blocked_task.id).unwrap().state,
             TaskState::Pending
         );
     }

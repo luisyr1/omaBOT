@@ -16553,6 +16553,36 @@
           "type": "object"
         },
         {
+          "description": "La persona asigna una tarea pendiente sin bot a un bot, solo contra la revisión que vio.",
+          "properties": {
+            "bot_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "expected_updated_at_ms": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "task_id": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "assign_unassigned_task"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "bot_id",
+            "expected_updated_at_ms",
+            "task_id",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Línea de tiempo de un bot (ver [`timeline`]): las últimas `limit` entradas ([`DEFAULT_TIMELINE_LIMIT`] por defecto, como mucho [`MAX_TIMELINE_LIMIT`]) anteriores a `before` (un `id` de entrada), en orden cronológico. Responde [`Reply::Timeline`].",
           "properties": {
             "before": {

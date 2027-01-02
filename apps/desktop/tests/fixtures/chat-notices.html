@@ -1,0 +1,66 @@
+<!doctype html>
+<meta charset="utf-8">
+<main></main>
+<script type="module">
+  import { mount, tick, unmount } from 'svelte';
+  import Chat from '../../src/lib/Chat.svelte';
+  import { api } from '../../src/lib/api.ts';
+  import { store } from '../../src/lib/store.svelte.ts';
+
+  const target = document.querySelector('main');
+  const coord = { id: 'principal', name: 'Coordi', engine: 'fake', is_front: true,
+    channel_id: 'canal-a', created_at_ms: 0, mascot_seed: 1 };
+  store.bots = [coord];
+  store.channels = [
+    { id: 'canal-a', name: 'chat-a', members: [coord.id], created_at_ms: 0 },
+    { id: 'canal-b', name: 'chat-b', members: [coord.id], created_at_ms: 0 },
+  ];
+  store.connection = { state: 'connected', socket: 'simulado' };
+  store.loadHistory = store.loadLastUsage = async () => {};
+  api.compactionThreshold = async () => null;
+  store.notice = 'Aviso global visible';
+  store.current = 'chat-a';
+  store.view = { kind: 'chat' };
+
+  const check = (condition, message) => { if (!condition) throw new Error(message); };
+  const shown = () => target.textContent ?? '';
+  let rejectReaction;
+  api.react = () => new Promise((_, reject) => { rejectReaction = reject; });
+  let chat = mount(Chat, { target });
+  await tick();
+  const reaction = store.toggleReaction('mensaje-a', '👍', store.channel.id);
+  store.setConversationNotice('canal-b', 'Aviso propio de B');
+  store.current = 'chat-b';
+  await tick();
+  check(!shown().includes('rechazo pendiente de A'), 'B no hereda un aviso pendiente de A');
+  check(shown().includes('Aviso propio de B') && shown().includes('Aviso global visible'), 'B mantiene su aviso y el global');
+
+  store.view = { kind: 'inbox' };
+  await unmount(chat);
+  rejectReaction(new Error('rechazo pendiente de A'));
+  await reaction;
+  store.view = { kind: 'chat' };
+  chat = mount(Chat, { target });
+  await tick();
+  check(!shown().includes('rechazo pendiente de A'), 'el rechazo tardío no aparece en B tras volver de la bandeja');
+  await unmount(chat);
+
+  store.current = 'chat-a';
+  chat = mount(Chat, { target });
+  await tick();
+  check(shown().includes('rechazo pendiente de A') && shown().includes('Aviso global visible'), 'A conserva su rechazo y el aviso global tras remontar Chat');
+  const notice = [...target.querySelectorAll('.notice')].find((item) => item.textContent?.includes('rechazo pendiente de A'));
+  check(notice, 'se muestra el aviso de A');
+  notice.querySelector('button').click();
+  await tick();
+  check(!shown().includes('rechazo pendiente de A') && shown().includes('Aviso global visible'), 'cerrar el aviso de A deja el global intacto');
+  store.view = { kind: 'inbox' };
+  await unmount(chat);
+  store.current = 'chat-b';
+  store.view = { kind: 'chat' };
+  chat = mount(Chat, { target });
+  await tick();
+  check(shown().includes('Aviso propio de B'), 'cerrar A no borra el aviso de B');
+  await unmount(chat);
+  document.documentElement.dataset.result = 'ok';
+</script>

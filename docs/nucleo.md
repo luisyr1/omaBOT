@@ -298,11 +298,23 @@ peticiones, respuestas, eventos y códigos de error, con ejemplos JSON validados
 Una línea JSON por mensaje.
 
 La petición `cancel_unassigned_task {task_id}` solo la admite la app de escritorio presentada
-y ligada a su ejecutable instalado. Cancela y conserva el historial de una tarea sin bot; el
+y ligada a su ejecutable. Cancela y conserva el historial de una tarea sin bot; el
 daemon rechaza estados distintos de pendiente, fallido o parado, tareas asignadas, cualquier
 PR pendiente de sincronización, objetivos, intentos, preguntas vinculadas y turnos vivos o en
 cola. Esta cancelación no es una acción alta de ADR 0007 y no pide polkit; `task_update` conserva
 su capacidad y sus guardas existentes.
+
+La petición `assign_unassigned_task {task_id, bot_id, expected_updated_at_ms}` solo se anuncia
+en Linux y solo la admite la app de escritorio presentada y ligada al ejecutable de omaBOT.
+Asigna una tarea pendiente sin bot a un bot `dev` disponible si la revisión sigue siendo la
+que vio la app. Es una acción de nivel medio de ADR 0007: comprueba el proceso y no pide polkit.
+Como explica el ADR, esto no acredita intención humana: otro proceso del mismo usuario podría
+suplantar la petición si hereda el socket o ejecuta la app legítima. Se acepta este límite de
+nivel medio porque el mismo usuario ya puede ocupar una plaza de desarrollo con `resume_task`
+(retomando una tarea parada) o `accept_suggestion` (aceptando una tarea asignada a un bot), sin
+esta guarda y sin polkit. La asignación no concede herramientas ni capacidades a ningún bot;
+`task_update` por MCP sigue exigiendo `coordination`. No se ofrece la capacidad en macOS, donde el
+daemon aún no puede identificar el proceso par.
 
 ```jsonc
 // cliente → daemon

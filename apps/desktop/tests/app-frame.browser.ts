@@ -689,6 +689,6 @@ test('el enlace a un archivo tuyo que nombra el bot abre tu adjunto', { timeout:
   await app.until(`window.opened.length`);
   assert.deepEqual(await app.run('return window.opened'), ['adj-1']);
   await app.run(`${link('anexo.pdf')}.click()`);
-  await app.until(`/No encuentro «anexo\\.pdf»/.test(__frame.store.notice)`);
+  await app.until(`/No encuentro «anexo\\.pdf»/.test(__frame.store.conversationNotices["canal-redactor"])`);
   await app.capture('enlace-sin-archivo');
 });

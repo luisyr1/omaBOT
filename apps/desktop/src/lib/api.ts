@@ -671,6 +671,11 @@ export const api = {
   listTasks: async (state?: TaskState) => (await request<{ tasks: Task[] }>({ type: 'list_tasks', state })).tasks,
   cancelUnassignedTask: (taskId: string) =>
     request<{ task: Task }>({ type: 'cancel_unassigned_task', task_id: taskId }).then((r) => r.task),
+  assignUnassignedTask: (taskId: string, botId: string, expectedUpdatedAtMs: number) =>
+    request<{ task: Task }>({
+      type: 'assign_unassigned_task', task_id: taskId, bot_id: botId,
+      expected_updated_at_ms: expectedUpdatedAtMs,
+    }).then((r) => r.task),
   /** Intentos de una tarea, del primero al último, con el informe de cada bot. */
   listDispatches: async (taskId: string) =>
     (await request<{ dispatches: Dispatch[] }>({ type: 'list_dispatches', task_id: taskId })).dispatches,

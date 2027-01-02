@@ -23,6 +23,7 @@ import {
   nextWake,
   saveComposer,
   settledChat,
+  withConversationNotice,
   withDraft,
   type ComposerDraft,
   type KeyValue,
@@ -262,6 +263,8 @@ class OmabotStore {
   /** Resultado sintético abierto desde un paquete; solo vive en memoria de esta sesión. */
   packTrial = $state<{ channel_id: string; pack: string; bot: string; request: string; material: string[]; result: string } | null>(null);
   notice = $state<string | null>(null);
+  /** Avisos de acciones de chat, por canal; sobreviven al desmontaje de Chat. */
+  conversationNotices = $state<Record<string, string>>({});
   /** «Reintentar» pedido por aviso de turno sin respuesta (#360): uno por aviso (turn-retry.ts). */
   turnRetries = $state<Record<string, TurnRetry>>({});
   /** Último turno sin respuesta del chat abierto, para anunciarlo con qué hacer. */
@@ -431,6 +434,11 @@ class OmabotStore {
   front = $derived(this.bots.find((b) => b.is_front));
   team = $derived(this.bots.filter((b) => !b.is_front));
   channel = $derived(this.channels.find((c) => c.name === this.current));
+
+  setConversationNotice(channelId: string | undefined, message: string | null) {
+    this.conversationNotices = withConversationNotice(this.conversationNotices, channelId, message);
+  }
+
   /** Canales públicos (los directos se abren desde el equipo). */
   publicChannels = $derived(this.channels.filter((c) => !c.bot_id));
   thread = $derived(this.channel ? orderNotices(this.messages[this.channel.id] ?? []) : []);
@@ -849,6 +857,7 @@ class OmabotStore {
 
   async open(channelName: string) {
     if (this.hold?.inFlight && this.hold.blocks({ kind: 'chat' })) return;
+    const channelId = this.channels.find((channel) => channel.name === channelName)?.id;
     this.#chatRequest++;
     this.pagesChannel = null;
     this.view = { kind: 'chat' };
@@ -857,7 +866,9 @@ class OmabotStore {
     try {
       await this.loadHistory(channelName);
     } catch (e) {
-      this.notice = `No se pudo cargar #${channelName}: ${e}`;
+      const message = `No se pudo cargar #${channelName}: ${e}`;
+      if (channelId) this.setConversationNotice(channelId, message);
+      else this.notice = message;
     }
     this.#scheduleMarkRead();
   }
@@ -902,7 +913,7 @@ class OmabotStore {
         this.messages[ch.id] = merged;
       }
     } catch (e) {
-      this.notice = `No se pudo abrir el mensaje: ${e}`;
+      this.setConversationNotice(channelId, `No se pudo abrir el mensaje: ${e}`);
       return;
     }
     this.focusMessage = messageId;
@@ -929,21 +940,24 @@ class OmabotStore {
 
   /** Pospone el chat hasta `until` (o hasta que un bot te necesite) o lo archiva (#381). */
   async snooze(channelId: string, until: number | null, archive = false) {
+    const noticeChannel = channelId;
     try {
       this.snoozes = await api.snoozeChannel(channelId, until, archive);
       this.#planWake();
     } catch (e) {
-      this.notice = `No se pudo posponer: ${e}`;
+      this.setConversationNotice(noticeChannel, `No se pudo posponer: ${e}`);
     }
   }
 
   /** Devuelve a la lista un chat pospuesto o archivado. */
-  async wake(channelId: string) {
+  async wake(channelId: string, noticeChannel?: string) {
+    const conversationChannel = noticeChannel;
     try {
       this.snoozes = await api.wakeChannel(channelId);
       this.#planWake();
     } catch (e) {
-      this.notice = `No se pudo devolver a la lista: ${e}`;
+      if (conversationChannel) this.setConversationNotice(conversationChannel, `No se pudo devolver a la lista: ${e}`);
+      else this.notice = `No se pudo devolver a la lista: ${e}`;
     }
   }
 
@@ -1033,7 +1047,7 @@ class OmabotStore {
       }
       this.outbox = this.outbox.filter((x) => !sameSend(x, p));
       this.#saveOutbox();
-      if (acc.note) this.notice = acc.note;
+      if (acc.note) this.setConversationNotice(p.channel_id, acc.note);
       // En cola, metido en el turno en curso o parado: no hay respuesta nueva que esperar.
       if (revision !== this.#connectionRevision || acc.delivery === 'queued'
         || acc.delivery === 'steered' || acc.delivery === 'stopped') return true;
@@ -1063,24 +1077,25 @@ class OmabotStore {
   editSend(pending: PendingSend): boolean {
     const p = this.outbox.find((x) => sameSend(x, pending));
     if (!p || p.status === 'sending') return false;
+    const channelId = p.channel_id;
     const cur = this.composerDrafts[p.channel_id];
     if (cur?.text.trim()) {
-      this.notice = 'Termina o vacía antes lo que estás escribiendo.';
+      this.setConversationNotice(channelId, 'Termina o vacía antes lo que estás escribiendo.');
       return false;
     }
     if (p.attachments.length && !p.text.trim()) {
-      this.notice = 'El envío solo contiene adjuntos. Se conservan en la bandeja para que puedas reutilizarlos.';
+      this.setConversationNotice(channelId, 'El envío solo contiene adjuntos. Se conservan en la bandeja para que puedas reutilizarlos.');
       return false;
     }
     const drafts = withDraft($state.snapshot(this.composerDrafts), p.channel_id, p.text, p.reply_to, Date.now());
     const remaining = p.attachments.length ? this.outbox : this.outbox.filter((x) => !sameSend(x, p));
     if (!this.#saveComposer(drafts, $state.snapshot(remaining))) {
-      this.notice = 'No se pudo guardar el borrador. El mensaje sigue en la bandeja.';
+      this.setConversationNotice(channelId, 'No se pudo guardar el borrador. El mensaje sigue en la bandeja.');
       return false;
     }
     this.composerDrafts = drafts;
     this.outbox = remaining;
-    if (p.attachments.length) this.notice = 'Solo se copió el texto. El envío original conserva los adjuntos en la bandeja.';
+    if (p.attachments.length) this.setConversationNotice(channelId, 'Solo se copió el texto. El envío original conserva los adjuntos en la bandeja.');
     return true;
   }
 
@@ -1093,25 +1108,36 @@ class OmabotStore {
   // ── Reacciones (#379) ──
 
   /** Pone o quita (si ya estaba) una reacción a un mensaje. */
-  async toggleReaction(targetId: string, emoji: string) {
+  async toggleReaction(targetId: string, emoji: string, channelId: string | undefined = this.channel?.id) {
+    const noticeChannel = channelId;
     const had = (this.reactions[targetId] ?? []).some((r) => r.emoji === emoji);
     try {
       const r = await api.react(targetId, emoji, had);
       this.reactions[targetId] = r.reactions;
     } catch (e) {
-      this.notice = `No se pudo reaccionar: ${e}`;
+      this.setConversationNotice(noticeChannel, `No se pudo reaccionar: ${e}`);
     }
+  }
+
+  #questionChannel(q: Pick<Question, 'bot_id' | 'channel_id'>): string | undefined {
+    return q.channel_id ?? this.botById(q.bot_id)?.channel_id;
+  }
+
+  #setQuestionNotice(channelId: string | undefined, message: string) {
+    if (channelId) this.setConversationNotice(channelId, message);
+    else this.notice = message;
   }
 
   /** 👍/👎 sobre una pregunta de sí o no: la responde. */
   async reactQuestion(q: Question, emoji: string): Promise<boolean> {
+    const channelId = this.#questionChannel(q);
     try {
       const r = await api.react(q.id, emoji);
       this.reactions[q.id] = r.reactions;
       this.#dropQuestion(q.id);
       return true;
     } catch (e) {
-      this.notice = `No se pudo responder: ${e}`;
+      this.#setQuestionNotice(channelId, `No se pudo responder: ${e}`);
       await this.#refreshQuestions();
       return false;
     }
@@ -1442,40 +1468,44 @@ class OmabotStore {
 
   /** Cambia el texto de un mensaje tuyo en cola. Devuelve si se ha guardado. */
   async editQueued(q: QueuedMessage, text: string): Promise<boolean> {
+    const channelId = q.channel_id;
     try {
       this.queues[q.bot_id] = await api.editQueued(q.id, text);
       return true;
     } catch (e) {
-      this.notice = `No se pudo editar: ${e}`;
+      this.setConversationNotice(channelId, `No se pudo editar: ${e}`);
       return false;
     }
   }
 
   /** Quita algo de la cola (un mensaje tuyo, o cancela el turno que espera). */
   async removeQueued(q: QueuedMessage) {
+    const channelId = q.channel_id;
     try {
       this.queues[q.bot_id] = await api.removeQueued(q.id);
     } catch (e) {
-      this.notice = `No se pudo quitar de la cola: ${e}`;
+      this.setConversationNotice(channelId, `No se pudo quitar de la cola: ${e}`);
     }
   }
 
   /** Para el turno en curso y atiende ese mensaje el primero. La cola nueva llega con
    * `queue_changed`: la respuesta puede ser anterior a que el bot lo recoja. */
   async sendQueuedNow(q: QueuedMessage) {
+    const channelId = q.channel_id;
     try {
       await api.sendQueuedNow(q.id);
     } catch (e) {
-      this.notice = `No se pudo enviar ahora: ${e}`;
+      this.setConversationNotice(channelId, `No se pudo enviar ahora: ${e}`);
     }
   }
 
   /** Vacía la cola de un bot; su turno en curso sigue. */
-  async clearQueue(botId: string) {
+  async clearQueue(botId: string, channelId: string | undefined = this.channel?.id) {
+    const noticeChannel = channelId;
     try {
       this.queues[botId] = await api.clearQueue(botId);
     } catch (e) {
-      this.notice = `No se pudo vaciar la cola: ${e}`;
+      this.setConversationNotice(noticeChannel, `No se pudo vaciar la cola: ${e}`);
     }
   }
 
@@ -1501,7 +1531,7 @@ class OmabotStore {
     const outbox = [...this.outbox, pending];
     const composer = withDraft($state.snapshot(this.composerDrafts), ch.id, '', undefined, Date.now());
     if (!this.#saveComposer(composer, $state.snapshot(outbox))) {
-      this.notice = 'No se pudo guardar el envío pendiente. El mensaje sigue en el borrador.';
+      this.setConversationNotice(ch.id, 'No se pudo guardar el envío pendiente. El mensaje sigue en el borrador.');
       return false;
     }
     this.composerDrafts = composer;
@@ -1518,13 +1548,15 @@ class OmabotStore {
 
   /** Para a un bot y, en cascada, lo que encargó (botón «Parar», Esc dos veces; #358). Con
    * `null`, para todos los turnos en marcha. Lo tuyo en cola se queda. */
-  async cancel(botId: string | null): Promise<void> {
+  async cancel(botId: string | null, channelId?: string): Promise<void> {
     try {
       const stop = await api.stop(botId);
-      this.notice = describeStop(stop);
+      if (channelId) this.setConversationNotice(channelId, describeStop(stop));
+      else this.notice = describeStop(stop);
       if (stop.tasks?.length) await this.loadTasks();
     } catch (e) {
-      this.notice = `No se pudo parar: ${e}`;
+      if (channelId) this.setConversationNotice(channelId, `No se pudo parar: ${e}`);
+      else this.notice = `No se pudo parar: ${e}`;
     }
   }
 
@@ -1542,6 +1574,7 @@ class OmabotStore {
   /** Retoma una tarea parada (#358): vuelve a «en curso» y su bot sigue donde lo dejó. */
   /** Pregunta lateral a un bot (#362): la respuesta llega con `side_answer`. */
   async askAside(botId: string, question: string): Promise<boolean> {
+    const channelId = this.channel?.id;
     try {
       const r = await api.sideQuestion(botId, question);
       // La respuesta puede llegar antes que la confirmación.
@@ -1553,7 +1586,7 @@ class OmabotStore {
       ];
       return true;
     } catch (e) {
-      this.notice = `No se pudo preguntar aparte: ${e}`;
+      this.setConversationNotice(channelId, `No se pudo preguntar aparte: ${e}`);
       return false;
     }
   }
@@ -1608,7 +1641,7 @@ class OmabotStore {
       await api.sendMessage(channel, text);
       return true;
     } catch (e) {
-      this.notice = `No se pudo avisar al bot: ${String(e).replaceAll('Error: ', '')}`;
+      this.setConversationNotice(channel, `No se pudo avisar al bot: ${String(e).replaceAll('Error: ', '')}`);
       return false;
     }
   }
@@ -1688,7 +1721,8 @@ class OmabotStore {
    * sola vez por aviso, aunque se pulse dos veces; aceptado, el hueco de la respuesta nueva se
    * pinta «pensando», como tras enviar.
    */
-  async retryTurn(id: string): Promise<boolean> {
+  async retryTurn(id: string, channelId: string | undefined = this.channel?.id): Promise<boolean> {
+    const noticeChannel = channelId;
     try {
       const reply = await requestTurnRetry(this.turnRetries, id, (message) => api.retryTurn(message));
       if (!reply) return false;
@@ -1696,7 +1730,7 @@ class OmabotStore {
       this.#ensure(reply.channel_id, reply.reply_id, reply.bot_id);
       return true;
     } catch (e) {
-      this.notice = `No se pudo reintentar: ${e}`;
+      this.setConversationNotice(noticeChannel, `No se pudo reintentar: ${e}`);
       return false;
     }
   }
@@ -1709,21 +1743,23 @@ class OmabotStore {
 
   /** Nueva conversación con un bot (#378): su motor empieza de cero en este canal. */
   async newConversation(botId: string, channelId?: string): Promise<void> {
+    const noticeChannel = channelId ?? this.channel?.id;
     try {
       await api.newConversation(botId, channelId);
     } catch (e) {
-      this.notice = `No se pudo empezar una conversación nueva: ${e}`;
+      this.setConversationNotice(noticeChannel, `No se pudo empezar una conversación nueva: ${e}`);
     }
   }
 
   /** Responde un formulario (#380). */
   async answerForm(q: Question, values: FormValues): Promise<boolean> {
+    const channelId = this.#questionChannel(q);
     try {
       await api.answerForm(q.id, values);
       this.#dropQuestion(q.id);
       return true;
     } catch (e) {
-      this.notice = `No se pudo responder: ${e}`;
+      this.#setQuestionNotice(channelId, `No se pudo responder: ${e}`);
       await this.#refreshQuestions();
       return false;
     }
@@ -1732,6 +1768,7 @@ class OmabotStore {
   /** Responde a una pregunta de un bot. Con `grant`, además «permitir para esta sesión»
    * o «Siempre» (`always`). Devuelve `null` si se ha enviado o, si no, qué decir en su tarjeta. */
   async answer(q: Question, answer: string, grant?: GrantRequest): Promise<string | null> {
+    const channelId = this.#questionChannel(q);
     try {
       await api.answerQuestion(q.id, answer.trim(), grant);
       this.#dropQuestion(q.id, answer.trim());
@@ -1743,7 +1780,7 @@ class OmabotStore {
       await this.#refreshQuestions();
       if (this.questions.some((x) => x.id === q.id)) return `${reason} Puedes volver a intentarlo.`;
       // Sin tarjeta donde decirlo, lo dice el aviso del chat.
-      this.notice = reason;
+      this.#setQuestionNotice(channelId, reason);
       return reason;
     }
   }

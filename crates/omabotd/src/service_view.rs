@@ -10,6 +10,13 @@ use std::path::{Component, Path, PathBuf};
 /// Variables que necesita una ventana.
 pub(crate) const GRAPHICAL: &[&str] = &["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"];
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum X11SocketState {
+    Available,
+    Absent,
+    Indeterminate,
+}
+
 /// Por qué el servicio no puede trabajar en `path`, y qué hacer. `None` si puede o si el
 /// daemon no está aislado.
 pub(crate) fn folder_problem(path: &Path) -> Option<String> {
@@ -185,21 +192,31 @@ async fn graphical_values(
     process: impl Fn(&str) -> Option<std::ffi::OsString>,
     runtime: Option<&Path>,
 ) -> Vec<(&'static str, std::ffi::OsString)> {
-    graphical_values_with(manager, process, runtime, wayland_socket_usable).await
+    graphical_values_with(
+        manager,
+        process,
+        runtime,
+        wayland_socket_usable,
+        x11_socket_state,
+    )
+    .await
 }
 
-async fn graphical_values_with<F, Fut>(
+async fn graphical_values_with<F, Fut, X, XFut>(
     manager: &[String],
     process: impl Fn(&str) -> Option<std::ffi::OsString>,
     runtime: Option<&Path>,
     wayland_usable: F,
+    x11_usable: X,
 ) -> Vec<(&'static str, std::ffi::OsString)>
 where
     F: Fn(PathBuf) -> Fut,
     Fut: std::future::Future<Output = bool>,
+    X: Fn(PathBuf) -> XFut,
+    XFut: std::future::Future<Output = X11SocketState>,
 {
     if !manager_has_screen(manager, runtime, wayland_usable).await {
-        return GRAPHICAL
+        let mut selected: Vec<_> = GRAPHICAL
             .iter()
             .filter_map(|key| {
                 process(key)
@@ -207,6 +224,16 @@ where
                     .map(|value| (*key, value))
             })
             .collect();
+        if let Some(display) = selected
+            .iter()
+            .find(|(key, _)| *key == "DISPLAY")
+            .and_then(|(_, value)| value.to_str())
+            && let Some(socket) = local_x11_socket(display)
+            && x11_usable(socket).await == X11SocketState::Absent
+        {
+            selected.retain(|(key, _)| *key != "DISPLAY" && *key != "XAUTHORITY");
+        }
+        return selected;
     }
 
     let mut selected: Vec<_> = GRAPHICAL
@@ -231,6 +258,97 @@ where
         selected.push(("XAUTHORITY", authority));
     }
     selected
+}
+
+/// Identifica DISPLAY locales con el formato `:N[.pantalla]` o `unix/:N[.pantalla]`.
+fn local_x11_socket(display: &str) -> Option<PathBuf> {
+    let display = display.strip_prefix("unix/").unwrap_or(display);
+    let display = display.strip_prefix(':')?;
+    let (number, screen) = display
+        .split_once('.')
+        .map_or((display, None), |(number, screen)| (number, Some(screen)));
+    let is_number =
+        |value: &str| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
+    if !is_number(number) || screen.is_some_and(|screen| !is_number(screen)) {
+        return None;
+    }
+    Some(PathBuf::from(format!("/tmp/.X11-unix/X{number}")))
+}
+
+#[cfg(target_os = "linux")]
+fn abstract_x11_address(path: &Path) -> Option<tokio::net::unix::SocketAddr> {
+    use std::{os::linux::net::SocketAddrExt, os::unix::ffi::OsStrExt};
+
+    std::os::unix::net::SocketAddr::from_abstract_name(path.as_os_str().as_bytes())
+        .ok()
+        .map(Into::into)
+}
+
+fn x11_probe_errors(
+    filesystem: std::io::ErrorKind,
+    abstract_socket: std::io::ErrorKind,
+) -> X11SocketState {
+    use std::io::ErrorKind;
+
+    if matches!(
+        filesystem,
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused
+    ) && matches!(
+        abstract_socket,
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused
+    ) {
+        X11SocketState::Absent
+    } else {
+        X11SocketState::Indeterminate
+    }
+}
+
+/// Sondea las rutas X11 de filesystem y abstractas con un plazo total. No comprueba autenticación.
+async fn x11_socket_state(path: PathBuf) -> X11SocketState {
+    #[cfg(unix)]
+    {
+        const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
+        x11_socket_state_with(
+            || async {
+                let filesystem_error = match tokio::net::UnixStream::connect(&path).await {
+                    Ok(_) => return X11SocketState::Available,
+                    Err(error) => error.kind(),
+                };
+                #[cfg(target_os = "linux")]
+                {
+                    let Some(address) = abstract_x11_address(&path) else {
+                        return X11SocketState::Indeterminate;
+                    };
+                    match tokio::net::UnixStream::connect_addr(&address).await {
+                        Ok(_) => X11SocketState::Available,
+                        Err(error) => x11_probe_errors(filesystem_error, error.kind()),
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = filesystem_error;
+                    X11SocketState::Indeterminate
+                }
+            },
+            PROBE_TIMEOUT,
+        )
+        .await
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        X11SocketState::Available
+    }
+}
+
+async fn x11_socket_state_with<F, Fut>(probe: F, timeout: std::time::Duration) -> X11SocketState
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = X11SocketState>,
+{
+    tokio::time::timeout(timeout, probe())
+        .await
+        .unwrap_or(X11SocketState::Indeterminate)
 }
 
 async fn manager_has_screen<F, Fut>(
@@ -419,6 +537,145 @@ mod tests {
         assert_eq!(variable(&environment, "XAUTHORITY"), None);
     }
 
+    #[test]
+    fn only_unambiguous_local_x11_displays_are_probed() {
+        assert_eq!(
+            local_x11_socket(":0"),
+            Some(PathBuf::from("/tmp/.X11-unix/X0"))
+        );
+        assert_eq!(
+            local_x11_socket("unix/:12.1"),
+            Some(PathBuf::from("/tmp/.X11-unix/X12"))
+        );
+        for display in [
+            "localhost:0",
+            "host:0",
+            "wayland-1",
+            ":",
+            ":x",
+            ":0junk",
+            ":0.",
+            ":0.bad",
+            ":0.1.2",
+        ] {
+            assert_eq!(local_x11_socket(display), None, "{display:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_or_non_socket_x11_path_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            x11_socket_state(dir.path().join("missing")).await,
+            X11SocketState::Absent
+        );
+        let path = dir.path().join("ordinary-file");
+        std::fs::write(&path, "not a socket").unwrap();
+        assert_eq!(x11_socket_state(path).await, X11SocketState::Absent);
+    }
+
+    #[tokio::test]
+    #[ignore = "requiere bind de socket Unix; se ejecuta explícitamente en CI de Rust"]
+    async fn an_x11_filesystem_or_abstract_socket_must_accept_connections() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let filesystem_path = dir.path().join("X0");
+        let listener =
+            UnixListener::bind(&filesystem_path).expect("socket fixture requires bind permission");
+        assert_eq!(
+            x11_socket_state(filesystem_path.clone()).await,
+            X11SocketState::Available
+        );
+        drop(listener);
+        assert_eq!(
+            x11_socket_state(filesystem_path).await,
+            X11SocketState::Absent
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let abstract_path = dir.path().join("X1");
+            assert!(!abstract_path.exists());
+            let address = abstract_x11_address(&abstract_path).unwrap();
+            let listener = tokio::net::UnixListener::bind_addr(&address)
+                .expect("abstract socket fixture requires bind permission");
+            assert!(!abstract_path.exists());
+            assert_eq!(
+                x11_socket_state(abstract_path.clone()).await,
+                X11SocketState::Available
+            );
+            drop(listener);
+            assert_eq!(
+                x11_socket_state(abstract_path).await,
+                X11SocketState::Absent
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_indeterminate_x11_probe_error_keeps_terminal_display_and_authority() {
+        let process = |key: &str| match key {
+            "DISPLAY" => Some(":91".into()),
+            "XAUTHORITY" => Some("/terminal/authority".into()),
+            _ => None,
+        };
+        assert_eq!(
+            graphical_values_with(
+                &[],
+                process,
+                None,
+                |_| async { true },
+                |_| async {
+                    x11_socket_state_with(
+                        || async {
+                            x11_probe_errors(
+                                std::io::ErrorKind::PermissionDenied,
+                                std::io::ErrorKind::ConnectionRefused,
+                            )
+                        },
+                        std::time::Duration::from_secs(1),
+                    )
+                    .await
+                },
+            )
+            .await,
+            vec![
+                ("DISPLAY", ":91".into()),
+                ("XAUTHORITY", "/terminal/authority".into()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_x11_probe_keeps_terminal_display_and_authority() {
+        let process = |key: &str| match key {
+            "DISPLAY" => Some(":91".into()),
+            "XAUTHORITY" => Some("/terminal/authority".into()),
+            _ => None,
+        };
+        assert_eq!(
+            graphical_values_with(
+                &[],
+                process,
+                None,
+                |_| async { true },
+                |_| async {
+                    x11_socket_state_with(
+                        || async { std::future::pending::<X11SocketState>().await },
+                        std::time::Duration::from_millis(1),
+                    )
+                    .await
+                },
+            )
+            .await,
+            vec![
+                ("DISPLAY", ":91".into()),
+                ("XAUTHORITY", "/terminal/authority".into()),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn current_desktop_values_do_not_mix_with_a_terminal_environment() {
         let process = |key: &str| match key {
@@ -428,7 +685,14 @@ mod tests {
             _ => None,
         };
         assert_eq!(
-            graphical_values(&["DISPLAY=:current".into()], process, None).await,
+            graphical_values_with(
+                &["DISPLAY=:current".into()],
+                process,
+                None,
+                |_| async { true },
+                |_| async { X11SocketState::Available },
+            )
+            .await,
             vec![("DISPLAY", ":current".into()),]
         );
     }
@@ -450,6 +714,7 @@ mod tests {
                 process,
                 None,
                 |_| async { true },
+                |_| async { X11SocketState::Available },
             )
             .await,
             vec![
@@ -467,7 +732,14 @@ mod tests {
             _ => None,
         };
         assert_eq!(
-            graphical_values(&["DISPLAY=".into()], process, None).await,
+            graphical_values_with(
+                &["DISPLAY=".into()],
+                process,
+                None,
+                |_| async { true },
+                |_| async { X11SocketState::Available },
+            )
+            .await,
             vec![
                 ("DISPLAY", ":current".into()),
                 ("XAUTHORITY", "/current/authority".into()),
@@ -484,11 +756,62 @@ mod tests {
             _ => None,
         };
         assert_eq!(
-            graphical_values(&[], process, None).await,
+            graphical_values_with(
+                &[],
+                process,
+                None,
+                |_| async { true },
+                |_| async { X11SocketState::Available },
+            )
+            .await,
             vec![
                 ("DISPLAY", ":current".into()),
                 ("WAYLAND_DISPLAY", "wayland-1".into()),
                 ("XAUTHORITY", "/current/authority".into()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_manager_drops_stale_local_x11_but_keeps_terminal_wayland() {
+        let process = |key: &str| match key {
+            "DISPLAY" => Some(":91".into()),
+            "WAYLAND_DISPLAY" => Some("wayland-live".into()),
+            "XAUTHORITY" => Some("/terminal/authority".into()),
+            _ => None,
+        };
+        assert_eq!(
+            graphical_values_with(
+                &[],
+                process,
+                None,
+                |_| async { true },
+                |_| async { X11SocketState::Absent },
+            )
+            .await,
+            vec![("WAYLAND_DISPLAY", "wayland-live".into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_indeterminate_local_x11_probe_preserves_the_terminal_session() {
+        let process = |key: &str| match key {
+            "DISPLAY" => Some(":91".into()),
+            "XAUTHORITY" => Some("/terminal/authority".into()),
+            _ => None,
+        };
+        assert_eq!(
+            graphical_values_with(
+                &[],
+                process,
+                None,
+                |_| async { true },
+                |_| async { X11SocketState::Indeterminate },
+            )
+            .await,
+            vec![
+                ("DISPLAY", ":91".into()),
+                ("XAUTHORITY", "/terminal/authority".into()),
             ]
         );
     }
@@ -502,10 +825,12 @@ mod tests {
             _ => None,
         };
         assert_eq!(
-            graphical_values(
+            graphical_values_with(
                 &["WAYLAND_DISPLAY=wayland-old".into()],
                 process,
                 Some(runtime.path()),
+                |_| async { false },
+                |_| async { X11SocketState::Available },
             )
             .await,
             vec![
@@ -527,10 +852,12 @@ mod tests {
 
         for wayland in ["missing-socket", "ordinary-file"] {
             assert_eq!(
-                graphical_values(
+                graphical_values_with(
                     &[format!("WAYLAND_DISPLAY={wayland}")],
                     process,
                     Some(runtime.path()),
+                    |_| async { false },
+                    |_| async { X11SocketState::Available },
                 )
                 .await,
                 vec![
@@ -558,10 +885,12 @@ mod tests {
             _ => None,
         };
         assert_eq!(
-            graphical_values(
+            graphical_values_with(
                 &["WAYLAND_DISPLAY=abandoned-socket".into()],
                 process,
                 Some(runtime.path()),
+                |_| async { false },
+                |_| async { X11SocketState::Available },
             )
             .await,
             vec![("DISPLAY", ":current".into())]
@@ -592,6 +921,7 @@ mod tests {
                     wayland_connect_with_timeout(never_connects, std::time::Duration::from_secs(1))
                         .await
                 },
+                |_| async { X11SocketState::Available },
             )
             .await,
             vec![("DISPLAY", ":terminal".into())]
@@ -613,6 +943,7 @@ mod tests {
                 process,
                 None,
                 |_| async { false },
+                |_| async { X11SocketState::Available },
             )
             .await,
             vec![("DISPLAY", ":terminal".into())]
@@ -627,7 +958,14 @@ mod tests {
             _ => None,
         };
         assert_eq!(
-            graphical_values(&["DISPLAY=:current".into()], process, None).await,
+            graphical_values_with(
+                &["DISPLAY=:current".into()],
+                process,
+                None,
+                |_| async { true },
+                |_| async { X11SocketState::Available },
+            )
+            .await,
             vec![
                 ("DISPLAY", ":current".into()),
                 ("XAUTHORITY", "/current/custom-authority".into()),

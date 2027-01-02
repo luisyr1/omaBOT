@@ -9,6 +9,9 @@ use uuid::Uuid;
 
 use crate::BotId;
 
+/// Capacidad de cliente: la asignación desde escritorio está disponible en Linux.
+pub const ASSIGN_UNASSIGNED_TASK_CAPABILITY: &str = "assign_unassigned_task";
+
 pub type TaskId = Uuid;
 
 /// Estado de una tarea. En el cable va en `snake_case` (`pending`, `pr_open`…).

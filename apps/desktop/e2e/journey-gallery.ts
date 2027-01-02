@@ -1102,6 +1102,8 @@ mockIPC(async (command, args) => {
   if (command === 'visibility') return true;
   if (command === 'connection') return { state: down ? 'disconnected' : 'connected', socket: 'simulado' };
   if (down) throw new Error('Sin conexión con el daemon');
+  // Como el servicio que no ofrece el modo Autónomo: sin esta respuesta el chat enseña «Sin confirmar».
+  if (command === 'bot_autonomy') throw 'unsupported';
   if (command === 'status') {
     return { type: 'status', daemon_version: appVersion, protocol_version: 1, uptime_ms: 60_000, bots: bots.length, channels: channels.length, default_engine: 'claude',
       onboarding_bot_id: fresh && coordi.engine === 'default' ? coordi.id : undefined };

@@ -2,6 +2,7 @@
 // vista lo ve la otra al momento. Se guarda lo último que se supo y aparte si sigue siendo seguro: sin
 // conexión, o si una consulta falla, no se da por apagado.
 import { autonomy } from './autonomy';
+import { reconcileLatePasses } from './autonomy-passes';
 import { store } from './store.svelte';
 
 export interface Known {
@@ -40,8 +41,13 @@ export async function look(botId: string): Promise<void> {
   if (generation[botId] !== mine) return;
   const now = entry(botId);
   now.asked = true;
+  reconcileLatePasses(lateOf(botId), reply);
   if (reply.state === 'off' && lateOf(botId).has(reply.pass)) {
     // Está apagado, pero la ventana de la contraseña puede seguir abierta.
+    now.seen = null;
+    now.sure = false;
+  } else if (reply.state === 'missing' && lateOf(botId).size) {
+    // Que el daemon no ofrezca el modo ahora no resuelve una petición anterior.
     now.seen = null;
     now.sure = false;
   } else if (reply.state === 'on' || reply.state === 'off' || reply.state === 'missing') {

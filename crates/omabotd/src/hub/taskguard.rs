@@ -22,14 +22,19 @@
 //! Ver `docs/procedencia.md`.
 
 use omabot_proto::{
-    Bot, BotId, DispatchState, ErrorCode, QuestionState, Task, TaskId, TaskNote, TaskState,
-    TimelineItem, now_ms,
+    Bot, BotId, CAP_DEV, DispatchState, ErrorCode, QuestionState, Task, TaskId, TaskNote,
+    TaskState, TimelineItem, now_ms,
 };
 
 use super::{Failure, Hub, bad, not_found};
 
 /// Largo máximo de una nota de progreso.
 pub(crate) const MAX_NOTE: usize = 500;
+
+/// Revisión de tarea monotónica aunque haya varias escrituras en el mismo milisegundo.
+pub(super) fn next_task_revision(previous: i64, now: i64) -> i64 {
+    now.max(previous.saturating_add(1))
+}
 
 /// ¿Tiene la tarea su PR abierto (según su estado)?
 fn pr_open(task: &Task) -> bool {
@@ -44,6 +49,62 @@ fn pr_open(task: &Task) -> bool {
 }
 
 impl Hub {
+    /// Asigna una tarea pendiente sin bot a una persona desarrolladora de la plantilla del equipo.
+    /// La lectura de revisión, validación del bot y escritura comparten el cerrojo del almacén;
+    /// una cancelación o asignación concurrente hace que una de las dos operaciones falle.
+    pub(crate) fn assign_unassigned_task(
+        &self,
+        id: TaskId,
+        bot_id: BotId,
+        expected_updated_at_ms: i64,
+    ) -> Result<Task, Failure> {
+        let task = self.dbx(|s| {
+            let current = s.get_task(id)?.ok_or_else(|| {
+                omabot_store::StoreError::NotFound(format!("no existe la tarea {id}"))
+            })?;
+            if current.updated_at_ms != expected_updated_at_ms
+                || current.state != TaskState::Pending
+                || current.assigned_bot_id.is_some()
+                || current.pr_number.is_some()
+            {
+                return Err(omabot_store::StoreError::Rejected(
+                    "la tarea ya cambió o conserva un PR; actualiza la lista antes de asignarla"
+                        .into(),
+                ));
+            }
+            current
+                .state
+                .check_transition(TaskState::Assigned)
+                .map_err(omabot_store::StoreError::Rejected)?;
+            let bot = s
+                .get_bot(bot_id)?
+                .ok_or_else(|| omabot_store::StoreError::NotFound("no existe ese bot".into()))?;
+            if !bot
+                .capabilities
+                .iter()
+                .any(|capability| capability == CAP_DEV)
+            {
+                return Err(omabot_store::StoreError::Rejected(
+                    "solo se puede asignar a un bot con capacidad de desarrollo".into(),
+                ));
+            }
+            let previous_revision = current.updated_at_ms;
+            let mut task = current;
+            task.assigned_bot_id = Some(bot_id);
+            task.state = TaskState::Assigned;
+            task.updated_at_ms = next_task_revision(previous_revision, now_ms());
+            Hub::require_free_bot(s, &task, true)?;
+            if !s.update_task(&task)? {
+                return Err(omabot_store::StoreError::NotFound(format!(
+                    "no existe la tarea {id}"
+                )));
+            }
+            Ok(task)
+        })?;
+        self.publish_task_update(&task, TaskState::Pending, None);
+        Ok(task)
+    }
+
     fn can_cancel_unassigned(task: &Task) -> bool {
         task.assigned_bot_id.is_none()
             && matches!(
@@ -139,9 +200,10 @@ impl Hub {
                         "la tarea tiene un turno en marcha o en cola".into(),
                     ));
                 }
+                let previous_revision = latest.updated_at_ms;
                 let mut cancelled = latest;
                 cancelled.state = TaskState::Cancelled;
-                cancelled.updated_at_ms = now_ms();
+                cancelled.updated_at_ms = next_task_revision(previous_revision, now_ms());
                 s.update_task(&cancelled)?;
                 drop(turns);
                 Ok(cancelled)
@@ -478,7 +540,7 @@ impl Hub {
                 let mut task = s.get_task(task_id)?;
                 if let Some(task) = task.as_mut().filter(|t| !t.state.is_terminal()) {
                     task.note = Some(note);
-                    task.updated_at_ms = now_ms();
+                    task.updated_at_ms = next_task_revision(task.updated_at_ms, now_ms());
                     s.update_task(task)?;
                 }
                 Ok(task)
@@ -573,6 +635,12 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn task_revision_advances_when_two_changes_share_a_millisecond() {
+        assert_eq!(next_task_revision(500, 500), 501);
+        assert_eq!(next_task_revision(500, 502), 502);
     }
 
     #[tokio::test]
@@ -689,6 +757,300 @@ mod tests {
         assert_eq!(
             hub.cancel_unassigned_task(assigned.id).unwrap().state,
             TaskState::Cancelled
+        );
+    }
+
+    #[test]
+    fn assign_unassigned_task_requires_pending_unassigned_revision_and_dev_bot() {
+        use omabot_proto::CAP_DEV;
+        let hub = Hub::for_tests();
+        let dev = hub.test_bot("Desarrollador", &[CAP_DEV]);
+        let no_dev = hub.test_bot("Asistente", &[]);
+        let create = || {
+            hub.create_task(Task {
+                id: TaskId::nil(),
+                title: "Tarea pendiente".into(),
+                description: None,
+                state: TaskState::Pending,
+                repo: None,
+                issue_number: None,
+                assigned_bot_id: None,
+                worktree_path: None,
+                branch: None,
+                pr_number: None,
+                head_sha: None,
+                created_by_bot_id: None,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                waiting_for_check: None,
+                note: None,
+            })
+            .unwrap()
+        };
+
+        let pending = create();
+        assert!(
+            hub.assign_unassigned_task(pending.id, no_dev.id, pending.updated_at_ms)
+                .is_err()
+        );
+        assert_eq!(
+            hub.get_task_for_tool(pending.id).unwrap().state,
+            TaskState::Pending
+        );
+        assert!(
+            hub.assign_unassigned_task(pending.id, dev.id, pending.updated_at_ms + 1)
+                .is_err()
+        );
+        let assigned = hub
+            .assign_unassigned_task(pending.id, dev.id, pending.updated_at_ms)
+            .unwrap();
+        assert_eq!(assigned.state, TaskState::Assigned);
+        assert_eq!(assigned.assigned_bot_id, Some(dev.id));
+        assert!(
+            hub.assign_unassigned_task(pending.id, dev.id, pending.updated_at_ms)
+                .is_err()
+        );
+
+        let stopped = create();
+        hub.update_task(stopped.id, |task| task.state = TaskState::InProgress)
+            .unwrap();
+        hub.update_task(stopped.id, |task| task.state = TaskState::Stopped)
+            .unwrap();
+        assert!(
+            hub.assign_unassigned_task(stopped.id, dev.id, stopped.updated_at_ms)
+                .is_err()
+        );
+        assert_eq!(
+            hub.get_task_for_tool(stopped.id).unwrap().state,
+            TaskState::Stopped
+        );
+
+        let existing = create();
+        let existing = hub
+            .update_task(existing.id, |task| task.assigned_bot_id = Some(dev.id))
+            .unwrap();
+        assert!(
+            hub.assign_unassigned_task(existing.id, dev.id, existing.updated_at_ms)
+                .is_err()
+        );
+        assert_eq!(
+            hub.get_task_for_tool(existing.id).unwrap().assigned_bot_id,
+            Some(dev.id)
+        );
+
+        let with_pr = hub
+            .create_task(Task {
+                id: TaskId::nil(),
+                title: "Tarea con PR sin bot".into(),
+                description: None,
+                state: TaskState::Pending,
+                repo: Some("equipo/proyecto".into()),
+                issue_number: None,
+                assigned_bot_id: None,
+                worktree_path: None,
+                branch: None,
+                pr_number: None,
+                head_sha: None,
+                created_by_bot_id: None,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                waiting_for_check: None,
+                note: None,
+            })
+            .unwrap();
+        let with_pr = hub
+            .update_task(with_pr.id, |task| task.pr_number = Some(42))
+            .unwrap();
+        assert!(
+            hub.assign_unassigned_task(with_pr.id, dev.id, with_pr.updated_at_ms)
+                .is_err()
+        );
+        assert_eq!(
+            hub.get_task_for_tool(with_pr.id).unwrap().state,
+            TaskState::Pending
+        );
+
+        let stale = create();
+        let edited = hub
+            .update_task(stale.id, |task| task.description = Some("cambió".into()))
+            .unwrap();
+        assert!(edited.updated_at_ms > stale.updated_at_ms);
+        assert!(
+            hub.assign_unassigned_task(stale.id, dev.id, stale.updated_at_ms)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn concurrent_assignments_cannot_occupy_one_developer_twice() {
+        use omabot_proto::CAP_DEV;
+        use std::sync::{Arc, Barrier};
+
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Desarrollador", &[CAP_DEV]);
+        let create = |title: &str| {
+            hub.create_task(Task {
+                id: TaskId::nil(),
+                title: title.into(),
+                description: None,
+                state: TaskState::Pending,
+                repo: None,
+                issue_number: None,
+                assigned_bot_id: None,
+                worktree_path: None,
+                branch: None,
+                pr_number: None,
+                head_sha: None,
+                created_by_bot_id: None,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                waiting_for_check: None,
+                note: None,
+            })
+            .unwrap()
+        };
+        let first = create("Primera tarea");
+        let second = create("Segunda tarea");
+        let barrier = Arc::new(Barrier::new(3));
+        let run = |task: Task, barrier: Arc<Barrier>| {
+            let hub = hub.clone();
+            let bot_id = bot.id;
+            std::thread::spawn(move || {
+                barrier.wait();
+                hub.assign_unassigned_task(task.id, bot_id, task.updated_at_ms)
+            })
+        };
+        let first_result = run(first.clone(), barrier.clone());
+        let second_result = run(second.clone(), barrier.clone());
+        barrier.wait();
+        let results = [first_result.join().unwrap(), second_result.join().unwrap()];
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        let tasks = [
+            hub.get_task_for_tool(first.id).unwrap(),
+            hub.get_task_for_tool(second.id).unwrap(),
+        ];
+        assert_eq!(
+            tasks
+                .iter()
+                .filter(|task| task.assigned_bot_id == Some(bot.id))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn assigning_an_issue_obeys_the_existing_developer_cupo() {
+        use omabot_proto::CAP_DEV;
+
+        let hub = Hub::for_tests();
+        for index in 0..crate::config::max_dev_bots() {
+            let bot = hub.test_bot(&format!("Ocupado{index}"), &[CAP_DEV]);
+            hub.create_task(Task {
+                id: TaskId::nil(),
+                title: format!("Trabajo activo {index}"),
+                description: None,
+                state: TaskState::Assigned,
+                repo: None,
+                issue_number: None,
+                assigned_bot_id: Some(bot.id),
+                worktree_path: None,
+                branch: None,
+                pr_number: None,
+                head_sha: None,
+                created_by_bot_id: None,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                waiting_for_check: None,
+                note: None,
+            })
+            .unwrap();
+        }
+        let target = hub.test_bot("Disponible", &[CAP_DEV]);
+        let issue = hub
+            .create_task(Task {
+                id: TaskId::nil(),
+                title: "Issue pendiente".into(),
+                description: None,
+                state: TaskState::Pending,
+                repo: Some("equipo/proyecto".into()),
+                issue_number: Some(9876),
+                assigned_bot_id: None,
+                worktree_path: None,
+                branch: None,
+                pr_number: None,
+                head_sha: None,
+                created_by_bot_id: None,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                waiting_for_check: None,
+                note: None,
+            })
+            .unwrap();
+        assert!(
+            hub.assign_unassigned_task(issue.id, target.id, issue.updated_at_ms)
+                .is_err()
+        );
+        assert_eq!(
+            hub.get_task_for_tool(issue.id).unwrap().state,
+            TaskState::Pending
+        );
+    }
+
+    #[test]
+    fn assignment_and_cancellation_race_has_one_atomic_winner() {
+        use omabot_proto::CAP_DEV;
+        use std::sync::{Arc, Barrier};
+
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Desarrollador", &[CAP_DEV]);
+        let task = hub
+            .create_task(Task {
+                id: TaskId::nil(),
+                title: "Carrera de tarea".into(),
+                description: None,
+                state: TaskState::Pending,
+                repo: None,
+                issue_number: None,
+                assigned_bot_id: None,
+                worktree_path: None,
+                branch: None,
+                pr_number: None,
+                head_sha: None,
+                created_by_bot_id: None,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                waiting_for_check: None,
+                note: None,
+            })
+            .unwrap();
+        let barrier = Arc::new(Barrier::new(3));
+        let task_id = task.id;
+        let expected_updated_at_ms = task.updated_at_ms;
+        let bot_id = bot.id;
+        let assign_hub = hub.clone();
+        let assign_barrier = barrier.clone();
+        let assign = std::thread::spawn(move || {
+            assign_barrier.wait();
+            assign_hub.assign_unassigned_task(task_id, bot_id, expected_updated_at_ms)
+        });
+        let cancel_hub = hub.clone();
+        let cancel_barrier = barrier.clone();
+        let cancel = std::thread::spawn(move || {
+            cancel_barrier.wait();
+            cancel_hub.cancel_unassigned_task(task_id)
+        });
+        barrier.wait();
+        let assigned = assign.join().unwrap();
+        let cancelled = cancel.join().unwrap();
+        assert_ne!(assigned.is_ok(), cancelled.is_ok());
+        let final_task = hub.get_task_for_tool(task_id).unwrap();
+        assert!(matches!(
+            final_task.state,
+            TaskState::Assigned | TaskState::Cancelled
+        ));
+        assert_eq!(
+            final_task.assigned_bot_id == Some(bot.id),
+            final_task.state == TaskState::Assigned
         );
     }
 

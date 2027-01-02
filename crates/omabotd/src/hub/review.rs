@@ -1773,6 +1773,61 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn update_task_with_setting_persists_when_concurrent_write_set_the_fields() {
+        let team = team().await;
+        let plugin = team
+            .hub
+            .dbx(|store| store.get_plugin(&team.pixel_plugin))
+            .unwrap()
+            .unwrap()
+            .plugin;
+        let repo: RepoRef = "equipo/proyecto".parse().unwrap();
+        let key = format!("task-pr-origin:{}", team.task.id);
+        let destination = destination_identity(plugin.kind, &plugin.config).unwrap();
+        let origin = ReviewOrigin {
+            destination,
+            repo: repo.clone(),
+            number: 7,
+            branch: team.task.branch.clone(),
+        };
+        let value = serde_json::to_string(&origin).unwrap();
+        team.hub.dbx(|store| store.delete_setting(&key)).unwrap();
+
+        team.hub
+            .update_task(team.task.id, |task| task.head_sha = Some("a".repeat(40)))
+            .unwrap();
+        let (snapshot_tx, snapshot_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let concurrent_hub = Arc::clone(&team.hub);
+        let id = team.task.id;
+        let concurrent = std::thread::spawn(move || {
+            concurrent_hub.update_task_with_setting(id, Some((key, value)), move |task| {
+                snapshot_tx.send(()).unwrap();
+                resume_rx.recv().unwrap();
+                task.head_sha = None;
+            })
+        });
+
+        snapshot_rx.recv().unwrap();
+        team.hub
+            .update_task(team.task.id, |task| task.head_sha = None)
+            .unwrap();
+        resume_tx.send(()).unwrap();
+        concurrent.join().unwrap().unwrap();
+
+        let saved = team
+            .hub
+            .dbx(|store| store.get_task(team.task.id))
+            .unwrap()
+            .unwrap();
+        assert!(
+            team.hub
+                .review_origin(&saved)
+                .is_some_and(|origin| { origin.matches(&plugin, &repo, 7, &saved) })
+        );
+    }
+
     async fn call(hub: &Arc<Hub>, bot: &Bot, tool: &str, args: Value) -> omabot_proto::Reply {
         hub.tools.call_as(hub, bot, tool, args).await
     }

@@ -23,6 +23,10 @@
   let nextBefore = $state<string>();
   let page = $state<ChannelPage | null>(null);
   let busy = $state(false);
+  let refreshing = false;
+  let refreshGeneration = 0;
+  let retryDelay = 0;
+  let retryAt = 0;
   let error = $state('');
   let reviewing = $state(false);
   let htmlPreview = $state(false);
@@ -48,6 +52,11 @@
   let toolsButton: HTMLButtonElement | undefined = $state();
   let isSpreadsheet = $derived(!!page && !!extractSpreadsheet(page.markdown));
   let botId = $derived(store.channels.find((channel) => channel.id === channelId)?.bot_id);
+
+  function invalidateRefresh() {
+    refreshGeneration += 1;
+    refreshing = false;
+  }
 
   async function load(operation: () => Promise<void>) {
     if (busy) return;
@@ -80,9 +89,12 @@
   }
 
   async function open(id: string) {
+    invalidateRefresh();
     await load(async () => {
       const result = await api.getChannelPage(channelId, id);
-      if (result.id !== id || (page?.id === id && result.version < page.version)) return;
+      retryDelay = 0;
+      retryAt = 0;
+      if (result.id !== id || (page && page.id !== id) || (page?.id === id && result.version < page.version)) return;
       if (page?.id !== id || page.version !== result.version) htmlPreview = false;
       page = result;
       reviewing = false;
@@ -96,6 +108,7 @@
   }
 
   function back() {
+    invalidateRefresh();
     page = null;
     htmlPreview = false;
     reviewing = false;
@@ -104,6 +117,7 @@
   }
 
   function openTool(id: Tool) {
+    invalidateRefresh();
     toolsOpen = false;
     tool = id;
     // Las que no llevan solas el foco a su título al abrirse.
@@ -123,7 +137,13 @@
   }
 
   function createMarkdownDraft() {
+    invalidateRefresh();
     page = { id: LOCAL_PAGE, title: 'Borrador Markdown', version: 0, markdown: '' };
+    reviewing = true;
+  }
+
+  function startReview() {
+    invalidateRefresh();
     reviewing = true;
   }
 
@@ -141,6 +161,50 @@
       await open(target.pageId);
       if (page?.id === target.pageId) reviewing = true;
     }
+  });
+
+  onMount(() => {
+    const timer = setInterval(() => {
+      const current = page;
+      if (!current || current.id === LOCAL_PAGE || reviewing || tool || busy || refreshing || Date.now() < retryAt) return;
+      const generation = ++refreshGeneration;
+      refreshing = true;
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      let timedOut = false;
+      void (async () => {
+        try {
+          const result = await Promise.race([
+            api.getChannelPage(channelId, current.id),
+            new Promise<never>((_, reject) => {
+              timeout = setTimeout(() => {
+                timedOut = true;
+                reject(new Error('Se agotó el tiempo de actualización de la página'));
+              }, 5_000);
+            }),
+          ]);
+          retryDelay = 0;
+          retryAt = 0;
+          // La respuesta puede llegar después de salir de la página o entrar en revisión.
+          if (generation !== refreshGeneration || page?.id !== current.id || reviewing || tool || result.id !== current.id || result.version < page.version) return;
+          if (result.version !== page.version) htmlPreview = false;
+          page = result;
+        } catch {
+          // La actualización periódica no interrumpe la página que ya está abierta.
+          if (timedOut && generation === refreshGeneration) {
+            retryDelay = Math.min(retryDelay ? retryDelay * 2 : 5_000, 60_000);
+            retryAt = Date.now() + retryDelay;
+            invalidateRefresh();
+          }
+        } finally {
+          clearTimeout(timeout);
+          if (generation === refreshGeneration) refreshing = false;
+        }
+      })();
+    }, 2_000);
+    return () => {
+      clearInterval(timer);
+      invalidateRefresh();
+    };
   });
 </script>
 
@@ -179,7 +243,7 @@
         {#if page}
           <button class="btn quiet" type="button" disabled={busy}
             onclick={() => (htmlPreview = !htmlPreview)}>{htmlPreview ? 'Ver Markdown' : 'Ver HTML sin red'}</button>
-          <button class="btn primary" type="button" onclick={() => (reviewing = true)} disabled={busy}>{isSpreadsheet ? 'Revisar hoja' : 'Revisar'}</button>
+          <button class="btn primary" type="button" onclick={startReview} disabled={busy}>{isSpreadsheet ? 'Revisar hoja' : 'Revisar'}</button>
         {:else}
           <button class="btn" type="button" onclick={createMarkdownDraft}>Crear borrador Markdown</button>
         {/if}

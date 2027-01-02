@@ -58,18 +58,37 @@ test('Tareas distingue carga, error y vacío, y explica cuándo un PR necesita d
     }]);
     assert.match(unassigned, /Cancelar tarea/);
     assert.match(unassigned, /conserva su historial/);
+    assert.doesNotMatch(unassigned, /Asignar a un bot de desarrollo/);
+
+    Object.assign(store, {
+      bots: [{ ...bot, capabilities: ['dev'] }],
+      connection: {
+        state: 'connected', socket: 'simulado', capabilities: ['assign_unassigned_task'],
+      },
+    });
+    const assignable = render(TasksView, { props: { taskId: null, botId: null } }).body;
+    assert.match(assignable, /Asignar a un bot de desarrollo/);
+    assert.match(assignable, /aparecerá en su bandeja/);
 
     const assigned = renderState('ready', [{
       id: 'con-bot', title: 'Tarea asignada', state: 'assigned', assigned_bot_id: bot.id,
       created_at_ms: 1, updated_at_ms: 1,
     }]);
     assert.doesNotMatch(assigned, /Cancelar tarea/);
+    assert.doesNotMatch(assigned, /Asignar a un bot de desarrollo/);
 
     const failedWithPr = renderState('ready', [{
       id: 'fallida-con-pr', title: 'PR pendiente de sincronización', state: 'failed',
       pr_number: 42, created_at_ms: 1, updated_at_ms: 1,
     }]);
     assert.doesNotMatch(failedWithPr, /Cancelar tarea/);
+    assert.doesNotMatch(failedWithPr, /Asignar a un bot de desarrollo/);
+
+    const failedWithoutPr = renderState('ready', [{
+      id: 'fallida', title: 'Tarea fallida', state: 'failed',
+      created_at_ms: 1, updated_at_ms: 1,
+    }]);
+    assert.doesNotMatch(failedWithoutPr, /Asignar a un bot de desarrollo/);
   } finally {
     await vite.close();
   }

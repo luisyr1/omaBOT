@@ -10,29 +10,50 @@
   const target = document.querySelector('main');
   const calls = [];
   let version = 1;
+  let holdNextRead = false;
+  const heldReads = [];
   mockIPC((command, args) => {
     const req = args?.req;
     calls.push([command, req?.type, req?.channel, req?.page_id ?? null]);
     if (!req) return {};
     const page = { id: 'winter', title: 'Invierno', version };
     if (req.type === 'list_channel_pages') return { pages: [page] };
-    if (req.type === 'get_channel_page') return { page: { ...page, markdown: [
-      campaignPage(),
-      `<h2 onclick="parent.postMessage(1,'*')">${req.channel}-${version}</h2>`,
-      '<meta http-equiv="refresh" content="0;url=/sonda">',
-      '<base href="file:///sonda"><a href="tauri://sonda">Ruta</a>',
-      '<style>@import "/sonda"</style><iframe src="/sonda"></iframe>',
-      '<form action="ipc://sonda"><button>Acción</button></form>',
-      '<svg onload="window.__TAURI_INTERNALS__.invoke(1)"></svg>',
-      '&lt;img src=/sonda&gt;',
-    ].join('\n') } };
+    if (req.type === 'get_channel_page') {
+      const markdown = [
+        campaignPage(),
+        `<h2 onclick="parent.postMessage(1,'*')">${req.channel}-${version}</h2>`,
+        '<meta http-equiv="refresh" content="0;url=/sonda">',
+        '<base href="file:///sonda"><a href="tauri://sonda">Ruta</a>',
+        '<style>@import "/sonda"</style><iframe src="/sonda"></iframe>',
+        '<form action="ipc://sonda"><button>Acción</button></form>',
+        '<svg onload="window.__TAURI_INTERNALS__.invoke(1)"></svg>',
+        '&lt;img src=/sonda&gt;',
+      ].join('\n');
+      const response = { page: { ...page, markdown } };
+      if (holdNextRead) {
+        holdNextRead = false;
+        return new Promise(resolve => heldReads.push({ channel: req.channel, response, resolve }));
+      }
+      return response;
+    }
     return {};
   });
+  window.holdNextPageRead = () => { holdNextRead = true; };
+  window.heldPageReads = heldReads;
 
   const check = (ok, message) => { if (!ok) throw new Error(message); };
   const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+  const until = async predicate => {
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline) {
+      if (predicate()) return;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    throw new Error('La página no se actualizó a tiempo');
+  };
   async function click(label) {
-    const button = [...target.querySelectorAll('button')].find(b => b.textContent.trim().startsWith(label));
+    const buttons = [...target.querySelectorAll('button')];
+    const button = buttons.find(b => b.textContent.trim() === label) ?? buttons.find(b => b.textContent.trim().startsWith(label));
     check(button && !button.disabled, label);
     button.click();
     await settle();
@@ -43,6 +64,8 @@
     await click('Invierno');
     return view;
   }
+  const readsFor = channel => calls.filter(call => call[1] === 'get_channel_page' && call[2] === channel).length;
+  const readsForPage = id => calls.filter(call => call[1] === 'get_channel_page' && call[3] === id).length;
   function markdown(name) {
     check(!target.querySelector('iframe') && target.querySelector('.markdown')?.textContent.includes(name), 'Markdown ' + name);
     check(!target.querySelector('.markdown h2, .markdown img, .markdown script'), 'HTML sin escapar');
@@ -73,25 +96,72 @@
     markdown('uno-1');
     const old = await preview('uno-1');
     yield;
+    await click('Volver a la lista');
+    await click('Crear borrador Markdown');
+    await click('Cerrar revisión');
+    const localReads = readsForPage('borrador-local');
+    await new Promise(resolve => setTimeout(resolve, 2300));
+    check(readsForPage('borrador-local') === localReads, 'el borrador local no inicia consultas de página');
+    await click('Volver a la lista');
+    await click('Invierno');
+    await until(() => target.querySelector('.markdown')?.textContent.includes('uno-1'));
     version = 2;
-    await click('Actualizar');
+    await until(() => target.querySelector('.markdown')?.textContent.includes('uno-2'));
     check(!old.isConnected, 'marco antiguo');
     markdown('uno-2');
     const current = await preview('uno-2');
     yield;
-    version = 1;
-    await click('Actualizar');
-    check(current.isConnected && current.srcdoc.includes('uno-2'), 'revisión tardía');
-    version = 2;
+    await click('Revisar');
+    const editor = target.querySelector('#document-draft-text');
+    check(editor, 'editor de borrador');
+    // El editor guarda su modelo, no el DOM: se escribe por `value`, como en las demás pruebas.
+    editor.value = 'Texto propio que debe conservarse';
+    editor.dispatchEvent(new Event('input'));
+    const beforeReviewReads = readsFor('uno');
+    version = 3;
+    await new Promise(resolve => setTimeout(resolve, 2300));
+    check(editor.textContent.includes('Texto propio que debe conservarse'), 'el borrador sigue intacto durante la revisión');
+    check(readsFor('uno') === beforeReviewReads, 'la consulta se pausa durante la revisión');
+    await click('Cerrar revisión');
+    await until(() => target.querySelector('.markdown')?.textContent.includes('uno-3'));
+    check(!current.isConnected, 'la vista HTML anterior se descarta al cambiar la versión');
+    await click('Revisar');
+    await click('Seguir con mi borrador');
+    const recovered = target.querySelector('#document-draft-text');
+    check(recovered?.textContent.includes('Texto propio que debe conservarse'), 'el texto del borrador se recupera al volver a abrirlo');
+    await click('Cerrar revisión');
+
+    window.holdNextPageRead();
+    const beforeHeld = readsFor('uno');
+    await until(() => readsFor('uno') > beforeHeld);
+    check(window.heldPageReads.length === 1, 'la consulta de sondeo quedó retenida');
+    const heldAt = Date.now();
+    version = 4;
+    await new Promise(resolve => setTimeout(resolve, 5200));
+    check(readsFor('uno') === beforeHeld + 1, 'el sondeo no reintenta antes de vencer el primer plazo');
+    const retryWaitAt = Date.now();
+    await until(() => readsFor('uno') > beforeHeld + 1);
+    check(Date.now() - heldAt >= 5_000, 'la consulta retenida espera el primer plazo');
+    check(Date.now() - retryWaitAt >= 4_700, 'el siguiente sondeo espera el backoff de cinco segundos');
+    await until(() => target.querySelector('.markdown')?.textContent.includes('uno-4'));
+    window.heldPageReads[0].resolve(window.heldPageReads[0].response);
+    await settle();
+    markdown('uno-4');
+
+    window.holdNextPageRead();
+    const beforeUnmount = readsFor('uno');
+    await until(() => readsFor('uno') > beforeUnmount);
     await unmount(first);
-    // Chat recrea ChannelPages con la clave del canal. Coinciden id y revisión.
+    // Chat recrea ChannelPages por canal mientras la consulta anterior sigue pendiente.
     await open('dos');
-    markdown('dos-2');
-    const next = await preview('dos-2');
+    window.heldPageReads[1].resolve(window.heldPageReads[1].response);
+    await settle();
+    markdown('dos-4');
+    const next = await preview('dos-4');
     yield;
     check(!next.srcdoc.includes('uno-'), 'otro canal');
     await click('Ver Markdown');
-    markdown('dos-2');
+    markdown('dos-4');
     return calls;
   }
   window.steps = steps();

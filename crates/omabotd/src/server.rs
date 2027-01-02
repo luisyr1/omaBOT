@@ -1378,6 +1378,24 @@ async fn handle_conn(
             let _ = out_tx.send(line).await;
             continue;
         }
+        if let Request::AssignUnassignedTask {
+            task_id,
+            bot_id,
+            expected_updated_at_ms,
+        } = &msg.req
+        {
+            let seen = hub.observe_client(conn.conn_id, &process_reader).await;
+            let reply = hub.assign_unassigned_task_from(
+                conn.conn_id,
+                *task_id,
+                *bot_id,
+                *expected_updated_at_ms,
+                &seen,
+            );
+            let line = to_line(&ServerMessage::Reply { id: msg.id, reply });
+            let _ = out_tx.send(line).await;
+            continue;
+        }
         let is_hello = match &msg.req {
             Request::Hello {
                 client,
@@ -1419,6 +1437,8 @@ async fn handle_conn(
                     capabilities.push(omabot_proto::vault::MANAGER_CAPABILITY.into());
                     capabilities.push(omabot_proto::agent_import::AGENT_IMPORT_CAPABILITY.into());
                     capabilities.push(omabot_proto::google::GOOGLE_CAPABILITY.into());
+                    capabilities
+                        .push(omabot_proto::tasks::ASSIGN_UNASSIGNED_TASK_CAPABILITY.into());
                     if hub.autonomy_available() {
                         capabilities.push(omabot_proto::autonomy::AUTONOMY_CAPABILITY.into());
                     }
@@ -2472,10 +2492,27 @@ mod tests {
         tokio::io::WriteHalf<tokio::io::DuplexStream>,
         tokio::task::JoinHandle<anyhow::Result<()>>,
     ) {
+        client_socket(hub, "omabot-desktop").await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn client_socket(
+        hub: &Arc<Hub>,
+        client: &str,
+    ) -> (
+        BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+    ) {
         let mut reader = crate::peer_process::fixture::FakeProcess::app();
-        reader.image.as_mut().unwrap().exe = std::env::current_exe()
-            .unwrap()
-            .with_file_name("omabot-desktop");
+        reader.image.as_mut().unwrap().exe =
+            std::env::current_exe()
+                .unwrap()
+                .with_file_name(if client == "omabot-desktop" {
+                    "omabot-desktop"
+                } else {
+                    "omabot-cli"
+                });
         let (socket, server) = tokio::io::duplex(65536);
         let peer = Peer {
             uid: 1000,
@@ -2498,14 +2535,26 @@ mod tests {
             &mut id,
             Request::Hello {
                 protocol_version: omabot_proto::PROTOCOL_VERSION,
-                client: "omabot-desktop".into(),
+                client: client.into(),
                 client_version: None,
             },
         )
         .await;
         assert!(matches!(hello, Reply::Hello { capabilities, .. }
-            if capabilities.iter().any(|c| c == omabot_proto::vault::MANAGER_CAPABILITY)));
+            if capabilities.iter().any(|c| c == omabot_proto::vault::MANAGER_CAPABILITY)
+                    == (client == "omabot-desktop")
+                && capabilities.iter().any(|c| c == omabot_proto::tasks::ASSIGN_UNASSIGNED_TASK_CAPABILITY)
+                    == (client == "omabot-desktop")));
         (input, writer, serving)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn only_desktop_hello_receives_the_assignment_capability() {
+        let hub = Hub::for_tests();
+        let (input, writer, serving) = client_socket(&hub, "omabot-cli").await;
+        drop((input, writer));
+        serving.await.unwrap().unwrap();
     }
 
     /// #1604: el canal para traer agentes solo existe para la aplicación instalada junto al daemon.

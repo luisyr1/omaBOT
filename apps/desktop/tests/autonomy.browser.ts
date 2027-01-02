@@ -41,7 +41,7 @@ test('modo Autónomo: ficha y franja del chat', { timeout: 120_000 }, async (t) 
       await until(() => run('return !!window.__autonomy && window.__autonomy.calls.length >= 2'), 'la página');
     };
     /** Lo que se ve, sin lo que es solo para lectores de pantalla. */
-    const text = (id: string): Promise<string> => run(`const quiet = new Set([...document.querySelectorAll('#${id} .quiet')].map((e) => e.innerText)); return document.getElementById('${id}').innerText.split('\\n').filter((line) => !quiet.has(line)).join('\\n').trim()`);
+    const text = (id: string): Promise<string> => run(`const quiet = new Set([...document.querySelectorAll('#${id} .sr-only')].map((e) => e.innerText)); return document.getElementById('${id}').innerText.split('\\n').filter((line) => !quiet.has(line)).join('\\n').trim()`);
     const heard = (id: string): Promise<string> => run(`return document.querySelector('#${id} [role=status]').textContent.trim()`);
     const press = (value: string) => command('POST', '/actions', { actions: [{ type: 'key', id: 'k', actions: [{ type: 'keyDown', value }, { type: 'keyUp', value }] }] });
     const says = (id: string, words: string | RegExp) => until(async () => (typeof words === 'string' ? (await text(id)).includes(words) : words.test(await text(id))), `${id}: ${words}`);
@@ -91,6 +91,34 @@ test('modo Autónomo: ficha y franja del chat', { timeout: 120_000 }, async (t) 
       await says('card', 'Encendido hasta las');
       await run(`window.__autonomy.set({ state: 'on', until_ms: Date.now() - 1000 })`);
       await says('card', 'Apagado');
+    });
+
+    await t.test('una concesión previa no invalida el pase dudoso al caducar', async () => {
+      await open('?on');
+      await says('card', 'Encendido hasta las');
+      // Simula un error de lectura del estado: el daemon responde off con su pase actual.
+      await run('window.__autonomy.readOffOnce()');
+      await says('card', 'Apagado');
+      await run(`window.__autonomy.next({ fail: 'unknown' })`);
+      await click('card', 'Encender 8 horas');
+      await until(async () => (await sent()).length === 1, 'que registre el encendido sin respuesta');
+      // Sigue visible la concesión previa; su observación no retira el pase pendiente.
+      await says('card', 'Encendido hasta las');
+      await run('window.__autonomy.expire()');
+      await says('card', 'Sin confirmar');
+      assert.match(await text('strip'), /Sin confirmar/);
+    });
+
+    await t.test('missing tras un encendido desconocido y reconexión conserva Sin confirmar', async () => {
+      await open();
+      await run(`window.__autonomy.next({ fail: 'unknown' })`);
+      await click('card', 'Encender 8 horas');
+      await until(async () => (await sent()).length === 1, 'que registre el encendido sin respuesta');
+      await says('card', 'Sin confirmar');
+      await run(`window.__autonomy.connection('disconnected'); window.__autonomy.unavailable(true); window.__autonomy.connection('connected')`);
+      await says('card', 'Sin confirmar');
+      assert.match(await text('strip'), /Sin confirmar/);
+      assert.match(await text('card'), /Apagar ahora/);
     });
 
     await t.test('una consulta de antes no pisa un cambio', async () => {

@@ -10,12 +10,14 @@ const params = new URLSearchParams(location.search);
 const calls: any[] = [];
 let state: any = params.has('on') ? { state: 'on', until_ms: Date.now() + 3 * 3_600_000 } : { state: 'off' };
 let queryFailure: unknown;
+let unavailable = params.has('old');
+let readPriorGrantAsOff = false;
 /** Lo que contesta el siguiente cambio: un estado, un fallo, `lost` (se hace y se pierde la respuesta), `hold` (se hace y tarda la respuesta) `later` (tarda en llegar) o
     `adrift` (tras el primer aviso se pierde la respuesta y llega con el segundo). */
 let next: any;
 let release: (() => void) | undefined;
 /** Como el daemon: cada «encender» o «apagar» invalida lo que se pidió antes. */
-let ends = 0;
+let ends = params.has('on') ? 1 : 0;
 /** Con `slow`, las consultas miran ya pero contestan cuando se diga. */
 let slow = false;
 const late: (() => void)[] = [];
@@ -26,13 +28,15 @@ setTransport({
     if (cmd !== 'bot_autonomy') throw 'sin daemon';
     const req = (args as any).req;
     calls.push(req);
-    if (params.has('old')) throw 'unsupported';
+    if (unavailable) throw 'unsupported';
     if (req.type === 'get_autonomy') {
       if (queryFailure) throw queryFailure;
+      if (readPriorGrantAsOff) return { state: 'off', pass: String(ends) } as never;
       const seen = { ...state, ...(state.state === 'off' ? { pass: String(ends) } : {}) };
       if (slow) await new Promise<void>((resolve) => { late.push(resolve); });
       return seen as never;
     }
+    readPriorGrantAsOff = false;
     const script = next;
     next = undefined;
     if (script?.fail) throw script.fail;
@@ -77,4 +81,7 @@ mount(Autonomy, { target: document.getElementById('card')!, props: { get botId()
   onElsewhere: () => { ends += 1; state = { state: 'on', until_ms: Date.now() + 3_600_000 }; },
   offElsewhere: () => { ends += 1; state = { state: 'off' }; },
   failQuery: (reason?: unknown) => { queryFailure = reason; window.dispatchEvent(new Event('focus')); },
+  unavailable: (value: boolean) => { unavailable = value; },
+  readOffOnce: () => { readPriorGrantAsOff = true; window.dispatchEvent(new Event('focus')); },
+  expire: () => { state = { state: 'off' }; window.dispatchEvent(new Event('focus')); },
 };

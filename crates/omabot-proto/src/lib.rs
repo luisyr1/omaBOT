@@ -2426,6 +2426,12 @@ pub enum Request {
     CancelUnassignedTask {
         task_id: TaskId,
     },
+    /// La persona asigna una tarea pendiente sin bot a un bot, solo contra la revisión que vio.
+    AssignUnassignedTask {
+        task_id: TaskId,
+        bot_id: BotId,
+        expected_updated_at_ms: i64,
+    },
     /// Línea de tiempo de un bot (ver [`timeline`]): las últimas `limit` entradas
     /// ([`DEFAULT_TIMELINE_LIMIT`] por defecto, como mucho [`MAX_TIMELINE_LIMIT`]) anteriores
     /// a `before` (un `id` de entrada), en orden cronológico. Responde [`Reply::Timeline`].
@@ -6118,6 +6124,23 @@ mod tests {
                 ..
             }
         ));
+        let assign = to_line(&ClientMessage {
+            id: 4,
+            req: Request::AssignUnassignedTask {
+                task_id: Uuid::nil(),
+                bot_id: Uuid::nil(),
+                expected_updated_at_ms: 12,
+            },
+        });
+        let assign_value: serde_json::Value = serde_json::from_str(&assign).unwrap();
+        assert_eq!(
+            assign_value["req"]["type"], "assign_unassigned_task",
+            "{assign}"
+        );
+        assert_eq!(
+            assign_value["req"]["expected_updated_at_ms"], 12,
+            "{assign}"
+        );
         let get = to_line(&ClientMessage {
             id: 3,
             req: Request::GetTask { id: Uuid::nil() },

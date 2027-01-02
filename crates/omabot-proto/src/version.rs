@@ -29,6 +29,9 @@ pub const CAP_ROUTINE_EXPECTED_VERSION: &str = "routine_expected_version";
 /// Pedir a un bot que cambie una tarea de su bandeja de trabajo (`work_inbox_ask`, #1777).
 pub const CAP_WORK_INBOX_ASK: &str = "work_inbox_ask";
 
+/// Asignar desde la app una tarea pendiente sin bot a un bot programador.
+pub const CAP_ASSIGN_UNASSIGNED_TASK: &str = "assign_unassigned_task";
+
 /// Nombres estables en el cable. Los clientes pueden ignorar nombres nuevos.
 pub const PROTOCOL_CAPABILITIES: &[&str] = &[
     "cancel",
@@ -52,4 +55,14 @@ pub const PROTOCOL_CAPABILITIES: &[&str] = &[
 
 pub fn supports_protocol(version: u32) -> bool {
     (MIN_SUPPORTED_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&version)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_assignment_is_not_a_global_protocol_capability() {
+        assert!(!PROTOCOL_CAPABILITIES.contains(&CAP_ASSIGN_UNASSIGNED_TASK));
+    }
 }

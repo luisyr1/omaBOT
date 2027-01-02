@@ -26,7 +26,7 @@
   import { CLOSED_PAGE, COLUMNS, countFinishedToday, localDayBounds, nextTaskPage, runningTaskForBot, taskActionFailureMessage, taskBoardColumn, taskColumn, taskLinks, taskPage, taskPageWithUnseen, taskStatus, when } from './tasks';
   import { flipList, reveal } from './work-motion';
   import './work-views.css';
-  import type { Bot, Task } from './types';
+  import { CAP_ASSIGN_UNASSIGNED_TASK, CAP_DEV, type Bot, type Task } from './types';
 
   const nameOf = (bot?: Bot) => bot?.name ?? tr('tasks.assistant', {}, $language);
 
@@ -53,6 +53,7 @@
   let showOther = $state(false);
   let otherLimit = $state(CLOSED_PAGE);
   let cancellation = $state.raw<{ title: string; error?: unknown } | null>(null);
+  let assignment = $state.raw<{ title: string; bot: string; error?: unknown } | null>(null);
   let linkError = $state<string | null>(null);
   let taskActionBusy = $state(false);
   let closedLimit = $state(CLOSED_PAGE);
@@ -115,6 +116,31 @@
       await store.loadTasks();
     } catch (error) {
       cancellation = { title: task.title, error };
+    } finally {
+      taskActionBusy = false;
+    }
+  }
+
+  const assignableBots = $derived(store.bots.filter(bot => bot.capabilities?.includes(CAP_DEV)));
+  const canAssignUnassignedTask = $derived(
+    !isWeb() && !!store.connection.capabilities?.includes(CAP_ASSIGN_UNASSIGNED_TASK),
+  );
+  async function assignUnassignedTask(task: Task, botId: string, select: HTMLSelectElement) {
+    select.value = '';
+    const bot = assignableBots.find(candidate => candidate.id === botId);
+    if (
+      !bot || !canAssignUnassignedTask || task.state !== 'pending' || task.assigned_bot_id
+      || task.pr_number || taskActionBusy || !store.connected
+    ) return;
+    if (!window.confirm(tr('tasks.assignConfirm', { title: task.title, bot: nameOf(bot) }, $language))) return;
+    taskActionBusy = true;
+    assignment = null;
+    try {
+      await api.assignUnassignedTask(task.id, bot.id, task.updated_at_ms);
+      assignment = { title: task.title, bot: nameOf(bot) };
+      await store.loadTasks();
+    } catch (error) {
+      assignment = { title: task.title, bot: nameOf(bot), error };
     } finally {
       taskActionBusy = false;
     }
@@ -493,6 +519,13 @@
           : tr('tasks.cancelled', { title: cancellation.title }, $language)}
       </p>
     {/if}
+    {#if assignment}
+      <p class="board-message" role="status">
+        {'error' in assignment
+          ? tr('tasks.assignError', { title: assignment.title, error: taskActionFailureMessage(assignment.error, $language) }, $language)
+          : tr('tasks.assigned', { title: assignment.title, bot: assignment.bot }, $language)}
+      </p>
+    {/if}
 
     {#snippet cards(items: Task[])}
           {#each items as t (t.id)}
@@ -570,6 +603,20 @@
                   disabled={!store.connected || taskActionBusy}
                   onclick={(e) => { e.stopPropagation(); void cancelUnassignedTask(t); }}
                 >{tr('tasks.cancel', {}, $language)}</button>
+              {/if}
+              {#if canAssignUnassignedTask && !t.assigned_bot_id && !t.pr_number && t.state === 'pending' && assignableBots.length}
+                <select
+                  class="ready"
+                  aria-label={tr('tasks.assignTo', {}, $language)}
+                  title={tr('tasks.assignHint', {}, $language)}
+                  disabled={!store.connected || taskActionBusy}
+                  onchange={(event) => assignUnassignedTask(t, event.currentTarget.value, event.currentTarget)}
+                >
+                  <option value="">{tr('tasks.assign', {}, $language)}</option>
+                  {#each assignableBots as candidate (candidate.id)}
+                    <option value={candidate.id}>{nameOf(candidate)}</option>
+                  {/each}
+                </select>
               {/if}
             </article>
           {:else}

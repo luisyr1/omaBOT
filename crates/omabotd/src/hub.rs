@@ -3152,6 +3152,12 @@ impl Hub {
                     "cancel_unassigned_task requiere el contexto de la conexión de cliente".into(),
                 ));
             }
+            Request::AssignUnassignedTask { .. } => {
+                return Err((
+                    ErrorCode::Forbidden,
+                    "assign_unassigned_task requiere el contexto de la conexión de cliente".into(),
+                ));
+            }
             Request::DeleteBot { id, new_front } => self.delete_bot(id, new_front)?,
             Request::SetFront {
                 bot_id,
@@ -7243,8 +7249,9 @@ impl Hub {
     }
 
     /// Aplica `change` a la tarea `id`. Si cambia el estado, la transición se valida con
-    /// [`TaskState::check_transition`]. Emite `task_updated`. Si otra operación le cambia
-    /// antes el estado o el bot, da `conflict` y no guarda nada.
+    /// [`TaskState::check_transition`]. Emite `task_updated`. Si otra operación cambia un campo
+    /// que esta edición también modifica, da `conflict`; los cambios en campos distintos se
+    /// conservan juntos.
     pub(crate) fn update_task(
         &self,
         id: TaskId,
@@ -7262,58 +7269,73 @@ impl Hub {
         let current = self
             .dbx(|s| s.get_task(id))?
             .ok_or_else(|| not_found(format!("no existe la tarea {id}")))?;
-        let mut task = current.clone();
-        change(&mut task);
-        task.id = current.id;
-        task.created_at_ms = current.created_at_ms;
-        task.created_by_bot_id = current.created_by_bot_id;
-        task.title = task.title.trim().to_owned();
-        if task.title.is_empty() {
-            return Err(bad("la tarea necesita título"));
-        }
-        if task.state != current.state {
-            current.state.check_transition(task.state).map_err(bad)?;
-        }
-        validate_task_links(&task)?;
-        if let Some(b) = task
-            .assigned_bot_id
-            .filter(|b| Some(*b) != current.assigned_bot_id)
-        {
-            self.dbx(|s| s.get_bot(b))?
-                .ok_or_else(|| not_found(format!("no existe el bot {b}")))?;
-        }
-        if task == current {
-            return Ok(task);
-        }
-        task.updated_at_ms = now_ms();
-        let revoked = self.dbx(|s| {
-            let previous = s.get_task(id)?;
-            // Lo validado arriba tiene que seguir siendo cierto al guardar: con el mismo
-            // cerrojo, una copia antigua no reactiva una tarea que ya se cerró o se reasignó.
-            if previous.as_ref().is_some_and(|now| {
-                now.state != current.state || now.assigned_bot_id != current.assigned_bot_id
-            }) {
+        let mut desired = current.clone();
+        change(&mut desired);
+        desired.id = current.id;
+        desired.created_at_ms = current.created_at_ms;
+        desired.created_by_bot_id = current.created_by_bot_id;
+        let (task, revoked, from, changed) = self.dbx(|s| {
+            let latest = s.get_task(id)?.ok_or_else(|| {
+                omabot_store::StoreError::NotFound(format!("no existe la tarea {id}"))
+            })?;
+            if latest.state != current.state || latest.assigned_bot_id != current.assigned_bot_id {
                 return Err(omabot_store::StoreError::Rejected(
-                    "la tarea ha cambiado mientras se guardaba: vuelve a consultarla".into(),
+                    "la tarea cambió de estado o de bot mientras se guardaba; vuelve a consultarla"
+                        .into(),
                 ));
             }
+            let mut task = merge_task_edit(&current, &desired, &latest)
+                .map_err(|(_, message)| omabot_store::StoreError::Rejected(message))?;
+            task.title = task.title.trim().to_owned();
+            if task.title.is_empty() {
+                return Err(omabot_store::StoreError::InvalidRequest(
+                    "la tarea necesita título".into(),
+                ));
+            }
+            if task.state != latest.state {
+                latest
+                    .state
+                    .check_transition(task.state)
+                    .map_err(omabot_store::StoreError::InvalidRequest)?;
+            }
+            validate_task_links(&task)
+                .map_err(|(_, message)| omabot_store::StoreError::InvalidRequest(message))?;
+            if let Some(b) = task
+                .assigned_bot_id
+                .filter(|b| Some(*b) != latest.assigned_bot_id)
+            {
+                s.get_bot(b)?.ok_or_else(|| {
+                    omabot_store::StoreError::NotFound(format!("no existe el bot {b}"))
+                })?;
+            }
+            if task == latest {
+                if let Some((key, value)) = setting {
+                    s.update_task_with_setting(&task, &key, &value)?;
+                }
+                return Ok((task, false, latest.state, false));
+            }
             // Parada o fallida dejó libre a su bot: para volver a ocuparlo hace falta sitio.
-            if matches!(current.state, TaskState::Stopped | TaskState::Failed)
+            if matches!(latest.state, TaskState::Stopped | TaskState::Failed)
                 && crate::assign::is_busy(task.state)
             {
                 Self::require_free_bot(s, &task, false)?;
             }
+            task.updated_at_ms = taskguard::next_task_revision(latest.updated_at_ms, now_ms());
             if let Some((key, value)) = setting {
                 s.update_task_with_setting(&task, &key, &value)?;
             } else {
                 s.update_task(&task)?;
             }
-            Ok(previous.is_some_and(|previous| self.invalidate_task_grants(&task, &previous)))
+            let revoked = self.invalidate_task_grants(&task, &latest);
+            Ok((task, revoked, latest.state, true))
         })?;
+        if !changed {
+            return Ok(task);
+        }
         if revoked {
             self.emit_grants();
         }
-        self.publish_task_update(&task, current.state, None);
+        self.publish_task_update(&task, from, None);
         Ok(task)
     }
 
@@ -9061,6 +9083,36 @@ fn only_person_grants(capabilities: &[String], had: &[String]) -> Result<(), Fai
     ))
 }
 
+fn merge_task_edit(base: &Task, desired: &Task, latest: &Task) -> Result<Task, Failure> {
+    let mut merged = latest.clone();
+    macro_rules! field {
+        ($name:ident) => {
+            if desired.$name != base.$name {
+                if latest.$name != base.$name && latest.$name != desired.$name {
+                    return Err((
+                        ErrorCode::Conflict,
+                        "la tarea cambió en el mismo campo mientras se guardaba".into(),
+                    ));
+                }
+                merged.$name = desired.$name.clone();
+            }
+        };
+    }
+    field!(title);
+    field!(description);
+    field!(state);
+    field!(repo);
+    field!(issue_number);
+    field!(assigned_bot_id);
+    field!(worktree_path);
+    field!(branch);
+    field!(pr_number);
+    field!(head_sha);
+    field!(waiting_for_check);
+    field!(note);
+    Ok(merged)
+}
+
 fn store_failure(e: omabot_store::StoreError) -> Failure {
     match e {
         omabot_store::StoreError::Conflict(m) => (ErrorCode::Conflict, format!("ya existe: {m}")),
@@ -9380,6 +9432,155 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn update_task_rejects_an_edit_based_on_a_stale_snapshot() {
+        let hub = Hub::for_tests();
+        let task = hub
+            .create_task(Task {
+                id: TaskId::nil(),
+                title: "Tarea inicial".into(),
+                description: None,
+                state: TaskState::Pending,
+                repo: None,
+                issue_number: None,
+                assigned_bot_id: None,
+                worktree_path: None,
+                branch: None,
+                pr_number: None,
+                head_sha: None,
+                created_by_bot_id: None,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                waiting_for_check: None,
+                note: None,
+            })
+            .unwrap();
+        let (snapshot_tx, snapshot_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let concurrent_hub = Arc::clone(&hub);
+        let id = task.id;
+        let stale_edit = std::thread::spawn(move || {
+            concurrent_hub.update_task(id, move |task| {
+                snapshot_tx.send(()).unwrap();
+                resume_rx.recv().unwrap();
+                task.title = "Edición antigua".into();
+            })
+        });
+
+        snapshot_rx.recv().unwrap();
+        hub.update_task(task.id, |task| task.title = "Edición vigente".into())
+            .unwrap();
+        resume_tx.send(()).unwrap();
+
+        assert!(stale_edit.join().unwrap().is_err());
+        let saved = hub.dbx(|store| store.get_task(task.id)).unwrap().unwrap();
+        assert_eq!(saved.title, "Edición vigente");
+    }
+
+    #[test]
+    fn update_task_keeps_a_concurrent_note_and_state_transition() {
+        let hub = Hub::for_tests();
+        let task = hub
+            .create_task(Task {
+                id: TaskId::nil(),
+                title: "Tarea inicial".into(),
+                description: None,
+                state: TaskState::Pending,
+                repo: None,
+                issue_number: None,
+                assigned_bot_id: None,
+                worktree_path: None,
+                branch: None,
+                pr_number: None,
+                head_sha: None,
+                created_by_bot_id: None,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                waiting_for_check: None,
+                note: None,
+            })
+            .unwrap();
+        let (snapshot_tx, snapshot_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let concurrent_hub = Arc::clone(&hub);
+        let id = task.id;
+        let pending_transition = std::thread::spawn(move || {
+            concurrent_hub.update_task(id, move |task| {
+                snapshot_tx.send(()).unwrap();
+                resume_rx.recv().unwrap();
+                task.state = TaskState::InProgress;
+            })
+        });
+
+        snapshot_rx.recv().unwrap();
+        hub.update_task(task.id, |task| {
+            task.note = Some(omabot_proto::TaskNote {
+                text: "Revisando el cambio".into(),
+                bot_id: None,
+                at_ms: now_ms(),
+            })
+        })
+        .unwrap();
+        resume_tx.send(()).unwrap();
+
+        pending_transition.join().unwrap().unwrap();
+        let saved = hub.dbx(|store| store.get_task(task.id)).unwrap().unwrap();
+        assert_eq!(saved.state, TaskState::InProgress);
+        assert_eq!(
+            saved.note.as_ref().map(|note| note.text.as_str()),
+            Some("Revisando el cambio")
+        );
+    }
+
+    #[test]
+    fn update_task_reassignment_conflicts_with_a_concurrent_cancellation() {
+        let hub = Hub::for_tests();
+        let bot = hub.test_bot("Desarrollador", &[]);
+        let task = hub
+            .create_task(Task {
+                id: TaskId::nil(),
+                title: "Tarea inicial".into(),
+                description: None,
+                state: TaskState::Pending,
+                repo: None,
+                issue_number: None,
+                assigned_bot_id: None,
+                worktree_path: None,
+                branch: None,
+                pr_number: None,
+                head_sha: None,
+                created_by_bot_id: None,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                waiting_for_check: None,
+                note: None,
+            })
+            .unwrap();
+        let (snapshot_tx, snapshot_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let concurrent_hub = Arc::clone(&hub);
+        let id = task.id;
+        let stale_reassignment = std::thread::spawn(move || {
+            concurrent_hub.update_task(id, move |task| {
+                snapshot_tx.send(()).unwrap();
+                resume_rx.recv().unwrap();
+                task.assigned_bot_id = Some(bot.id);
+            })
+        });
+
+        snapshot_rx.recv().unwrap();
+        hub.cancel_unassigned_task(task.id).unwrap();
+        resume_tx.send(()).unwrap();
+
+        assert!(matches!(
+            stale_reassignment.join().unwrap(),
+            Err((ErrorCode::Conflict, _))
+        ));
+        let saved = hub.dbx(|store| store.get_task(task.id)).unwrap().unwrap();
+        assert_eq!(saved.state, TaskState::Cancelled);
+        assert_eq!(saved.assigned_bot_id, None);
+    }
 
     #[tokio::test]
     async fn fake_engine_does_not_start_catalog_probes() {

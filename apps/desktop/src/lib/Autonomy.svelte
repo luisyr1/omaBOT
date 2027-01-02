@@ -75,7 +75,7 @@
 </script>
 
 {#if strip}
-  <p class="quiet" role="status" tabindex="-1" bind:this={said}>{known.asked && known.seen?.state !== 'missing' ? news : ''}</p>
+  <p class="sr-only" role="status" tabindex="-1" bind:this={said}>{known.asked && known.seen?.state !== 'missing' ? news : ''}</p>
   {#if strips}
     <div class="strip">
       <span aria-hidden="true">
@@ -83,7 +83,7 @@
         {:else if on}<strong>Sin confirmar.</strong> {botName} estaba en modo Autónomo {until} y no se sabe si sigue.
         {:else}<strong>Sin confirmar.</strong> No se sabe si {botName} está en modo Autónomo.{/if}
       </span>
-      <button type="button" class="btn" bind:this={stripButton} aria-disabled={!idle} onclick={() => press(false)}>{known.doing === 'off' ? 'Apagando…' : 'Apagar'}<span class="quiet"> el modo Autónomo de {botName}</span></button>
+      <button type="button" class="btn" bind:this={stripButton} aria-disabled={!idle} onclick={() => press(false)}>{known.doing === 'off' ? 'Apagando…' : 'Apagar'}<span class="sr-only"> el modo Autónomo de {botName}</span></button>
       {#if known.problem}<span role="alert">{known.problem}</span>{/if}
     </div>
   {/if}
@@ -125,7 +125,7 @@
     overflow-wrap: anywhere;
     border-bottom: 1px solid var(--line);
   }
-  .quiet {
+  .sr-only {
     position: absolute;
     width: 1px;
     height: 1px;

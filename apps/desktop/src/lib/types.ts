@@ -20,6 +20,8 @@ export const CAP_ATTACH_FILE = 'attach_file';
 export const CAP_PAGE_PUBLISH = 'page_publish';
 /** Capacidad de herramienta: programar la tarea asignada (commit, push y PR en su worktree). */
 export const CAP_DEV = 'dev';
+/** Asignar desde la app tareas pendientes sin bot (capacidad opcional del protocolo). */
+export const CAP_ASSIGN_UNASSIGNED_TASK = 'assign_unassigned_task';
 /** Capacidad de herramienta: apuntar, listar y olvidar en su propia memoria (MEMORY.md) y
  * proponer cambios al perfil de la persona (USER.md), que ella aprueba. */
 export const CAP_MEMORY = 'memory';

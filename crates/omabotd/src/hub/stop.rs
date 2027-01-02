@@ -1169,7 +1169,10 @@ mod tests {
                 })
                 .unwrap_err();
             assert_eq!(code, ErrorCode::Conflict);
-            assert!(why.starts_with("la tarea ha cambiado"), "{why}");
+            assert!(
+                why.starts_with("la tarea cambió de estado o de bot"),
+                "{why}"
+            );
             hub.dbx(|s| s.get_task(id)).unwrap().unwrap()
         };
         let after = stale(closed.id, &|| {

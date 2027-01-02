@@ -28,6 +28,21 @@ export function mergeChatHistory<T extends ChatEntry>(history: T[], live: T[], b
   return merged;
 }
 
+/** Avisos generados por acciones de Chat, separados por conversación. */
+export type ConversationNotices = Record<string, string>;
+
+export function withConversationNotice(
+  notices: ConversationNotices,
+  channelId: string | undefined,
+  message: string | null,
+): ConversationNotices {
+  const key = channelId ?? '';
+  const next = { ...notices };
+  if (message) next[key] = message;
+  else delete next[key];
+  return next;
+}
+
 // ── Citas y respuestas (#382) ──
 
 /** Pasaje citado como bloque Markdown (`> …`), con quién lo escribió en la última línea. */

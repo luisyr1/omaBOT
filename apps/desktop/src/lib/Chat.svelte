@@ -66,6 +66,7 @@
   } = $props();
   let connectionBusy = $state(false);
   let connectionMessage = $state('');
+  const conversationNotice = $derived(store.conversationNotices[store.channel?.id ?? '']);
   let commandMessage = $state('');
   const mentionListId = `chat-${++nextChatInstanceId}-mention-list`;
 
@@ -334,10 +335,11 @@
   function openMessagePath(message: UiMessage, path: string) {
     const { id, bot_id: botId } = message;
     if (!botId) return;
+    const channelId = store.channel?.id;
     void openNamedFile(path, store.thread, {
       own: () => api.openBotLibraryFile(botId, { source: 'message_path', message_id: id, path }),
       attachment: api.openAttachment,
-    }).then((why) => { if (why) store.notice = t(why.key, why.params, $language); });
+    }).then((why) => { if (why) store.setConversationNotice(channelId, t(why.key, why.params, $language)); });
   }
 
   /** Nueva conversación con el bot de esta vista (#378): olvida la sesión de su motor aquí;
@@ -362,11 +364,12 @@
 
   async function changeCompaction(action: () => Promise<unknown>) {
     if (compactBusy) return;
+    const channelId = store.channel?.id;
     compactBusy = true;
     try {
       await action();
     } catch (err) {
-      store.notice = `No se pudo cambiar la compactación: ${err}`;
+      store.setConversationNotice(channelId, `No se pudo cambiar la compactación: ${err}`);
     } finally {
       compactBusy = false;
     }
@@ -382,9 +385,10 @@
   /** Abre la sesión del motor del bot de esta vista en la terminal (#313). */
   function openTerminal() {
     if (!coord) return;
+    const channelId = store.channel?.id;
     api
       .openTerminal(coord.id, store.channel?.id)
-      .catch((err) => (store.notice = `No se pudo abrir la terminal: ${err}`));
+      .catch((err) => store.setConversationNotice(channelId, `No se pudo abrir la terminal: ${err}`));
   }
 
   let text = $state('');
@@ -514,7 +518,7 @@
 
   function react(m: UiMessage, emoji: string) {
     picking = null;
-    void store.toggleReaction(m.id, emoji);
+    void store.toggleReaction(m.id, emoji, store.channel?.id);
   }
 
   // ── Envíos sin confirmar (#384) ──
@@ -545,7 +549,7 @@
    * botón desaparece y el foco pasa al campo (con lo que hubiera escrito), no a la página.
    */
   async function retryTurn(id: string) {
-    await store.retryTurn(id);
+    await store.retryTurn(id, store.channel?.id);
     await tick();
     if (!document.activeElement || document.activeElement === document.body) input?.focus();
   }
@@ -558,11 +562,12 @@
   let cancelling = $state<Record<string, boolean>>({});
   async function cancelMessageTurn(m: UiMessage) {
     if (!store.connected || cancelling[m.id]) return;
+    const channelId = store.channel?.id;
     cancelling[m.id] = true;
     try {
       await api.cancelTurn({ turn_id: m.id });
     } catch (e) {
-      store.notice = `No se pudo cancelar el turno: ${e}`;
+      store.setConversationNotice(channelId, `No se pudo cancelar el turno: ${e}`);
     } finally {
       cancelling[m.id] = false;
     }
@@ -577,11 +582,12 @@
   let cancellingBot = $state(false);
   async function cancelBotTurn() {
     if (!store.connected || !activeTurn || cancellingBot) return;
+    const channelId = store.channel?.id;
     cancellingBot = true;
     try {
       await api.cancelTurn({ turn_id: activeTurn.id });
     } catch (e) {
-      store.notice = `No se pudo cancelar el turno: ${e}`;
+      store.setConversationNotice(channelId, `No se pudo cancelar el turno: ${e}`);
     } finally {
       cancellingBot = false;
     }
@@ -626,6 +632,7 @@
   });
 
   async function orient(target: NonNullable<typeof orientTarget>) {
+    const channelId = target.channel;
     const draft = text;
     const responseTo = replyTo;
     const action = orientAction(
@@ -648,7 +655,7 @@
         persist();
       }
     } catch (error) {
-      store.notice = `No se pudo orientar el turno: ${error}`;
+      store.setConversationNotice(channelId, `No se pudo orientar el turno: ${error}`);
     } finally {
       sendingMessage = false;
       if (draftChannel === target.channel) {
@@ -686,7 +693,7 @@
   /** Para a los bots ocupados de esta vista sin pasar por la cola, en cascada (#358). */
   function stopBusy() {
     escArmedAt = null;
-    busyBots.forEach((b) => store.cancel(b.id));
+    busyBots.forEach((b) => store.cancel(b.id, store.channel?.id));
   }
   /** Primer Esc con un bot ocupado: el segundo, dentro del plazo, lo para. */
   let escArmedAt = $state<number | null>(null);
@@ -865,13 +872,14 @@
   let copied = $state<string | null>(null);
   let copiedTimer: ReturnType<typeof setTimeout> | undefined;
   async function copyMessage(m: UiMessage) {
+    const channelId = store.channel?.id;
     try {
       await navigator.clipboard.writeText(m.text);
       copied = m.id;
       clearTimeout(copiedTimer);
       copiedTimer = setTimeout(() => (copied = null), 1800);
     } catch {
-      store.notice = 'No se pudo copiar el mensaje. Selecciona el texto y pulsa Ctrl+C.';
+      store.setConversationNotice(channelId, 'No se pudo copiar el mensaje. Selecciona el texto y pulsa Ctrl+C.');
     }
   }
 
@@ -958,9 +966,9 @@
     store.beginClipboardPaste(channelId);
     try {
       const a = await store.pasteClipboardImage(channelId);
-      if (!a && types.length === 0) store.notice = 'El portapapeles no tiene texto ni imagen.';
+      if (!a && types.length === 0) store.setConversationNotice(channelId, 'El portapapeles no tiene texto ni imagen.');
     } catch (err) {
-      store.notice = `No se pudo pegar la imagen: ${err}`;
+      store.setConversationNotice(channelId, `No se pudo pegar la imagen: ${err}`);
     } finally {
       store.endClipboardPaste(channelId);
     }
@@ -1477,7 +1485,7 @@
   {#if snooze}
     <div class="snoozed" role="status">
       <span>{snoozeLabel(snooze, new Date())}</span>
-      <button class="qlink" disabled={!store.connected} onclick={() => store.channel && store.wake(store.channel.id)}>Devolver a la lista</button>
+      <button class="qlink" disabled={!store.connected} onclick={() => store.channel && store.wake(store.channel.id, store.channel.id)}>Devolver a la lista</button>
     </div>
   {/if}
 
@@ -1871,6 +1879,12 @@
     {store.turnFailure && store.turnFailure.channel_id === store.channel?.id ? store.turnFailure.text : ''}
   </div>
   <div class="sr" role="status" aria-live="polite">{copied ? 'Mensaje copiado' : ''}</div>
+  {#if conversationNotice}
+    <div class="notice" role="status">
+      {conversationNotice}
+      <button aria-label="Cerrar aviso" onclick={() => store.setConversationNotice(store.channel?.id, null)}>×</button>
+    </div>
+  {/if}
   {#if store.notice}
     <div class="notice" role="status">
       {store.notice}
@@ -1884,7 +1898,7 @@
       <div class="qhead">
         <span>En cola · se atienden cuando acabe el turno en curso</span>
         {#each bots as b (b)}
-          <button type="button" class="qlink" onclick={() => store.clearQueue(b)}>
+          <button type="button" class="qlink" onclick={() => store.clearQueue(b, store.channel?.id)}>
             Vaciar{bots.length > 1 ? ` (${nameOf(store.botById(b))})` : ''}
           </button>
         {/each}
